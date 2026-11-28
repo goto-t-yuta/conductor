@@ -804,4 +804,58 @@ class ConductorApiClientTest {
             client.close()
         }
     }
+
+    @Test
+    fun fetchSnapshotAndBrowserTabsParseSyncedMacRightPaneTabs() = runBlocking {
+        server.handler = { reqLine, _, out, _ ->
+            val path = reqLine.split(" ").getOrNull(1).orEmpty()
+            val body = if (path == "/api/browser/tabs") {
+                """
+                {
+                  "ok": true,
+                  "activeTabId": "tab-2",
+                  "tabs": [
+                    {"id": "tab-1", "title": "Local App", "url": "http://127.0.0.1:8789/", "projectId": "p1", "isLoading": false},
+                    {"id": "tab-2", "title": "Docs", "url": "https://example.com/docs", "isLoading": false}
+                  ]
+                }
+                """.trimIndent().toByteArray(Charsets.UTF_8)
+            } else {
+                """
+                {
+                  "activeChatSessionId": "s1",
+                  "isConnected": true,
+                  "activeBrowserTabId": "tab-1",
+                  "browserTabs": [
+                    {"id": "tab-1", "title": "Local App", "url": "http://127.0.0.1:8789/", "projectId": "p1", "isLoading": false}
+                  ]
+                }
+                """.trimIndent().toByteArray(Charsets.UTF_8)
+            }
+            val head = "HTTP/1.1 200 OK\r\n" +
+                "Content-Type: application/json; charset=utf-8\r\n" +
+                "Content-Length: ${body.size}\r\n" +
+                "Connection: close\r\n\r\n"
+            out.write(head.toByteArray(Charsets.UTF_8))
+            out.write(body)
+            out.flush()
+        }
+
+        val client = ConductorApiClient()
+        val cfg = ConnectionConfig(serverUrl = server.baseUrl, bearerToken = token)
+        try {
+            val snap = client.fetchSnapshot(cfg).getOrThrow()
+            assertEquals("tab-1", snap.activeBrowserTabId)
+            assertEquals(1, snap.browserTabs.size)
+            assertEquals("http://127.0.0.1:8789/", snap.browserTabs.first().url)
+
+            val tabsRes = client.fetchBrowserTabs(cfg).getOrThrow()
+            assertTrue(tabsRes.ok)
+            assertEquals("tab-2", tabsRes.activeTabId)
+            assertEquals(2, tabsRes.tabs.size)
+            assertEquals("Docs", tabsRes.tabs[1].title)
+        } finally {
+            client.close()
+        }
+    }
 }

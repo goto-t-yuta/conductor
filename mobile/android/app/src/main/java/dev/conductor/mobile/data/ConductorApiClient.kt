@@ -2,6 +2,7 @@ package dev.conductor.mobile.data
 
 import dev.conductor.mobile.model.ApiActionResponse
 import dev.conductor.mobile.model.AppSnapshot
+import dev.conductor.mobile.model.BrowserTabsResponse
 import dev.conductor.mobile.model.ChatAttachment
 import dev.conductor.mobile.model.ChatSendRequest
 import dev.conductor.mobile.model.ChatSessionSelectRequest
@@ -496,6 +497,23 @@ class ConductorApiClient(
                         throw IOException(extractError(body, "HTTP ${res.code}"))
                     }
                     json.decodeFromString<AppSnapshot>(body)
+                }
+            }
+        }
+
+    suspend fun fetchBrowserTabs(config: ConnectionConfig): Result<BrowserTabsResponse> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val req = authRequestBuilder(config, "/api/browser/tabs").get().build()
+                restClient.newCall(req).execute().use { res ->
+                    val body = res.body?.string().orEmpty()
+                    if (res.code == 401) {
+                        throw SecurityException("認証エラー (401): Bearer Token を確認してください")
+                    }
+                    if (!res.isSuccessful) {
+                        throw IOException(extractError(body, "HTTP ${res.code}"))
+                    }
+                    json.decodeFromString<BrowserTabsResponse>(body)
                 }
             }
         }

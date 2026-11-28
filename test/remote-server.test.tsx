@@ -876,8 +876,15 @@ describe("RemoteBridgeServer HTTP & SSE API", () => {
     expect(projectedJson.length).toBeLessThan(10_000);
     expect(projectedJson).not.toContain("AAAA");
     expect(projectedJson).not.toContain("secret-should-not-be-in-snapshot");
-    expect(projectedJson).not.toContain("browserTabs");
+    expect(projectedJson).not.toContain("consoleErrorCount");
     expect(projectedJson).toContain("FINAL_MARKER");
+    const projTabs = projected.browserTabs as Array<{ id: string; title: string; url: string }>;
+    expect(projTabs).toHaveLength(1);
+    expect(projTabs[0]).toMatchObject({
+      id: "tab-1",
+      title: "Preview",
+      url: "http://localhost:3000",
+    });
     const projTasks = projected.tasks as Array<{ activities: unknown[]; latestOutput: string }>;
     expect(projTasks[0].activities).toEqual([]);
     expect(projTasks[0].latestOutput.length).toBeLessThanOrEqual(3_000);
@@ -1011,21 +1018,11 @@ describe("RemoteBridgeServer HTTP & SSE API", () => {
 
               if (!pushedBursts) {
                 pushedBursts = true;
-                // 1. Desktop-only change (browserTabs) should be deduplicated and NOT sent
+                // 1. Desktop-only change (isPickingElement / showTaskSidebar) should be deduplicated and NOT sent
                 server.publishSnapshot({
                   ...snap,
-                  browserTabs: [
-                    {
-                      id: "b1",
-                      title: "Tab",
-                      url: "https://example.com",
-                      isLoading: true,
-                      canGoBack: false,
-                      canGoForward: false,
-                      consoleErrorCount: 0,
-                      networkErrorCount: 0,
-                    },
-                  ],
+                  isPickingElement: true,
+                  showTaskSidebar: false,
                 });
 
                 // 2. Rapid streaming text burst (10 deltas within same tick) should coalesce

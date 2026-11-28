@@ -18,6 +18,24 @@ import {
   type LocalVideoErrorCode,
 } from "./media-viewer.js";
 import {
+  MEDIA_COOKIE_NAME,
+  PROXY_AUTH_COOKIE_NAME,
+  PROXY_ROUTE_PREFIX,
+  PROXY_TARGET_COOKIE_NAME,
+  buildLocalProxyPathForUrl,
+  extractProxyTargetFromReferer,
+  isStrictLoopbackHost,
+  parseCookieHeader,
+  parseProxyTargetCookieValue,
+  parseProxyTargetFromPath,
+  proxyHttpToLoopback,
+  proxyWebSocketToLoopback,
+  rewriteProxiedHtml,
+  rewriteProxyRedirectLocation,
+  serializeProxyTargetCookieValue,
+  type LoopbackProxyTarget,
+} from "./local-proxy.js";
+import {
   RemoteTerminalService,
   type RemoteTerminalServiceOptions,
 } from "./remote-terminal.js";
@@ -42,7 +60,16 @@ import type {
   TaskWorktreeStatus,
 } from "../shared/types.js";
 
-export { buildConductorConnectUri, buildConductorLinkUri, parseConductorConnectUri };
+export {
+  buildConductorConnectUri,
+  buildConductorLinkUri,
+  buildLocalProxyPathForUrl,
+  isStrictLoopbackHost,
+  parseConductorConnectUri,
+  parseProxyTargetFromPath,
+  rewriteProxiedHtml,
+  rewriteProxyRedirectLocation,
+};
 
 export const DEFAULT_REMOTE_ACCESS_PORT = 4789;
 const MAX_JSON_BODY_BYTES = 25 * 1024 * 1024; // 25 MiB (supports multi-image base64 uploads)
@@ -489,8 +516,9 @@ function sanitizeAttachments(
 
 /**
  * Projects a desktop AppSnapshot into a compact, mobile-safe payload.
- * Strips multi-MB base64 screenshot data URLs, desktop-only browser/usage/model catalogs,
- * and verbose worker histories (full task details remain available via GET /api/tasks/:id).
+ * Strips multi-MB base64 screenshot data URLs, desktop-only usage/model catalogs,
+ * and verbose worker histories (full task details remain available via GET /api/tasks/:id),
+ * while preserving compact right-pane browser tab metadata for mobile WebView preview sync.
  */
 export function buildRemoteSnapshot(snapshot: AppSnapshot): Record<string, unknown> {
   const tasks = (snapshot.tasks ?? []).map((t) => {
@@ -591,6 +619,14 @@ export function buildRemoteSnapshot(snapshot: AppSnapshot): Record<string, unkno
     createdAt: m.createdAt,
   }));
 
+  const browserTabs = (snapshot.browserTabs ?? []).map((tab) => ({
+    id: tab.id,
+    title: tab.title ?? "",
+    url: tab.url ?? "",
+    ...(tab.projectId !== undefined ? { projectId: tab.projectId } : {}),
+    isLoading: Boolean(tab.isLoading),
+  }));
+
   return {
     ...(snapshot.snapshotEpoch ? { snapshotEpoch: snapshot.snapshotEpoch } : {}),
     ...(typeof snapshot.snapshotVersion === "number"
@@ -601,6 +637,8 @@ export function buildRemoteSnapshot(snapshot: AppSnapshot): Record<string, unkno
     messages,
     activeChatSessionId: snapshot.activeChatSessionId,
     chatSessions: snapshot.chatSessions ?? [],
+    browserTabs,
+    activeBrowserTabId: snapshot.activeBrowserTabId ?? null,
     isConnected: snapshot.isConnected,
     connectionStatus: snapshot.connectionStatus,
     activeResponderCount: snapshot.activeResponderCount,
@@ -629,6 +667,9 @@ function computeSnapshotPriorityKey(snapshot: AppSnapshot): string {
   const sessionSig = (snapshot.chatSessions ?? [])
     .map((s) => `${s.id}:${s.messageCount}`)
     .join("|");
+  const browserSig = (snapshot.browserTabs ?? [])
+    .map((tab) => `${tab.id}:${tab.title ?? ""}:${tab.url ?? ""}`)
+    .join("|");
   return [
     snapshot.activeChatSessionId ?? "",
     String(msgs.length),
@@ -638,6 +679,8 @@ function computeSnapshotPriorityKey(snapshot: AppSnapshot): string {
     snapshot.lastErrorBanner ?? "",
     taskSig,
     sessionSig,
+    snapshot.activeBrowserTabId ?? "",
+    browserSig,
   ].join("\0");
 }
 
@@ -679,6 +722,7 @@ export class RemoteBridgeServer {
   private networkInfo: TailscaleNetworkInfo;
   private readonly sseClients = new Set<SseClientState>();
   private readonly terminalWsClients = new Set<TerminalWsClientState>();
+  private readonly proxyWsCleanups = new Set<() => void>();
   private heartbeatTimer: NodeJS.Timeout | null = null;
   private sseThrottleTimer: NodeJS.Timeout | null = null;
   private pendingSnapshot: AppSnapshot | null = null;
@@ -741,6 +785,7 @@ export class RemoteBridgeServer {
       this.onClientsChanged?.(0);
     }
     this.closeAllTerminalWsClients(4001, "Token regenerated");
+    this.closeAllProxyWsClients();
   }
 
   public refreshNetwork(): TailscaleNetworkInfo {
@@ -872,6 +917,7 @@ export class RemoteBridgeServer {
       this.onClientsChanged?.(0);
     }
     this.closeAllTerminalWsClients(1001, "Server stopping");
+    this.closeAllProxyWsClients();
     this.remoteTerminal.disposeAll();
 
     const srv = this.server;
@@ -1117,21 +1163,89 @@ export class RemoteBridgeServer {
       .digest("hex");
   }
 
+  private computeProxyCookieValue(): string {
+    return crypto
+      .createHmac("sha256", this.token)
+      .update("conductor-remote-proxy-cookie-v1")
+      .digest("hex");
+  }
+
+  private buildProxyAuthSetCookie(): string {
+    return `${PROXY_AUTH_COOKIE_NAME}=${this.computeProxyCookieValue()}; HttpOnly; SameSite=Lax; Path=/`;
+  }
+
+  private buildProxyTargetSetCookie(target: LoopbackProxyTarget): string {
+    return `${PROXY_TARGET_COOKIE_NAME}=${serializeProxyTargetCookieValue(target)}; HttpOnly; SameSite=Lax; Path=/`;
+  }
+
+  private buildClearSessionCookies(): string[] {
+    return [
+      `${MEDIA_COOKIE_NAME}=; HttpOnly; SameSite=Strict; Path=/api; Max-Age=0`,
+      `${PROXY_AUTH_COOKIE_NAME}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0`,
+      `${PROXY_TARGET_COOKIE_NAME}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0`,
+    ];
+  }
+
   private hasValidMediaCookie(req: http.IncomingMessage): boolean {
-    const cookieHeader = req.headers.cookie;
-    if (typeof cookieHeader !== "string" || !cookieHeader.trim()) return false;
-    const expected = this.computeMediaCookieValue();
-    for (const part of cookieHeader.split(";")) {
-      const eqIdx = part.indexOf("=");
-      if (eqIdx <= 0) continue;
-      const name = part.slice(0, eqIdx).trim();
-      if (name !== "conductor_remote_media") continue;
-      const value = part.slice(eqIdx + 1).trim();
-      if (timingSafeTokenEquals(expected, value)) {
-        return true;
-      }
+    const cookies = parseCookieHeader(req.headers.cookie);
+    const val = cookies.get(MEDIA_COOKIE_NAME);
+    return timingSafeTokenEquals(this.computeMediaCookieValue(), val);
+  }
+
+  private hasValidProxyCookie(req: http.IncomingMessage): boolean {
+    const cookies = parseCookieHeader(req.headers.cookie);
+    const val = cookies.get(PROXY_AUTH_COOKIE_NAME);
+    return timingSafeTokenEquals(this.computeProxyCookieValue(), val);
+  }
+
+  private isProxyAuthorized(req: http.IncomingMessage, parsedUrl: URL): boolean {
+    return (
+      this.isAuthorized(req, parsedUrl, false) ||
+      this.hasValidProxyCookie(req) ||
+      this.hasValidMediaCookie(req)
+    );
+  }
+
+  private async handleLocalProxyRequest(
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+    parsedUrl: URL,
+    target: LoopbackProxyTarget,
+    options: { isExplicitProxyPath: boolean; setTargetCookie: boolean },
+  ): Promise<void> {
+    const method = (req.method ?? "GET").toUpperCase();
+    const extraSetCookies: string[] = [];
+    if (!this.hasValidProxyCookie(req)) {
+      extraSetCookies.push(this.buildProxyAuthSetCookie());
     }
-    return false;
+    if (options.setTargetCookie) {
+      extraSetCookies.push(this.buildProxyTargetSetCookie(target));
+    }
+
+    // Ensure bare /proxy/<scheme>/<host>/<port> redirects to trailing slash so relative assets resolve inside the proxy prefix
+    if (
+      options.isExplicitProxyPath &&
+      parsedUrl.pathname === target.proxyPrefix &&
+      (method === "GET" || method === "HEAD")
+    ) {
+      const headers: http.OutgoingHttpHeaders = {
+        Location: `${target.proxyPrefix}/${parsedUrl.search}`,
+        "Cache-Control": "no-store",
+      };
+      if (extraSetCookies.length > 0) {
+        headers["Set-Cookie"] = extraSetCookies;
+      }
+      res.writeHead(302, headers);
+      res.end();
+      return;
+    }
+
+    await proxyHttpToLoopback(req, res, {
+      target,
+      conductorToken: this.token,
+      selfPort: this.actualPort,
+      extraSetCookies,
+    });
   }
 
   private isAuthorized(req: http.IncomingMessage, parsedUrl: URL, allowQueryToken: boolean): boolean {
@@ -1218,6 +1332,41 @@ export class RemoteBridgeServer {
     const parsedUrl = new URL(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`);
     const pathname = parsedUrl.pathname;
 
+    // Priority 1: Explicit authenticated loopback reverse proxy (/proxy/<scheme>/<host>/<port>/...)
+    if (pathname === PROXY_ROUTE_PREFIX || pathname.startsWith(`${PROXY_ROUTE_PREFIX}/`)) {
+      if (!this.isProxyAuthorized(req, parsedUrl)) {
+        this.sendJson(res, 401, { ok: false, error: "Unauthorized" });
+        return;
+      }
+      const parsedTarget = parseProxyTargetFromPath(pathname, parsedUrl.search, {
+        selfPort: this.actualPort,
+      });
+      if (!parsedTarget.ok) {
+        this.sendJson(res, parsedTarget.status, { ok: false, error: parsedTarget.error });
+        return;
+      }
+      await this.handleLocalProxyRequest(req, res, parsedUrl, parsedTarget.target, {
+        isExplicitProxyPath: true,
+        setTargetCookie: true,
+      });
+      return;
+    }
+
+    // Priority 2: Subresource / root-relative requests initiated from an active proxied page
+    // (detected via same-host Referer under /proxy/<scheme>/<host>/<port>/...)
+    if (!pathname.startsWith("/api/proxy/")) {
+      const refererTarget = extractProxyTargetFromReferer(req, pathname, parsedUrl.search, {
+        selfPort: this.actualPort,
+      });
+      if (refererTarget && this.isProxyAuthorized(req, parsedUrl)) {
+        await this.handleLocalProxyRequest(req, res, parsedUrl, refererTarget, {
+          isExplicitProxyPath: false,
+          setTargetCookie: false,
+        });
+        return;
+      }
+    }
+
     if (method === "OPTIONS") {
       this.applyCorsHeaders(res);
       res.writeHead(204);
@@ -1248,19 +1397,17 @@ export class RemoteBridgeServer {
         magicDnsName: this.networkInfo.magicDnsName,
         capabilities: {
           terminalWs: true,
+          browserProxy: true,
         },
         timestamp: new Date().toISOString(),
       });
       return;
     }
 
-    // Clearing the mobile web media cookie does not require an active token
-    if (method === "DELETE" && pathname === "/api/media/session") {
+    // Clearing the mobile web media/proxy cookies does not require an active token
+    if (method === "DELETE" && (pathname === "/api/media/session" || pathname === "/api/proxy/session")) {
       this.applyCorsHeaders(res);
-      res.setHeader(
-        "Set-Cookie",
-        "conductor_remote_media=; HttpOnly; SameSite=Strict; Path=/api; Max-Age=0",
-      );
+      res.setHeader("Set-Cookie", this.buildClearSessionCookies());
       this.sendJson(res, 200, { ok: true }, req);
       return;
     }
@@ -1290,6 +1437,24 @@ export class RemoteBridgeServer {
         }
       }
       return;
+    }
+
+    // Priority 4: Fallback for non-Conductor SPA/asset paths when an authenticated proxy session is active
+    if (this.hasValidProxyCookie(req)) {
+      const cookies = parseCookieHeader(req.headers.cookie);
+      const cookieTarget = parseProxyTargetCookieValue(
+        cookies.get(PROXY_TARGET_COOKIE_NAME),
+        pathname,
+        parsedUrl.search,
+        { selfPort: this.actualPort },
+      );
+      if (cookieTarget) {
+        await this.handleLocalProxyRequest(req, res, parsedUrl, cookieTarget, {
+          isExplicitProxyPath: false,
+          setTargetCookie: false,
+        });
+        return;
+      }
     }
 
     this.sendJson(res, 404, { ok: false, error: "Not Found" });
@@ -1348,12 +1513,42 @@ export class RemoteBridgeServer {
       return;
     }
 
+    if (method === "GET" && pathname === "/api/browser/tabs") {
+      this.controller.syncExternalState?.();
+      const snap = this.controller.getSnapshot();
+      const tabs = (snap.browserTabs ?? []).map((tab) => ({
+        id: tab.id,
+        title: tab.title ?? "",
+        url: tab.url ?? "",
+        ...(tab.projectId !== undefined ? { projectId: tab.projectId } : {}),
+        isLoading: Boolean(tab.isLoading),
+      }));
+      this.sendJson(
+        res,
+        200,
+        {
+          ok: true,
+          tabs,
+          activeTabId: snap.activeBrowserTabId ?? null,
+        },
+        req,
+      );
+      return;
+    }
+
     if (method === "POST" && pathname === "/api/media/session") {
       this.applyCorsHeaders(res);
-      res.setHeader(
-        "Set-Cookie",
-        `conductor_remote_media=${this.computeMediaCookieValue()}; HttpOnly; SameSite=Strict; Path=/api`,
-      );
+      res.setHeader("Set-Cookie", [
+        `${MEDIA_COOKIE_NAME}=${this.computeMediaCookieValue()}; HttpOnly; SameSite=Strict; Path=/api`,
+        this.buildProxyAuthSetCookie(),
+      ]);
+      this.sendJson(res, 200, { ok: true }, req);
+      return;
+    }
+
+    if (method === "POST" && pathname === "/api/proxy/session") {
+      this.applyCorsHeaders(res);
+      res.setHeader("Set-Cookie", [this.buildProxyAuthSetCookie()]);
       this.sendJson(res, 200, { ok: true }, req);
       return;
     }
@@ -2097,6 +2292,44 @@ export class RemoteBridgeServer {
     this.terminalWsClients.clear();
   }
 
+  private closeAllProxyWsClients(): void {
+    for (const closeFn of [...this.proxyWsCleanups]) {
+      try {
+        closeFn();
+      } catch {
+        // ignore
+      }
+    }
+    this.proxyWsCleanups.clear();
+  }
+
+  private openProxyWebSocket(
+    req: http.IncomingMessage,
+    socket: Duplex,
+    head: Buffer,
+    target: LoopbackProxyTarget,
+  ): void {
+    let closeHandle: (() => void) | null = null;
+    closeHandle = proxyWebSocketToLoopback(req, socket, head, {
+      target,
+      conductorToken: this.token,
+      onErrorWrite: (status, statusText, message) => {
+        writeHttpUpgradeError(
+          socket,
+          status,
+          statusText,
+          JSON.stringify({ ok: false, error: message }),
+        );
+      },
+      onClosed: () => {
+        if (closeHandle) {
+          this.proxyWsCleanups.delete(closeHandle);
+        }
+      },
+    });
+    this.proxyWsCleanups.add(closeHandle);
+  }
+
   private handleUpgrade(req: http.IncomingMessage, socket: Duplex, head: Buffer): void {
     let parsedUrl: URL;
     try {
@@ -2115,32 +2348,82 @@ export class RemoteBridgeServer {
     }
 
     const normalizedPath = parsedUrl.pathname.replace(/\/+$/, "");
-    if (normalizedPath !== "/api/terminal/ws") {
-      writeHttpUpgradeError(socket, 404, "Not Found");
+    if (normalizedPath === "/api/terminal/ws") {
+      if (!this.isAuthorized(req, parsedUrl, true) && !this.hasValidMediaCookie(req)) {
+        writeHttpUpgradeError(
+          socket,
+          401,
+          "Unauthorized",
+          JSON.stringify({ ok: false, error: "Unauthorized" }),
+        );
+        return;
+      }
+
+      try {
+        this.handleTerminalWebSocket(req, socket, head, parsedUrl);
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        writeHttpUpgradeError(
+          socket,
+          500,
+          "Internal Server Error",
+          JSON.stringify({ ok: false, error: message || "Failed to establish terminal WebSocket" }),
+        );
+      }
       return;
     }
 
-    if (!this.isAuthorized(req, parsedUrl, true) && !this.hasValidMediaCookie(req)) {
-      writeHttpUpgradeError(
-        socket,
-        401,
-        "Unauthorized",
-        JSON.stringify({ ok: false, error: "Unauthorized" }),
-      );
+    // Authenticated WebSocket reverse proxy for Mac loopback servers
+    if (
+      parsedUrl.pathname === PROXY_ROUTE_PREFIX ||
+      parsedUrl.pathname.startsWith(`${PROXY_ROUTE_PREFIX}/`)
+    ) {
+      if (!this.isProxyAuthorized(req, parsedUrl)) {
+        writeHttpUpgradeError(
+          socket,
+          401,
+          "Unauthorized",
+          JSON.stringify({ ok: false, error: "Unauthorized" }),
+        );
+        return;
+      }
+      const parsedTarget = parseProxyTargetFromPath(parsedUrl.pathname, parsedUrl.search, {
+        selfPort: this.actualPort,
+      });
+      if (!parsedTarget.ok) {
+        writeHttpUpgradeError(
+          socket,
+          parsedTarget.status,
+          parsedTarget.status === 403 ? "Forbidden" : "Bad Request",
+          JSON.stringify({ ok: false, error: parsedTarget.error }),
+        );
+        return;
+      }
+      this.openProxyWebSocket(req, socket, head, parsedTarget.target);
       return;
     }
 
-    try {
-      this.handleTerminalWebSocket(req, socket, head, parsedUrl);
-    } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
-      writeHttpUpgradeError(
-        socket,
-        500,
-        "Internal Server Error",
-        JSON.stringify({ ok: false, error: message || "Failed to establish terminal WebSocket" }),
-      );
+    // Fallback WebSocket upgrade from proxied pages (Referer or conductor_proxy_target cookie)
+    if (this.isProxyAuthorized(req, parsedUrl)) {
+      const refTarget = extractProxyTargetFromReferer(req, parsedUrl.pathname, parsedUrl.search, {
+        selfPort: this.actualPort,
+      });
+      const cookieTarget = !refTarget && !parsedUrl.pathname.startsWith("/api/")
+        ? parseProxyTargetCookieValue(
+            parseCookieHeader(req.headers.cookie).get(PROXY_TARGET_COOKIE_NAME),
+            parsedUrl.pathname,
+            parsedUrl.search,
+            { selfPort: this.actualPort },
+          )
+        : null;
+      const wsTarget = refTarget ?? cookieTarget;
+      if (wsTarget) {
+        this.openProxyWebSocket(req, socket, head, wsTarget);
+        return;
+      }
     }
+
+    writeHttpUpgradeError(socket, 404, "Not Found");
   }
 
   private handleTerminalWebSocket(
@@ -2488,9 +2771,10 @@ export function renderMobileFallbackHtml(): string {
       padding-bottom: env(safe-area-inset-bottom, 0px); flex-shrink: 0;
     }
     .tab {
-      flex: 1; padding: 11px 6px; text-align: center; font-size: 12.5px; font-weight: 600;
+      flex: 1; padding: 11px 3px; text-align: center; font-size: 11.5px; font-weight: 600;
       color: var(--muted); background: none; border: none; cursor: pointer;
-      display: inline-flex; align-items: center; justify-content: center; gap: 5px;
+      display: inline-flex; align-items: center; justify-content: center; gap: 3px;
+      white-space: nowrap; min-width: 0;
     }
     .tab.active { color: #a5b4fc; border-top: 2px solid var(--accent); }
     .tab-badge {
@@ -2869,6 +3153,60 @@ export function renderMobileFallbackHtml(): string {
       padding: 6px 11px; font-size: 11.5px; font-weight: 600; cursor: pointer;
     }
     .term-jump-btn.visible { display: inline-flex; }
+    .browser-tabs-strip {
+      display: flex; align-items: center; gap: 6px; overflow-x: auto;
+      padding: 8px 10px; background: var(--surface); border-bottom: 1px solid var(--border);
+      flex-shrink: 0;
+    }
+    .browser-tabs-strip::-webkit-scrollbar { display: none; }
+    .browser-tab-pill {
+      display: inline-flex; align-items: center; gap: 6px; max-width: 210px;
+      padding: 5px 10px; border-radius: 99px; font-size: 11.5px; font-weight: 600;
+      border: 1px solid var(--border); background: var(--surface2); color: var(--text-secondary);
+      cursor: pointer; white-space: nowrap; flex-shrink: 0;
+    }
+    .browser-tab-pill.active {
+      background: var(--accent-soft); border-color: var(--accent-border); color: #e0e7ff;
+    }
+    .browser-tab-title {
+      overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 140px;
+    }
+    .browser-tab-mac-dot {
+      width: 6px; height: 6px; border-radius: 99px; background: var(--ok); flex-shrink: 0;
+    }
+    .browser-toolbar {
+      display: flex; align-items: center; gap: 5px; padding: 7px 10px;
+      background: #141821; border-bottom: 1px solid var(--border); flex-shrink: 0;
+    }
+    .browser-url-form {
+      flex: 1; min-width: 0; display: flex; align-items: center; gap: 5px;
+      background: var(--bg); border: 1px solid var(--border); border-radius: 9px;
+      padding: 2px 6px;
+    }
+    .browser-url-form:focus-within { border-color: var(--accent); }
+    .browser-mode-badge {
+      font-size: 10px; font-weight: 700; padding: 2px 6px; border-radius: 6px;
+      background: var(--accent-soft); color: #c7d2fe; flex-shrink: 0;
+    }
+    .browser-mode-badge.direct { background: var(--sky-soft); color: #7dd3fc; }
+    .browser-url-input {
+      border: none; background: transparent; padding: 5px 4px; font-size: 12px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace; color: var(--text);
+      min-width: 0; flex: 1;
+    }
+    .browser-url-input:focus { border: none; }
+    .browser-stage {
+      flex: 1; min-height: 0; position: relative; background: #0f1115;
+      display: flex; flex-direction: column;
+    }
+    .browser-frame {
+      flex: 1; width: 100%; height: 100%; border: none; background: #fff; display: none;
+    }
+    .browser-frame.visible { display: block; }
+    .browser-empty {
+      flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center;
+      padding: 24px; text-align: center; gap: 10px; color: var(--muted);
+    }
   </style>
 </head>
 <body>
@@ -2923,6 +3261,33 @@ export function renderMobileFallbackHtml(): string {
         <div id="taskProjectPills" class="pill-row"></div>
       </div>
       <div id="tasksScroll" class="scroll"></div>
+    </section>
+
+    <!-- Browser / Preview View -->
+    <section id="view-browser" class="view" data-testid="mobile-browser-view">
+      <div id="browserTabsStrip" class="browser-tabs-strip" data-testid="mobile-browser-tabs"></div>
+      <div class="browser-toolbar">
+        <button id="browserBackBtn" type="button" class="btn sm" onclick="browserGoBack()" title="戻る" aria-label="戻る">←</button>
+        <button id="browserForwardBtn" type="button" class="btn sm" onclick="browserGoForward()" title="進む" aria-label="進む">→</button>
+        <button id="browserReloadBtn" type="button" class="btn sm" onclick="browserReload()" title="再読み込み" aria-label="再読み込み">↻</button>
+        <form class="browser-url-form" onsubmit="event.preventDefault(); submitBrowserUrl();">
+          <span id="browserModeBadge" class="browser-mode-badge" style="display:none;">Mac</span>
+          <input id="browserUrlInput" class="browser-url-input" type="text" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" placeholder="http://127.0.0.1:8789/" data-testid="mobile-browser-url-input" />
+        </form>
+        <button id="browserExternalBtn" type="button" class="btn sm" onclick="browserOpenExternal()" title="別タブで開く" style="display:none;">↗</button>
+      </div>
+      <div class="browser-stage">
+        <iframe id="browserFrame" class="browser-frame" data-testid="mobile-browser-iframe" sandbox="allow-scripts allow-same-origin allow-forms allow-popups allow-modals allow-downloads"></iframe>
+        <div id="browserEmpty" class="browser-empty" data-testid="mobile-browser-empty">
+          <div style="font-size:14.5px;font-weight:700;color:var(--text);">Mac プレビューブラウザ</div>
+          <div style="font-size:12.5px;max-width:320px;line-height:1.55;">
+            Mac 版 Conductor の右ペインで開いているページやタスクのプレビュー URL を、Mac 経由プロキシでそのまま閲覧・操作できます。
+          </div>
+          <div style="font-size:11.5px;color:var(--muted);">
+            上のアドレスバーに <code>127.0.0.1:8789</code> 等を入力して開くこともできます。
+          </div>
+        </div>
+      </div>
     </section>
 
     <!-- Terminal View -->
@@ -2998,6 +3363,7 @@ export function renderMobileFallbackHtml(): string {
   <nav id="bottomNav" class="tabs" style="display:none;">
     <button class="tab active" data-tab="chat" onclick="switchTab('chat')">チャット</button>
     <button class="tab" data-tab="tasks" onclick="switchTab('tasks')">タスク <span id="tasksTabBadge" class="tab-badge" style="display:none;"></span></button>
+    <button class="tab" data-tab="browser" onclick="switchTab('browser')" data-testid="mobile-tab-browser">ブラウザ <span id="browserTabBadge" class="tab-badge" style="display:none;"></span></button>
     <button class="tab" data-tab="terminal" onclick="switchTab('terminal')" data-testid="mobile-tab-terminal">ターミナル</button>
     <button class="tab" data-tab="settings" onclick="switchTab('settings')">設定</button>
   </nav>
@@ -3870,6 +4236,7 @@ export function renderMobileFallbackHtml(): string {
     function disconnect() {
       stopStream();
       disconnectMobileTerminal(true);
+      resetMobileBrowser();
       closeMediaLightbox();
       closeTaskSheet();
       fetch("/api/media/session", { method: "DELETE", credentials: "same-origin" }).catch(() => {});
@@ -3934,6 +4301,8 @@ export function renderMobileFallbackHtml(): string {
       });
       if (tab === "terminal") {
         ensureMobileTerminalConnected();
+      } else if (tab === "browser") {
+        ensureMobileBrowserLoaded();
       }
     }
 
@@ -3970,8 +4339,15 @@ export function renderMobileFallbackHtml(): string {
         badge.style.display = runningCount > 0 ? "inline-block" : "none";
         badge.textContent = String(runningCount);
       }
+      const browserTabsCount = ((snapshot && snapshot.browserTabs) || []).filter((tab) => tab && tab.url).length;
+      const browserBadge = document.getElementById("browserTabBadge");
+      if (browserBadge) {
+        browserBadge.style.display = browserTabsCount > 0 ? "inline-block" : "none";
+        browserBadge.textContent = String(browserTabsCount);
+      }
       renderChat();
       renderTasks();
+      renderMobileBrowserTabs();
       renderTerminalProjects();
       renderSettings();
       if (openTaskId) {
@@ -4492,7 +4868,8 @@ export function renderMobileFallbackHtml(): string {
 
       const linksHtml = (t.previewURL || t.prUrl)
         ? '<div class="row-left">' +
-            (t.previewURL ? '<a class="btn sm primary" style="text-decoration:none;" href="' + esc(t.previewURL) + '" target="_blank" rel="noopener noreferrer">プレビューを開く ↗</a>' : "") +
+            (t.previewURL ? '<button type="button" class="btn sm primary" onclick="openPreviewFromTask(\\'' + escAttr(t.previewURL) + '\\')">アプリ内でプレビュー</button>' : "") +
+            (t.previewURL && !isLoopbackPreviewUrl(t.previewURL) ? '<a class="btn sm" style="text-decoration:none;" href="' + esc(t.previewURL) + '" target="_blank" rel="noopener noreferrer">外部で開く ↗</a>' : "") +
             (t.prUrl ? '<a class="btn sm" style="text-decoration:none;" href="' + esc(t.prUrl) + '" target="_blank" rel="noopener noreferrer">PR を開く ↗</a>' : "") +
           "</div>"
         : "";
@@ -4613,6 +4990,250 @@ export function renderMobileFallbackHtml(): string {
       el.textContent = "接続済み · " + (snapshot.connectionStatus || "") +
         " · Projects: " + (snapshot.projects || []).length +
         " · Tasks: " + (snapshot.tasks || []).length;
+    }
+
+    // --- Mobile Web UI Browser / Local Proxy Preview ---
+    const browserState = {
+      selectedTabId: null,
+      customUrl: null,
+      loadedFrameSrc: "",
+      currentDisplayUrl: "",
+      isProxied: false,
+      userPinned: false,
+    };
+
+    function isLoopbackHostName(host) {
+      const h = String(host || "").trim().toLowerCase().replace(/^\\[|\\]$/g, "").replace(/\\.+$/, "");
+      return h === "localhost" || h === "::1" || h === "127.0.0.1" || /^127\\.\\d{1,3}\\.\\d{1,3}\\.\\d{1,3}$/.test(h);
+    }
+
+    function isLoopbackPreviewUrl(rawUrl) {
+      try {
+        const u = new URL(String(rawUrl || "").trim());
+        if (u.protocol !== "http:" && u.protocol !== "https:") return false;
+        return isLoopbackHostName(u.hostname);
+      } catch {
+        return false;
+      }
+    }
+
+    function normalizeBrowserInputUrl(raw) {
+      const trimmed = String(raw || "").trim();
+      if (!trimmed) return "";
+      if (/^https?:\\/\\//i.test(trimmed)) return trimmed;
+      const hostCandidate = trimmed.split("/")[0].split("?")[0].split(":")[0];
+      const scheme = isLoopbackHostName(hostCandidate) ? "http://" : "https://";
+      return scheme + trimmed;
+    }
+
+    function buildProxyFrameSrc(rawUrl) {
+      const normalized = normalizeBrowserInputUrl(rawUrl);
+      if (!normalized) return null;
+      try {
+        const u = new URL(normalized);
+        if (u.protocol !== "http:" && u.protocol !== "https:") return null;
+        if (isLoopbackHostName(u.hostname)) {
+          const scheme = u.protocol === "https:" ? "https" : "http";
+          const port = u.port || (scheme === "https" ? "443" : "80");
+          const hostSeg = u.hostname.replace(/^\\[|\\]$/g, "");
+          const p = u.pathname && u.pathname.startsWith("/") ? u.pathname : "/";
+          return {
+            displayUrl: normalized,
+            frameSrc: "/proxy/" + scheme + "/" + hostSeg + "/" + port + p + u.search + u.hash,
+            isProxied: true,
+          };
+        }
+        return { displayUrl: normalized, frameSrc: normalized, isProxied: false };
+      } catch {
+        return null;
+      }
+    }
+
+    function resetMobileBrowser() {
+      browserState.selectedTabId = null;
+      browserState.customUrl = null;
+      browserState.loadedFrameSrc = "";
+      browserState.currentDisplayUrl = "";
+      browserState.isProxied = false;
+      browserState.userPinned = false;
+      const frame = document.getElementById("browserFrame");
+      if (frame) {
+        frame.removeAttribute("src");
+        frame.classList.remove("visible");
+      }
+      const empty = document.getElementById("browserEmpty");
+      if (empty) empty.style.display = "flex";
+    }
+
+    function resolveActiveBrowserTargetUrl() {
+      if (browserState.customUrl) return browserState.customUrl;
+      const tabs = ((snapshot && snapshot.browserTabs) || []).filter((t) => t && t.url);
+      if (tabs.length === 0) return "";
+      if (browserState.selectedTabId) {
+        const found = tabs.find((t) => t.id === browserState.selectedTabId);
+        if (found) return found.url;
+      }
+      const activeId = snapshot && snapshot.activeBrowserTabId;
+      const activeTab = activeId ? tabs.find((t) => t.id === activeId) : null;
+      const chosen = activeTab || tabs[0];
+      browserState.selectedTabId = chosen.id;
+      return chosen.url;
+    }
+
+    function renderMobileBrowserTabs() {
+      const strip = document.getElementById("browserTabsStrip");
+      if (!strip) return;
+      const tabs = ((snapshot && snapshot.browserTabs) || []).filter((t) => t && t.url);
+      const macActiveId = snapshot && snapshot.activeBrowserTabId;
+
+      if (!browserState.userPinned && !browserState.customUrl && macActiveId && tabs.some((t) => t.id === macActiveId)) {
+        browserState.selectedTabId = macActiveId;
+      } else if (browserState.selectedTabId && !tabs.some((t) => t.id === browserState.selectedTabId)) {
+        browserState.selectedTabId = macActiveId && tabs.some((t) => t.id === macActiveId)
+          ? macActiveId
+          : (tabs[0] ? tabs[0].id : null);
+      }
+
+      const parts = [];
+      if (browserState.customUrl) {
+        parts.push(
+          '<button type="button" class="browser-tab-pill active" onclick="clearCustomPreviewUrl()">' +
+            '<span class="browser-tab-title">プレビュー: ' + esc(browserState.customUrl.replace(/^https?:\\/\\//i, "")) + '</span>' +
+            '<span>×</span>' +
+          '</button>'
+        );
+      }
+      for (const tab of tabs) {
+        const isSelected = !browserState.customUrl && browserState.selectedTabId === tab.id;
+        const isMacActive = macActiveId === tab.id;
+        const label = (tab.title || tab.url || "Tab").trim();
+        parts.push(
+          '<button type="button" class="browser-tab-pill' + (isSelected ? " active" : "") + '" data-browser-tab-id="' + escAttr(tab.id) + '" onclick="selectMobileBrowserTab(\\'' + escAttr(tab.id) + '\\')">' +
+            (isMacActive ? '<span class="browser-tab-mac-dot" title="Mac でアクティブ"></span>' : "") +
+            '<span class="browser-tab-title">' + esc(label) + '</span>' +
+          '</button>'
+        );
+      }
+      strip.innerHTML = parts.length > 0
+        ? parts.join("")
+        : '<span style="font-size:11.5px;color:var(--muted);">Mac の右ペインブラウザで開いているタブはありません</span>';
+
+      if (currentTab === "browser") {
+        ensureMobileBrowserLoaded();
+      }
+    }
+
+    function loadMobileBrowserUrl(rawUrl, forceReload) {
+      const frame = document.getElementById("browserFrame");
+      const empty = document.getElementById("browserEmpty");
+      const urlInput = document.getElementById("browserUrlInput");
+      const badge = document.getElementById("browserModeBadge");
+      const extBtn = document.getElementById("browserExternalBtn");
+      if (!frame || !empty) return;
+
+      const resolved = buildProxyFrameSrc(rawUrl);
+      if (!resolved) {
+        browserState.loadedFrameSrc = "";
+        browserState.currentDisplayUrl = "";
+        browserState.isProxied = false;
+        frame.removeAttribute("src");
+        frame.classList.remove("visible");
+        empty.style.display = "flex";
+        if (badge) badge.style.display = "none";
+        if (extBtn) extBtn.style.display = "none";
+        return;
+      }
+
+      browserState.currentDisplayUrl = resolved.displayUrl;
+      browserState.isProxied = resolved.isProxied;
+      if (urlInput && document.activeElement !== urlInput) {
+        urlInput.value = resolved.displayUrl;
+      }
+      if (badge) {
+        badge.style.display = "inline-block";
+        badge.textContent = resolved.isProxied ? "Mac経由" : "Web";
+        badge.className = "browser-mode-badge" + (resolved.isProxied ? "" : " direct");
+      }
+      if (extBtn) {
+        extBtn.style.display = "inline-flex";
+      }
+      empty.style.display = "none";
+      frame.classList.add("visible");
+
+      if (forceReload || browserState.loadedFrameSrc !== resolved.frameSrc) {
+        browserState.loadedFrameSrc = resolved.frameSrc;
+        frame.src = resolved.frameSrc;
+      }
+    }
+
+    function ensureMobileBrowserLoaded() {
+      const targetUrl = resolveActiveBrowserTargetUrl();
+      loadMobileBrowserUrl(targetUrl, false);
+    }
+
+    function selectMobileBrowserTab(tabId) {
+      browserState.customUrl = null;
+      browserState.selectedTabId = tabId;
+      browserState.userPinned = true;
+      renderMobileBrowserTabs();
+      ensureMobileBrowserLoaded();
+    }
+
+    function clearCustomPreviewUrl() {
+      browserState.customUrl = null;
+      browserState.userPinned = false;
+      renderMobileBrowserTabs();
+      ensureMobileBrowserLoaded();
+    }
+
+    function openPreviewFromTask(rawUrl) {
+      const normalized = normalizeBrowserInputUrl(rawUrl);
+      if (!normalized) return;
+      closeTaskSheet();
+      browserState.customUrl = normalized;
+      browserState.userPinned = true;
+      switchTab("browser");
+      renderMobileBrowserTabs();
+      loadMobileBrowserUrl(normalized, true);
+    }
+
+    function submitBrowserUrl() {
+      const input = document.getElementById("browserUrlInput");
+      if (!input) return;
+      const normalized = normalizeBrowserInputUrl(input.value);
+      if (!normalized) return;
+      browserState.customUrl = normalized;
+      browserState.userPinned = true;
+      renderMobileBrowserTabs();
+      loadMobileBrowserUrl(normalized, true);
+    }
+
+    function browserReload() {
+      const frame = document.getElementById("browserFrame");
+      if (frame && browserState.loadedFrameSrc) {
+        try {
+          frame.contentWindow.location.reload();
+          return;
+        } catch {}
+        frame.src = browserState.loadedFrameSrc;
+      }
+    }
+
+    function browserGoBack() {
+      const frame = document.getElementById("browserFrame");
+      if (!frame) return;
+      try { frame.contentWindow.history.back(); } catch {}
+    }
+
+    function browserGoForward() {
+      const frame = document.getElementById("browserFrame");
+      if (!frame) return;
+      try { frame.contentWindow.history.forward(); } catch {}
+    }
+
+    function browserOpenExternal() {
+      const url = browserState.isProxied ? browserState.loadedFrameSrc : browserState.currentDisplayUrl;
+      if (url) window.open(url, "_blank", "noopener,noreferrer");
     }
 
     // --- Mobile Web UI Terminal (WebSocket PTY) ---

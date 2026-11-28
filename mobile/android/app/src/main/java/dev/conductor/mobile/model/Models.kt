@@ -3,6 +3,12 @@ package dev.conductor.mobile.model
 import kotlinx.serialization.Serializable
 
 @Serializable
+data class ServerCapabilities(
+    val terminalWs: Boolean = false,
+    val browserProxy: Boolean = false,
+)
+
+@Serializable
 data class HealthResponse(
     val ok: Boolean = false,
     val service: String = "",
@@ -10,7 +16,25 @@ data class HealthResponse(
     val hostname: String = "",
     val tailscaleIp: String? = null,
     val magicDnsName: String? = null,
+    val capabilities: ServerCapabilities? = null,
     val timestamp: String = "",
+)
+
+@Serializable
+data class BrowserTab(
+    val id: String,
+    val title: String = "",
+    val url: String = "",
+    val projectId: String? = null,
+    val isLoading: Boolean = false,
+)
+
+@Serializable
+data class BrowserTabsResponse(
+    val ok: Boolean = false,
+    val tabs: List<BrowserTab> = emptyList(),
+    val activeTabId: String? = null,
+    val error: String? = null,
 )
 
 @Serializable
@@ -251,6 +275,8 @@ data class AppSnapshot(
     val messages: List<ChatMessage> = emptyList(),
     val activeChatSessionId: String = "",
     val chatSessions: List<ChatSessionSummary> = emptyList(),
+    val browserTabs: List<BrowserTab> = emptyList(),
+    val activeBrowserTabId: String? = null,
     val isConnected: Boolean = false,
     val connectionStatus: String = "",
     val activeResponderCount: Int = 0,

@@ -17,10 +17,12 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ChatBubble
 import androidx.compose.material.icons.filled.Checklist
+import androidx.compose.material.icons.filled.Language
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Terminal
 import androidx.compose.material.icons.outlined.ChatBubbleOutline
 import androidx.compose.material.icons.outlined.Checklist
+import androidx.compose.material.icons.outlined.Language
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.outlined.Terminal
 import androidx.compose.material3.Badge
@@ -61,8 +63,10 @@ import dev.conductor.mobile.ui.ConductorViewModel
 import dev.conductor.mobile.ui.components.ConductorImageContext
 import dev.conductor.mobile.ui.components.ConductorVideoContext
 import dev.conductor.mobile.ui.components.LocalConductorImageContext
+import dev.conductor.mobile.ui.components.LocalConductorUrlOpener
 import dev.conductor.mobile.ui.components.LocalConductorVideoContext
 import dev.conductor.mobile.ui.components.UpdateAvailableBanner
+import dev.conductor.mobile.ui.screens.BrowserScreen
 import dev.conductor.mobile.ui.screens.ChatScreen
 import dev.conductor.mobile.ui.screens.QrScannerScreen
 import dev.conductor.mobile.ui.screens.SettingsScreen
@@ -76,6 +80,7 @@ import dev.conductor.mobile.ui.theme.resolveDarkTheme
 private enum class MainTab(val label: String) {
     CHAT("Chat"),
     TASKS("Tasks"),
+    BROWSER("Browser"),
     TERMINAL("Terminal"),
     SETTINGS("Settings"),
 }
@@ -264,6 +269,7 @@ private fun ConductorMobileApp(viewModel: ConductorViewModel) {
     }
 
     val runningTaskCount = state.snapshot?.tasks?.count { it.status == "running" } ?: 0
+    val openBrowserTabCount = state.snapshot?.browserTabs?.count { it.url.isNotBlank() } ?: 0
     val navItemColors = NavigationBarItemDefaults.colors(
         selectedIconColor = colors.indigoText,
         selectedTextColor = colors.indigoText,
@@ -272,6 +278,18 @@ private fun ConductorMobileApp(viewModel: ConductorViewModel) {
         unselectedTextColor = colors.textMuted,
     )
 
+    val openPreviewAndSwitchTab: (String, String?) -> Unit = remember(viewModel) {
+        { url, title ->
+            viewModel.openInAppPreview(url, title)
+            currentTab = MainTab.BROWSER
+        }
+    }
+
+    CompositionLocalProvider(
+        LocalConductorUrlOpener provides { url ->
+            openPreviewAndSwitchTab(url, null)
+        },
+    ) {
     Scaffold(
         containerColor = colors.canvas,
         snackbarHost = { SnackbarHost(snackbarHostState) },
@@ -299,7 +317,8 @@ private fun ConductorMobileApp(viewModel: ConductorViewModel) {
                         label = {
                             Text(
                                 text = MainTab.CHAT.label,
-                                fontSize = 11.sp,
+                                fontSize = 10.5.sp,
+                                maxLines = 1,
                                 fontWeight = if (currentTab == MainTab.CHAT) FontWeight.SemiBold else FontWeight.Medium,
                             )
                         },
@@ -334,8 +353,45 @@ private fun ConductorMobileApp(viewModel: ConductorViewModel) {
                         label = {
                             Text(
                                 text = MainTab.TASKS.label,
-                                fontSize = 11.sp,
+                                fontSize = 10.5.sp,
+                                maxLines = 1,
                                 fontWeight = if (currentTab == MainTab.TASKS) FontWeight.SemiBold else FontWeight.Medium,
+                            )
+                        },
+                    )
+                    NavigationBarItem(
+                        selected = currentTab == MainTab.BROWSER,
+                        onClick = { currentTab = MainTab.BROWSER },
+                        colors = navItemColors,
+                        icon = {
+                            BadgedBox(
+                                badge = {
+                                    if (openBrowserTabCount > 0) {
+                                        Badge(
+                                            containerColor = colors.indigoAction,
+                                            contentColor = Color.White,
+                                        ) {
+                                            Text("$openBrowserTabCount")
+                                        }
+                                    }
+                                },
+                            ) {
+                                Icon(
+                                    imageVector = if (currentTab == MainTab.BROWSER) {
+                                        Icons.Filled.Language
+                                    } else {
+                                        Icons.Outlined.Language
+                                    },
+                                    contentDescription = "Browser",
+                                )
+                            }
+                        },
+                        label = {
+                            Text(
+                                text = MainTab.BROWSER.label,
+                                fontSize = 10.5.sp,
+                                maxLines = 1,
+                                fontWeight = if (currentTab == MainTab.BROWSER) FontWeight.SemiBold else FontWeight.Medium,
                             )
                         },
                     )
@@ -364,7 +420,8 @@ private fun ConductorMobileApp(viewModel: ConductorViewModel) {
                         label = {
                             Text(
                                 text = MainTab.TERMINAL.label,
-                                fontSize = 11.sp,
+                                fontSize = 10.5.sp,
+                                maxLines = 1,
                                 fontWeight = if (currentTab == MainTab.TERMINAL) FontWeight.SemiBold else FontWeight.Medium,
                             )
                         },
@@ -400,7 +457,8 @@ private fun ConductorMobileApp(viewModel: ConductorViewModel) {
                         label = {
                             Text(
                                 text = MainTab.SETTINGS.label,
-                                fontSize = 11.sp,
+                                fontSize = 10.5.sp,
+                                maxLines = 1,
                                 fontWeight = if (currentTab == MainTab.SETTINGS) FontWeight.SemiBold else FontWeight.Medium,
                             )
                         },
@@ -482,6 +540,17 @@ private fun ConductorMobileApp(viewModel: ConductorViewModel) {
                             viewModel.addMention(target)
                             currentTab = MainTab.CHAT
                         },
+                        onOpenPreviewUrl = openPreviewAndSwitchTab,
+                    )
+
+                    MainTab.BROWSER -> BrowserScreen(
+                        snapshot = state.snapshot,
+                        config = state.config,
+                        previewState = state.browserPreview,
+                        onSelectMacTab = viewModel::selectBrowserTab,
+                        onOpenCustomUrl = { url, title -> viewModel.openInAppPreview(url, title) },
+                        onClearCustomUrl = viewModel::clearCustomPreview,
+                        onShowFeedback = viewModel::showMessage,
                     )
 
                     MainTab.TERMINAL -> TerminalScreen(
@@ -524,5 +593,6 @@ private fun ConductorMobileApp(viewModel: ConductorViewModel) {
                 }
             }
         }
+    }
     }
 }

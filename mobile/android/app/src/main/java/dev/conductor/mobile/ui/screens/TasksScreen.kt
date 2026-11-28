@@ -85,6 +85,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.conductor.mobile.model.AgentTask
 import dev.conductor.mobile.model.AppSnapshot
+import dev.conductor.mobile.model.BrowserPreviewLogic
 import dev.conductor.mobile.model.ExplicitMentionTarget
 import dev.conductor.mobile.model.Project
 import dev.conductor.mobile.model.QuickTaskAction
@@ -130,6 +131,7 @@ fun TasksScreen(
     onSyncLandStatus: (String) -> Unit,
     onShowFeedback: (String) -> Unit,
     onMentionTaskInChat: (ExplicitMentionTarget) -> Unit,
+    onOpenPreviewUrl: (String, String?) -> Unit = { _, _ -> },
 ) {
     val colors = ConductorTheme.colors
     val allTasks = snapshot?.tasks.orEmpty()
@@ -536,6 +538,10 @@ fun TasksScreen(
                         projectColorHex = projectColorById[activeSheetTask.projectId],
                     ),
                 )
+                onCloseTask()
+            },
+            onOpenPreviewUrl = { url ->
+                onOpenPreviewUrl(url, "T${activeSheetTask.taskNumber} ${activeSheetTask.title}")
                 onCloseTask()
             },
         )
@@ -1197,6 +1203,7 @@ private fun TaskDetailBottomSheet(
     onLandTask: () -> Unit,
     onSyncLandStatus: () -> Unit,
     onMentionInChat: () -> Unit,
+    onOpenPreviewUrl: (String) -> Unit,
 ) {
     val colors = ConductorTheme.colors
     val uriHandler = LocalUriHandler.current
@@ -1445,19 +1452,41 @@ private fun TaskDetailBottomSheet(
                 }
 
                 if (!task.previewURL.isNullOrBlank()) {
-                    OutlinedButton(
-                        onClick = { runCatching { uriHandler.openUri(task.previewURL) } },
+                    val isLocalPreview = BrowserPreviewLogic.isLoopbackUrl(task.previewURL)
+                    Button(
+                        onClick = { onOpenPreviewUrl(task.previewURL) },
                         shape = RoundedCornerShape(10.dp),
-                        border = BorderStroke(1.dp, colors.indigoBorder),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = colors.indigoAction,
+                            contentColor = Color.White,
+                        ),
                     ) {
                         Icon(
                             Icons.AutoMirrored.Filled.OpenInNew,
                             contentDescription = null,
-                            tint = colors.indigoText,
                             modifier = Modifier.size(14.dp),
                         )
                         Spacer(modifier = Modifier.width(5.dp))
-                        Text("プレビュー", fontSize = 12.5.sp, color = colors.indigoText)
+                        Text(
+                            text = if (isLocalPreview) "プレビュー (Mac経由)" else "アプリ内でプレビュー",
+                            fontSize = 12.5.sp,
+                        )
+                    }
+                    if (!isLocalPreview) {
+                        OutlinedButton(
+                            onClick = { runCatching { uriHandler.openUri(task.previewURL) } },
+                            shape = RoundedCornerShape(10.dp),
+                            border = BorderStroke(1.dp, colors.indigoBorder),
+                        ) {
+                            Icon(
+                                Icons.AutoMirrored.Filled.OpenInNew,
+                                contentDescription = null,
+                                tint = colors.indigoText,
+                                modifier = Modifier.size(14.dp),
+                            )
+                            Spacer(modifier = Modifier.width(5.dp))
+                            Text("外部ブラウザ", fontSize = 12.5.sp, color = colors.indigoText)
+                        }
                     }
                 }
 

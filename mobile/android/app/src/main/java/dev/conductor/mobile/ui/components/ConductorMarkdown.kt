@@ -36,6 +36,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -52,9 +53,16 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import dev.conductor.mobile.model.BrowserPreviewLogic
 import dev.conductor.mobile.ui.theme.ConductorColors
 import dev.conductor.mobile.ui.theme.ConductorTheme
 import kotlinx.coroutines.delay
+
+/**
+ * Optional callback provided by the host activity to open Mac loopback URLs
+ * (e.g. `http://127.0.0.1:8789/...`) inside the in-app proxied WebView.
+ */
+val LocalConductorUrlOpener = staticCompositionLocalOf<((String) -> Unit)?> { null }
 
 enum class MarkdownVariant {
     DEFAULT,
@@ -73,6 +81,16 @@ fun ConductorMarkdown(
     val colors = ConductorTheme.colors
     val blocks = remember(markdown) { MarkdownParser.parseBlocks(markdown) }
     val uriHandler = LocalUriHandler.current
+    val inAppUrlOpener = LocalConductorUrlOpener.current
+    val openUrl: (String) -> Unit = remember(uriHandler, inAppUrlOpener) {
+        { url ->
+            if (BrowserPreviewLogic.isLoopbackUrl(url) && inAppUrlOpener != null) {
+                inAppUrlOpener(url)
+            } else {
+                runCatching { uriHandler.openUri(url) }
+            }
+        }
+    }
 
     val baseFontSize = when (variant) {
         MarkdownVariant.COMPACT -> 13.sp
@@ -109,7 +127,7 @@ fun ConductorMarkdown(
                                 fontWeight = FontWeight.SemiBold,
                                 letterSpacing = (-0.15).sp,
                             ),
-                            onOpenUrl = { url -> runCatching { uriHandler.openUri(url) } },
+                            onOpenUrl = openUrl,
                         )
                         if (block.level <= 2 && variant != MarkdownVariant.USER_BUBBLE) {
                             HorizontalDivider(
@@ -131,7 +149,7 @@ fun ConductorMarkdown(
                             lineHeight = baseLineHeight,
                         ),
                         basePath = basePath,
-                        onOpenUrl = { url -> runCatching { uriHandler.openUri(url) } },
+                        onOpenUrl = openUrl,
                     )
                 }
 
@@ -192,7 +210,7 @@ fun ConductorMarkdown(
                             modifier = Modifier
                                 .weight(1f)
                                 .padding(horizontal = 10.dp, vertical = 7.dp),
-                            onOpenUrl = { url -> runCatching { uriHandler.openUri(url) } },
+                            onOpenUrl = openUrl,
                         )
                     }
                 }
@@ -241,7 +259,7 @@ fun ConductorMarkdown(
                                     ),
                                     basePath = basePath,
                                     modifier = Modifier.weight(1f),
-                                    onOpenUrl = { url -> runCatching { uriHandler.openUri(url) } },
+                                    onOpenUrl = openUrl,
                                 )
                             }
                         }
@@ -277,7 +295,7 @@ fun ConductorMarkdown(
                                     ),
                                     basePath = basePath,
                                     modifier = Modifier.weight(1f),
-                                    onOpenUrl = { url -> runCatching { uriHandler.openUri(url) } },
+                                    onOpenUrl = openUrl,
                                 )
                             }
                         }
@@ -291,7 +309,7 @@ fun ConductorMarkdown(
                         colors = colors,
                         variant = variant,
                         textColor = textColor,
-                        onOpenUrl = { url -> runCatching { uriHandler.openUri(url) } },
+                        onOpenUrl = openUrl,
                     )
                 }
 

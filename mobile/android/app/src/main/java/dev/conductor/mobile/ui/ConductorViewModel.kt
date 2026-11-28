@@ -28,6 +28,8 @@ import dev.conductor.mobile.model.AppUpdateErrorCode
 import dev.conductor.mobile.model.AppUpdateLogic
 import dev.conductor.mobile.model.AppUpdateState
 import dev.conductor.mobile.model.AppUpdateStatus
+import dev.conductor.mobile.model.BrowserPreviewLogic
+import dev.conductor.mobile.model.BrowserPreviewState
 import dev.conductor.mobile.model.ConnectUriParser
 import dev.conductor.mobile.model.ConnectionConfig
 import dev.conductor.mobile.model.CurrentBuildInfo
@@ -96,6 +98,7 @@ data class ConductorUiState(
     val pendingDeepLinkConfig: ConnectionConfig? = null,
     val banner: UiBanner? = null,
     val appUpdate: AppUpdateState = AppUpdateState(),
+    val browserPreview: BrowserPreviewState = BrowserPreviewState(),
 )
 
 class ConductorViewModel(application: Application) : AndroidViewModel(application) {
@@ -370,9 +373,69 @@ class ConductorViewModel(application: Application) : AndroidViewModel(applicatio
                     isProcessingImages = false,
                     transportState = StreamTransportState.DISCONNECTED,
                     transportDetail = "切断済み",
+                    browserPreview = BrowserPreviewState(),
                 )
             }
             showBanner("接続を解除しました")
+        }
+    }
+
+    fun selectBrowserTab(tabId: String) {
+        val cleanId = tabId.trim()
+        if (cleanId.isEmpty()) return
+        _uiState.update { state ->
+            state.copy(
+                browserPreview = state.browserPreview.copy(
+                    selectedTabId = cleanId,
+                    userPinnedTab = true,
+                    customPreviewUrl = null,
+                    customPreviewTitle = null,
+                    navigationNonce = state.browserPreview.navigationNonce + 1L,
+                ),
+            )
+        }
+    }
+
+    fun openInAppPreview(rawUrl: String, title: String? = null) {
+        val normalized = BrowserPreviewLogic.normalizeUserInputUrl(rawUrl)
+        if (normalized.isBlank()) return
+        _uiState.update { state ->
+            val matchingTab = state.snapshot?.browserTabs?.firstOrNull {
+                it.url.trim().equals(normalized, ignoreCase = true)
+            }
+            if (matchingTab != null) {
+                state.copy(
+                    browserPreview = state.browserPreview.copy(
+                        selectedTabId = matchingTab.id,
+                        userPinnedTab = true,
+                        customPreviewUrl = null,
+                        customPreviewTitle = null,
+                        navigationNonce = state.browserPreview.navigationNonce + 1L,
+                    ),
+                )
+            } else {
+                state.copy(
+                    browserPreview = state.browserPreview.copy(
+                        customPreviewUrl = normalized,
+                        customPreviewTitle = title?.trim()?.takeIf { it.isNotEmpty() },
+                        userPinnedTab = true,
+                        navigationNonce = state.browserPreview.navigationNonce + 1L,
+                    ),
+                )
+            }
+        }
+    }
+
+    fun clearCustomPreview() {
+        _uiState.update { state ->
+            state.copy(
+                browserPreview = state.browserPreview.copy(
+                    customPreviewUrl = null,
+                    customPreviewTitle = null,
+                    userPinnedTab = false,
+                    navigationNonce = state.browserPreview.navigationNonce + 1L,
+                ),
+            )
         }
     }
 
