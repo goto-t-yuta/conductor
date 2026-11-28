@@ -586,6 +586,7 @@ describe("UnifiedRightPane & RightPaneProjectSwitcher UI", () => {
       />,
     );
     expect(errorHtml).toContain('data-testid="terminal-error-state"');
+    expect(errorHtml).toContain('data-testid="terminal-xterm-host"');
     expect(errorHtml).toContain("spawn failed");
   });
 });

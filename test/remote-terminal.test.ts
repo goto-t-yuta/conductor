@@ -5,8 +5,13 @@ import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { RemoteBridgeServer, type RemoteBridgeController } from "../src/main/remote-server.js";
+import {
+  RemoteBridgeServer,
+  renderMobileFallbackHtml,
+  type RemoteBridgeController,
+} from "../src/main/remote-server.js";
 import { RemoteTerminalService } from "../src/main/remote-terminal.js";
+import { truncateUtf8Bytes } from "../src/main/remote-websocket.js";
 import type {
   NodePtyModuleLike,
   NodePtyProcessLike,
@@ -668,5 +673,235 @@ describe("RemoteBridgeServer terminal WebSocket & HTTP APIs", () => {
     );
     expect(delRes.status).toBe(200);
     ws.close();
+  });
+
+  it("interoperates end-to-end with standard browser/Node WebSocket, handles 426 non-upgrade, cookie auth, pipelined head frames, and PTY spawn errors", async () => {
+    const projectDir = makeTempDir("conductor-std-ws-");
+    const token = "std-ws-token-456";
+    const server = new RemoteBridgeServer(createDummyController(), {
+      port: 0,
+      host: "127.0.0.1",
+      token,
+      detectNetwork: () => ({ tailscaleIp: null, magicDnsName: null, lanIp: "127.0.0.1" }),
+      terminal: {
+        terminalManagerOptions: {
+          // Exercise python-pty / real shell without relying solely on node-pty
+          loadNodePty: () => null,
+        },
+      },
+    });
+    activeServers.push(server);
+    await server.start();
+    const port = server.getPort();
+
+    // 1. /api/health advertises terminalWs capability
+    const healthRes = await httpJson(port, "GET", "/api/health", token);
+    expect(healthRes.status).toBe(200);
+    expect((healthRes.json.capabilities as Record<string, unknown>)?.terminalWs).toBe(true);
+
+    // 2. Non-upgrade HTTP GET to /api/terminal/ws returns 426 Upgrade Required
+    const nonUpgrade = await httpJson(port, "GET", "/api/terminal/ws", token);
+    expect(nonUpgrade.status).toBe(426);
+    expect(String(nonUpgrade.json.error)).toContain("WebSocket upgrade required");
+
+    // 3. Standard WebSocket client connects with query token, runs a command, receives output
+    const stdMessages: Array<Record<string, unknown>> = [];
+    const stdWs = new WebSocket(
+      `ws://127.0.0.1:${port}/api/terminal/ws?token=${encodeURIComponent(token)}&projectPath=${encodeURIComponent(projectDir)}&cols=80&rows=24`,
+    );
+
+    await new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error("Timed out waiting for standard WS open")), 4_000);
+      stdWs.addEventListener("open", () => {
+        clearTimeout(timer);
+        resolve();
+      });
+      stdWs.addEventListener("error", () => {
+        clearTimeout(timer);
+        reject(new Error("Standard WebSocket connection failed"));
+      });
+    });
+
+    stdWs.addEventListener("message", (ev) => {
+      try {
+        stdMessages.push(JSON.parse(String(ev.data)) as Record<string, unknown>);
+      } catch {
+        // ignore
+      }
+    });
+
+    const waitStd = async (predicate: () => boolean, timeoutMs = 5_000) => {
+      const deadline = Date.now() + timeoutMs;
+      while (Date.now() < deadline) {
+        if (predicate()) return;
+        await new Promise((r) => setTimeout(r, 40));
+      }
+      throw new Error(`Timed out waiting for condition. Messages: ${JSON.stringify(stdMessages)}`);
+    };
+
+    await waitStd(() => stdMessages.some((m) => m.type === "ready"));
+    stdWs.send(JSON.stringify({ type: "ping", ts: 99 }));
+    await waitStd(() => stdMessages.some((m) => m.type === "pong" && m.ts === 99));
+
+    stdWs.send(JSON.stringify({ type: "input", data: "pwd && echo STD_WS_MARKER_OK\r" }));
+    await waitStd(() => {
+      const text = stdMessages
+        .map((m) => (m.type === "ready" ? String(m.replay ?? "") : m.type === "output" ? String(m.data ?? "") : ""))
+        .join("");
+      return text.includes(projectDir) && text.includes("STD_WS_MARKER_OK");
+    });
+
+    const readyMsg = stdMessages.find((m) => m.type === "ready")!;
+    const sid = (readyMsg.session as Record<string, unknown>).id as string;
+    stdWs.close();
+
+    // 4. Same-origin media session cookie authenticates /api/terminal/ws/ (with trailing slash)
+    const cookieRes = await new Promise<string>((resolve, reject) => {
+      const req = http.request(
+        {
+          host: "127.0.0.1",
+          port,
+          method: "POST",
+          path: "/api/media/session",
+          headers: { Authorization: `Bearer ${token}` },
+        },
+        (res) => {
+          const setCookie = res.headers["set-cookie"]?.[0] ?? "";
+          res.resume();
+          resolve(setCookie.split(";")[0]);
+        },
+      );
+      req.on("error", reject);
+      req.end();
+    });
+    expect(cookieRes).toContain("conductor_remote_media=");
+
+    const cookieConn = await TestWsClient.connect({
+      port,
+      path: `/api/terminal/ws/?sessionId=${encodeURIComponent(sid)}`,
+      headers: { Cookie: cookieRes },
+    });
+    expect(cookieConn.statusCode).toBe(101);
+    const cookieReady = await cookieConn.client!.waitForMessage((m) => m.type === "ready");
+    expect((cookieReady.session as Record<string, unknown>).id).toBe(sid);
+    cookieConn.client!.close();
+
+    // 5. Pipelined frame sent in the same TCP packet as the Upgrade request is processed safely
+    const pipelinedPong = await new Promise<Record<string, unknown>>((resolve, reject) => {
+      const sock = net.createConnection({ host: "127.0.0.1", port });
+      activeSockets.push(sock);
+      const key = crypto.randomBytes(16).toString("base64");
+      const pingPayload = Buffer.from(JSON.stringify({ type: "ping", ts: 777 }), "utf8");
+      const mask = crypto.randomBytes(4);
+      const masked = Buffer.allocUnsafe(pingPayload.length);
+      for (let i = 0; i < pingPayload.length; i += 1) {
+        masked[i] = pingPayload[i] ^ mask[i & 3];
+      }
+      const frame = Buffer.concat([Buffer.from([0x81, 0x80 | pingPayload.length]), mask, masked]);
+
+      let rawBuf = Buffer.alloc(0);
+      let headersParsed = false;
+      const timer = setTimeout(() => reject(new Error("Timed out waiting for pipelined pong")), 4_000);
+
+      sock.once("connect", () => {
+        const reqHeader =
+          `GET /api/terminal/ws?token=${encodeURIComponent(token)}&sessionId=${encodeURIComponent(sid)} HTTP/1.1\r\n` +
+          `Host: 127.0.0.1:${port}\r\n` +
+          `Upgrade: websocket \r\n` +
+          `Connection: Upgrade\r\n` +
+          `Sec-WebSocket-Key: ${key}\r\n` +
+          `Sec-WebSocket-Version: 13\r\n\r\n`;
+        sock.write(Buffer.concat([Buffer.from(reqHeader, "utf8"), frame]));
+      });
+
+      sock.on("data", (chunk: Buffer) => {
+        rawBuf = Buffer.concat([rawBuf, chunk]);
+        if (!headersParsed) {
+          const idx = rawBuf.indexOf("\r\n\r\n");
+          if (idx < 0) return;
+          headersParsed = true;
+          rawBuf = rawBuf.subarray(idx + 4);
+        }
+        while (rawBuf.length >= 2) {
+          const opcode = rawBuf[0] & 0x0f;
+          let len = rawBuf[1] & 0x7f;
+          let offset = 2;
+          if (len === 126) {
+            if (rawBuf.length < 4) return;
+            len = rawBuf.readUInt16BE(2);
+            offset = 4;
+          } else if (len === 127) {
+            if (rawBuf.length < 10) return;
+            len = Number(rawBuf.readBigUInt64BE(2));
+            offset = 10;
+          }
+          if (rawBuf.length < offset + len) return;
+          const payload = rawBuf.subarray(offset, offset + len);
+          rawBuf = rawBuf.subarray(offset + len);
+          if (opcode === 0x1) {
+            const parsed = JSON.parse(payload.toString("utf8")) as Record<string, unknown>;
+            if (parsed.type === "pong" && parsed.ts === 777) {
+              clearTimeout(timer);
+              sock.destroy();
+              resolve(parsed);
+              return;
+            }
+          }
+        }
+      });
+      sock.once("error", (err) => {
+        clearTimeout(timer);
+        reject(err);
+      });
+    });
+    expect(pipelinedPong.ts).toBe(777);
+
+    // 6. PTY spawn failure surfaces fatal error frame cleanly
+    const brokenServer = new RemoteBridgeServer(createDummyController(), {
+      port: 0,
+      host: "127.0.0.1",
+      token,
+      detectNetwork: () => ({ tailscaleIp: null, magicDnsName: null, lanIp: "127.0.0.1" }),
+      terminal: {
+        terminalManagerOptions: {
+          loadNodePty: () => {
+            throw new Error("node-pty unavailable");
+          },
+          spawnPythonPty: () => null,
+          spawnPipeShell: () => {
+            throw new Error("pipe spawn blocked");
+          },
+        },
+      },
+    });
+    activeServers.push(brokenServer);
+    await brokenServer.start();
+    const brokenConn = await TestWsClient.connect({
+      port: brokenServer.getPort(),
+      path: "/api/terminal/ws",
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    expect(brokenConn.statusCode).toBe(101);
+    const errFrame = await brokenConn.client!.waitForMessage((m) => m.type === "error");
+    expect(errFrame.fatal).toBe(true);
+    expect(errFrame.code).toBe("pty_spawn_failed");
+    expect(String(errFrame.message)).toContain("pipe spawn blocked");
+    brokenConn.client!.close();
+  });
+
+  it("truncates multi-byte UTF-8 close reasons cleanly and renders Mobile Web UI terminal view", () => {
+    const jp = "日本語の切断理由テスト".repeat(10);
+    const truncated = truncateUtf8Bytes(jp, 20);
+    expect(truncated.length).toBeLessThanOrEqual(20);
+    // Re-encoding must not contain U+FFFD replacement character
+    expect(truncated.toString("utf8")).not.toContain("\uFFFD");
+
+    const html = renderMobileFallbackHtml();
+    expect(html).toContain('data-tab="terminal"');
+    expect(html).toContain('id="view-terminal"');
+    expect(html).toContain("buildMobileTerminalWsUrl");
+    expect(html).toContain('location.protocol === "https:" ? "wss:" : "ws:"');
+    expect(html).toContain("diagnoseTerminalHandshakeFailure");
+    expect(html).toContain("mobile-terminal-reconnect-btn");
   });
 });

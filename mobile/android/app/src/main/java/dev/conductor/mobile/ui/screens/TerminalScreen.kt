@@ -39,6 +39,7 @@ import androidx.compose.material.icons.automirrored.filled.KeyboardReturn
 import androidx.compose.material.icons.filled.ArrowDownward
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.DeleteSweep
+import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.Home
@@ -289,7 +290,11 @@ fun TerminalScreen(
                 TerminalEmptyOverlay(
                     connectionState = terminalState.connectionState,
                     statusDetail = terminalState.statusDetail,
+                    lastError = terminalState.lastError,
+                    retryAttempt = terminalState.retryAttempt,
+                    maxRetryAttempts = terminalState.maxRetryAttempts,
                     onReconnect = onReconnect,
+                    onRestart = onRestartSession,
                 )
             } else {
                 SelectionContainer(modifier = Modifier.fillMaxSize()) {
@@ -363,29 +368,60 @@ fun TerminalScreen(
             }
         }
 
-        // --- Inline Status Banner for Exited / Error states ---
-        if (terminalState.connectionState == TerminalConnectionState.EXITED) {
-            TerminalInlineBanner(
-                message = buildString {
-                    append("シェルプロセスが終了しました")
-                    terminalState.session?.exitCode?.let { append(" (exit: $it)") }
-                },
-                accentColor = ConductorAmber,
-                actionLabel = "再起動",
-                onAction = {
-                    isAutoFollow = true
-                    onRestartSession()
-                },
-            )
-        } else if (terminalState.connectionState == TerminalConnectionState.ERROR &&
-            !terminalState.lastError.isNullOrBlank()
-        ) {
-            TerminalInlineBanner(
-                message = terminalState.lastError,
-                accentColor = ConductorRose,
-                actionLabel = "再接続",
-                onAction = onReconnect,
-            )
+        // --- Inline Status Banner for Exited / Error / Reconnecting / Disconnected states ---
+        val hasRenderedLines = terminalState.lines.isNotEmpty() &&
+            !(terminalState.lines.size == 1 && terminalState.lines.first().spans.isEmpty())
+        when {
+            terminalState.connectionState == TerminalConnectionState.EXITED -> {
+                TerminalInlineBanner(
+                    message = buildString {
+                        append("シェルプロセスが終了しました")
+                        terminalState.session?.exitCode?.let { append(" (exit: $it)") }
+                    },
+                    accentColor = ConductorAmber,
+                    actionLabel = "再起動",
+                    onAction = {
+                        isAutoFollow = true
+                        onRestartSession()
+                    },
+                )
+            }
+            terminalState.connectionState == TerminalConnectionState.ERROR && hasRenderedLines -> {
+                TerminalInlineBanner(
+                    message = terminalState.lastError?.takeIf { it.isNotBlank() }
+                        ?: terminalState.statusDetail.ifBlank { "ターミナル接続エラー" },
+                    accentColor = ConductorRose,
+                    actionLabel = "再接続",
+                    onAction = onReconnect,
+                )
+            }
+            terminalState.connectionState == TerminalConnectionState.RECONNECTING &&
+                (hasRenderedLines || !terminalState.lastError.isNullOrBlank()) -> {
+                val msg = buildString {
+                    if (!terminalState.lastError.isNullOrBlank()) {
+                        append(terminalState.lastError)
+                        append(" · ")
+                    }
+                    append("再接続中")
+                    if (terminalState.retryAttempt > 0) {
+                        append(" (${terminalState.retryAttempt}/${terminalState.maxRetryAttempts})")
+                    }
+                }
+                TerminalInlineBanner(
+                    message = msg,
+                    accentColor = ConductorAmber,
+                    actionLabel = "今すぐ再接続",
+                    onAction = onReconnect,
+                )
+            }
+            terminalState.connectionState == TerminalConnectionState.DISCONNECTED && hasRenderedLines -> {
+                TerminalInlineBanner(
+                    message = terminalState.statusDetail.ifBlank { "ターミナルが切断されました" },
+                    accentColor = ConductorAmber,
+                    actionLabel = "再接続",
+                    onAction = onReconnect,
+                )
+            }
         }
 
         HorizontalDivider(thickness = 1.dp, color = TermBorder)
@@ -584,7 +620,8 @@ private fun TerminalTopBar(
 
         // Connection status badge (tapping reconnects when not connected)
         val canTapReconnect = connectionState == TerminalConnectionState.DISCONNECTED ||
-            connectionState == TerminalConnectionState.ERROR
+            connectionState == TerminalConnectionState.ERROR ||
+            connectionState == TerminalConnectionState.RECONNECTING
         Surface(
             color = statusColor.copy(alpha = 0.14f),
             shape = RoundedCornerShape(99.dp),
@@ -717,65 +754,138 @@ private fun TerminalOutputLineRow(
 private fun TerminalEmptyOverlay(
     connectionState: TerminalConnectionState,
     statusDetail: String,
+    lastError: String?,
+    retryAttempt: Int,
+    maxRetryAttempts: Int,
     onReconnect: () -> Unit,
+    onRestart: () -> Unit,
 ) {
+    val isError = connectionState == TerminalConnectionState.ERROR
+    val isReconnecting = connectionState == TerminalConnectionState.RECONNECTING
+    val isConnecting = connectionState == TerminalConnectionState.CONNECTING
+    val isExited = connectionState == TerminalConnectionState.EXITED
+
+    val title = when (connectionState) {
+        TerminalConnectionState.ERROR -> "ターミナルに接続できませんでした"
+        TerminalConnectionState.RECONNECTING -> if (retryAttempt > 0) {
+            "自動再接続中 ($retryAttempt/$maxRetryAttempts)"
+        } else {
+            "再接続中..."
+        }
+        TerminalConnectionState.CONNECTING -> "シェルに接続中..."
+        TerminalConnectionState.EXITED -> "シェルプロセスが終了しました"
+        TerminalConnectionState.DISCONNECTED -> "ターミナル未接続"
+        TerminalConnectionState.CONNECTED -> "接続中"
+    }
+
+    val detailText = when {
+        isError -> lastError?.takeIf { it.isNotBlank() } ?: statusDetail
+        isReconnecting -> statusDetail.ifBlank { lastError.orEmpty() }
+        else -> statusDetail
+    }
+
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .padding(24.dp),
+            .padding(20.dp),
         contentAlignment = Alignment.Center,
     ) {
-        Column(
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(10.dp),
+        Surface(
+            color = TermBarBg,
+            shape = RoundedCornerShape(14.dp),
+            border = BorderStroke(
+                width = 1.dp,
+                color = when {
+                    isError -> ConductorRose.copy(alpha = 0.45f)
+                    isReconnecting -> ConductorAmber.copy(alpha = 0.4f)
+                    else -> TermBorder
+                },
+            ),
         ) {
-            if (connectionState == TerminalConnectionState.CONNECTING ||
-                connectionState == TerminalConnectionState.RECONNECTING
+            Column(
+                modifier = Modifier.padding(horizontal = 20.dp, vertical = 18.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                CircularProgressIndicator(
-                    color = ConductorIndigoLight,
-                    strokeWidth = 2.5.dp,
-                    modifier = Modifier.size(28.dp),
-                )
-            } else {
-                Icon(
-                    imageVector = Icons.Default.Terminal,
-                    contentDescription = null,
-                    tint = TermSubtle,
-                    modifier = Modifier.size(32.dp),
-                )
-            }
-            Text(
-                text = statusDetail,
-                fontFamily = FontFamily.Monospace,
-                fontSize = 12.5.sp,
-                color = TermMuted,
-            )
-            if (connectionState == TerminalConnectionState.ERROR ||
-                connectionState == TerminalConnectionState.DISCONNECTED
-            ) {
-                Surface(
-                    onClick = onReconnect,
-                    color = ConductorIndigoAction,
-                    shape = RoundedCornerShape(8.dp),
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
+                when {
+                    isConnecting || isReconnecting -> {
+                        CircularProgressIndicator(
+                            color = if (isReconnecting) ConductorAmber else ConductorIndigoLight,
+                            strokeWidth = 2.5.dp,
+                            modifier = Modifier.size(28.dp),
+                        )
+                    }
+                    isError -> {
                         Icon(
-                            imageVector = Icons.Default.Refresh,
+                            imageVector = Icons.Default.ErrorOutline,
                             contentDescription = null,
-                            tint = Color.White,
-                            modifier = Modifier.size(15.dp),
+                            tint = ConductorRose,
+                            modifier = Modifier.size(32.dp),
                         )
-                        Text(
-                            text = "再接続",
-                            fontSize = 12.5.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = Color.White,
+                    }
+                    else -> {
+                        Icon(
+                            imageVector = Icons.Default.Terminal,
+                            contentDescription = null,
+                            tint = TermSubtle,
+                            modifier = Modifier.size(32.dp),
                         )
+                    }
+                }
+                Text(
+                    text = title,
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = TermFg,
+                )
+                if (detailText.isNotBlank() && detailText != title) {
+                    Text(
+                        text = detailText,
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 12.sp,
+                        color = if (isError) Color(0xFFFCA5A5) else TermMuted,
+                    )
+                }
+                if (isError || isReconnecting) {
+                    Text(
+                        text = "デスクトップ版 Conductor のリモートアクセスが ON か、Tailscale / ネットワーク接続と Bearer Token を確認してください。",
+                        fontSize = 11.sp,
+                        color = TermSubtle,
+                    )
+                }
+                if (isError || isReconnecting || isExited || connectionState == TerminalConnectionState.DISCONNECTED) {
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Surface(
+                            onClick = if (isExited) onRestart else onReconnect,
+                            color = ConductorIndigoAction,
+                            shape = RoundedCornerShape(8.dp),
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Icon(
+                                    imageVector = if (isExited) Icons.Default.RestartAlt else Icons.Default.Refresh,
+                                    contentDescription = null,
+                                    tint = Color.White,
+                                    modifier = Modifier.size(15.dp),
+                                )
+                                Text(
+                                    text = when {
+                                        isExited -> "シェルを再起動"
+                                        isReconnecting -> "今すぐ再接続"
+                                        else -> "再接続"
+                                    },
+                                    fontSize = 12.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = Color.White,
+                                )
+                            }
+                        }
                     }
                 }
             }

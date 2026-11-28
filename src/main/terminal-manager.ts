@@ -5,6 +5,7 @@ import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import type { Writable } from "node:stream";
+import { StringDecoder } from "node:string_decoder";
 import {
   clampTerminalDimensions,
   formatShellDisplayName,
@@ -86,6 +87,22 @@ def set_winsize(fd, rows, cols):
     except Exception:
         pass
 
+def write_all(fd, data):
+    view = memoryview(data)
+    written = 0
+    total = len(view)
+    while written < total:
+        try:
+            n = os.write(fd, view[written:])
+            if n <= 0:
+                return False
+            written += n
+        except InterruptedError:
+            continue
+        except OSError:
+            return False
+    return True
+
 cols = max(2, int(sys.argv[1]))
 rows = max(1, int(sys.argv[2]))
 shell = sys.argv[3]
@@ -111,7 +128,14 @@ if pid == 0:
         os.close(3)
     except Exception:
         pass
-    os.execv(shell, [shell] + args)
+    try:
+        os.execv(shell, [shell] + args)
+    except OSError as e:
+        try:
+            os.write(2, f"Failed to exec {shell}: {e}\\r\\n".encode("utf-8", "ignore"))
+        except Exception:
+            pass
+        os._exit(127)
 
 os.close(slave_fd)
 stdin_open = True
@@ -144,7 +168,8 @@ try:
                 raise
             if not chunk:
                 break
-            os.write(stdout_fd, chunk)
+            if not write_all(stdout_fd, chunk):
+                break
 
         if stdin_open and stdin_fd in ready:
             try:
@@ -158,9 +183,7 @@ try:
                 except Exception:
                     pass
                 break
-            try:
-                os.write(master_fd, data)
-            except OSError:
+            if not write_all(master_fd, data):
                 break
 
         if ctrl_open and ctrl_fd in ready:
@@ -198,7 +221,8 @@ try:
                         rem = os.read(master_fd, 4096)
                         if not rem:
                             break
-                        os.write(stdout_fd, rem)
+                        if not write_all(stdout_fd, rem):
+                            break
                     except OSError:
                         break
                 code = os.waitstatus_to_exitcode(status) if hasattr(os, "waitstatus_to_exitcode") else (status >> 8)
@@ -419,19 +443,36 @@ function createNodePtyHandle(mod: NodePtyModuleLike, req: TerminalSpawnRequest):
   };
 }
 
-function resolvePython3Executable(): string | null {
-  const candidates = ["/usr/bin/python3", "/opt/homebrew/bin/python3", "/usr/local/bin/python3"];
+export function resolvePython3Executable(
+  env: Record<string, string> = process.env as Record<string, string>,
+  checkExecutable: (filePath: string) => boolean = isExecutableFile,
+): string | null {
+  // Prefer Homebrew / local installs before macOS /usr/bin/python3 (which may be an uninitialized CLT stub)
+  const candidates = [
+    "/opt/homebrew/bin/python3",
+    "/usr/local/bin/python3",
+    "/usr/bin/python3",
+  ];
+  const pathEnv = env.PATH ?? "";
+  for (const dir of pathEnv.split(path.delimiter)) {
+    const trimmed = dir.trim();
+    if (!trimmed) continue;
+    const candidate = path.join(trimmed, "python3");
+    if (!candidates.includes(candidate)) {
+      candidates.push(candidate);
+    }
+  }
   for (const candidate of candidates) {
-    if (isExecutableFile(candidate)) {
+    if (checkExecutable(candidate)) {
       return candidate;
     }
   }
-  return "python3";
+  return null;
 }
 
 function defaultSpawnPythonPty(req: TerminalSpawnRequest): PtyHandle | null {
   if (process.platform === "win32") return null;
-  const pythonBin = resolvePython3Executable();
+  const pythonBin = resolvePython3Executable(req.env);
   if (!pythonBin) return null;
 
   let child: ChildProcess;
@@ -450,23 +491,36 @@ function defaultSpawnPythonPty(req: TerminalSpawnRequest): PtyHandle | null {
   }
 
   const ctrlStream = child.stdio[3] as Writable | null;
+  const stdoutDecoder = new StringDecoder("utf8");
+  const stderrDecoder = new StringDecoder("utf8");
   let dataListener: ((data: string) => void) | null = null;
   let exitListener: ((exitCode: number | null, signal?: number | null) => void) | null = null;
   let exited = false;
 
+  // Prevent unhandled EPIPE errors if stdin/ctrl writes race with shell exit
+  child.stdin?.on("error", () => {});
+  ctrlStream?.on("error", () => {});
+
   const emitExit = (code: number | null) => {
     if (exited) return;
     exited = true;
+    const remOut = stdoutDecoder.end();
+    if (remOut) dataListener?.(remOut);
+    const remErr = stderrDecoder.end();
+    if (remErr) dataListener?.(remErr);
     exitListener?.(code, null);
   };
 
   child.stdout?.on("data", (chunk: Buffer) => {
-    dataListener?.(chunk.toString("utf8"));
+    const text = stdoutDecoder.write(chunk);
+    if (text) dataListener?.(text);
   });
   child.stderr?.on("data", (chunk: Buffer) => {
-    dataListener?.(chunk.toString("utf8"));
+    const text = stderrDecoder.write(chunk);
+    if (text) dataListener?.(text);
   });
-  child.on("error", () => {
+  child.on("error", (err) => {
+    dataListener?.(`\r\n${err.message}\r\n`);
     emitExit(1);
   });
   child.on("exit", (code) => {
@@ -477,12 +531,12 @@ function defaultSpawnPythonPty(req: TerminalSpawnRequest): PtyHandle | null {
     backend: "python-pty",
     pid: child.pid ?? null,
     write: (data: string) => {
-      if (child.stdin && !child.stdin.destroyed) {
+      if (child.stdin && !child.stdin.destroyed && child.stdin.writable) {
         child.stdin.write(data);
       }
     },
     resize: (cols: number, rows: number) => {
-      if (ctrlStream && !ctrlStream.destroyed) {
+      if (ctrlStream && !ctrlStream.destroyed && ctrlStream.writable) {
         ctrlStream.write(`R ${rows} ${cols}\n`);
       }
     },
@@ -530,21 +584,31 @@ function defaultSpawnPipeShell(req: TerminalSpawnRequest): PtyHandle {
     stdio: ["pipe", "pipe", "pipe"],
   });
 
+  const stdoutDecoder = new StringDecoder("utf8");
+  const stderrDecoder = new StringDecoder("utf8");
   let dataListener: ((data: string) => void) | null = null;
   let exitListener: ((exitCode: number | null, signal?: number | null) => void) | null = null;
   let exited = false;
 
+  child.stdin?.on("error", () => {});
+
   const emitExit = (code: number | null) => {
     if (exited) return;
     exited = true;
+    const remOut = stdoutDecoder.end();
+    if (remOut) dataListener?.(remOut);
+    const remErr = stderrDecoder.end();
+    if (remErr) dataListener?.(remErr);
     exitListener?.(code, null);
   };
 
   child.stdout?.on("data", (chunk: Buffer) => {
-    dataListener?.(chunk.toString("utf8"));
+    const text = stdoutDecoder.write(chunk);
+    if (text) dataListener?.(text);
   });
   child.stderr?.on("data", (chunk: Buffer) => {
-    dataListener?.(chunk.toString("utf8"));
+    const text = stderrDecoder.write(chunk);
+    if (text) dataListener?.(text);
   });
   child.on("error", (err) => {
     dataListener?.(`\r\n${err.message}\r\n`);
@@ -558,7 +622,7 @@ function defaultSpawnPipeShell(req: TerminalSpawnRequest): PtyHandle {
     backend: "pipe",
     pid: child.pid ?? null,
     write: (data: string) => {
-      if (child.stdin && !child.stdin.destroyed) {
+      if (child.stdin && !child.stdin.destroyed && child.stdin.writable) {
         child.stdin.write(data);
       }
     },

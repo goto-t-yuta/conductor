@@ -44,6 +44,8 @@ data class TerminalServerMessage(
     val exitCode: Int? = null,
     val signal: Int? = null,
     val message: String? = null,
+    val fatal: Boolean = false,
+    val code: String? = null,
     val ts: Long? = null,
 )
 
@@ -92,6 +94,8 @@ data class TerminalUiState(
     val outputVersion: Long = 0L,
     val commandInput: String = "",
     val lastError: String? = null,
+    val retryAttempt: Int = 0,
+    val maxRetryAttempts: Int = 5,
     val cols: Int = 64,
     val rows: Int = 24,
 )

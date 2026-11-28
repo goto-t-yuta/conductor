@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   buildTerminalEnvironment,
   resolveDefaultShell,
+  resolvePython3Executable,
   resolveTerminalCwd,
   TerminalManager,
   type NodePtyModuleLike,
@@ -348,6 +349,59 @@ describe("Main-process TerminalManager (src/main/terminal-manager.ts)", () => {
     expect(exited.length).toBeGreaterThanOrEqual(1);
     expect(exited[0].sessionId).toBe("real-1");
     expect(manager.hasSession("real-1")).toBe(false);
+  });
+
+  it("prefers Homebrew python3 over /usr/bin/python3 and returns null when no python3 executable exists", () => {
+    const preferred = resolvePython3Executable(
+      { PATH: "/usr/bin:/opt/homebrew/bin" },
+      (p) => p === "/opt/homebrew/bin/python3" || p === "/usr/bin/python3",
+    );
+    expect(preferred).toBe("/opt/homebrew/bin/python3");
+
+    const none = resolvePython3Executable({ PATH: "/nonexistent/bin" }, () => false);
+    expect(none).toBeNull();
+  });
+
+  it("runs real python-pty fallback end-to-end with UTF-8 output and resize when node-pty is unavailable", async () => {
+    if (process.platform === "win32") return;
+    const projectDir = makeTempDir("conductor-py-pty-");
+    const realProjectDir = fs.realpathSync(projectDir);
+    let output = "";
+    const exited: TerminalExitEvent[] = [];
+
+    const manager = new TerminalManager({
+      onData: (ev) => {
+        if (ev.sessionId === "py-real-1") {
+          output += ev.data;
+        }
+      },
+      onExit: (ev) => exited.push(ev),
+      loadNodePty: () => null,
+    });
+    managersToDispose.push(manager);
+
+    const created = manager.create({ id: "py-real-1", cwd: projectDir, cols: 84, rows: 24 });
+    expect(created.ok).toBe(true);
+    expect(created.session?.backend).toBe("python-pty");
+    expect(created.session?.cwd).toBe(realProjectDir);
+
+    expect(manager.resize("py-real-1", 96, 30)).toEqual({ ok: true });
+    expect(
+      manager.write("py-real-1", "pwd && echo '__日本語_PY_PTY_OK__' && exit 0\r"),
+    ).toEqual({ ok: true });
+
+    const deadline = Date.now() + 5000;
+    while (
+      Date.now() < deadline &&
+      (!output.includes("__日本語_PY_PTY_OK__") || exited.length === 0)
+    ) {
+      await new Promise((r) => setTimeout(r, 50));
+    }
+
+    expect(output).toContain(realProjectDir);
+    expect(output).toContain("__日本語_PY_PTY_OK__");
+    expect(exited.length).toBeGreaterThanOrEqual(1);
+    expect(exited[0].sessionId).toBe("py-real-1");
   });
 });
 

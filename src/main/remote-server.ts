@@ -881,7 +881,17 @@ export class RemoteBridgeServer {
 
     if (srv) {
       await new Promise<void>((resolve) => {
-        srv.close(() => resolve());
+        let settled = false;
+        const finish = () => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          resolve();
+        };
+        const timer = setTimeout(finish, 1_500);
+        timer.unref?.();
+        srv.close(() => finish());
+        srv.closeIdleConnections?.();
         srv.closeAllConnections?.();
       });
     }
@@ -1026,6 +1036,11 @@ export class RemoteBridgeServer {
       if (this.terminalWsClients.size > 0) {
         for (const wsClient of [...this.terminalWsClients]) {
           if (!wsClient.ws.isOpen()) {
+            wsClient.cleanup();
+            continue;
+          }
+          if (wsClient.ws.getPendingPings() >= 3) {
+            wsClient.ws.close(1001, "Ping timeout");
             wsClient.cleanup();
             continue;
           }
@@ -1231,6 +1246,9 @@ export class RemoteBridgeServer {
         hostname: os.hostname(),
         tailscaleIp: this.networkInfo.tailscaleIp,
         magicDnsName: this.networkInfo.magicDnsName,
+        capabilities: {
+          terminalWs: true,
+        },
         timestamp: new Date().toISOString(),
       });
       return;
@@ -1638,6 +1656,21 @@ export class RemoteBridgeServer {
       }
 
       this.sendJson(res, 405, { ok: false, error: "Method Not Allowed" });
+      return;
+    }
+
+    if (method === "GET" && pathname.replace(/\/+$/, "") === "/api/terminal/ws") {
+      this.applyCorsHeaders(res);
+      res.setHeader("Upgrade", "websocket");
+      this.sendJson(
+        res,
+        426,
+        {
+          ok: false,
+          error: "WebSocket upgrade required (Upgrade: websocket header missing)",
+        },
+        req,
+      );
       return;
     }
 
@@ -2067,18 +2100,27 @@ export class RemoteBridgeServer {
   private handleUpgrade(req: http.IncomingMessage, socket: Duplex, head: Buffer): void {
     let parsedUrl: URL;
     try {
-      parsedUrl = new URL(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`);
+      const safeHost =
+        typeof req.headers.host === "string" && req.headers.host.trim().length > 0
+          ? req.headers.host.trim()
+          : "localhost";
+      try {
+        parsedUrl = new URL(req.url ?? "/", `http://${safeHost}`);
+      } catch {
+        parsedUrl = new URL(req.url ?? "/", "http://localhost");
+      }
     } catch {
       writeHttpUpgradeError(socket, 400, "Bad Request");
       return;
     }
 
-    if (parsedUrl.pathname !== "/api/terminal/ws") {
+    const normalizedPath = parsedUrl.pathname.replace(/\/+$/, "");
+    if (normalizedPath !== "/api/terminal/ws") {
       writeHttpUpgradeError(socket, 404, "Not Found");
       return;
     }
 
-    if (!this.isAuthorized(req, parsedUrl, true)) {
+    if (!this.isAuthorized(req, parsedUrl, true) && !this.hasValidMediaCookie(req)) {
       writeHttpUpgradeError(
         socket,
         401,
@@ -2088,7 +2130,17 @@ export class RemoteBridgeServer {
       return;
     }
 
-    this.handleTerminalWebSocket(req, socket, head, parsedUrl);
+    try {
+      this.handleTerminalWebSocket(req, socket, head, parsedUrl);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      writeHttpUpgradeError(
+        socket,
+        500,
+        "Internal Server Error",
+        JSON.stringify({ ok: false, error: message || "Failed to establish terminal WebSocket" }),
+      );
+    }
   }
 
   private handleTerminalWebSocket(
@@ -2112,6 +2164,7 @@ export class RemoteBridgeServer {
     const initialAfterSeq = parseOptionalInt(parsedUrl.searchParams.get("afterSeq"));
 
     let clientState: TerminalWsClientState | null = null;
+    let ws: RemoteWebSocketConnection | null = null;
     let cleaned = false;
 
     const cleanup = () => {
@@ -2125,7 +2178,7 @@ export class RemoteBridgeServer {
     };
 
     const attachSession = (
-      ws: RemoteWebSocketConnection,
+      conn: RemoteWebSocketConnection,
       options: {
         sessionId?: string | null;
         projectPath?: string | null;
@@ -2136,32 +2189,47 @@ export class RemoteBridgeServer {
         forceCreate?: boolean;
       },
     ) => {
-      if (!clientState || !ws.isOpen()) return;
+      if (!clientState || !conn.isOpen()) return;
       clientState.unsubscribe();
       clientState.unsubscribe = () => {};
 
-      const resolved = options.forceCreate
-        ? (() => {
-            const created = this.remoteTerminal.createSession({
+      let resolved:
+        | { ok: true; session: ReturnType<RemoteTerminalService["listSessions"]>[number]; recreated: boolean }
+        | { ok: false; error: string };
+      try {
+        resolved = options.forceCreate
+          ? (() => {
+              const created = this.remoteTerminal.createSession({
+                projectPath: options.projectPath,
+                cwd: options.cwd,
+                cols: options.cols,
+                rows: options.rows,
+              });
+              return created.ok
+                ? { ok: true as const, session: created.session, recreated: false }
+                : created;
+            })()
+          : this.remoteTerminal.getOrCreateSession({
+              sessionId: options.sessionId,
               projectPath: options.projectPath,
               cwd: options.cwd,
               cols: options.cols,
               rows: options.rows,
             });
-            return created.ok
-              ? { ok: true as const, session: created.session, recreated: false }
-              : created;
-          })()
-        : this.remoteTerminal.getOrCreateSession({
-            sessionId: options.sessionId,
-            projectPath: options.projectPath,
-            cwd: options.cwd,
-            cols: options.cols,
-            rows: options.rows,
-          });
+      } catch (err) {
+        resolved = {
+          ok: false,
+          error: err instanceof Error ? err.message : String(err),
+        };
+      }
 
       if (!resolved.ok) {
-        ws.sendJson({ type: "error", message: resolved.error });
+        conn.sendJson({
+          type: "error",
+          fatal: true,
+          code: "pty_spawn_failed",
+          message: resolved.error || "Failed to start terminal session",
+        });
         return;
       }
 
@@ -2176,7 +2244,7 @@ export class RemoteBridgeServer {
 
       clientState.unsubscribe = this.remoteTerminal.subscribe(session.id, {
         onData: (ev) => {
-          ws.sendJson({
+          conn.sendJson({
             type: "output",
             sessionId: ev.sessionId,
             data: ev.data,
@@ -2184,7 +2252,7 @@ export class RemoteBridgeServer {
           });
         },
         onExit: (ev) => {
-          ws.sendJson({
+          conn.sendJson({
             type: "exit",
             sessionId: ev.sessionId,
             exitCode: ev.exitCode,
@@ -2193,7 +2261,7 @@ export class RemoteBridgeServer {
         },
       });
 
-      ws.sendJson({
+      conn.sendJson({
         type: "ready",
         session,
         replay: replay?.replay ?? "",
@@ -2203,25 +2271,25 @@ export class RemoteBridgeServer {
       });
     };
 
-    const ws = RemoteWebSocketConnection.acceptUpgrade(req, socket, head, {
+    ws = RemoteWebSocketConnection.acceptUpgrade(req, socket, head, {
       onMessage: (text) => {
-        if (!clientState) return;
+        if (!clientState || !ws) return;
         let msg: Record<string, unknown>;
         try {
           const parsed = JSON.parse(text) as unknown;
           if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-            ws?.sendJson({ type: "error", message: "Message must be a JSON object" });
+            ws.sendJson({ type: "error", message: "Message must be a JSON object" });
             return;
           }
           msg = parsed as Record<string, unknown>;
         } catch {
-          ws?.sendJson({ type: "error", message: "Invalid JSON message" });
+          ws.sendJson({ type: "error", message: "Invalid JSON message" });
           return;
         }
 
         const type = typeof msg.type === "string" ? msg.type.trim() : "";
         if (type === "ping") {
-          ws?.sendJson({
+          ws.sendJson({
             type: "pong",
             ts: typeof msg.ts === "number" ? msg.ts : Date.now(),
           });
@@ -2232,13 +2300,13 @@ export class RemoteBridgeServer {
           const data = typeof msg.data === "string" ? msg.data : "";
           const sid = clientState.sessionId;
           if (!sid) {
-            ws?.sendJson({ type: "error", message: "No active terminal session" });
+            ws.sendJson({ type: "error", message: "No active terminal session" });
             return;
           }
           if (!data) return;
           const res = this.remoteTerminal.write(sid, data);
           if (!res.ok) {
-            ws?.sendJson({ type: "error", message: res.error ?? "Failed to write to terminal" });
+            ws.sendJson({ type: "error", message: res.error ?? "Failed to write to terminal" });
           }
           return;
         }
@@ -2252,7 +2320,7 @@ export class RemoteBridgeServer {
           }
           const res = this.remoteTerminal.resize(sid, cols, rows);
           if (!res.ok) {
-            ws?.sendJson({ type: "error", message: res.error });
+            ws.sendJson({ type: "error", message: res.error });
           }
           return;
         }
@@ -2278,15 +2346,13 @@ export class RemoteBridgeServer {
             this.remoteTerminal.closeSession(prevSessionId);
           }
 
-          if (ws) {
-            attachSession(ws, {
-              projectPath: nextProjectPath,
-              cwd: nextCwd,
-              cols,
-              rows,
-              forceCreate: true,
-            });
-          }
+          attachSession(ws, {
+            projectPath: nextProjectPath,
+            cwd: nextCwd,
+            cols,
+            rows,
+            forceCreate: true,
+          });
           return;
         }
 
@@ -2297,7 +2363,7 @@ export class RemoteBridgeServer {
           clientState.sessionId = null;
           if (sid) {
             this.remoteTerminal.closeSession(sid);
-            ws?.sendJson({
+            ws.sendJson({
               type: "exit",
               sessionId: sid,
               exitCode: 0,
@@ -2307,14 +2373,15 @@ export class RemoteBridgeServer {
           return;
         }
 
-        ws?.sendJson({ type: "error", message: `Unknown message type: ${type || "(empty)"}` });
+        ws.sendJson({ type: "error", message: `Unknown message type: ${type || "(empty)"}` });
       },
       onClose: () => {
         cleanup();
       },
     });
 
-    if (!ws) {
+    if (!ws || !ws.isOpen()) {
+      cleanup();
       return;
     }
 
@@ -2718,6 +2785,90 @@ export function renderMobileFallbackHtml(): string {
       font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
     }
     .tool-chip.err { background: var(--err-soft); border-color: var(--err-border); color: #fca5a5; }
+    .term-topbar {
+      display: flex; align-items: center; gap: 6px; padding: 8px 10px;
+      background: #141821; border-bottom: 1px solid #272d3d; flex-shrink: 0;
+    }
+    .term-select {
+      flex: 1; min-width: 0; background: #1d2230; color: var(--text);
+      border: 1px solid #272d3d; border-radius: 9px; padding: 6px 8px;
+      font-size: 12px; font-weight: 600; outline: none;
+    }
+    .term-status-pill {
+      display: inline-flex; align-items: center; gap: 5px;
+      padding: 4px 8px; border-radius: 99px; font-size: 11px; font-weight: 600;
+      border: 1px solid #272d3d; background: rgba(148,163,184,0.12); color: var(--muted);
+      white-space: nowrap; flex-shrink: 0; cursor: pointer;
+    }
+    .term-status-pill.connected { background: var(--ok-soft); border-color: var(--ok-border); color: #6ee7b7; cursor: default; }
+    .term-status-pill.connecting, .term-status-pill.reconnecting { background: var(--warn-soft); border-color: var(--warn-border); color: #fcd34d; }
+    .term-status-pill.error { background: var(--err-soft); border-color: var(--err-border); color: #fca5a5; }
+    .term-status-pill.exited { background: var(--warn-soft); border-color: var(--warn-border); color: #fcd34d; }
+    .term-cwd-bar {
+      display: flex; align-items: center; justify-content: space-between; gap: 8px;
+      padding: 4px 10px; background: #12151c; border-bottom: 1px solid #202636;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 10.5px; color: var(--muted);
+      flex-shrink: 0;
+    }
+    .term-viewport-wrap {
+      flex: 1; min-height: 0; position: relative; background: #0f1115; display: flex; flex-direction: column;
+    }
+    .term-output {
+      flex: 1; min-height: 0; overflow-y: auto; -webkit-overflow-scrolling: touch;
+      padding: 10px 12px; margin: 0; border: none; border-radius: 0; background: #0f1115;
+      color: #e4e4e7; font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 12.5px; line-height: 1.45; white-space: pre-wrap; word-break: break-all;
+    }
+    .term-overlay {
+      position: absolute; inset: 0; display: none; flex-direction: column;
+      align-items: center; justify-content: center; gap: 10px; padding: 24px;
+      text-align: center; background: rgba(15, 17, 21, 0.94); z-index: 4;
+    }
+    .term-overlay.open { display: flex; }
+    .term-overlay-card {
+      max-width: 360px; width: 100%; background: #161a22; border: 1px solid #272d3d;
+      border-radius: 14px; padding: 16px; display: flex; flex-direction: column;
+      align-items: center; gap: 10px;
+    }
+    .term-overlay-card.error { border-color: var(--err-border); }
+    .term-overlay-title { font-size: 14px; font-weight: 700; color: var(--text); }
+    .term-overlay-detail { font-size: 12px; color: var(--text-secondary); line-height: 1.5; word-break: break-word; }
+    .term-overlay-hint { font-size: 11px; color: var(--muted); line-height: 1.45; }
+    .term-banner {
+      display: none; align-items: center; justify-content: space-between; gap: 8px;
+      padding: 8px 12px; font-size: 12px; border-top: 1px solid #272d3d; flex-shrink: 0;
+    }
+    .term-banner.open { display: flex; }
+    .term-banner.error { background: var(--err-soft); color: #fecaca; border-top-color: var(--err-border); }
+    .term-banner.warn { background: var(--warn-soft); color: #fde68a; border-top-color: var(--warn-border); }
+    .term-aux-bar {
+      display: flex; gap: 6px; overflow-x: auto; padding: 6px 10px;
+      background: #141821; border-top: 1px solid #272d3d; flex-shrink: 0;
+    }
+    .term-aux-bar::-webkit-scrollbar { display: none; }
+    .term-key {
+      border: 1px solid #272d3d; background: #1d2230; color: #e4e4e7;
+      border-radius: 7px; padding: 5px 9px; font-size: 11.5px; font-weight: 600;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace; cursor: pointer; white-space: nowrap;
+    }
+    .term-key.danger { background: var(--err-soft); border-color: var(--err-border); color: #fca5a5; }
+    .term-key:disabled { opacity: 0.45; cursor: not-allowed; }
+    .term-input-bar {
+      display: flex; gap: 6px; align-items: center; padding: 8px 10px;
+      background: #141821; border-top: 1px solid #202636; flex-shrink: 0;
+    }
+    .term-input-bar input {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 13px;
+      padding: 8px 10px;
+    }
+    .term-jump-btn {
+      position: absolute; right: 12px; bottom: 12px; z-index: 3;
+      display: none; align-items: center; gap: 5px;
+      background: rgba(20, 24, 33, 0.95); color: #e4e4e7;
+      border: 1px solid rgba(99, 102, 241, 0.6); border-radius: 99px;
+      padding: 6px 11px; font-size: 11.5px; font-weight: 600; cursor: pointer;
+    }
+    .term-jump-btn.visible { display: inline-flex; }
   </style>
 </head>
 <body>
@@ -2774,6 +2925,61 @@ export function renderMobileFallbackHtml(): string {
       <div id="tasksScroll" class="scroll"></div>
     </section>
 
+    <!-- Terminal View -->
+    <section id="view-terminal" class="view" data-testid="mobile-terminal-view">
+      <div class="term-topbar">
+        <select id="termProjectSelect" class="term-select" onchange="onTerminalProjectChange(this.value)" aria-label="作業ディレクトリを選択">
+          <option value="">Home (~)</option>
+        </select>
+        <button id="termStatusPill" type="button" class="term-status-pill" onclick="onTerminalStatusClick()" title="タップして再接続">
+          <span id="termStatusDot" class="dot"></span>
+          <span id="termStatusLabel">未接続</span>
+        </button>
+        <button type="button" class="btn sm" onclick="clearMobileTerminal()" title="出力をクリア">クリア</button>
+        <button type="button" class="btn sm" onclick="restartMobileTerminal()" title="シェルを再起動">再起動</button>
+      </div>
+      <div class="term-cwd-bar">
+        <span id="termCwdText" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">~</span>
+        <span id="termShellMeta" style="flex-shrink:0;">shell</span>
+      </div>
+      <div id="termViewportWrap" class="term-viewport-wrap">
+        <pre id="termOutput" class="term-output" data-testid="mobile-terminal-output"></pre>
+        <div id="termOverlay" class="term-overlay" data-testid="mobile-terminal-overlay">
+          <div id="termOverlayCard" class="term-overlay-card">
+            <div id="termOverlaySpinner" class="spinner" style="width:22px;height:22px;border-width:2.5px;display:none;"></div>
+            <div id="termOverlayTitle" class="term-overlay-title">シェルに接続中...</div>
+            <div id="termOverlayDetail" class="term-overlay-detail"></div>
+            <div id="termOverlayHint" class="term-overlay-hint"></div>
+            <div id="termOverlayActions" style="display:flex;gap:8px;flex-wrap:wrap;justify-content:center;">
+              <button id="termOverlayReconnectBtn" type="button" class="btn primary" onclick="reconnectMobileTerminal()" data-testid="mobile-terminal-reconnect-btn">再接続</button>
+              <button id="termOverlayRestartBtn" type="button" class="btn" onclick="restartMobileTerminal()" style="display:none;">シェルを再起動</button>
+            </div>
+          </div>
+        </div>
+        <button id="termJumpBottomBtn" type="button" class="term-jump-btn" onclick="jumpTerminalToBottom()">↓ 最新出力へ</button>
+      </div>
+      <div id="termBanner" class="term-banner" data-testid="mobile-terminal-banner">
+        <span id="termBannerText" style="flex:1;word-break:break-word;"></span>
+        <button id="termBannerActionBtn" type="button" class="btn sm primary" onclick="onTerminalBannerAction()">再接続</button>
+      </div>
+      <div class="term-aux-bar">
+        <button type="button" class="term-key danger" data-term-ctrl="1" onclick="sendTerminalControl('\\x03')">Ctrl+C</button>
+        <button type="button" class="term-key" data-term-ctrl="1" onclick="sendTerminalTab()">Tab</button>
+        <button type="button" class="term-key" data-term-ctrl="1" onclick="sendTerminalControl('\\x1b[A')">↑</button>
+        <button type="button" class="term-key" data-term-ctrl="1" onclick="sendTerminalControl('\\x1b[B')">↓</button>
+        <button type="button" class="term-key" data-term-ctrl="1" onclick="sendTerminalControl('\\x1b')">Esc</button>
+        <button type="button" class="term-key" onclick="insertTerminalText('/')">/</button>
+        <button type="button" class="term-key" onclick="insertTerminalText('-')">-</button>
+        <button type="button" class="term-key" onclick="insertTerminalText('|')">|</button>
+        <button type="button" class="term-key" onclick="insertTerminalText('~')">~</button>
+        <button type="button" class="term-key" data-term-ctrl="1" onclick="sendTerminalControl('\\x0c')">Ctrl+L</button>
+      </div>
+      <form class="term-input-bar" onsubmit="event.preventDefault(); submitMobileTerminalCommand();">
+        <input id="termCommandInput" type="text" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" placeholder="コマンドを入力 (Enter で実行)..." data-testid="mobile-terminal-input" />
+        <button id="termSendBtn" type="submit" class="btn primary" data-testid="mobile-terminal-send-btn">実行</button>
+      </form>
+    </section>
+
     <!-- Settings View -->
     <section id="view-settings" class="view">
       <div class="scroll">
@@ -2792,6 +2998,7 @@ export function renderMobileFallbackHtml(): string {
   <nav id="bottomNav" class="tabs" style="display:none;">
     <button class="tab active" data-tab="chat" onclick="switchTab('chat')">チャット</button>
     <button class="tab" data-tab="tasks" onclick="switchTab('tasks')">タスク <span id="tasksTabBadge" class="tab-badge" style="display:none;"></span></button>
+    <button class="tab" data-tab="terminal" onclick="switchTab('terminal')" data-testid="mobile-tab-terminal">ターミナル</button>
     <button class="tab" data-tab="settings" onclick="switchTab('settings')">設定</button>
   </nav>
 
@@ -3662,6 +3869,7 @@ export function renderMobileFallbackHtml(): string {
 
     function disconnect() {
       stopStream();
+      disconnectMobileTerminal(true);
       closeMediaLightbox();
       closeTaskSheet();
       fetch("/api/media/session", { method: "DELETE", credentials: "same-origin" }).catch(() => {});
@@ -3711,6 +3919,9 @@ export function renderMobileFallbackHtml(): string {
     function reconnect() {
       if (!token) return;
       startStream();
+      if (termState.autoConnect) {
+        reconnectMobileTerminal();
+      }
       showToast("再接続しました");
     }
 
@@ -3721,6 +3932,9 @@ export function renderMobileFallbackHtml(): string {
       document.querySelectorAll(".tab").forEach((b) => {
         b.classList.toggle("active", b.dataset.tab === tab);
       });
+      if (tab === "terminal") {
+        ensureMobileTerminalConnected();
+      }
     }
 
     function setTaskSearch(val) {
@@ -3758,6 +3972,7 @@ export function renderMobileFallbackHtml(): string {
       }
       renderChat();
       renderTasks();
+      renderTerminalProjects();
       renderSettings();
       if (openTaskId) {
         const prevTask = prevTasksById.get(openTaskId);
@@ -4399,6 +4614,708 @@ export function renderMobileFallbackHtml(): string {
         " · Projects: " + (snapshot.projects || []).length +
         " · Tasks: " + (snapshot.tasks || []).length;
     }
+
+    // --- Mobile Web UI Terminal (WebSocket PTY) ---
+    const TERM_MAX_AUTO_RETRIES = 5;
+    const TERM_CONNECT_TIMEOUT_MS = 10000;
+    const TERM_PING_INTERVAL_MS = 20000;
+    const TERM_MAX_BUFFER_LINES = 1500;
+    const TERM_ANSI_COLORS = [
+      "#27272a", "#f87171", "#34d399", "#fbbf24", "#60a5fa", "#c084fc", "#22d3ee", "#e4e4e7",
+      "#71717a", "#fca5a5", "#6ee7b7", "#fcd34d", "#93c5fd", "#d8b4fe", "#67e8f9", "#fafafa",
+    ];
+    const termState = {
+      ws: null,
+      status: "disconnected", // disconnected | connecting | connected | reconnecting | exited | error
+      statusDetail: "未接続",
+      lastError: null,
+      session: null,
+      sessionId: null,
+      selectedProjectPath: "",
+      lastSeq: -1,
+      autoConnect: false,
+      retryAttempt: 0,
+      retryTimer: null,
+      connectTimeoutTimer: null,
+      pingTimer: null,
+      lastPongAt: 0,
+      openedInAttempt: false,
+      readyInAttempt: false,
+      autoFollow: true,
+      cols: 80,
+      rows: 24,
+      rawBuffer: "",
+    };
+
+    function buildMobileTerminalWsUrl() {
+      const proto = location.protocol === "https:" ? "wss:" : "ws:";
+      const params = new URLSearchParams();
+      if (token) params.set("token", token);
+      if (termState.sessionId) params.set("sessionId", termState.sessionId);
+      if (termState.selectedProjectPath) params.set("projectPath", termState.selectedProjectPath);
+      params.set("cols", String(termState.cols));
+      params.set("rows", String(termState.rows));
+      if (termState.sessionId && termState.lastSeq >= 0) {
+        params.set("afterSeq", String(termState.lastSeq));
+      }
+      return proto + "//" + location.host + "/api/terminal/ws?" + params.toString();
+    }
+
+    function measureTerminalDimensions() {
+      const el = document.getElementById("termOutput");
+      if (!el) return { cols: 80, rows: 24 };
+      const w = Math.max(0, el.clientWidth - 24);
+      const h = Math.max(0, el.clientHeight - 20);
+      if (w < 60 || h < 60) return { cols: termState.cols, rows: termState.rows };
+      const cols = Math.max(32, Math.min(240, Math.floor(w / 7.5)));
+      const rows = Math.max(8, Math.min(120, Math.floor(h / 18.2)));
+      return { cols, rows };
+    }
+
+    function renderTerminalProjects() {
+      const select = document.getElementById("termProjectSelect");
+      if (!select) return;
+      const projects = (snapshot && snapshot.projects) || [];
+      const current = termState.selectedProjectPath || "";
+      const optionsHtml = ['<option value="">Home (~)</option>'].concat(
+        projects.map((p) => {
+          const pPath = p.path || "";
+          const label = (p.name || pPath) + (p.gitBranch ? " (" + p.gitBranch + ")" : "");
+          return '<option value="' + escAttr(pPath) + '">' + esc(label) + "</option>";
+        }),
+      ).join("");
+      if (select._lastHtml !== optionsHtml) {
+        select._lastHtml = optionsHtml;
+        select.innerHTML = optionsHtml;
+      }
+      select.value = current;
+    }
+
+    function renderAnsiToHtml(raw) {
+      const lines = [[]];
+      let curCol = 0;
+      let style = { fg: null, bg: null, bold: false, dim: false };
+      let i = 0;
+      const n = raw.length;
+      const ensureLine = () => lines[lines.length - 1];
+
+      const writeChar = (ch) => {
+        const line = ensureLine();
+        while (line.length < curCol) line.push({ ch: " ", fg: null, bg: null, bold: false, dim: false });
+        line[curCol] = { ch, fg: style.fg, bg: style.bg, bold: style.bold, dim: style.dim };
+        curCol += 1;
+      };
+
+      while (i < n) {
+        const ch = raw[i];
+        if (ch === "\\x1b") {
+          const next = raw[i + 1];
+          if (next === "[") {
+            let j = i + 2;
+            while (j < n && (raw.charCodeAt(j) < 0x40 || raw.charCodeAt(j) > 0x7e)) j += 1;
+            const paramsRaw = raw.slice(i + 2, j);
+            const cmd = j < n ? raw[j] : "";
+            i = j + 1;
+            if (!paramsRaw.startsWith("?") && !paramsRaw.startsWith(">") && !paramsRaw.startsWith("=")) {
+              const parts = paramsRaw ? paramsRaw.split(";").map((x) => parseInt(x, 10) || 0) : [0];
+              if (cmd === "m") {
+                for (let k = 0; k < parts.length; k += 1) {
+                  const c = parts[k];
+                  if (c === 0) style = { fg: null, bg: null, bold: false, dim: false };
+                  else if (c === 1) style.bold = true;
+                  else if (c === 2) style.dim = true;
+                  else if (c === 22) { style.bold = false; style.dim = false; }
+                  else if (c >= 30 && c <= 37) style.fg = TERM_ANSI_COLORS[c - 30];
+                  else if (c === 39) style.fg = null;
+                  else if (c >= 40 && c <= 47) style.bg = TERM_ANSI_COLORS[c - 40];
+                  else if (c === 49) style.bg = null;
+                  else if (c >= 90 && c <= 97) style.fg = TERM_ANSI_COLORS[8 + (c - 90)];
+                  else if (c >= 100 && c <= 107) style.bg = TERM_ANSI_COLORS[8 + (c - 100)];
+                }
+              } else if (cmd === "J" && (parts[0] === 2 || parts[0] === 3)) {
+                lines.length = 0;
+                lines.push([]);
+                curCol = 0;
+              } else if (cmd === "K") {
+                const line = ensureLine();
+                if (parts[0] === 0) line.length = Math.min(line.length, curCol);
+                else if (parts[0] === 2) line.length = 0;
+              }
+            }
+            continue;
+          }
+          if (next === "]") {
+            let j = i + 2;
+            while (j < n && raw[j] !== "\\x07") {
+              if (raw[j] === "\\x1b" && raw[j + 1] === "\\\\") { j += 1; break; }
+              j += 1;
+            }
+            i = j + 1;
+            continue;
+          }
+          if (next === "(" || next === ")" || next === "*" || next === "+") {
+            i += 3;
+            continue;
+          }
+          i += 2;
+          continue;
+        }
+        if (ch === "\\r") {
+          curCol = 0;
+          i += 1;
+          continue;
+        }
+        if (ch === "\\n") {
+          lines.push([]);
+          if (lines.length > TERM_MAX_BUFFER_LINES) lines.shift();
+          curCol = 0;
+          i += 1;
+          continue;
+        }
+        if (ch === "\\b") {
+          if (curCol > 0) curCol -= 1;
+          i += 1;
+          continue;
+        }
+        if (ch === "\\t") {
+          const stop = (Math.floor(curCol / 8) + 1) * 8;
+          while (curCol < stop) writeChar(" ");
+          i += 1;
+          continue;
+        }
+        if (ch.charCodeAt(0) >= 0x20) {
+          writeChar(ch);
+        }
+        i += 1;
+      }
+
+      return lines.map((line) => {
+        if (line.length === 0) return "";
+        let html = "";
+        let spanText = "";
+        let spanKey = "";
+        let spanStyle = "";
+        const flush = () => {
+          if (!spanText) return;
+          if (spanStyle) html += '<span style="' + spanStyle + '">' + esc(spanText) + "</span>";
+          else html += esc(spanText);
+          spanText = "";
+        };
+        for (const cell of line) {
+          const key = (cell.fg || "") + "|" + (cell.bg || "") + "|" + (cell.bold ? "1" : "0") + "|" + (cell.dim ? "1" : "0");
+          if (key !== spanKey) {
+            flush();
+            spanKey = key;
+            const css = [];
+            if (cell.fg) css.push("color:" + cell.fg);
+            if (cell.bg) css.push("background:" + cell.bg);
+            if (cell.bold) css.push("font-weight:700");
+            if (cell.dim) css.push("opacity:0.65");
+            spanStyle = css.join(";");
+          }
+          spanText += cell.ch;
+        }
+        flush();
+        return html;
+      }).join("\\n");
+    }
+
+    function renderMobileTerminal() {
+      const outEl = document.getElementById("termOutput");
+      const statusPill = document.getElementById("termStatusPill");
+      const statusDot = document.getElementById("termStatusDot");
+      const statusLabelEl = document.getElementById("termStatusLabel");
+      const cwdEl = document.getElementById("termCwdText");
+      const metaEl = document.getElementById("termShellMeta");
+      const overlay = document.getElementById("termOverlay");
+      const overlayCard = document.getElementById("termOverlayCard");
+      const overlaySpinner = document.getElementById("termOverlaySpinner");
+      const overlayTitle = document.getElementById("termOverlayTitle");
+      const overlayDetail = document.getElementById("termOverlayDetail");
+      const overlayHint = document.getElementById("termOverlayHint");
+      const overlayReconnectBtn = document.getElementById("termOverlayReconnectBtn");
+      const overlayRestartBtn = document.getElementById("termOverlayRestartBtn");
+      const banner = document.getElementById("termBanner");
+      const bannerText = document.getElementById("termBannerText");
+      const bannerBtn = document.getElementById("termBannerActionBtn");
+      const inputEl = document.getElementById("termCommandInput");
+      const sendBtn = document.getElementById("termSendBtn");
+      if (!outEl) return;
+
+      const isConnected = termState.status === "connected";
+      const labelMap = {
+        connected: "接続中",
+        connecting: "接続中...",
+        reconnecting: "再接続中",
+        exited: "終了",
+        error: "エラー",
+        disconnected: "未接続",
+      };
+      statusPill.className = "term-status-pill " + termState.status;
+      statusDot.className = "dot" + (termState.status === "connected" ? " live" : termState.status === "error" ? " err" : termState.status === "connecting" || termState.status === "reconnecting" || termState.status === "exited" ? " warn" : "");
+      statusLabelEl.textContent = labelMap[termState.status] || "未接続";
+
+      const cwdText = (termState.session && termState.session.cwd) || termState.selectedProjectPath || "~";
+      cwdEl.textContent = cwdText.replace(/^\\/(Users|home)\\/[^/]+/, "~");
+      const shellName = (termState.session && termState.session.shellName) || "shell";
+      const backend = termState.session && termState.session.backend ? " · " + termState.session.backend : "";
+      metaEl.textContent = shellName + backend;
+
+      const rendered = renderAnsiToHtml(termState.rawBuffer);
+      if (outEl._lastHtml !== rendered) {
+        outEl._lastHtml = rendered;
+        outEl.innerHTML = rendered;
+        if (termState.autoFollow) {
+          outEl.scrollTop = outEl.scrollHeight;
+        }
+      }
+
+      const hasOutput = termState.rawBuffer.trim().length > 0;
+      const showOverlay = !hasOutput && !isConnected;
+      overlay.classList.toggle("open", showOverlay);
+      if (showOverlay) {
+        const isSpinning = termState.status === "connecting" || termState.status === "reconnecting";
+        overlayCard.className = "term-overlay-card" + (termState.status === "error" ? " error" : "");
+        overlaySpinner.style.display = isSpinning ? "inline-block" : "none";
+        overlayTitle.textContent =
+          termState.status === "error" ? "ターミナルに接続できませんでした"
+          : termState.status === "reconnecting" ? ("自動再接続中 (" + termState.retryAttempt + "/" + TERM_MAX_AUTO_RETRIES + ")")
+          : termState.status === "exited" ? "シェルプロセスが終了しました"
+          : termState.status === "connecting" ? "シェルに接続中..."
+          : "ターミナル未接続";
+        overlayDetail.textContent = termState.lastError || termState.statusDetail || "";
+        overlayHint.textContent =
+          termState.status === "error" || termState.status === "reconnecting"
+            ? "デスクトップ版 Conductor のリモートアクセス状態とネットワーク接続を確認してください。"
+            : "";
+        overlayReconnectBtn.style.display = termState.status === "connecting" ? "none" : "inline-flex";
+        overlayReconnectBtn.textContent = termState.status === "reconnecting" ? "今すぐ再接続" : "再接続";
+        overlayRestartBtn.style.display = termState.status === "exited" ? "inline-flex" : "none";
+      }
+
+      let showBanner = false;
+      let bannerKind = "warn";
+      let bText = "";
+      let bAction = "再接続";
+      if (termState.status === "exited") {
+        showBanner = true;
+        bannerKind = "warn";
+        const codeText = termState.session && typeof termState.session.exitCode === "number" ? " (exit: " + termState.session.exitCode + ")" : "";
+        bText = "シェルプロセスが終了しました" + codeText;
+        bAction = "再起動";
+      } else if (termState.status === "error" && hasOutput) {
+        showBanner = true;
+        bannerKind = "error";
+        bText = termState.lastError || termState.statusDetail || "接続エラーが発生しました";
+        bAction = "再接続";
+      } else if (termState.status === "reconnecting" && hasOutput) {
+        showBanner = true;
+        bannerKind = "warn";
+        bText = (termState.lastError ? termState.lastError + " · " : "") + "再接続中 (" + termState.retryAttempt + "/" + TERM_MAX_AUTO_RETRIES + ")";
+        bAction = "今すぐ再接続";
+      } else if (termState.status === "disconnected" && hasOutput) {
+        showBanner = true;
+        bannerKind = "warn";
+        bText = termState.statusDetail || "接続が切断されました";
+        bAction = "再接続";
+      }
+      banner.className = "term-banner " + bannerKind + (showBanner ? " open" : "");
+      bannerText.textContent = bText;
+      bannerBtn.textContent = bAction;
+
+      inputEl.disabled = !isConnected;
+      sendBtn.disabled = !isConnected;
+      document.querySelectorAll("[data-term-ctrl]").forEach((btn) => { btn.disabled = !isConnected; });
+    }
+
+    function clearTerminalTimers() {
+      if (termState.retryTimer) { clearTimeout(termState.retryTimer); termState.retryTimer = null; }
+      if (termState.connectTimeoutTimer) { clearTimeout(termState.connectTimeoutTimer); termState.connectTimeoutTimer = null; }
+      if (termState.pingTimer) { clearInterval(termState.pingTimer); termState.pingTimer = null; }
+    }
+
+    function disconnectMobileTerminal(resetSession) {
+      clearTerminalTimers();
+      const ws = termState.ws;
+      termState.ws = null;
+      if (ws) {
+        ws.onopen = null;
+        ws.onmessage = null;
+        ws.onerror = null;
+        ws.onclose = null;
+        try { ws.close(1000, "Client disconnect"); } catch {}
+      }
+      if (resetSession) {
+        termState.autoConnect = false;
+        termState.session = null;
+        termState.sessionId = null;
+        termState.lastSeq = -1;
+        termState.retryAttempt = 0;
+        termState.rawBuffer = "";
+        termState.lastError = null;
+        termState.status = "disconnected";
+        termState.statusDetail = "未接続";
+        renderMobileTerminal();
+      }
+    }
+
+    function ensureMobileTerminalConnected() {
+      termState.autoConnect = true;
+      renderTerminalProjects();
+      if (!token) return;
+      if (termState.ws && (termState.ws.readyState === WebSocket.OPEN || termState.ws.readyState === WebSocket.CONNECTING)) {
+        renderMobileTerminal();
+        return;
+      }
+      if (termState.status === "exited") {
+        renderMobileTerminal();
+        return;
+      }
+      connectMobileTerminal(false);
+    }
+
+    function reconnectMobileTerminal() {
+      termState.autoConnect = true;
+      termState.retryAttempt = 0;
+      termState.lastError = null;
+      connectMobileTerminal(false);
+    }
+
+    async function diagnoseTerminalHandshakeFailure() {
+      try {
+        const res = await fetch("/api/terminal/sessions", {
+          headers: { Authorization: "Bearer " + token },
+          credentials: "same-origin",
+        });
+        if (res.status === 401 || res.status === 403) {
+          return { reason: "認証エラー (HTTP " + res.status + "): Bearer Token を確認してください", nonRetryable: true };
+        }
+        if (res.status === 404) {
+          return { reason: "サーバーがターミナル機能に対応していません (HTTP 404)。デスクトップ版 Conductor を更新してください。", nonRetryable: true };
+        }
+        if (res.status === 426) {
+          return { reason: "WebSocket アップグレードが拒否されました (HTTP 426)。プロキシ設定を確認してください。", nonRetryable: true };
+        }
+        if (!res.ok) {
+          return { reason: "ターミナルサーバーエラー (HTTP " + res.status + ")", nonRetryable: false };
+        }
+        return { reason: "WebSocket 接続が確立できませんでした（プロキシまたはネットワークにより WS が遮断された可能性があります）", nonRetryable: false };
+      } catch {
+        return { reason: "サーバーに到達できません。ネットワーク接続と Conductor の起動状態を確認してください。", nonRetryable: false };
+      }
+    }
+
+    function scheduleTerminalRetry(reason, nonRetryable) {
+      if (!termState.autoConnect) return;
+      if (nonRetryable || termState.retryAttempt >= TERM_MAX_AUTO_RETRIES) {
+        termState.status = "error";
+        termState.lastError = reason;
+        termState.statusDetail = reason;
+        renderMobileTerminal();
+        return;
+      }
+      termState.retryAttempt += 1;
+      const delayMs = Math.min(8000, 1000 * Math.pow(2, termState.retryAttempt - 1));
+      termState.status = "reconnecting";
+      termState.lastError = reason;
+      termState.statusDetail = reason + "（" + Math.round(delayMs / 1000) + "秒後に再接続）";
+      renderMobileTerminal();
+      termState.retryTimer = setTimeout(() => {
+        termState.retryTimer = null;
+        if (termState.autoConnect) {
+          connectMobileTerminal(true);
+        }
+      }, delayMs);
+    }
+
+    function connectMobileTerminal(isRetry) {
+      disconnectMobileTerminal(false);
+      if (!token) {
+        termState.status = "error";
+        termState.lastError = "Bearer Token が設定されていません";
+        termState.statusDetail = termState.lastError;
+        renderMobileTerminal();
+        return;
+      }
+
+      const dims = measureTerminalDimensions();
+      termState.cols = dims.cols;
+      termState.rows = dims.rows;
+      termState.openedInAttempt = false;
+      termState.readyInAttempt = false;
+      termState.status = isRetry || termState.sessionId ? "reconnecting" : "connecting";
+      termState.statusDetail = isRetry ? "再接続中..." : "シェルに接続中...";
+      renderMobileTerminal();
+
+      let ws;
+      try {
+        ws = new WebSocket(buildMobileTerminalWsUrl());
+      } catch (err) {
+        scheduleTerminalRetry("WebSocket URL が不正です: " + (err && err.message ? err.message : String(err)), true);
+        return;
+      }
+      termState.ws = ws;
+
+      termState.connectTimeoutTimer = setTimeout(() => {
+        if (termState.ws !== ws || termState.readyInAttempt) return;
+        const msg = termState.openedInAttempt
+          ? "ターミナルセッションの起動がタイムアウトしました（10秒）"
+          : "WebSocket 接続がタイムアウトしました（10秒）";
+        disconnectMobileTerminal(false);
+        scheduleTerminalRetry(msg, false);
+      }, TERM_CONNECT_TIMEOUT_MS);
+
+      ws.onopen = () => {
+        if (termState.ws !== ws) return;
+        termState.openedInAttempt = true;
+        termState.lastPongAt = Date.now();
+        termState.pingTimer = setInterval(() => {
+          if (termState.ws !== ws || ws.readyState !== WebSocket.OPEN) return;
+          if (Date.now() - termState.lastPongAt > TERM_PING_INTERVAL_MS * 2.5) {
+            disconnectMobileTerminal(false);
+            scheduleTerminalRetry("サーバーからの応答が途絶えました（ハートビートタイムアウト）", false);
+            return;
+          }
+          try { ws.send(JSON.stringify({ type: "ping", ts: Date.now() })); } catch {}
+        }, TERM_PING_INTERVAL_MS);
+      };
+
+      ws.onmessage = (ev) => {
+        if (termState.ws !== ws) return;
+        termState.lastPongAt = Date.now();
+        let msg;
+        try {
+          msg = JSON.parse(String(ev.data || ""));
+        } catch {
+          return;
+        }
+        if (msg.type === "pong") return;
+        if (msg.type === "ready" && msg.session) {
+          if (termState.connectTimeoutTimer) {
+            clearTimeout(termState.connectTimeoutTimer);
+            termState.connectTimeoutTimer = null;
+          }
+          termState.readyInAttempt = true;
+          termState.retryAttempt = 0;
+          termState.session = msg.session;
+          termState.sessionId = msg.session.id || termState.sessionId;
+          if (typeof msg.seq === "number") termState.lastSeq = msg.seq;
+          if (msg.replayMode === "full" || msg.recreated) {
+            termState.rawBuffer = msg.replay || "";
+          } else if (msg.replay) {
+            termState.rawBuffer += msg.replay;
+          }
+          if (termState.rawBuffer.length > 160000) {
+            termState.rawBuffer = termState.rawBuffer.slice(-160000);
+          }
+          termState.lastError = null;
+          termState.status = msg.session.status === "exited" ? "exited" : "connected";
+          termState.statusDetail = msg.session.status === "exited" ? "プロセス終了" : ((msg.session.shellName || "shell") + " 接続中");
+          const freshDims = measureTerminalDimensions();
+          if (freshDims.cols !== msg.session.cols || freshDims.rows !== msg.session.rows) {
+            termState.cols = freshDims.cols;
+            termState.rows = freshDims.rows;
+            try { ws.send(JSON.stringify({ type: "resize", cols: freshDims.cols, rows: freshDims.rows })); } catch {}
+          }
+          renderMobileTerminal();
+          return;
+        }
+        if (msg.type === "output") {
+          if (typeof msg.seq === "number" && msg.seq > termState.lastSeq) {
+            termState.lastSeq = msg.seq;
+          }
+          if (msg.data) {
+            termState.rawBuffer += msg.data;
+            if (termState.rawBuffer.length > 160000) {
+              termState.rawBuffer = termState.rawBuffer.slice(-160000);
+            }
+          }
+          renderMobileTerminal();
+          return;
+        }
+        if (msg.type === "exit") {
+          termState.status = "exited";
+          termState.statusDetail = "プロセス終了";
+          if (termState.session) {
+            termState.session = Object.assign({}, termState.session, {
+              status: "exited",
+              exitCode: typeof msg.exitCode === "number" ? msg.exitCode : null,
+            });
+          }
+          renderMobileTerminal();
+          return;
+        }
+        if (msg.type === "error") {
+          const errText = msg.message || "ターミナルエラーが発生しました";
+          termState.lastError = errText;
+          if (!termState.readyInAttempt || msg.fatal) {
+            clearTerminalTimers();
+            termState.status = "error";
+            termState.statusDetail = errText;
+            renderMobileTerminal();
+          } else {
+            showToast("ターミナル: " + errText);
+            renderMobileTerminal();
+          }
+        }
+      };
+
+      ws.onerror = () => {
+        // Detailed error handling is performed in onclose
+      };
+
+      ws.onclose = async (ev) => {
+        if (termState.ws !== ws) return;
+        termState.ws = null;
+        clearTerminalTimers();
+        if (ev.code === 4001) {
+          scheduleTerminalRetry("認証トークンが更新されました。再ログインしてください。", true);
+          return;
+        }
+        if (ev.code === 1000) {
+          if (termState.status !== "exited") {
+            termState.status = "disconnected";
+            termState.statusDetail = ev.reason || "接続を終了しました";
+            renderMobileTerminal();
+          }
+          return;
+        }
+        if (!termState.openedInAttempt) {
+          const diag = await diagnoseTerminalHandshakeFailure();
+          scheduleTerminalRetry(diag.reason, diag.nonRetryable);
+          return;
+        }
+        const closeReason = ev.reason || ("WebSocket 接続が切断されました (code " + ev.code + ")");
+        scheduleTerminalRetry(closeReason, false);
+      };
+    }
+
+    function sendTerminalWsMessage(payload) {
+      if (!termState.ws || termState.ws.readyState !== WebSocket.OPEN) return false;
+      try {
+        termState.ws.send(JSON.stringify(payload));
+        return true;
+      } catch {
+        return false;
+      }
+    }
+
+    function submitMobileTerminalCommand() {
+      const input = document.getElementById("termCommandInput");
+      if (!input) return;
+      const cmd = input.value;
+      termState.autoFollow = true;
+      if (sendTerminalWsMessage({ type: "input", data: cmd + "\\r" })) {
+        input.value = "";
+      } else {
+        showToast("ターミナルが未接続です。再接続します...");
+        reconnectMobileTerminal();
+      }
+    }
+
+    function sendTerminalControl(seq) {
+      termState.autoFollow = true;
+      if (!sendTerminalWsMessage({ type: "input", data: seq })) {
+        reconnectMobileTerminal();
+      }
+    }
+
+    function sendTerminalTab() {
+      const input = document.getElementById("termCommandInput");
+      const typed = input ? input.value : "";
+      termState.autoFollow = true;
+      if (typed) {
+        if (sendTerminalWsMessage({ type: "input", data: typed + "\\t" })) {
+          input.value = "";
+        }
+      } else {
+        sendTerminalWsMessage({ type: "input", data: "\\t" });
+      }
+    }
+
+    function insertTerminalText(ch) {
+      const input = document.getElementById("termCommandInput");
+      if (!input) return;
+      input.value += ch;
+      input.focus();
+    }
+
+    function clearMobileTerminal() {
+      termState.rawBuffer = "";
+      termState.autoFollow = true;
+      renderMobileTerminal();
+    }
+
+    function restartMobileTerminal() {
+      termState.rawBuffer = "";
+      termState.lastSeq = -1;
+      termState.lastError = null;
+      termState.autoFollow = true;
+      termState.sessionId = null;
+      if (termState.ws && termState.ws.readyState === WebSocket.OPEN) {
+        termState.status = "connecting";
+        termState.statusDetail = "シェルを再起動中...";
+        renderMobileTerminal();
+        const dims = measureTerminalDimensions();
+        if (!sendTerminalWsMessage({ type: "restart", projectPath: termState.selectedProjectPath || "", cols: dims.cols, rows: dims.rows })) {
+          reconnectMobileTerminal();
+        }
+      } else {
+        reconnectMobileTerminal();
+      }
+    }
+
+    function onTerminalProjectChange(nextPath) {
+      termState.selectedProjectPath = nextPath || "";
+      restartMobileTerminal();
+    }
+
+    function onTerminalStatusClick() {
+      if (termState.status !== "connected" && termState.status !== "connecting") {
+        reconnectMobileTerminal();
+      }
+    }
+
+    function onTerminalBannerAction() {
+      if (termState.status === "exited") restartMobileTerminal();
+      else reconnectMobileTerminal();
+    }
+
+    function jumpTerminalToBottom() {
+      const outEl = document.getElementById("termOutput");
+      termState.autoFollow = true;
+      if (outEl) outEl.scrollTop = outEl.scrollHeight;
+      const btn = document.getElementById("termJumpBottomBtn");
+      if (btn) btn.classList.remove("visible");
+    }
+
+    (function initMobileTerminalListeners() {
+      const outEl = document.getElementById("termOutput");
+      if (outEl) {
+        outEl.addEventListener("scroll", () => {
+          const atBottom = outEl.scrollHeight - outEl.scrollTop - outEl.clientHeight < 28;
+          termState.autoFollow = atBottom;
+          const btn = document.getElementById("termJumpBottomBtn");
+          if (btn) btn.classList.toggle("visible", !atBottom && termState.rawBuffer.length > 0);
+        });
+      }
+      window.addEventListener("resize", () => {
+        if (currentTab !== "terminal" || termState.status !== "connected") return;
+        const dims = measureTerminalDimensions();
+        if (dims.cols !== termState.cols || dims.rows !== termState.rows) {
+          termState.cols = dims.cols;
+          termState.rows = dims.rows;
+          sendTerminalWsMessage({ type: "resize", cols: dims.cols, rows: dims.rows });
+        }
+      });
+      document.addEventListener("visibilitychange", () => {
+        if (document.visibilityState === "visible" && currentTab === "terminal" && termState.autoConnect) {
+          if (!termState.ws || termState.ws.readyState !== WebSocket.OPEN) {
+            reconnectMobileTerminal();
+          }
+        }
+      });
+    })();
 
     // Auto-extract token from URL query/hash if present
     (function boot() {

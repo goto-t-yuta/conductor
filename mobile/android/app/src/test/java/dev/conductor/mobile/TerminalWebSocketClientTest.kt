@@ -9,6 +9,7 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -16,8 +17,11 @@ import java.io.BufferedReader
 import java.io.InputStream
 import java.io.InputStreamReader
 import java.io.OutputStream
+import java.net.ConnectException
 import java.net.InetAddress
 import java.net.ServerSocket
+import java.net.SocketTimeoutException
+import java.net.UnknownHostException
 import java.security.MessageDigest
 import java.util.Base64
 import java.util.concurrent.Executors
@@ -31,6 +35,15 @@ private class MiniWebSocketTestServer {
 
     @Volatile
     var rejectAuth: Boolean = false
+
+    @Volatile
+    var rejectStatusCode: Int? = null
+
+    @Volatile
+    var rejectBody: String? = null
+
+    @Volatile
+    var initialServerTextFrame: String? = null
 
     @Volatile
     var lastAuthHeader: String? = null
@@ -67,9 +80,16 @@ private class MiniWebSocketTestServer {
                             }
                             lastAuthHeader = headers["authorization"]
 
-                            if (rejectAuth) {
-                                val body = """{"ok":false,"error":"Unauthorized"}"""
-                                val resp = "HTTP/1.1 401 Unauthorized\r\nContent-Length: ${body.length}\r\nConnection: close\r\n\r\n$body"
+                            val statusOverride = rejectStatusCode ?: if (rejectAuth) 401 else null
+                            if (statusOverride != null) {
+                                val body = rejectBody ?: """{"ok":false,"error":"HTTP $statusOverride"}"""
+                                val statusText = when (statusOverride) {
+                                    401 -> "Unauthorized"
+                                    404 -> "Not Found"
+                                    426 -> "Upgrade Required"
+                                    else -> "Error"
+                                }
+                                val resp = "HTTP/1.1 $statusOverride $statusText\r\nContent-Type: application/json\r\nContent-Length: ${body.toByteArray(Charsets.UTF_8).size}\r\nConnection: close\r\n\r\n$body"
                                 output.write(resp.toByteArray(Charsets.UTF_8))
                                 output.flush()
                                 return@runCatching
@@ -86,11 +106,10 @@ private class MiniWebSocketTestServer {
                             output.write(upgrade.toByteArray(Charsets.UTF_8))
                             output.flush()
 
-                            // Send initial ready message with replay buffer
-                            sendTextFrame(
-                                output,
-                                """{"type":"ready","session":{"id":"term-1","cwd":"/Users/dev/conductor","shellName":"zsh","cols":72,"rows":24,"status":"running"},"replay":"% pwd\r\n/Users/dev/conductor\r\n","seq":5,"replayMode":"full","recreated":false}""",
-                            )
+                            // Send initial ready message (or custom test frame)
+                            val firstFrame = initialServerTextFrame
+                                ?: """{"type":"ready","session":{"id":"term-1","cwd":"/Users/dev/conductor","shellName":"zsh","cols":72,"rows":24,"status":"running"},"replay":"% pwd\r\n/Users/dev/conductor\r\n","seq":5,"replayMode":"full","recreated":false}"""
+                            sendTextFrame(output, firstFrame)
 
                             // Read one masked text frame from client and reply with output
                             val clientText = readClientTextFrame(input)
@@ -197,6 +216,17 @@ class TerminalWebSocketClientTest {
                 config = ConnectionConfig("https://mac.tailnet.ts.net", token),
             )
             assertEquals("wss://mac.tailnet.ts.net/api/terminal/ws", wssUrl)
+
+            val fromWsScheme = client.buildTerminalWsUrl(
+                config = ConnectionConfig("ws://100.64.0.2:4789/?foo=bar#baz", token),
+                includeQueryToken = true,
+            )
+            assertEquals("ws://100.64.0.2:4789/api/terminal/ws?token=$token", fromWsScheme)
+
+            val fromWssScheme = client.buildTerminalWsUrl(
+                config = ConnectionConfig("wss://mac.tailnet.ts.net/", token),
+            )
+            assertEquals("wss://mac.tailnet.ts.net/api/terminal/ws", fromWssScheme)
         } finally {
             client.close()
         }
@@ -245,7 +275,76 @@ class TerminalWebSocketClientTest {
                 handle.events.filterIsInstance<TerminalWsEvent.Disconnected>().first()
             }
             assertTrue(disconnect.unauthorized)
+            assertTrue(disconnect.nonRetryable)
+            assertEquals(401, disconnect.httpStatusCode)
             assertTrue(disconnect.reason.contains("401"))
+        } finally {
+            client.close()
+        }
+    }
+
+    @Test
+    fun classifies404And426AsNonRetryableAndSurfacesFatalAndMalformedServerMessages() = runBlocking {
+        val client = TerminalWebSocketClient()
+        try {
+            // 1. HTTP 404 (older desktop server without /api/terminal/ws)
+            server.rejectStatusCode = 404
+            val h404 = client.connect(ConnectionConfig(server.baseUrl, token))
+            val d404 = withTimeout(5_000) {
+                h404.events.filterIsInstance<TerminalWsEvent.Disconnected>().first()
+            }
+            assertTrue(d404.nonRetryable)
+            assertFalse(d404.unauthorized)
+            assertEquals(404, d404.httpStatusCode)
+            assertTrue(d404.reason.contains("404"))
+
+            // 2. HTTP 426 (proxy stripped Upgrade header)
+            server.rejectStatusCode = 426
+            val h426 = client.connect(ConnectionConfig(server.baseUrl, token))
+            val d426 = withTimeout(5_000) {
+                h426.events.filterIsInstance<TerminalWsEvent.Disconnected>().first()
+            }
+            assertTrue(d426.nonRetryable)
+            assertEquals(426, d426.httpStatusCode)
+            assertTrue(d426.reason.contains("426"))
+
+            // 3. HTTP 500 with JSON error body is retryable and extracts server message
+            server.rejectStatusCode = 500
+            server.rejectBody = """{"ok":false,"error":"PTY backend crashed"}"""
+            val h500 = client.connect(ConnectionConfig(server.baseUrl, token))
+            val d500 = withTimeout(5_000) {
+                h500.events.filterIsInstance<TerminalWsEvent.Disconnected>().first()
+            }
+            assertFalse(d500.nonRetryable)
+            assertEquals(500, d500.httpStatusCode)
+            assertTrue(d500.reason.contains("PTY backend crashed"))
+
+            // 4. Fatal server error frame propagates fatal flag and code
+            server.rejectStatusCode = null
+            server.initialServerTextFrame =
+                """{"type":"error","fatal":true,"code":"pty_spawn_failed","message":"spawn failed"}"""
+            val hFatal = client.connect(ConnectionConfig(server.baseUrl, token))
+            val errEv = withTimeout(5_000) {
+                hFatal.events.filterIsInstance<TerminalWsEvent.ServerError>().first()
+            }
+            assertTrue(errEv.fatal)
+            assertEquals("pty_spawn_failed", errEv.code)
+            assertEquals("spawn failed", errEv.message)
+            hFatal.disconnect()
+
+            // 5. Malformed JSON frame surfaces ServerError instead of silent drop
+            server.initialServerTextFrame = "{not-valid-json"
+            val hBadJson = client.connect(ConnectionConfig(server.baseUrl, token))
+            val badJsonEv = withTimeout(5_000) {
+                hBadJson.events.filterIsInstance<TerminalWsEvent.ServerError>().first()
+            }
+            assertTrue(badJsonEv.message.contains("解析に失敗"))
+            hBadJson.disconnect()
+
+            // 6. Network exception diagnostics
+            assertTrue(client.formatFailureReason(null, null, SocketTimeoutException()).contains("タイムアウト"))
+            assertTrue(client.formatFailureReason(null, null, UnknownHostException()).contains("ホスト名"))
+            assertTrue(client.formatFailureReason(null, null, ConnectException()).contains("接続できませんでした"))
         } finally {
             client.close()
         }
