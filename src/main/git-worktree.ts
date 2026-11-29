@@ -6,7 +6,13 @@ import type {
   LandTaskResult,
   TaskWorktreeStatus,
 } from "../shared/types.js";
-import { canonicalDirectory, enrichedEnvironment, resolveGhExecutable } from "./shell-env.js";
+import { prepareSpawnCommand } from "./platform.js";
+import {
+  canonicalDirectory,
+  enrichedEnvironment,
+  resolveGhExecutable,
+  resolveGitExecutable,
+} from "./shell-env.js";
 
 const VALID_INTEGRATION_MODES: readonly IntegrationMode[] = [
   "feature-branch",
@@ -27,10 +33,11 @@ interface ExecResult {
 
 function runGitRaw(cwd: string, args: string[], timeoutMs = 30_000): ExecResult {
   try {
-    const stdout = execFileSync("git", ["-C", cwd, ...args], {
+    const stdout = execFileSync(resolveGitExecutable(), ["-C", cwd, ...args], {
       encoding: "utf8",
       timeout: timeoutMs,
       env: enrichedEnvironment({ GIT_TERMINAL_PROMPT: "0" }),
+      windowsHide: true,
       stdio: ["ignore", "pipe", "pipe"],
     });
     return { ok: true, stdout, stderr: "", exitCode: 0 };
@@ -68,12 +75,16 @@ function runGh(cwd: string, args: string[], timeoutMs = 30_000): ExecResult {
   if (!ghPath) {
     return { ok: false, stdout: "", stderr: "gh CLI not found", exitCode: 127 };
   }
+  const env = enrichedEnvironment({ GH_PROMPT_DISABLED: "1" });
+  const prepared = prepareSpawnCommand(ghPath, args, { env });
   try {
-    const stdout = execFileSync(ghPath, args, {
+    const stdout = execFileSync(prepared.command, prepared.args, {
       cwd,
       encoding: "utf8",
       timeout: timeoutMs,
-      env: enrichedEnvironment({ GH_PROMPT_DISABLED: "1" }),
+      env: prepared.envPatch ? { ...env, ...prepared.envPatch } : env,
+      shell: prepared.shell,
+      windowsHide: prepared.windowsHide,
       stdio: ["ignore", "pipe", "pipe"],
     });
     return { ok: true, stdout: stdout.trim(), stderr: "", exitCode: 0 };
@@ -592,7 +603,7 @@ export function removeTaskWorktree(options: {
     }
     if (fs.existsSync(worktreePath)) {
       try {
-        fs.rmSync(worktreePath, { recursive: true, force: true });
+        fs.rmSync(worktreePath, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
       } catch (err) {
         return {
           ok: false,

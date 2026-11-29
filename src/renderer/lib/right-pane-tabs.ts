@@ -277,9 +277,12 @@ export function normalizePathForMatch(pathOrFileUrl: string): string {
 
 function isPathWithinDirectory(filePath: string, dirPath: string): boolean {
   if (!filePath || !dirPath) return false;
-  if (filePath === dirPath) return true;
-  const prefix = dirPath.endsWith("/") ? dirPath : `${dirPath}/`;
-  return filePath.startsWith(prefix);
+  const isWinPath = /^[a-zA-Z]:\//.test(filePath) || /^[a-zA-Z]:\//.test(dirPath);
+  const f = isWinPath ? filePath.toLowerCase() : filePath;
+  const d = isWinPath ? dirPath.toLowerCase() : dirPath;
+  if (f === d) return true;
+  const prefix = d.endsWith("/") ? d : `${d}/`;
+  return f.startsWith(prefix);
 }
 
 /**

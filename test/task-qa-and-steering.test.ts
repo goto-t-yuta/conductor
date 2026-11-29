@@ -163,16 +163,16 @@ describe("Non-blocking read-only get_task_detail enrichment", () => {
     const brainBaseDir = makeTempDir("conductor-detail-brain-");
 
     // Initialize a real temporary git repo with tracked modification + untracked file
-    execFileSync("/usr/bin/git", ["-C", repoDir, "init"], { stdio: "ignore" });
-    execFileSync("/usr/bin/git", ["-C", repoDir, "config", "user.email", "test@example.com"], {
+    execFileSync("git", ["-C", repoDir, "init"], { stdio: "ignore" });
+    execFileSync("git", ["-C", repoDir, "config", "user.email", "test@example.com"], {
       stdio: "ignore",
     });
-    execFileSync("/usr/bin/git", ["-C", repoDir, "config", "user.name", "Tester"], {
+    execFileSync("git", ["-C", repoDir, "config", "user.name", "Tester"], {
       stdio: "ignore",
     });
     fs.writeFileSync(path.join(repoDir, "app.ts"), "export const v = 1;\n", "utf8");
-    execFileSync("/usr/bin/git", ["-C", repoDir, "add", "app.ts"], { stdio: "ignore" });
-    execFileSync("/usr/bin/git", ["-C", repoDir, "commit", "-m", "initial"], { stdio: "ignore" });
+    execFileSync("git", ["-C", repoDir, "add", "app.ts"], { stdio: "ignore" });
+    execFileSync("git", ["-C", repoDir, "commit", "-m", "initial"], { stdio: "ignore" });
 
     // Modify tracked file and create an untracked file
     fs.writeFileSync(

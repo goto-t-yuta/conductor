@@ -7,6 +7,8 @@ directories:
   output: release
 
 asar: true
+asarUnpack:
+  - "**/node_modules/node-pty/**"
 npmRebuild: false
 buildDependenciesFromSource: false
 forceCodeSigning: false
@@ -14,8 +16,10 @@ forceCodeSigning: false
 files:
   - dist/**/*
   - build/icon.png
+  - build/icon.ico
+  - node_modules/node-pty/**/*
   - "!dist/**/*.map"
-  - "!node_modules/**/*"
+  - "!node_modules/!(node-pty)/**/*"
 
 artifactName: ${productName}-${version}-${os}-${arch}.${ext}
 
@@ -42,6 +46,7 @@ dmg:
 
 win:
   icon: build/icon.ico
+  requestedExecutionLevel: asInvoker
   target:
     - target: nsis
       arch:
@@ -52,9 +57,13 @@ win:
 
 nsis:
   oneClick: false
+  perMachine: false
   allowToChangeInstallationDirectory: true
   createDesktopShortcut: true
   createStartMenuShortcut: true
+  shortcutName: Conductor
+  uninstallDisplayName: Conductor
+  deleteAppDataOnUninstall: false
   artifactName: ${productName}-${version}-win-${arch}-setup.${ext}
 
 portable:

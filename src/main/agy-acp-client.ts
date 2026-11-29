@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import type { ModelOption } from "../shared/types.js";
 import { normalizeRawTokenUsage, type NormalizedRawUsage } from "../shared/usage.js";
+import { prepareSpawnCommand, terminateProcessTree } from "./platform.js";
 import { enrichedEnvironment, resolveAgyExecutable } from "./shell-env.js";
 
 export interface AgyAcpMcpServerConfig {
@@ -296,12 +297,16 @@ export class AgyAcpClient {
     this.label = label;
     this.spawnProcess =
       options.spawnProcess ??
-      ((command, args, spawnOpts) =>
-        spawn(command, args, {
+      ((command, args, spawnOpts) => {
+        const prepared = prepareSpawnCommand(command, args, { env: spawnOpts.env });
+        return spawn(prepared.command, prepared.args, {
           cwd: spawnOpts.cwd,
           stdio: ["pipe", "pipe", "pipe"],
-          env: spawnOpts.env,
-        }));
+          env: prepared.envPatch ? { ...spawnOpts.env, ...prepared.envPatch } : spawnOpts.env,
+          shell: prepared.shell,
+          windowsHide: prepared.windowsHide,
+        });
+      });
     this.resolveExecutable = options.resolveExecutable ?? resolveAgyExecutable;
     this.requestTimeoutMs = options.requestTimeoutMs ?? 45_000;
   }
@@ -357,7 +362,7 @@ export class AgyAcpClient {
   private async doConnect(options?: { cwd?: string }): Promise<void> {
     const agyBin = this.resolveExecutable();
     if (!agyBin) {
-      throw new Error("agy CLI が見つかりませんでした。`~/.local/bin/agy` を確認してください。");
+      throw new Error("agy CLI が見つかりませんでした。PATH またはインストール先を確認してください。");
     }
 
     this.intentionalStop = false;
@@ -467,11 +472,7 @@ export class AgyAcpClient {
         this.proc = null;
         this.connectedAtMs = 0;
         if (!proc.killed) {
-          try {
-            proc.kill("SIGTERM");
-          } catch {
-            // ignore
-          }
+          terminateProcessTree(proc, { initialSignal: "SIGTERM" });
         }
       }
       throw err;
@@ -495,11 +496,7 @@ export class AgyAcpClient {
         // ignore
       }
       if (!proc.killed) {
-        try {
-          proc.kill("SIGTERM");
-        } catch {
-          // ignore
-        }
+        terminateProcessTree(proc, { initialSignal: "SIGTERM" });
       }
     }
   }

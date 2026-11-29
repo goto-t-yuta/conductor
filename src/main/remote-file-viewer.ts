@@ -10,6 +10,7 @@ import {
 import { getMimeTypeForImagePath } from "./image-viewer.js";
 import { isAllowedMarkdownExtension } from "./markdown-viewer.js";
 import { getMimeTypeForVideoPath } from "./media-viewer.js";
+import { isWithinDirectoryCrossPlatform } from "./platform.js";
 
 export const MAX_REMOTE_TEXT_FILE_SCAN_BYTES = 5 * 1024 * 1024; // 5 MB max file read for preview (truncated to MAX_TEXT_FILE_BYTES)
 export const MAX_REMOTE_TEXT_PREVIEW_BYTES = MAX_TEXT_FILE_BYTES; // 512 KB
@@ -70,6 +71,10 @@ const SENSITIVE_HOME_SUBDIRS = [
   ".aws",
   ".kube",
   path.join("Library", "Keychains"),
+  path.join("AppData", "Roaming", "Microsoft", "Credentials"),
+  path.join("AppData", "Local", "Microsoft", "Credentials"),
+  path.join("AppData", "Roaming", "Microsoft", "Protect"),
+  path.join("AppData", "Local", "Microsoft", "Vault"),
 ];
 
 function expandHomePath(rawPath: string, homeDir: string): string {
@@ -81,9 +86,7 @@ function expandHomePath(rawPath: string, homeDir: string): string {
 }
 
 function isWithinDirectory(targetPath: string, rootDir: string): boolean {
-  const rel = path.relative(rootDir, targetPath);
-  if (rel === "") return true;
-  return !rel.startsWith("..") && !path.isAbsolute(rel);
+  return isWithinDirectoryCrossPlatform(targetPath, rootDir);
 }
 
 function safeRealpath(candidate: string): string | null {

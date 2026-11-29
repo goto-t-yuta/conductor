@@ -108,21 +108,44 @@ export function appendVoiceTranscript(currentText: string, addition: string): st
 export function formatSpeechRecognitionError(
   errorCode: string,
   language: PreferredLanguage = "ja",
+  platform?: string,
 ): string {
   const isEn = language === "en";
+  const resolvedPlatform =
+    platform ??
+    (typeof navigator !== "undefined" && /win/i.test(navigator.platform || navigator.userAgent)
+      ? "win32"
+      : "darwin");
+  const isWin = resolvedPlatform === "win32";
+
   switch (errorCode) {
     case "unsupported":
+      if (isWin) {
+        return isEn
+          ? "Web Speech API is unavailable in this environment. You can still use Windows Voice Typing (Win+H) directly in the chat box."
+          : "この環境では Web Speech API による音声認識を利用できません。Windows 標準の音声入力（Win+H）をそのままお使いいただけます。";
+      }
       return isEn
         ? "Web Speech API is unavailable in this environment. You can still use macOS Dictation (press Fn twice) directly in the chat box."
         : "この環境では Web Speech API による音声認識を利用できません。macOS 標準の音声入力（入力欄で Fn キーを2回押す）をそのままお使いいただけます。";
     case "not-allowed":
     case "permission-denied":
     case "audio-capture":
+      if (isWin) {
+        return isEn
+          ? "Microphone access was denied or no microphone was found. Enable Microphone access in Windows Settings > Privacy & security > Microphone (or use Windows Voice Typing: Win+H)."
+          : "マイクへのアクセスが許可されていないか、マイクを検出できません。Windows の設定 > プライバシーとセキュリティ > マイク を許可してください（Win+H の音声入力も利用可能です）。";
+      }
       return isEn
         ? "Microphone access was denied or no microphone was found. Enable Microphone permission for Conductor in System Settings > Privacy & Security > Microphone (or use macOS Dictation: Fn×2)."
         : "マイクへのアクセスが許可されていないか、マイクを検出できません。システム設定 > プライバシーとセキュリティ > マイク で Conductor を許可してください（macOS 音声入力 Fn×2 も利用可能です）。";
     case "network":
     case "service-not-allowed":
+      if (isWin) {
+        return isEn
+          ? "Electron's built-in speech recognition could not connect to the recognition service. As an instant fallback, focus the composer and press Win+H (Windows Voice Typing)."
+          : "Electron 内蔵の音声認識サービスに接続できませんでした。入力欄にフォーカスして Windows 音声入力（Win+H）を使うとすぐに音声入力できます。";
+      }
       return isEn
         ? "Electron's built-in speech recognition could not connect to the recognition service. As an instant zero-cost fallback, focus the composer and press Fn twice (macOS Dictation)."
         : "Electron 内蔵の音声認識サービスに接続できませんでした。入力欄にフォーカスして macOS 音声入力（Fn キーを2回押す）を使うとすぐに音声入力できます。";
@@ -133,6 +156,11 @@ export function formatSpeechRecognitionError(
     case "aborted":
       return "";
     default:
+      if (isWin) {
+        return isEn
+          ? `Voice input error (${errorCode}). You can also use Windows Voice Typing (Win+H) directly in the composer.`
+          : `音声入力でエラーが発生しました（${errorCode}）。Windows 標準の音声入力（Win+H）もご利用いただけます。`;
+      }
       return isEn
         ? `Voice input error (${errorCode}). You can also use macOS Dictation (Fn×2) directly in the composer.`
         : `音声入力でエラーが発生しました（${errorCode}）。macOS 標準の音声入力（Fn×2）もご利用いただけます。`;

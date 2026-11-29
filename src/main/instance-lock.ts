@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { expandHomePath, resolveDefaultAppDataDir } from "./platform.js";
 
 export type UserDataMode = "prod" | "dev" | "custom";
 
@@ -11,22 +12,29 @@ export interface ResolvedUserDataPath {
 
 /**
  * Resolves Conductor's Electron `userData` directory so development launches never
- * collide with a running packaged `/Applications/Conductor.app` instance unless
- * explicitly opted in via `CONDUCTOR_USE_PROD_USER_DATA=1` or `CONDUCTOR_USER_DATA_DIR`.
+ * collide with a running packaged Conductor instance unless explicitly opted in
+ * via `CONDUCTOR_USE_PROD_USER_DATA=1` or `CONDUCTOR_USER_DATA_DIR`.
  */
 export function resolveConductorUserDataPath(params: {
-  appDataDir: string;
+  appDataDir?: string;
   isPackaged: boolean;
   env?: NodeJS.ProcessEnv;
+  platform?: NodeJS.Platform;
 }): ResolvedUserDataPath {
   const env = params.env ?? process.env;
+  const platform = params.platform ?? process.platform;
+  const pathImpl = platform === "win32" ? path.win32 : path;
   const customDir = env.CONDUCTOR_USER_DATA_DIR?.trim();
   if (customDir) {
+    const expanded = expandHomePath(customDir, undefined, platform);
     return {
-      userDataDir: path.resolve(customDir),
+      userDataDir: pathImpl.resolve(expanded),
       mode: "custom",
     };
   }
+
+  const baseAppData =
+    params.appDataDir?.trim() || resolveDefaultAppDataDir({ platform, env });
 
   const forceProd =
     env.CONDUCTOR_USE_PROD_USER_DATA === "1" ||
@@ -34,13 +42,13 @@ export function resolveConductorUserDataPath(params: {
   const isDev = !params.isPackaged || Boolean(env.CONDUCTOR_DEV_SERVER_URL?.trim());
   if (isDev && !forceProd) {
     return {
-      userDataDir: path.join(params.appDataDir, "Conductor-Dev"),
+      userDataDir: pathImpl.join(baseAppData, "Conductor-Dev"),
       mode: "dev",
     };
   }
 
   return {
-    userDataDir: path.join(params.appDataDir, "Conductor"),
+    userDataDir: pathImpl.join(baseAppData, "Conductor"),
     mode: "prod",
   };
 }

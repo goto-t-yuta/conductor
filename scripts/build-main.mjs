@@ -29,6 +29,7 @@ function resolveBuildMetadata() {
       const gitSha = execFileSync("git", ["rev-parse", "--short=7", "HEAD"], {
         cwd: rootDir,
         encoding: "utf8",
+        windowsHide: true,
         stdio: ["ignore", "pipe", "ignore"],
       }).trim();
       if (/^[0-9a-f]{7,40}$/i.test(gitSha)) {

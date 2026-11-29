@@ -4,6 +4,7 @@ import fs from "node:fs";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
 import os from "node:os";
+import path from "node:path";
 import type { Duplex } from "node:stream";
 import zlib from "node:zlib";
 import {
@@ -203,7 +204,30 @@ export function detectLanIpv4FromInterfaces(
   for (const [name, entries] of Object.entries(interfaces)) {
     if (!entries) continue;
     const lowerName = name.toLowerCase();
-    const priority = lowerName === "en0" ? 0 : lowerName.startsWith("en") ? 1 : 2;
+    // Prioritize primary Wi-Fi / Ethernet adapters across macOS (en0/en*), Windows (Wi-Fi/Ethernet), and Linux (eth*/wlan*/enp*/wlp*)
+    const isVirtual =
+      lowerName.includes("vethernet") ||
+      lowerName.includes("docker") ||
+      lowerName.includes("wsl") ||
+      lowerName.includes("hyper-v") ||
+      lowerName.includes("virtualbox") ||
+      lowerName.includes("vmware") ||
+      lowerName.startsWith("br-");
+    const priority = isVirtual
+      ? 4
+      : lowerName === "en0" ||
+          lowerName === "wi-fi" ||
+          lowerName === "wifi" ||
+          lowerName === "ethernet"
+        ? 0
+        : lowerName.startsWith("en") ||
+            lowerName.startsWith("eth") ||
+            lowerName.startsWith("wlan") ||
+            lowerName.startsWith("wl") ||
+            lowerName.includes("wi-fi") ||
+            lowerName.includes("ethernet")
+          ? 1
+          : 2;
     for (const info of entries) {
       if (info.internal || !isIpv4Family(info.family)) continue;
       if (!isTailscaleIpv4(info.address)) {
@@ -216,20 +240,34 @@ export function detectLanIpv4FromInterfaces(
 }
 
 function defaultRunTailscaleCli(args: string[]): string | null {
-  const candidates = [
-    "tailscale",
-    "/usr/local/bin/tailscale",
-    "/opt/homebrew/bin/tailscale",
-    "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
-    ...(process.platform === "win32"
-      ? ["C:\\Program Files\\Tailscale\\tailscale.exe"]
-      : []),
-  ];
+  const candidates: string[] = [];
+  if (process.platform === "win32") {
+    const programFiles = process.env.ProgramFiles?.trim() || "C:\\Program Files";
+    const programFilesX86 = process.env["ProgramFiles(x86)"]?.trim() || "C:\\Program Files (x86)";
+    const localAppData =
+      process.env.LOCALAPPDATA?.trim() ||
+      path.win32.join(process.env.USERPROFILE?.trim() || os.homedir(), "AppData", "Local");
+    candidates.push(
+      "tailscale.exe",
+      "tailscale",
+      path.win32.join(programFiles, "Tailscale", "tailscale.exe"),
+      path.win32.join(programFilesX86, "Tailscale", "tailscale.exe"),
+      path.win32.join(localAppData, "Tailscale", "tailscale.exe"),
+    );
+  } else {
+    candidates.push(
+      "tailscale",
+      "/usr/local/bin/tailscale",
+      "/opt/homebrew/bin/tailscale",
+      "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
+    );
+  }
   for (const bin of candidates) {
     try {
       const out = execFileSync(bin, args, {
         encoding: "utf8",
         timeout: 1500,
+        windowsHide: true,
         stdio: ["ignore", "pipe", "ignore"],
       });
       if (typeof out === "string" && out.trim()) {
@@ -4388,7 +4426,7 @@ export function renderMobileFallbackHtml(): string {
       if (/^(?:https?|mailto|tel|javascript|data|blob):/i.test(t)) return false;
       if (/^\\/\\/[^/]/.test(t)) return false;
       if (/^[a-zA-Z]:[\\\\/]/.test(t)) return true;
-      if (t.startsWith("/") || t.startsWith("~/") || t.startsWith("./") || t.startsWith("../")) return true;
+      if (t.startsWith("/") || t.startsWith("~/") || t.startsWith("~\\\\") || t.startsWith("./") || t.startsWith("../") || t.startsWith(".\\\\") || t.startsWith("..\\\\")) return true;
       // Relative file path (e.g. src/App.tsx, README.md, app/main.kt#L12)
       const cleaned = t.split("#")[0].split("?")[0];
       if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(cleaned)) return false;

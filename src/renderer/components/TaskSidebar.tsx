@@ -36,6 +36,7 @@ import {
   validateManualTaskStatusTransition,
 } from "../../shared/task-status.js";
 import { getEffectiveProjectMode, getIntegrationModeOption } from "../lib/integration-mode.js";
+import { isMacDesktopPlatform } from "../lib/platform.js";
 import {
   filterQuestions,
   formatQuestionTime,
@@ -405,8 +406,12 @@ export const TaskSidebar: React.FC<TaskSidebarProps> = React.memo(({
       ref={sidebarRef}
       className="flex flex-col h-full bg-zinc-50 dark:bg-[#13161c] border-r border-zinc-200/80 dark:border-zinc-800/90"
     >
-      {/* Header with space for macOS traffic lights */}
-      <div className="drag-region h-11 flex items-center justify-between gap-2 pl-[78px] pr-3 border-b border-zinc-200/70 dark:border-zinc-800/80 shrink-0 min-w-0">
+      {/* Header with space for macOS traffic lights when running on darwin */}
+      <div
+        className={`drag-region h-11 flex items-center justify-between gap-2 ${
+          isMacDesktopPlatform() ? "pl-[78px]" : "pl-3"
+        } pr-3 border-b border-zinc-200/70 dark:border-zinc-800/80 shrink-0 min-w-0`}
+      >
         <div className="flex items-center gap-1.5 min-w-0">
           <ListTodo className="w-3.5 h-3.5 text-indigo-500 shrink-0" />
           <span className="text-[12.5px] font-semibold truncate whitespace-nowrap">

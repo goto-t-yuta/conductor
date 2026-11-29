@@ -9,29 +9,34 @@ export interface ResolveAppIconPathOptions {
   appPath?: string;
   /** Electron `process.resourcesPath` when packaged. */
   resourcesPath?: string;
+  /** Target OS platform (defaults to `process.platform`). */
+  platform?: NodeJS.Platform;
   /** Custom file existence checker for unit tests. */
   existsSync?: (targetPath: string) => boolean;
 }
 
 /**
- * Resolves the absolute path to Conductor's high-resolution application icon PNG.
- * Checks development build resources (`../../build/icon.png`), packaged app.asar
- * (`<appPath>/build/icon.png`), and extraResources fallbacks.
+ * Resolves the absolute path to Conductor's high-resolution application icon.
+ * Prefers `build/icon.ico` on Windows (falling back to `build/icon.png`) and
+ * `build/icon.png` on macOS/Linux across development and packaged app.asar layouts.
  */
 export function resolveAppIconPath(options: ResolveAppIconPathOptions = {}): string | null {
   const mainDir = options.mainDir ?? __dirname;
+  const platform = options.platform ?? process.platform;
   const existsSync = options.existsSync ?? fs.existsSync;
 
-  const candidates: string[] = [
-    path.resolve(mainDir, "../../build/icon.png"),
-  ];
+  const iconFileNames = platform === "win32" ? ["icon.ico", "icon.png"] : ["icon.png"];
+  const candidates: string[] = [];
 
-  if (options.appPath) {
-    candidates.push(path.join(options.appPath, "build/icon.png"));
-  }
-  if (options.resourcesPath) {
-    candidates.push(path.join(options.resourcesPath, "build/icon.png"));
-    candidates.push(path.join(options.resourcesPath, "icon.png"));
+  for (const fileName of iconFileNames) {
+    candidates.push(path.resolve(mainDir, "../../build", fileName));
+    if (options.appPath) {
+      candidates.push(path.join(options.appPath, "build", fileName));
+    }
+    if (options.resourcesPath) {
+      candidates.push(path.join(options.resourcesPath, "build", fileName));
+      candidates.push(path.join(options.resourcesPath, fileName));
+    }
   }
 
   const seen = new Set<string>();

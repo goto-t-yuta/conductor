@@ -12,6 +12,7 @@ import type {
   BrowserTab,
   ChatAttachment,
 } from "../shared/types.js";
+import { getCdpSelectAllModifier } from "./browser-detector.js";
 import { normalizeUrl, shortTitleFromUrl } from "./shell-env.js";
 import type { StateStore } from "./state-store.js";
 
@@ -622,18 +623,19 @@ export class BrowserManager {
     const dbg = managed.view.webContents.debugger;
     if (clear) {
       // Select all + Backspace via CDP so React/Vue controlled inputs update cleanly
+      const selectAllModifiers = getCdpSelectAllModifier();
       await dbg.sendCommand("Input.dispatchKeyEvent", {
         type: "keyDown",
         key: "a",
         code: "KeyA",
-        modifiers: 4, // Meta on macOS
+        modifiers: selectAllModifiers,
         windowsVirtualKeyCode: 65,
       });
       await dbg.sendCommand("Input.dispatchKeyEvent", {
         type: "keyUp",
         key: "a",
         code: "KeyA",
-        modifiers: 4,
+        modifiers: selectAllModifiers,
         windowsVirtualKeyCode: 65,
       });
       await dbg.sendCommand("Input.dispatchKeyEvent", {
