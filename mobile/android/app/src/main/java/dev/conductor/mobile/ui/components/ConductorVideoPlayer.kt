@@ -225,42 +225,56 @@ private suspend fun materializeInlineVideoFile(
 private suspend fun extractVideoPreviewMetadata(
     context: Context,
     target: VideoPlaybackTarget,
-): VideoPreviewMetadata? = withTimeoutOrNull(8_000L) {
+): VideoPreviewMetadata? = withTimeoutOrNull(12_000L) {
     withContext(Dispatchers.IO) {
-        val retriever = MediaMetadataRetriever()
-        try {
-            when (target) {
-                is VideoPlaybackTarget.HttpStream -> {
-                    retriever.setDataSource(target.url, target.headers)
-                }
+        suspend fun tryExtract(urlOverride: String?): VideoPreviewMetadata? {
+            val retriever = MediaMetadataRetriever()
+            return try {
+                when (target) {
+                    is VideoPlaybackTarget.HttpStream -> {
+                        retriever.setDataSource(urlOverride ?: target.url, target.headers)
+                    }
 
-                is VideoPlaybackTarget.InlineData -> {
-                    val uri = materializeInlineVideoFile(context, target)
-                    retriever.setDataSource(context, uri)
+                    is VideoPlaybackTarget.InlineData -> {
+                        val uri = materializeInlineVideoFile(context, target)
+                        retriever.setDataSource(context, uri)
+                    }
                 }
+                val durationMs = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
+                    ?.toLongOrNull()
+                    ?.takeIf { it > 0L }
+                val width = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)
+                    ?.toIntOrNull()
+                    ?.takeIf { it > 0 }
+                val height = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)
+                    ?.toIntOrNull()
+                    ?.takeIf { it > 0 }
+                val frame = retriever.getFrameAtTime(0L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                    ?: retriever.frameAtTime
+                if (frame == null && durationMs == null && width == null) {
+                    null
+                } else {
+                    VideoPreviewMetadata(
+                        thumbnail = frame?.asImageBitmap(),
+                        durationMs = durationMs,
+                        width = width,
+                        height = height,
+                    )
+                }
+            } catch (_: Throwable) {
+                null
+            } finally {
+                runCatching { retriever.release() }
             }
-            val durationMs = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
-                ?.toLongOrNull()
-                ?.takeIf { it > 0L }
-            val width = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)
-                ?.toIntOrNull()
-                ?.takeIf { it > 0 }
-            val height = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)
-                ?.toIntOrNull()
-                ?.takeIf { it > 0 }
-            val frame = retriever.getFrameAtTime(0L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
-                ?: retriever.frameAtTime
-            VideoPreviewMetadata(
-                thumbnail = frame?.asImageBitmap(),
-                durationMs = durationMs,
-                width = width,
-                height = height,
-            )
-        } catch (_: Throwable) {
-            null
-        } finally {
-            runCatching { retriever.release() }
         }
+
+        val primary = tryExtract(null)
+        if (primary != null) return@withContext primary
+        val fallbackUrl = (target as? VideoPlaybackTarget.HttpStream)?.fallbackUrl
+        if (!fallbackUrl.isNullOrBlank()) {
+            return@withContext tryExtract(fallbackUrl)
+        }
+        null
     }
 }
 
@@ -270,6 +284,7 @@ private fun buildExoPlayerForTarget(
     api: ConductorApiClient,
     target: VideoPlaybackTarget,
     resolvedInlineUri: Uri?,
+    overrideUrl: String? = null,
 ): ExoPlayer {
     val playerBuilder = ExoPlayer.Builder(context)
     val mediaItem = when (target) {
@@ -282,7 +297,7 @@ private fun buildExoPlayerForTarget(
                 DefaultDataSource.Factory(context, httpFactory),
             )
             playerBuilder.setMediaSourceFactory(mediaSourceFactory)
-            MediaItem.fromUri(target.url)
+            MediaItem.fromUri(overrideUrl ?: target.url)
         }
 
         is VideoPlaybackTarget.InlineData -> {
@@ -694,12 +709,20 @@ private fun InlineExoPlayerStage(
         return
     }
 
-    val player = remember(target, resolvedInlineUri, retryNonce) {
+    var useFallbackStream by remember(target, retryNonce) { mutableStateOf(false) }
+    val activeStreamOverride = if (useFallbackStream) {
+        (target as? VideoPlaybackTarget.HttpStream)?.fallbackUrl
+    } else {
+        null
+    }
+
+    val player = remember(target, resolvedInlineUri, retryNonce, activeStreamOverride) {
         buildExoPlayerForTarget(
             context = context,
             api = api,
             target = target,
             resolvedInlineUri = resolvedInlineUri,
+            overrideUrl = activeStreamOverride,
         ).apply {
             if (initialPositionMs > 0L) {
                 seekTo(initialPositionMs)
@@ -711,7 +734,12 @@ private fun InlineExoPlayerStage(
     DisposableEffect(player, lifecycleOwner) {
         val listener = object : Player.Listener {
             override fun onPlayerError(error: PlaybackException) {
-                onError(describePlaybackError(error))
+                val fallback = (target as? VideoPlaybackTarget.HttpStream)?.fallbackUrl
+                if (!useFallbackStream && !fallback.isNullOrBlank()) {
+                    useFallbackStream = true
+                } else {
+                    onError(describePlaybackError(error))
+                }
             }
         }
         val lifecycleObserver = LifecycleEventObserver { _, event ->
@@ -846,12 +874,20 @@ private fun FullscreenVideoDialog(
                     CircularProgressIndicator(color = Color.White)
                 }
             } else {
-                val player = remember(target, resolvedInlineUri, retryNonce) {
+                var useFallbackStream by remember(target, retryNonce) { mutableStateOf(false) }
+                val activeStreamOverride = if (useFallbackStream) {
+                    (target as? VideoPlaybackTarget.HttpStream)?.fallbackUrl
+                } else {
+                    null
+                }
+
+                val player = remember(target, resolvedInlineUri, retryNonce, activeStreamOverride) {
                     buildExoPlayerForTarget(
                         context = context,
                         api = api,
                         target = target,
                         resolvedInlineUri = resolvedInlineUri,
+                        overrideUrl = activeStreamOverride,
                     ).apply {
                         if (lastPositionMs > 0L) {
                             seekTo(lastPositionMs)
@@ -868,7 +904,12 @@ private fun FullscreenVideoDialog(
                 DisposableEffect(player, lifecycleOwner) {
                     val listener = object : Player.Listener {
                         override fun onPlayerError(error: PlaybackException) {
-                            errorMessage = describePlaybackError(error)
+                            val fallback = (target as? VideoPlaybackTarget.HttpStream)?.fallbackUrl
+                            if (!useFallbackStream && !fallback.isNullOrBlank()) {
+                                useFallbackStream = true
+                            } else {
+                                errorMessage = describePlaybackError(error)
+                            }
                         }
                     }
                     val lifecycleObserver = LifecycleEventObserver { _, event ->

@@ -6,6 +6,8 @@ import { CodexAppServerClient } from "../src/main/codex-client.js";
 import { listAgyModels, runAgyTurn } from "../src/main/cli-agent-runner.js";
 import {
   buildOrchestratorDeveloperInstructions,
+  buildWorkerDeveloperInstructions,
+  buildWorkerFactVerificationInstruction,
   fastestEffortForModel,
 } from "../src/main/conductor-controller.js";
 import { LocalMCPServer, conductorMCPTools } from "../src/main/local-mcp-server.js";
@@ -62,6 +64,47 @@ describe("Conductor core", () => {
     expect(startWorker?.description).toMatch(/default tool/i);
     expect(startWorker?.description).toContain("task_id");
     expect(startWorker?.description).toContain("queued");
+  });
+
+  it("prohibits LLM-memory-only answers and enforces two-pattern fact verification in orchestrator and worker prompts", () => {
+    for (const lang of ["ja", "en", "auto"] as const) {
+      const instructions = buildOrchestratorDeveloperInstructions(lang);
+      expect(instructions).toMatch(/NEVER answer from LLM internal knowledge\/memory alone/i);
+      expect(instructions).toMatch(/facts, specifications, latest developments\/versions, numbers\/metrics, protocol or API design, laws\/regulations, or repository\/codebase contents/i);
+      // Pattern 1: fast verification via primary/up-to-date sources with citations
+      expect(instructions).toContain("`search_web`");
+      expect(instructions).toContain("`read_file`");
+      expect(instructions).toContain("`get_task_detail`");
+      expect(instructions).toContain("`run_command`");
+      expect(instructions).toMatch(/primary\/authoritative and up-to-date sources/i);
+      expect(instructions).toMatch(/explicit sources\/evidence/i);
+      // Pattern 2: provisional view + immediate start_worker validation
+      expect(instructions).toContain("未検証の暫定見解");
+      expect(instructions).toMatch(/immediately dispatching background validation via `start_worker`/i);
+      // Unconfirmed items & no speculation
+      expect(instructions).toContain("未確認");
+      expect(instructions).toMatch(/NEVER guess, extrapolate, or fabricate/i);
+    }
+
+    const startWorker = conductorMCPTools().find((t) => t.name === "start_worker");
+    expect(startWorker?.description).toMatch(/fact-checking\/validation/i);
+    expect(startWorker?.description).toMatch(/unverified provisional view/i);
+
+    const workerRule = buildWorkerFactVerificationInstruction();
+    expect(workerRule).toMatch(/NEVER answer or conclude from LLM internal knowledge\/memory alone/i);
+    expect(workerRule).toContain("未確認");
+
+    const worktreeWorker = buildWorkerDeveloperInstructions({
+      projectName: "conductor",
+      cwd: "/tmp/wt/t1",
+      worktreeBranch: "conductor/t1",
+    });
+    const directWorker = buildWorkerDeveloperInstructions({
+      projectName: "conductor",
+      cwd: "/tmp/conductor",
+    });
+    expect(worktreeWorker).toContain(workerRule);
+    expect(directWorker).toContain(workerRule);
   });
 
   it("persists and reloads state cleanly", () => {

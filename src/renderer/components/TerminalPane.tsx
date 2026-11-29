@@ -498,10 +498,16 @@ export const TerminalPane: React.FC<TerminalPaneProps> = React.memo(({
 
       {/* Terminal Viewport or Start Error State */}
       <div className="relative flex-1 min-h-0 min-w-0 bg-white dark:bg-[#0f1115] overflow-hidden">
-        {tab.status === "error" ? (
+        <div
+          ref={hostRef}
+          data-testid="terminal-xterm-host"
+          onClick={() => terminalRef.current?.focus()}
+          className={`conductor-terminal-host w-full h-full p-2 box-border ${tab.status === "error" ? "invisible pointer-events-none" : ""}`}
+        />
+        {tab.status === "error" && (
           <div
             data-testid="terminal-error-state"
-            className="h-full flex flex-col items-center justify-center p-6 text-center space-y-3"
+            className="absolute inset-0 z-10 flex flex-col items-center justify-center p-6 text-center space-y-3 bg-white dark:bg-[#0f1115]"
           >
             <div className="w-11 h-11 rounded-2xl bg-rose-500/12 flex items-center justify-center">
               <AlertTriangle className="w-5 h-5 text-rose-500" />
@@ -527,13 +533,6 @@ export const TerminalPane: React.FC<TerminalPaneProps> = React.memo(({
               </button>
             )}
           </div>
-        ) : (
-          <div
-            ref={hostRef}
-            data-testid="terminal-xterm-host"
-            onClick={() => terminalRef.current?.focus()}
-            className="conductor-terminal-host w-full h-full p-2 box-border"
-          />
         )}
       </div>
     </div>

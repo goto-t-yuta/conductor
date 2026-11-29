@@ -68,12 +68,12 @@ object ConnectUriParser {
     fun normalizeServerUrl(raw: String): String {
         val trimmed = raw.trim().trimEnd('/')
         if (trimmed.isBlank()) return ""
-        val withScheme = if (trimmed.startsWith("http://", ignoreCase = true) ||
-            trimmed.startsWith("https://", ignoreCase = true)
-        ) {
-            trimmed
-        } else {
-            "http://$trimmed"
+        val withScheme = when {
+            trimmed.startsWith("http://", ignoreCase = true) ||
+                trimmed.startsWith("https://", ignoreCase = true) -> trimmed
+            trimmed.startsWith("wss://", ignoreCase = true) -> "https://" + trimmed.substring(6)
+            trimmed.startsWith("ws://", ignoreCase = true) -> "http://" + trimmed.substring(5)
+            else -> "http://$trimmed"
         }
         return withScheme.trimEnd('/')
     }

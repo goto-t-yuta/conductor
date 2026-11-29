@@ -28,6 +28,18 @@ export function computeWebSocketAcceptKey(secWebSocketKey: string): string {
     .digest("base64");
 }
 
+export function truncateUtf8Bytes(input: string, maxBytes: number): Buffer {
+  if (!input || maxBytes <= 0) return Buffer.alloc(0);
+  const full = Buffer.from(input, "utf8");
+  if (full.length <= maxBytes) return full;
+  let end = maxBytes;
+  // Back off over UTF-8 continuation bytes (10xxxxxx) so we never split a codepoint
+  while (end > 0 && (full[end] & 0xc0) === 0x80) {
+    end -= 1;
+  }
+  return full.subarray(0, end);
+}
+
 export function writeHttpUpgradeError(
   socket: Duplex,
   statusCode: number,
@@ -43,6 +55,7 @@ export function writeHttpUpgradeError(
     `HTTP/1.1 ${statusCode} ${statusText}\r\n` +
     `Content-Type: application/json; charset=utf-8\r\n` +
     `Content-Length: ${payloadBytes}\r\n` +
+    `Cache-Control: no-store\r\n` +
     `Connection: close\r\n\r\n` +
     payload;
   try {
@@ -89,15 +102,21 @@ export class RemoteWebSocketConnection {
   private fragmentedLength = 0;
   private closed = false;
   private closeFrameSent = false;
+  private lastActivityAt: number = Date.now();
+  private pendingPings = 0;
 
   private readonly onDataBound: (chunk: Buffer) => void;
   private readonly onEndBound: () => void;
   private readonly onCloseBound: () => void;
   private readonly onErrorBound: (err: Error) => void;
 
-  private constructor(socket: Duplex, handlers: WebSocketConnectionHandlers) {
+  private constructor(socket: Duplex, handlers: WebSocketConnectionHandlers, initialHead?: Buffer) {
     this.socket = socket;
     this.handlers = handlers;
+
+    if (initialHead && initialHead.length > 0) {
+      this.receiveBuffer = Buffer.from(initialHead);
+    }
 
     this.onDataBound = (chunk: Buffer) => this.handleIncomingChunk(chunk);
     this.onEndBound = () => this.finishClose(1006, "Connection ended");
@@ -111,6 +130,15 @@ export class RemoteWebSocketConnection {
     socket.on("end", this.onEndBound);
     socket.on("close", this.onCloseBound);
     socket.on("error", this.onErrorBound);
+
+    if (this.receiveBuffer.length > 0) {
+      // Defer draining pipelined head bytes until after acceptUpgrade returns so caller state is initialized
+      queueMicrotask(() => {
+        if (!this.closed && this.receiveBuffer.length > 0) {
+          this.drainReceiveBuffer();
+        }
+      });
+    }
   }
 
   static acceptUpgrade(
@@ -119,13 +147,22 @@ export class RemoteWebSocketConnection {
     head: Buffer,
     handlers: WebSocketConnectionHandlers = {},
   ): RemoteWebSocketConnection | null {
-    const upgradeHeader = String(req.headers.upgrade ?? "").toLowerCase();
+    const upgradeHeader = String(req.headers.upgrade ?? "")
+      .toLowerCase()
+      .split(",")
+      .map((token) => token.trim())
+      .filter(Boolean);
     const secKey = typeof req.headers["sec-websocket-key"] === "string"
       ? req.headers["sec-websocket-key"].trim()
       : "";
 
-    if (upgradeHeader !== "websocket" || !secKey) {
-      writeHttpUpgradeError(socket, 400, "Bad Request", JSON.stringify({ ok: false, error: "Invalid WebSocket upgrade request" }));
+    if (!upgradeHeader.includes("websocket") || !secKey) {
+      writeHttpUpgradeError(
+        socket,
+        400,
+        "Bad Request",
+        JSON.stringify({ ok: false, error: "Invalid WebSocket upgrade request" }),
+      );
       return null;
     }
 
@@ -155,15 +192,19 @@ export class RemoteWebSocketConnection {
       return null;
     }
 
-    const conn = new RemoteWebSocketConnection(socket, handlers);
-    if (head && head.length > 0) {
-      conn.handleIncomingChunk(head);
-    }
-    return conn;
+    return new RemoteWebSocketConnection(socket, handlers, head);
   }
 
   public isOpen(): boolean {
     return !this.closed && !this.socket.destroyed && this.socket.writable;
+  }
+
+  public getLastActivityAt(): number {
+    return this.lastActivityAt;
+  }
+
+  public getPendingPings(): number {
+    return this.pendingPings;
   }
 
   public sendText(text: string): boolean {
@@ -189,8 +230,9 @@ export class RemoteWebSocketConnection {
   public sendPing(data?: string): boolean {
     if (!this.isOpen()) return false;
     try {
-      const payload = data ? Buffer.from(data, "utf8").subarray(0, 125) : Buffer.alloc(0);
+      const payload = data ? truncateUtf8Bytes(data, 125) : Buffer.alloc(0);
       this.socket.write(encodeWebSocketFrame(OPCODE_PING, payload));
+      this.pendingPings += 1;
       return true;
     } catch {
       this.finishClose(1006, "Ping failed");
@@ -203,11 +245,22 @@ export class RemoteWebSocketConnection {
     if (!this.closeFrameSent && !this.socket.destroyed && this.socket.writable) {
       this.closeFrameSent = true;
       try {
-        const reasonBuf = Buffer.from(reason, "utf8").subarray(0, 123);
+        const reasonBuf = truncateUtf8Bytes(reason, 123);
         const payload = Buffer.allocUnsafe(2 + reasonBuf.length);
         payload.writeUInt16BE(code, 0);
         reasonBuf.copy(payload, 2);
         this.socket.end(encodeWebSocketFrame(OPCODE_CLOSE, payload));
+        const sock = this.socket;
+        const timer = setTimeout(() => {
+          if (!sock.destroyed) {
+            try {
+              sock.destroy();
+            } catch {
+              // ignore
+            }
+          }
+        }, 200);
+        timer.unref?.();
       } catch {
         try {
           this.socket.destroy();
@@ -247,15 +300,30 @@ export class RemoteWebSocketConnection {
     if (this.closed || chunk.length === 0) return;
     this.receiveBuffer =
       this.receiveBuffer.length === 0 ? chunk : Buffer.concat([this.receiveBuffer, chunk]);
+    this.drainReceiveBuffer();
+  }
 
+  private drainReceiveBuffer(): void {
     while (!this.closed && this.receiveBuffer.length >= 2) {
       const byte0 = this.receiveBuffer[0];
       const byte1 = this.receiveBuffer[1];
       const fin = (byte0 & 0x80) !== 0;
+      const rsv = byte0 & 0x70;
       const opcode = byte0 & 0x0f;
       const masked = (byte1 & 0x80) !== 0;
       let payloadLen = byte1 & 0x7f;
       let offset = 2;
+
+      if (rsv !== 0) {
+        this.close(1002, "Unsupported RSV bits");
+        return;
+      }
+
+      const isControlFrame = (opcode & 0x08) !== 0;
+      if (isControlFrame && (!fin || payloadLen > 125)) {
+        this.close(1002, "Invalid control frame");
+        return;
+      }
 
       if (payloadLen === 126) {
         if (this.receiveBuffer.length < offset + 2) return;
@@ -298,9 +366,19 @@ export class RemoteWebSocketConnection {
       this.receiveBuffer =
         frameEnd === this.receiveBuffer.length
           ? Buffer.alloc(0)
-          : this.receiveBuffer.subarray(frameEnd);
+          : Buffer.from(this.receiveBuffer.subarray(frameEnd));
 
+      this.lastActivityAt = Date.now();
+      this.pendingPings = 0;
       this.dispatchFrame(fin, opcode, payload);
+    }
+  }
+
+  private emitMessage(text: string): void {
+    try {
+      this.handlers.onMessage?.(text);
+    } catch (err) {
+      this.handlers.onError?.(err instanceof Error ? err : new Error(String(err)));
     }
   }
 
@@ -336,7 +414,7 @@ export class RemoteWebSocketConnection {
         this.fragmentedChunks = [];
         this.fragmentedLength = 0;
         if (opcode === OPCODE_TEXT) {
-          this.handlers.onMessage?.(payload.toString("utf8"));
+          this.emitMessage(payload.toString("utf8"));
         }
       } else {
         this.fragmentedOpcode = opcode;
@@ -364,7 +442,7 @@ export class RemoteWebSocketConnection {
         this.fragmentedChunks = [];
         this.fragmentedLength = 0;
         if (origOpcode === OPCODE_TEXT) {
-          this.handlers.onMessage?.(merged.toString("utf8"));
+          this.emitMessage(merged.toString("utf8"));
         }
       }
       return;

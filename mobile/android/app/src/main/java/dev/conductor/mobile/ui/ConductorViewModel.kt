@@ -28,6 +28,8 @@ import dev.conductor.mobile.model.AppUpdateErrorCode
 import dev.conductor.mobile.model.AppUpdateLogic
 import dev.conductor.mobile.model.AppUpdateState
 import dev.conductor.mobile.model.AppUpdateStatus
+import dev.conductor.mobile.model.BrowserPreviewLogic
+import dev.conductor.mobile.model.BrowserPreviewState
 import dev.conductor.mobile.model.ConnectUriParser
 import dev.conductor.mobile.model.ConnectionConfig
 import dev.conductor.mobile.model.CurrentBuildInfo
@@ -96,6 +98,7 @@ data class ConductorUiState(
     val pendingDeepLinkConfig: ConnectionConfig? = null,
     val banner: UiBanner? = null,
     val appUpdate: AppUpdateState = AppUpdateState(),
+    val browserPreview: BrowserPreviewState = BrowserPreviewState(),
 )
 
 class ConductorViewModel(application: Application) : AndroidViewModel(application) {
@@ -315,6 +318,9 @@ class ConductorViewModel(application: Application) : AndroidViewModel(applicatio
         val cfg = _uiState.value.config
         if (!cfg.isConfigured) return
         startRealtimeSync(cfg)
+        if (terminalAutoConnectActive) {
+            startTerminalConnection(cfg)
+        }
         showBanner("再接続しています...")
     }
 
@@ -367,9 +373,69 @@ class ConductorViewModel(application: Application) : AndroidViewModel(applicatio
                     isProcessingImages = false,
                     transportState = StreamTransportState.DISCONNECTED,
                     transportDetail = "切断済み",
+                    browserPreview = BrowserPreviewState(),
                 )
             }
             showBanner("接続を解除しました")
+        }
+    }
+
+    fun selectBrowserTab(tabId: String) {
+        val cleanId = tabId.trim()
+        if (cleanId.isEmpty()) return
+        _uiState.update { state ->
+            state.copy(
+                browserPreview = state.browserPreview.copy(
+                    selectedTabId = cleanId,
+                    userPinnedTab = true,
+                    customPreviewUrl = null,
+                    customPreviewTitle = null,
+                    navigationNonce = state.browserPreview.navigationNonce + 1L,
+                ),
+            )
+        }
+    }
+
+    fun openInAppPreview(rawUrl: String, title: String? = null) {
+        val normalized = BrowserPreviewLogic.normalizeUserInputUrl(rawUrl)
+        if (normalized.isBlank()) return
+        _uiState.update { state ->
+            val matchingTab = state.snapshot?.browserTabs?.firstOrNull {
+                it.url.trim().equals(normalized, ignoreCase = true)
+            }
+            if (matchingTab != null) {
+                state.copy(
+                    browserPreview = state.browserPreview.copy(
+                        selectedTabId = matchingTab.id,
+                        userPinnedTab = true,
+                        customPreviewUrl = null,
+                        customPreviewTitle = null,
+                        navigationNonce = state.browserPreview.navigationNonce + 1L,
+                    ),
+                )
+            } else {
+                state.copy(
+                    browserPreview = state.browserPreview.copy(
+                        customPreviewUrl = normalized,
+                        customPreviewTitle = title?.trim()?.takeIf { it.isNotEmpty() },
+                        userPinnedTab = true,
+                        navigationNonce = state.browserPreview.navigationNonce + 1L,
+                    ),
+                )
+            }
+        }
+    }
+
+    fun clearCustomPreview() {
+        _uiState.update { state ->
+            state.copy(
+                browserPreview = state.browserPreview.copy(
+                    customPreviewUrl = null,
+                    customPreviewTitle = null,
+                    userPinnedTab = false,
+                    navigationNonce = state.browserPreview.navigationNonce + 1L,
+                ),
+            )
         }
     }
 
@@ -1641,9 +1707,11 @@ class ConductorViewModel(application: Application) : AndroidViewModel(applicatio
         activeTerminalConfig = config
         terminalJob = viewModelScope.launch {
             var backoffMs = 1_000L
+            var retryAttempt = 0
+            var useQueryTokenFallback = false
             while (isActive) {
                 val snapState = _terminalUiState.value
-                val isReconnecting = activeTerminalSessionId != null
+                val isReconnecting = activeTerminalSessionId != null || retryAttempt > 0
                 _terminalUiState.update {
                     it.copy(
                         connectionState = if (isReconnecting) {
@@ -1651,8 +1719,17 @@ class ConductorViewModel(application: Application) : AndroidViewModel(applicatio
                         } else {
                             TerminalConnectionState.CONNECTING
                         },
-                        statusDetail = if (isReconnecting) "再接続中..." else "シェルに接続中...",
-                        lastError = null,
+                        statusDetail = if (retryAttempt > 0) {
+                            "再接続中 (${retryAttempt}/${TERMINAL_MAX_AUTO_RETRIES})..."
+                        } else if (isReconnecting) {
+                            "再接続中..."
+                        } else {
+                            "シェルに接続中..."
+                        },
+                        retryAttempt = retryAttempt,
+                        maxRetryAttempts = TERMINAL_MAX_AUTO_RETRIES,
+                        // Preserve previous error context during auto-retry so user sees why it's reconnecting
+                        lastError = if (retryAttempt > 0) it.lastError else null,
                     )
                 }
 
@@ -1668,15 +1745,18 @@ class ConductorViewModel(application: Application) : AndroidViewModel(applicatio
                         } else {
                             null
                         },
+                        includeQueryToken = useQueryTokenFallback,
                     )
                 }
                 if (handleResult.isFailure) {
                     val err = handleResult.exceptionOrNull()
+                    val msg = err?.message ?: "ターミナル URL が不正です"
                     _terminalUiState.update {
                         it.copy(
                             connectionState = TerminalConnectionState.ERROR,
-                            statusDetail = "接続エラー",
-                            lastError = err?.message ?: "ターミナル URL が不正です",
+                            statusDetail = msg,
+                            lastError = msg,
+                            retryAttempt = retryAttempt,
                         )
                     }
                     break
@@ -1684,19 +1764,37 @@ class ConductorViewModel(application: Application) : AndroidViewModel(applicatio
                 val handle = handleResult.getOrThrow()
                 terminalHandle = handle
 
-                var unauthorized = false
+                var receivedOpenedInAttempt = false
                 var receivedReadyInAttempt = false
                 var stopLoop = false
+                var immediateRetry = false
+                var failureReason: String? = null
+                var nonRetryableFailure = false
+
+                val readyTimeoutJob = launch {
+                    delay(TERMINAL_READY_TIMEOUT_MS)
+                    if (!receivedReadyInAttempt) {
+                        failureReason = if (receivedOpenedInAttempt) {
+                            "ターミナルセッションの起動がタイムアウトしました（${TERMINAL_READY_TIMEOUT_MS / 1000}秒）"
+                        } else {
+                            "WebSocket 接続がタイムアウトしました（${TERMINAL_READY_TIMEOUT_MS / 1000}秒）。Tailscale とデスクトップ版 Conductor を確認してください。"
+                        }
+                        handle.disconnect()
+                    }
+                }
 
                 try {
                     handle.events.collect { event ->
                         when (event) {
                             is TerminalWsEvent.Opened -> {
+                                receivedOpenedInAttempt = true
                                 backoffMs = 1_000L
                             }
 
                             is TerminalWsEvent.Ready -> {
+                                readyTimeoutJob.cancel()
                                 backoffMs = 1_000L
+                                retryAttempt = 0
                                 receivedReadyInAttempt = true
                                 activeTerminalSessionId = event.session.id
                                 lastTerminalSeq = event.seq
@@ -1723,7 +1821,15 @@ class ConductorViewModel(application: Application) : AndroidViewModel(applicatio
                                         lines = terminalOutputBuffer.snapshotLines(),
                                         outputVersion = terminalOutputVersion,
                                         lastError = null,
+                                        retryAttempt = 0,
                                     )
+                                }
+                                // Sync actual measured viewport dimensions if layout completed while connecting
+                                val measured = _terminalUiState.value
+                                if (!isExited &&
+                                    (measured.cols != event.session.cols || measured.rows != event.session.rows)
+                                ) {
+                                    handle.sendResize(measured.cols, measured.rows)
                                 }
                             }
 
@@ -1756,58 +1862,122 @@ class ConductorViewModel(application: Application) : AndroidViewModel(applicatio
                             }
 
                             is TerminalWsEvent.ServerError -> {
-                                _terminalUiState.update {
-                                    it.copy(lastError = event.message)
+                                if (!receivedReadyInAttempt || event.fatal) {
+                                    readyTimeoutJob.cancel()
+                                    stopLoop = true
+                                    _terminalUiState.update {
+                                        it.copy(
+                                            connectionState = TerminalConnectionState.ERROR,
+                                            statusDetail = event.message,
+                                            lastError = event.message,
+                                        )
+                                    }
+                                    handle.disconnect()
+                                    throw CancellationException("Fatal terminal server error")
+                                } else {
+                                    _terminalUiState.update {
+                                        it.copy(lastError = event.message)
+                                    }
+                                    showBanner("ターミナル: ${event.message}")
                                 }
-                                showBanner("ターミナル: ${event.message}")
                             }
 
                             is TerminalWsEvent.Disconnected -> {
-                                unauthorized = event.unauthorized
-                                stopLoop = event.normalClose || event.unauthorized
-                                _terminalUiState.update { state ->
-                                    if (state.connectionState == TerminalConnectionState.EXITED && event.normalClose) {
-                                        state
-                                    } else {
-                                        state.copy(
-                                            connectionState = if (unauthorized) {
-                                                TerminalConnectionState.ERROR
-                                            } else if (event.normalClose) {
-                                                TerminalConnectionState.DISCONNECTED
-                                            } else {
-                                                TerminalConnectionState.RECONNECTING
-                                            },
-                                            statusDetail = event.reason,
-                                            lastError = if (unauthorized) event.reason else state.lastError,
-                                        )
-                                    }
+                                readyTimeoutJob.cancel()
+                                // If proxy stripped Authorization header on WS upgrade, retry once with query token
+                                if (event.httpStatusCode == 401 && !useQueryTokenFallback) {
+                                    useQueryTokenFallback = true
+                                    immediateRetry = true
+                                    throw CancellationException("Retry terminal with query token")
                                 }
-                                throw CancellationException("Terminal socket closed")
+                                if (event.normalClose) {
+                                    stopLoop = true
+                                    _terminalUiState.update { state ->
+                                        if (state.connectionState == TerminalConnectionState.EXITED) {
+                                            state
+                                        } else {
+                                            state.copy(
+                                                connectionState = TerminalConnectionState.DISCONNECTED,
+                                                statusDetail = event.reason,
+                                            )
+                                        }
+                                    }
+                                    throw CancellationException("Terminal socket closed normally")
+                                }
+                                failureReason = event.reason
+                                nonRetryableFailure = event.nonRetryable || event.unauthorized
+                                throw CancellationException("Terminal socket disconnected")
                             }
                         }
                     }
                 } catch (_: CancellationException) {
                     if (!isActive) {
+                        readyTimeoutJob.cancel()
                         handle.disconnect()
                         throw CancellationException("Terminal coroutine cancelled")
                     }
                 } finally {
+                    readyTimeoutJob.cancel()
                     if (terminalHandle === handle) {
                         terminalHandle = null
                     }
                 }
 
-                if (unauthorized || stopLoop) {
+                if (stopLoop) {
                     break
                 }
 
-                val waitMs = if (receivedReadyInAttempt) 1_000L else backoffMs
+                if (immediateRetry) {
+                    continue
+                }
+
+                val reason = failureReason ?: "WebSocket 接続が切断されました"
+                val reachedMaxRetries = !receivedReadyInAttempt && retryAttempt >= TERMINAL_MAX_AUTO_RETRIES
+                if (nonRetryableFailure || reachedMaxRetries) {
+                    val finalReason = if (reachedMaxRetries && !nonRetryableFailure) {
+                        "$reason（自動再接続の上限に達しました）"
+                    } else {
+                        reason
+                    }
+                    _terminalUiState.update {
+                        it.copy(
+                            connectionState = TerminalConnectionState.ERROR,
+                            statusDetail = finalReason,
+                            lastError = finalReason,
+                            retryAttempt = retryAttempt,
+                        )
+                    }
+                    break
+                }
+
+                val waitMs = if (receivedReadyInAttempt) {
+                    retryAttempt = 1
+                    1_000L
+                } else {
+                    retryAttempt += 1
+                    backoffMs
+                }
+                val waitSec = (waitMs / 1_000L).coerceAtLeast(1L)
+                _terminalUiState.update {
+                    it.copy(
+                        connectionState = TerminalConnectionState.RECONNECTING,
+                        statusDetail = "$reason（${waitSec}秒後に自動再接続 ${retryAttempt}/${TERMINAL_MAX_AUTO_RETRIES}）",
+                        lastError = reason,
+                        retryAttempt = retryAttempt,
+                    )
+                }
+
                 withTimeoutOrNull(waitMs) {
                     terminalReconnectSignal.first()
                 }
                 backoffMs = (backoffMs * 2).coerceAtMost(8_000L)
             }
         }
+    }
+
+    companion object {
+        private const val TERMINAL_READY_TIMEOUT_MS = 12_000L
+        private const val TERMINAL_MAX_AUTO_RETRIES = 5
     }
 
     override fun onCleared() {

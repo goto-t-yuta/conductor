@@ -13,10 +13,34 @@ import {
   type LocalImageErrorCode,
 } from "./image-viewer.js";
 import {
+  ensureCompatMp4ForVideo,
   inspectLocalVideoFile,
   parseHttpByteRange,
+  shouldAutoTranscodeVideoForUserAgent,
   type LocalVideoErrorCode,
 } from "./media-viewer.js";
+import {
+  inspectAndReadRemoteFile,
+  type RemoteFileErrorCode,
+} from "./remote-file-viewer.js";
+import {
+  MEDIA_COOKIE_NAME,
+  PROXY_AUTH_COOKIE_NAME,
+  PROXY_ROUTE_PREFIX,
+  PROXY_TARGET_COOKIE_NAME,
+  buildLocalProxyPathForUrl,
+  extractProxyTargetFromReferer,
+  isStrictLoopbackHost,
+  parseCookieHeader,
+  parseProxyTargetCookieValue,
+  parseProxyTargetFromPath,
+  proxyHttpToLoopback,
+  proxyWebSocketToLoopback,
+  rewriteProxiedHtml,
+  rewriteProxyRedirectLocation,
+  serializeProxyTargetCookieValue,
+  type LoopbackProxyTarget,
+} from "./local-proxy.js";
 import {
   RemoteTerminalService,
   type RemoteTerminalServiceOptions,
@@ -42,7 +66,16 @@ import type {
   TaskWorktreeStatus,
 } from "../shared/types.js";
 
-export { buildConductorConnectUri, buildConductorLinkUri, parseConductorConnectUri };
+export {
+  buildConductorConnectUri,
+  buildConductorLinkUri,
+  buildLocalProxyPathForUrl,
+  isStrictLoopbackHost,
+  parseConductorConnectUri,
+  parseProxyTargetFromPath,
+  rewriteProxiedHtml,
+  rewriteProxyRedirectLocation,
+};
 
 export const DEFAULT_REMOTE_ACCESS_PORT = 4789;
 const MAX_JSON_BODY_BYTES = 25 * 1024 * 1024; // 25 MiB (supports multi-image base64 uploads)
@@ -489,8 +522,9 @@ function sanitizeAttachments(
 
 /**
  * Projects a desktop AppSnapshot into a compact, mobile-safe payload.
- * Strips multi-MB base64 screenshot data URLs, desktop-only browser/usage/model catalogs,
- * and verbose worker histories (full task details remain available via GET /api/tasks/:id).
+ * Strips multi-MB base64 screenshot data URLs, desktop-only usage/model catalogs,
+ * and verbose worker histories (full task details remain available via GET /api/tasks/:id),
+ * while preserving compact right-pane browser tab metadata for mobile WebView preview sync.
  */
 export function buildRemoteSnapshot(snapshot: AppSnapshot): Record<string, unknown> {
   const tasks = (snapshot.tasks ?? []).map((t) => {
@@ -591,6 +625,14 @@ export function buildRemoteSnapshot(snapshot: AppSnapshot): Record<string, unkno
     createdAt: m.createdAt,
   }));
 
+  const browserTabs = (snapshot.browserTabs ?? []).map((tab) => ({
+    id: tab.id,
+    title: tab.title ?? "",
+    url: tab.url ?? "",
+    ...(tab.projectId !== undefined ? { projectId: tab.projectId } : {}),
+    isLoading: Boolean(tab.isLoading),
+  }));
+
   return {
     ...(snapshot.snapshotEpoch ? { snapshotEpoch: snapshot.snapshotEpoch } : {}),
     ...(typeof snapshot.snapshotVersion === "number"
@@ -601,6 +643,8 @@ export function buildRemoteSnapshot(snapshot: AppSnapshot): Record<string, unkno
     messages,
     activeChatSessionId: snapshot.activeChatSessionId,
     chatSessions: snapshot.chatSessions ?? [],
+    browserTabs,
+    activeBrowserTabId: snapshot.activeBrowserTabId ?? null,
     isConnected: snapshot.isConnected,
     connectionStatus: snapshot.connectionStatus,
     activeResponderCount: snapshot.activeResponderCount,
@@ -629,6 +673,9 @@ function computeSnapshotPriorityKey(snapshot: AppSnapshot): string {
   const sessionSig = (snapshot.chatSessions ?? [])
     .map((s) => `${s.id}:${s.messageCount}`)
     .join("|");
+  const browserSig = (snapshot.browserTabs ?? [])
+    .map((tab) => `${tab.id}:${tab.title ?? ""}:${tab.url ?? ""}`)
+    .join("|");
   return [
     snapshot.activeChatSessionId ?? "",
     String(msgs.length),
@@ -638,6 +685,8 @@ function computeSnapshotPriorityKey(snapshot: AppSnapshot): string {
     snapshot.lastErrorBanner ?? "",
     taskSig,
     sessionSig,
+    snapshot.activeBrowserTabId ?? "",
+    browserSig,
   ].join("\0");
 }
 
@@ -679,6 +728,7 @@ export class RemoteBridgeServer {
   private networkInfo: TailscaleNetworkInfo;
   private readonly sseClients = new Set<SseClientState>();
   private readonly terminalWsClients = new Set<TerminalWsClientState>();
+  private readonly proxyWsCleanups = new Set<() => void>();
   private heartbeatTimer: NodeJS.Timeout | null = null;
   private sseThrottleTimer: NodeJS.Timeout | null = null;
   private pendingSnapshot: AppSnapshot | null = null;
@@ -741,6 +791,7 @@ export class RemoteBridgeServer {
       this.onClientsChanged?.(0);
     }
     this.closeAllTerminalWsClients(4001, "Token regenerated");
+    this.closeAllProxyWsClients();
   }
 
   public refreshNetwork(): TailscaleNetworkInfo {
@@ -872,6 +923,7 @@ export class RemoteBridgeServer {
       this.onClientsChanged?.(0);
     }
     this.closeAllTerminalWsClients(1001, "Server stopping");
+    this.closeAllProxyWsClients();
     this.remoteTerminal.disposeAll();
 
     const srv = this.server;
@@ -881,7 +933,17 @@ export class RemoteBridgeServer {
 
     if (srv) {
       await new Promise<void>((resolve) => {
-        srv.close(() => resolve());
+        let settled = false;
+        const finish = () => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          resolve();
+        };
+        const timer = setTimeout(finish, 1_500);
+        timer.unref?.();
+        srv.close(() => finish());
+        srv.closeIdleConnections?.();
         srv.closeAllConnections?.();
       });
     }
@@ -1029,6 +1091,11 @@ export class RemoteBridgeServer {
             wsClient.cleanup();
             continue;
           }
+          if (wsClient.ws.getPendingPings() >= 3) {
+            wsClient.ws.close(1001, "Ping timeout");
+            wsClient.cleanup();
+            continue;
+          }
           wsClient.ws.sendPing();
         }
       }
@@ -1102,21 +1169,101 @@ export class RemoteBridgeServer {
       .digest("hex");
   }
 
+  private computeMediaSigValue(): string {
+    return crypto
+      .createHmac("sha256", this.token)
+      .update("conductor-remote-media-sig-v1")
+      .digest("hex");
+  }
+
+  private hasValidMediaSig(parsedUrl: URL): boolean {
+    const sig = parsedUrl.searchParams.get("sig");
+    return timingSafeTokenEquals(this.computeMediaSigValue(), sig);
+  }
+
+  private computeProxyCookieValue(): string {
+    return crypto
+      .createHmac("sha256", this.token)
+      .update("conductor-remote-proxy-cookie-v1")
+      .digest("hex");
+  }
+
+  private buildProxyAuthSetCookie(): string {
+    return `${PROXY_AUTH_COOKIE_NAME}=${this.computeProxyCookieValue()}; HttpOnly; SameSite=Lax; Path=/`;
+  }
+
+  private buildProxyTargetSetCookie(target: LoopbackProxyTarget): string {
+    return `${PROXY_TARGET_COOKIE_NAME}=${serializeProxyTargetCookieValue(target)}; HttpOnly; SameSite=Lax; Path=/`;
+  }
+
+  private buildClearSessionCookies(): string[] {
+    return [
+      `${MEDIA_COOKIE_NAME}=; HttpOnly; SameSite=Strict; Path=/api; Max-Age=0`,
+      `${PROXY_AUTH_COOKIE_NAME}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0`,
+      `${PROXY_TARGET_COOKIE_NAME}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0`,
+    ];
+  }
+
   private hasValidMediaCookie(req: http.IncomingMessage): boolean {
-    const cookieHeader = req.headers.cookie;
-    if (typeof cookieHeader !== "string" || !cookieHeader.trim()) return false;
-    const expected = this.computeMediaCookieValue();
-    for (const part of cookieHeader.split(";")) {
-      const eqIdx = part.indexOf("=");
-      if (eqIdx <= 0) continue;
-      const name = part.slice(0, eqIdx).trim();
-      if (name !== "conductor_remote_media") continue;
-      const value = part.slice(eqIdx + 1).trim();
-      if (timingSafeTokenEquals(expected, value)) {
-        return true;
-      }
+    const cookies = parseCookieHeader(req.headers.cookie);
+    const val = cookies.get(MEDIA_COOKIE_NAME);
+    return timingSafeTokenEquals(this.computeMediaCookieValue(), val);
+  }
+
+  private hasValidProxyCookie(req: http.IncomingMessage): boolean {
+    const cookies = parseCookieHeader(req.headers.cookie);
+    const val = cookies.get(PROXY_AUTH_COOKIE_NAME);
+    return timingSafeTokenEquals(this.computeProxyCookieValue(), val);
+  }
+
+  private isProxyAuthorized(req: http.IncomingMessage, parsedUrl: URL): boolean {
+    return (
+      this.isAuthorized(req, parsedUrl, false) ||
+      this.hasValidProxyCookie(req) ||
+      this.hasValidMediaCookie(req)
+    );
+  }
+
+  private async handleLocalProxyRequest(
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+    parsedUrl: URL,
+    target: LoopbackProxyTarget,
+    options: { isExplicitProxyPath: boolean; setTargetCookie: boolean },
+  ): Promise<void> {
+    const method = (req.method ?? "GET").toUpperCase();
+    const extraSetCookies: string[] = [];
+    if (!this.hasValidProxyCookie(req)) {
+      extraSetCookies.push(this.buildProxyAuthSetCookie());
     }
-    return false;
+    if (options.setTargetCookie) {
+      extraSetCookies.push(this.buildProxyTargetSetCookie(target));
+    }
+
+    // Ensure bare /proxy/<scheme>/<host>/<port> redirects to trailing slash so relative assets resolve inside the proxy prefix
+    if (
+      options.isExplicitProxyPath &&
+      parsedUrl.pathname === target.proxyPrefix &&
+      (method === "GET" || method === "HEAD")
+    ) {
+      const headers: http.OutgoingHttpHeaders = {
+        Location: `${target.proxyPrefix}/${parsedUrl.search}`,
+        "Cache-Control": "no-store",
+      };
+      if (extraSetCookies.length > 0) {
+        headers["Set-Cookie"] = extraSetCookies;
+      }
+      res.writeHead(302, headers);
+      res.end();
+      return;
+    }
+
+    await proxyHttpToLoopback(req, res, {
+      target,
+      conductorToken: this.token,
+      selfPort: this.actualPort,
+      extraSetCookies,
+    });
   }
 
   private isAuthorized(req: http.IncomingMessage, parsedUrl: URL, allowQueryToken: boolean): boolean {
@@ -1203,6 +1350,41 @@ export class RemoteBridgeServer {
     const parsedUrl = new URL(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`);
     const pathname = parsedUrl.pathname;
 
+    // Priority 1: Explicit authenticated loopback reverse proxy (/proxy/<scheme>/<host>/<port>/...)
+    if (pathname === PROXY_ROUTE_PREFIX || pathname.startsWith(`${PROXY_ROUTE_PREFIX}/`)) {
+      if (!this.isProxyAuthorized(req, parsedUrl)) {
+        this.sendJson(res, 401, { ok: false, error: "Unauthorized" });
+        return;
+      }
+      const parsedTarget = parseProxyTargetFromPath(pathname, parsedUrl.search, {
+        selfPort: this.actualPort,
+      });
+      if (!parsedTarget.ok) {
+        this.sendJson(res, parsedTarget.status, { ok: false, error: parsedTarget.error });
+        return;
+      }
+      await this.handleLocalProxyRequest(req, res, parsedUrl, parsedTarget.target, {
+        isExplicitProxyPath: true,
+        setTargetCookie: true,
+      });
+      return;
+    }
+
+    // Priority 2: Subresource / root-relative requests initiated from an active proxied page
+    // (detected via same-host Referer under /proxy/<scheme>/<host>/<port>/...)
+    if (!pathname.startsWith("/api/proxy/")) {
+      const refererTarget = extractProxyTargetFromReferer(req, pathname, parsedUrl.search, {
+        selfPort: this.actualPort,
+      });
+      if (refererTarget && this.isProxyAuthorized(req, parsedUrl)) {
+        await this.handleLocalProxyRequest(req, res, parsedUrl, refererTarget, {
+          isExplicitProxyPath: false,
+          setTargetCookie: false,
+        });
+        return;
+      }
+    }
+
     if (method === "OPTIONS") {
       this.applyCorsHeaders(res);
       res.writeHead(204);
@@ -1231,18 +1413,19 @@ export class RemoteBridgeServer {
         hostname: os.hostname(),
         tailscaleIp: this.networkInfo.tailscaleIp,
         magicDnsName: this.networkInfo.magicDnsName,
+        capabilities: {
+          terminalWs: true,
+          browserProxy: true,
+        },
         timestamp: new Date().toISOString(),
       });
       return;
     }
 
-    // Clearing the mobile web media cookie does not require an active token
-    if (method === "DELETE" && pathname === "/api/media/session") {
+    // Clearing the mobile web media/proxy cookies does not require an active token
+    if (method === "DELETE" && (pathname === "/api/media/session" || pathname === "/api/proxy/session")) {
       this.applyCorsHeaders(res);
-      res.setHeader(
-        "Set-Cookie",
-        "conductor_remote_media=; HttpOnly; SameSite=Strict; Path=/api; Max-Age=0",
-      );
+      res.setHeader("Set-Cookie", this.buildClearSessionCookies());
       this.sendJson(res, 200, { ok: true }, req);
       return;
     }
@@ -1257,7 +1440,7 @@ export class RemoteBridgeServer {
           /^\/api\/attachments\/[^/]+$/.test(pathname));
       if (
         !this.isAuthorized(req, parsedUrl, allowQueryToken) &&
-        !(allowMediaCookie && this.hasValidMediaCookie(req))
+        !(allowMediaCookie && (this.hasValidMediaCookie(req) || this.hasValidMediaSig(parsedUrl)))
       ) {
         this.sendJson(res, 401, { ok: false, error: "Unauthorized" });
         return;
@@ -1272,6 +1455,24 @@ export class RemoteBridgeServer {
         }
       }
       return;
+    }
+
+    // Priority 4: Fallback for non-Conductor SPA/asset paths when an authenticated proxy session is active
+    if (this.hasValidProxyCookie(req)) {
+      const cookies = parseCookieHeader(req.headers.cookie);
+      const cookieTarget = parseProxyTargetCookieValue(
+        cookies.get(PROXY_TARGET_COOKIE_NAME),
+        pathname,
+        parsedUrl.search,
+        { selfPort: this.actualPort },
+      );
+      if (cookieTarget) {
+        await this.handleLocalProxyRequest(req, res, parsedUrl, cookieTarget, {
+          isExplicitProxyPath: false,
+          setTargetCookie: false,
+        });
+        return;
+      }
     }
 
     this.sendJson(res, 404, { ok: false, error: "Not Found" });
@@ -1330,12 +1531,42 @@ export class RemoteBridgeServer {
       return;
     }
 
+    if (method === "GET" && pathname === "/api/browser/tabs") {
+      this.controller.syncExternalState?.();
+      const snap = this.controller.getSnapshot();
+      const tabs = (snap.browserTabs ?? []).map((tab) => ({
+        id: tab.id,
+        title: tab.title ?? "",
+        url: tab.url ?? "",
+        ...(tab.projectId !== undefined ? { projectId: tab.projectId } : {}),
+        isLoading: Boolean(tab.isLoading),
+      }));
+      this.sendJson(
+        res,
+        200,
+        {
+          ok: true,
+          tabs,
+          activeTabId: snap.activeBrowserTabId ?? null,
+        },
+        req,
+      );
+      return;
+    }
+
     if (method === "POST" && pathname === "/api/media/session") {
       this.applyCorsHeaders(res);
-      res.setHeader(
-        "Set-Cookie",
-        `conductor_remote_media=${this.computeMediaCookieValue()}; HttpOnly; SameSite=Strict; Path=/api`,
-      );
+      res.setHeader("Set-Cookie", [
+        `${MEDIA_COOKIE_NAME}=${this.computeMediaCookieValue()}; HttpOnly; SameSite=Strict; Path=/api`,
+        this.buildProxyAuthSetCookie(),
+      ]);
+      this.sendJson(res, 200, { ok: true, mediaSig: this.computeMediaSigValue() }, req);
+      return;
+    }
+
+    if (method === "POST" && pathname === "/api/proxy/session") {
+      this.applyCorsHeaders(res);
+      res.setHeader("Set-Cookie", [this.buildProxyAuthSetCookie()]);
       this.sendJson(res, 200, { ok: true }, req);
       return;
     }
@@ -1346,7 +1577,12 @@ export class RemoteBridgeServer {
     }
 
     if ((method === "GET" || method === "HEAD") && pathname === "/api/media/video") {
-      this.handleLocalVideoMedia(method, parsedUrl, req, res);
+      await this.handleLocalVideoMedia(method, parsedUrl, req, res);
+      return;
+    }
+
+    if (method === "GET" && pathname === "/api/media/file") {
+      this.handleLocalFileRead(parsedUrl, req, res);
       return;
     }
 
@@ -1641,6 +1877,21 @@ export class RemoteBridgeServer {
       return;
     }
 
+    if (method === "GET" && pathname.replace(/\/+$/, "") === "/api/terminal/ws") {
+      this.applyCorsHeaders(res);
+      res.setHeader("Upgrade", "websocket");
+      this.sendJson(
+        res,
+        426,
+        {
+          ok: false,
+          error: "WebSocket upgrade required (Upgrade: websocket header missing)",
+        },
+        req,
+      );
+      return;
+    }
+
     if (method === "GET" && pathname === "/api/terminal/sessions") {
       this.sendJson(res, 200, { ok: true, sessions: this.remoteTerminal.listSessions() }, req);
       return;
@@ -1778,7 +2029,9 @@ export class RemoteBridgeServer {
     this.sendJson(res, 404, { ok: false, error: "Not Found" });
   }
 
-  private mapMediaErrorToHttpStatus(errorCode: LocalImageErrorCode | LocalVideoErrorCode): number {
+  private mapMediaErrorToHttpStatus(
+    errorCode: LocalImageErrorCode | LocalVideoErrorCode | RemoteFileErrorCode,
+  ): number {
     switch (errorCode) {
       case "invalid":
         return 400;
@@ -1791,6 +2044,54 @@ export class RemoteBridgeServer {
       case "io_error":
         return 500;
     }
+  }
+
+  private collectAllowedFileRoots(): string[] {
+    const snap = this.controller.getSnapshot();
+    const roots = new Set<string>();
+    for (const p of snap.projects ?? []) {
+      if (typeof p.path === "string" && p.path.trim()) {
+        roots.add(p.path.trim());
+      }
+    }
+    for (const t of snap.tasks ?? []) {
+      if (typeof t.projectPath === "string" && t.projectPath.trim()) {
+        roots.add(t.projectPath.trim());
+      }
+      if (typeof t.worktreePath === "string" && t.worktreePath.trim()) {
+        roots.add(t.worktreePath.trim());
+      }
+    }
+    return Array.from(roots);
+  }
+
+  private handleLocalFileRead(
+    parsedUrl: URL,
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+  ): void {
+    const rawPath = parsedUrl.searchParams.get("path")?.trim() ?? "";
+    const rawBase = parsedUrl.searchParams.get("base")?.trim() || undefined;
+    if (!rawPath) {
+      this.sendJson(res, 400, { ok: false, error: "path query parameter is required" }, req);
+      return;
+    }
+
+    const result = inspectAndReadRemoteFile(rawPath, {
+      baseFilePath: rawBase,
+      allowedRoots: this.collectAllowedFileRoots(),
+    });
+    if (!result.ok) {
+      this.sendJson(
+        res,
+        this.mapMediaErrorToHttpStatus(result.errorCode),
+        { ok: false, error: result.error, filePath: result.filePath },
+        req,
+      );
+      return;
+    }
+
+    this.sendJson(res, 200, result, req);
   }
 
   private handleLocalImageMedia(
@@ -1861,14 +2162,15 @@ export class RemoteBridgeServer {
     stream.pipe(res);
   }
 
-  private handleLocalVideoMedia(
+  private async handleLocalVideoMedia(
     method: string,
     parsedUrl: URL,
     req: http.IncomingMessage,
     res: http.ServerResponse,
-  ): void {
+  ): Promise<void> {
     const rawPath = parsedUrl.searchParams.get("path")?.trim() ?? "";
     const rawBase = parsedUrl.searchParams.get("base")?.trim() || undefined;
+    const requestedFormat = parsedUrl.searchParams.get("format")?.trim().toLowerCase() ?? "";
     if (!rawPath) {
       this.sendJson(res, 400, { ok: false, error: "path query parameter is required" }, req);
       return;
@@ -1885,19 +2187,45 @@ export class RemoteBridgeServer {
       return;
     }
 
-    const fileSize = inspected.sizeBytes;
-    const etag = `"${fileSize}-${Math.trunc(inspected.mtimeMs)}"`;
+    const userAgent = typeof req.headers["user-agent"] === "string" ? req.headers["user-agent"] : undefined;
+    const wantsCompatMp4 =
+      requestedFormat === "mp4" ||
+      (requestedFormat !== "raw" && shouldAutoTranscodeVideoForUserAgent(inspected.realPath, userAgent));
+
+    let servePath = inspected.realPath;
+    let fileSize = inspected.sizeBytes;
+    let mtimeMs = inspected.mtimeMs;
+    let contentType = inspected.playbackContentType;
+    let transcoded = false;
+
+    if (wantsCompatMp4) {
+      const compat = await ensureCompatMp4ForVideo(inspected);
+      if (compat.ok) {
+        servePath = compat.filePath;
+        fileSize = compat.sizeBytes;
+        mtimeMs = compat.mtimeMs;
+        contentType = compat.mimeType;
+        transcoded = compat.filePath !== inspected.realPath;
+      }
+    }
+
+    if (res.writableEnded || res.destroyed) {
+      return;
+    }
+
+    const etag = `"${fileSize}-${Math.trunc(mtimeMs)}${transcoded ? "-mp4" : ""}"`;
     this.applyCorsHeaders(res);
 
     const commonHeaders: http.OutgoingHttpHeaders = {
-      "Content-Type": inspected.playbackContentType,
+      "Content-Type": contentType,
       "Accept-Ranges": "bytes",
       "Content-Disposition": "inline",
       "Cache-Control": "private, max-age=300",
       ETag: etag,
-      Vary: "Range",
+      Vary: "Range, User-Agent",
       "X-Content-Type-Options": "nosniff",
-      "Content-Security-Policy": "default-src 'none'; sandbox",
+      "Content-Security-Policy": "default-src 'none'; media-src 'self'",
+      ...(transcoded ? { "X-Conductor-Transcoded": "h264-mp4" } : {}),
     };
 
     const rawRangeHeader = typeof req.headers.range === "string" ? req.headers.range.trim() : "";
@@ -1937,7 +2265,7 @@ export class RemoteBridgeServer {
         res.end();
         return;
       }
-      const stream = fs.createReadStream(inspected.realPath, { start, end });
+      const stream = fs.createReadStream(servePath, { start, end });
       stream.on("error", () => {
         if (!res.headersSent) {
           this.sendJson(res, 500, { ok: false, error: "Failed to stream video file" }, req);
@@ -1963,7 +2291,7 @@ export class RemoteBridgeServer {
       return;
     }
 
-    const stream = fs.createReadStream(inspected.realPath);
+    const stream = fs.createReadStream(servePath);
     stream.on("error", () => {
       if (!res.headersSent) {
         this.sendJson(res, 500, { ok: false, error: "Failed to stream video file" }, req);
@@ -2064,31 +2392,138 @@ export class RemoteBridgeServer {
     this.terminalWsClients.clear();
   }
 
+  private closeAllProxyWsClients(): void {
+    for (const closeFn of [...this.proxyWsCleanups]) {
+      try {
+        closeFn();
+      } catch {
+        // ignore
+      }
+    }
+    this.proxyWsCleanups.clear();
+  }
+
+  private openProxyWebSocket(
+    req: http.IncomingMessage,
+    socket: Duplex,
+    head: Buffer,
+    target: LoopbackProxyTarget,
+  ): void {
+    let closeHandle: (() => void) | null = null;
+    closeHandle = proxyWebSocketToLoopback(req, socket, head, {
+      target,
+      conductorToken: this.token,
+      onErrorWrite: (status, statusText, message) => {
+        writeHttpUpgradeError(
+          socket,
+          status,
+          statusText,
+          JSON.stringify({ ok: false, error: message }),
+        );
+      },
+      onClosed: () => {
+        if (closeHandle) {
+          this.proxyWsCleanups.delete(closeHandle);
+        }
+      },
+    });
+    this.proxyWsCleanups.add(closeHandle);
+  }
+
   private handleUpgrade(req: http.IncomingMessage, socket: Duplex, head: Buffer): void {
     let parsedUrl: URL;
     try {
-      parsedUrl = new URL(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`);
+      const safeHost =
+        typeof req.headers.host === "string" && req.headers.host.trim().length > 0
+          ? req.headers.host.trim()
+          : "localhost";
+      try {
+        parsedUrl = new URL(req.url ?? "/", `http://${safeHost}`);
+      } catch {
+        parsedUrl = new URL(req.url ?? "/", "http://localhost");
+      }
     } catch {
       writeHttpUpgradeError(socket, 400, "Bad Request");
       return;
     }
 
-    if (parsedUrl.pathname !== "/api/terminal/ws") {
-      writeHttpUpgradeError(socket, 404, "Not Found");
+    const normalizedPath = parsedUrl.pathname.replace(/\/+$/, "");
+    if (normalizedPath === "/api/terminal/ws") {
+      if (!this.isAuthorized(req, parsedUrl, true) && !this.hasValidMediaCookie(req)) {
+        writeHttpUpgradeError(
+          socket,
+          401,
+          "Unauthorized",
+          JSON.stringify({ ok: false, error: "Unauthorized" }),
+        );
+        return;
+      }
+
+      try {
+        this.handleTerminalWebSocket(req, socket, head, parsedUrl);
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        writeHttpUpgradeError(
+          socket,
+          500,
+          "Internal Server Error",
+          JSON.stringify({ ok: false, error: message || "Failed to establish terminal WebSocket" }),
+        );
+      }
       return;
     }
 
-    if (!this.isAuthorized(req, parsedUrl, true)) {
-      writeHttpUpgradeError(
-        socket,
-        401,
-        "Unauthorized",
-        JSON.stringify({ ok: false, error: "Unauthorized" }),
-      );
+    // Authenticated WebSocket reverse proxy for Mac loopback servers
+    if (
+      parsedUrl.pathname === PROXY_ROUTE_PREFIX ||
+      parsedUrl.pathname.startsWith(`${PROXY_ROUTE_PREFIX}/`)
+    ) {
+      if (!this.isProxyAuthorized(req, parsedUrl)) {
+        writeHttpUpgradeError(
+          socket,
+          401,
+          "Unauthorized",
+          JSON.stringify({ ok: false, error: "Unauthorized" }),
+        );
+        return;
+      }
+      const parsedTarget = parseProxyTargetFromPath(parsedUrl.pathname, parsedUrl.search, {
+        selfPort: this.actualPort,
+      });
+      if (!parsedTarget.ok) {
+        writeHttpUpgradeError(
+          socket,
+          parsedTarget.status,
+          parsedTarget.status === 403 ? "Forbidden" : "Bad Request",
+          JSON.stringify({ ok: false, error: parsedTarget.error }),
+        );
+        return;
+      }
+      this.openProxyWebSocket(req, socket, head, parsedTarget.target);
       return;
     }
 
-    this.handleTerminalWebSocket(req, socket, head, parsedUrl);
+    // Fallback WebSocket upgrade from proxied pages (Referer or conductor_proxy_target cookie)
+    if (this.isProxyAuthorized(req, parsedUrl)) {
+      const refTarget = extractProxyTargetFromReferer(req, parsedUrl.pathname, parsedUrl.search, {
+        selfPort: this.actualPort,
+      });
+      const cookieTarget = !refTarget && !parsedUrl.pathname.startsWith("/api/")
+        ? parseProxyTargetCookieValue(
+            parseCookieHeader(req.headers.cookie).get(PROXY_TARGET_COOKIE_NAME),
+            parsedUrl.pathname,
+            parsedUrl.search,
+            { selfPort: this.actualPort },
+          )
+        : null;
+      const wsTarget = refTarget ?? cookieTarget;
+      if (wsTarget) {
+        this.openProxyWebSocket(req, socket, head, wsTarget);
+        return;
+      }
+    }
+
+    writeHttpUpgradeError(socket, 404, "Not Found");
   }
 
   private handleTerminalWebSocket(
@@ -2112,6 +2547,7 @@ export class RemoteBridgeServer {
     const initialAfterSeq = parseOptionalInt(parsedUrl.searchParams.get("afterSeq"));
 
     let clientState: TerminalWsClientState | null = null;
+    let ws: RemoteWebSocketConnection | null = null;
     let cleaned = false;
 
     const cleanup = () => {
@@ -2125,7 +2561,7 @@ export class RemoteBridgeServer {
     };
 
     const attachSession = (
-      ws: RemoteWebSocketConnection,
+      conn: RemoteWebSocketConnection,
       options: {
         sessionId?: string | null;
         projectPath?: string | null;
@@ -2136,32 +2572,47 @@ export class RemoteBridgeServer {
         forceCreate?: boolean;
       },
     ) => {
-      if (!clientState || !ws.isOpen()) return;
+      if (!clientState || !conn.isOpen()) return;
       clientState.unsubscribe();
       clientState.unsubscribe = () => {};
 
-      const resolved = options.forceCreate
-        ? (() => {
-            const created = this.remoteTerminal.createSession({
+      let resolved:
+        | { ok: true; session: ReturnType<RemoteTerminalService["listSessions"]>[number]; recreated: boolean }
+        | { ok: false; error: string };
+      try {
+        resolved = options.forceCreate
+          ? (() => {
+              const created = this.remoteTerminal.createSession({
+                projectPath: options.projectPath,
+                cwd: options.cwd,
+                cols: options.cols,
+                rows: options.rows,
+              });
+              return created.ok
+                ? { ok: true as const, session: created.session, recreated: false }
+                : created;
+            })()
+          : this.remoteTerminal.getOrCreateSession({
+              sessionId: options.sessionId,
               projectPath: options.projectPath,
               cwd: options.cwd,
               cols: options.cols,
               rows: options.rows,
             });
-            return created.ok
-              ? { ok: true as const, session: created.session, recreated: false }
-              : created;
-          })()
-        : this.remoteTerminal.getOrCreateSession({
-            sessionId: options.sessionId,
-            projectPath: options.projectPath,
-            cwd: options.cwd,
-            cols: options.cols,
-            rows: options.rows,
-          });
+      } catch (err) {
+        resolved = {
+          ok: false,
+          error: err instanceof Error ? err.message : String(err),
+        };
+      }
 
       if (!resolved.ok) {
-        ws.sendJson({ type: "error", message: resolved.error });
+        conn.sendJson({
+          type: "error",
+          fatal: true,
+          code: "pty_spawn_failed",
+          message: resolved.error || "Failed to start terminal session",
+        });
         return;
       }
 
@@ -2176,7 +2627,7 @@ export class RemoteBridgeServer {
 
       clientState.unsubscribe = this.remoteTerminal.subscribe(session.id, {
         onData: (ev) => {
-          ws.sendJson({
+          conn.sendJson({
             type: "output",
             sessionId: ev.sessionId,
             data: ev.data,
@@ -2184,7 +2635,7 @@ export class RemoteBridgeServer {
           });
         },
         onExit: (ev) => {
-          ws.sendJson({
+          conn.sendJson({
             type: "exit",
             sessionId: ev.sessionId,
             exitCode: ev.exitCode,
@@ -2193,7 +2644,7 @@ export class RemoteBridgeServer {
         },
       });
 
-      ws.sendJson({
+      conn.sendJson({
         type: "ready",
         session,
         replay: replay?.replay ?? "",
@@ -2203,25 +2654,25 @@ export class RemoteBridgeServer {
       });
     };
 
-    const ws = RemoteWebSocketConnection.acceptUpgrade(req, socket, head, {
+    ws = RemoteWebSocketConnection.acceptUpgrade(req, socket, head, {
       onMessage: (text) => {
-        if (!clientState) return;
+        if (!clientState || !ws) return;
         let msg: Record<string, unknown>;
         try {
           const parsed = JSON.parse(text) as unknown;
           if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-            ws?.sendJson({ type: "error", message: "Message must be a JSON object" });
+            ws.sendJson({ type: "error", message: "Message must be a JSON object" });
             return;
           }
           msg = parsed as Record<string, unknown>;
         } catch {
-          ws?.sendJson({ type: "error", message: "Invalid JSON message" });
+          ws.sendJson({ type: "error", message: "Invalid JSON message" });
           return;
         }
 
         const type = typeof msg.type === "string" ? msg.type.trim() : "";
         if (type === "ping") {
-          ws?.sendJson({
+          ws.sendJson({
             type: "pong",
             ts: typeof msg.ts === "number" ? msg.ts : Date.now(),
           });
@@ -2232,13 +2683,13 @@ export class RemoteBridgeServer {
           const data = typeof msg.data === "string" ? msg.data : "";
           const sid = clientState.sessionId;
           if (!sid) {
-            ws?.sendJson({ type: "error", message: "No active terminal session" });
+            ws.sendJson({ type: "error", message: "No active terminal session" });
             return;
           }
           if (!data) return;
           const res = this.remoteTerminal.write(sid, data);
           if (!res.ok) {
-            ws?.sendJson({ type: "error", message: res.error ?? "Failed to write to terminal" });
+            ws.sendJson({ type: "error", message: res.error ?? "Failed to write to terminal" });
           }
           return;
         }
@@ -2252,7 +2703,7 @@ export class RemoteBridgeServer {
           }
           const res = this.remoteTerminal.resize(sid, cols, rows);
           if (!res.ok) {
-            ws?.sendJson({ type: "error", message: res.error });
+            ws.sendJson({ type: "error", message: res.error });
           }
           return;
         }
@@ -2278,15 +2729,13 @@ export class RemoteBridgeServer {
             this.remoteTerminal.closeSession(prevSessionId);
           }
 
-          if (ws) {
-            attachSession(ws, {
-              projectPath: nextProjectPath,
-              cwd: nextCwd,
-              cols,
-              rows,
-              forceCreate: true,
-            });
-          }
+          attachSession(ws, {
+            projectPath: nextProjectPath,
+            cwd: nextCwd,
+            cols,
+            rows,
+            forceCreate: true,
+          });
           return;
         }
 
@@ -2297,7 +2746,7 @@ export class RemoteBridgeServer {
           clientState.sessionId = null;
           if (sid) {
             this.remoteTerminal.closeSession(sid);
-            ws?.sendJson({
+            ws.sendJson({
               type: "exit",
               sessionId: sid,
               exitCode: 0,
@@ -2307,14 +2756,15 @@ export class RemoteBridgeServer {
           return;
         }
 
-        ws?.sendJson({ type: "error", message: `Unknown message type: ${type || "(empty)"}` });
+        ws.sendJson({ type: "error", message: `Unknown message type: ${type || "(empty)"}` });
       },
       onClose: () => {
         cleanup();
       },
     });
 
-    if (!ws) {
+    if (!ws || !ws.isOpen()) {
+      cleanup();
       return;
     }
 
@@ -2421,9 +2871,10 @@ export function renderMobileFallbackHtml(): string {
       padding-bottom: env(safe-area-inset-bottom, 0px); flex-shrink: 0;
     }
     .tab {
-      flex: 1; padding: 11px 6px; text-align: center; font-size: 12.5px; font-weight: 600;
+      flex: 1; padding: 11px 3px; text-align: center; font-size: 11.5px; font-weight: 600;
       color: var(--muted); background: none; border: none; cursor: pointer;
-      display: inline-flex; align-items: center; justify-content: center; gap: 5px;
+      display: inline-flex; align-items: center; justify-content: center; gap: 3px;
+      white-space: nowrap; min-width: 0;
     }
     .tab.active { color: #a5b4fc; border-top: 2px solid var(--accent); }
     .tab-badge {
@@ -2441,15 +2892,43 @@ export function renderMobileFallbackHtml(): string {
     .msg {
       max-width: 92%; padding: 10px 12px; border-radius: 14px;
       font-size: 13.5px; line-height: 1.55; word-break: break-word;
+      user-select: text; -webkit-user-select: text; -webkit-touch-callout: default;
     }
-    .msg.user { align-self: flex-end; background: var(--accent); color: #fff; border-bottom-right-radius: 4px; white-space: pre-wrap; }
+    .msg.user { align-self: flex-end; background: var(--accent); color: #fff; border-bottom-right-radius: 4px; }
+    .msg-body.user-text { white-space: pre-wrap; word-break: break-word; user-select: text; -webkit-user-select: text; }
     .msg.assistant { align-self: flex-start; background: var(--surface2); border: 1px solid var(--border); border-bottom-left-radius: 4px; width: 100%; max-width: 96%; }
     .msg.system, .msg.taskEvent {
       align-self: stretch; max-width: 100%; background: var(--surface);
       border: 1px solid var(--border); font-size: 12.5px; color: var(--text-secondary);
     }
-    .msg.taskEvent.clickable { cursor: pointer; border-color: var(--accent-border); }
-    .meta { font-size: 11px; color: var(--muted); margin-bottom: 5px; display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+    .msg.taskEvent.has-task { border-color: var(--accent-border); }
+    .meta {
+      font-size: 11px; color: var(--muted); margin-bottom: 5px; display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
+      user-select: none; -webkit-user-select: none;
+    }
+    .msg-actions {
+      display: flex; align-items: center; justify-content: flex-start; gap: 6px; margin-top: 8px; flex-wrap: wrap;
+      user-select: none; -webkit-user-select: none;
+    }
+    .msg.user .msg-actions { justify-content: flex-end; margin-top: 6px; }
+    .msg.taskEvent .msg-actions { justify-content: space-between; }
+    .copy-btn {
+      border: 1px solid var(--border); background: rgba(255,255,255,0.04); color: var(--muted);
+      border-radius: 7px; padding: 3px 8px; font-size: 11px; font-weight: 600;
+      cursor: pointer; display: inline-flex; align-items: center; gap: 4px; white-space: nowrap;
+      user-select: none; -webkit-user-select: none; transition: background 0.15s, border-color 0.15s, color 0.15s;
+    }
+    .copy-btn:active { opacity: 0.8; }
+    .copy-btn.copied { background: var(--ok-soft); border-color: var(--ok-border); color: #6ee7b7; }
+    .msg.user .copy-btn {
+      background: rgba(255,255,255,0.14); border-color: rgba(255,255,255,0.28); color: rgba(255,255,255,0.92);
+    }
+    .msg.user .copy-btn.copied {
+      background: rgba(16,185,129,0.28); border-color: rgba(110,231,183,0.65); color: #ecfdf5;
+    }
+    button, .btn, .tab, .filter-pill, .chip, .tool-log-toggle {
+      user-select: none; -webkit-user-select: none;
+    }
     .chip {
       display: inline-flex; align-items: center; gap: 4px; font-size: 11px; font-weight: 600;
       padding: 2px 8px; border-radius: 99px; background: var(--accent-soft); color: #c7d2fe;
@@ -2555,10 +3034,16 @@ export function renderMobileFallbackHtml(): string {
     .panel-box {
       background: var(--surface3); border: 1px solid var(--border); border-radius: 12px;
       padding: 12px; display: flex; flex-direction: column; gap: 8px;
+      user-select: text; -webkit-user-select: text; -webkit-touch-callout: default;
+    }
+    .task-detail-title {
+      font-size: 15px; font-weight: 700; line-height: 1.35; word-break: break-word;
+      user-select: text; -webkit-user-select: text; -webkit-touch-callout: default;
     }
     .activity-item {
       border-radius: 10px; border: 1px solid var(--border); padding: 9px 11px;
       background: var(--surface2); display: flex; flex-direction: column; gap: 5px;
+      user-select: text; -webkit-user-select: text; -webkit-touch-callout: default;
     }
     .activity-item.error { background: var(--err-soft); border-color: var(--err-border); }
     .activity-item.message { background: rgba(99, 102, 241, 0.09); border-color: var(--accent-border); }
@@ -2584,6 +3069,7 @@ export function renderMobileFallbackHtml(): string {
     .tool-log-item {
       padding: 9px 11px; border-bottom: 1px solid var(--border-soft);
       display: flex; flex-direction: column; gap: 4px;
+      user-select: text; -webkit-user-select: text; -webkit-touch-callout: default;
     }
     .tool-log-item:last-child { border-bottom: none; }
     .tool-log-title {
@@ -2597,9 +3083,31 @@ export function renderMobileFallbackHtml(): string {
       padding: 9px 10px; font-size: 11.5px; line-height: 1.5;
       font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
       overflow-x: auto; white-space: pre-wrap; word-break: break-word; color: var(--text-secondary);
+      user-select: text; -webkit-user-select: text; -webkit-touch-callout: default;
     }
-    .md-body { display: flex; flex-direction: column; gap: 8px; white-space: normal; }
-    .md-text { white-space: pre-wrap; word-break: break-word; }
+    .code-block-wrap {
+      margin: 8px 0; border: 1px solid var(--border); border-radius: 10px; overflow: hidden;
+      background: var(--bg);
+    }
+    .code-block-header {
+      display: flex; align-items: center; justify-content: space-between; gap: 8px;
+      padding: 5px 10px; background: var(--surface); border-bottom: 1px solid var(--border-soft);
+      user-select: none; -webkit-user-select: none;
+    }
+    .code-block-lang {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px;
+      font-weight: 600; color: var(--muted); text-transform: lowercase;
+    }
+    .code-block-wrap pre {
+      margin: 0; border: none; border-radius: 0; padding: 10px 11px;
+      white-space: pre; word-break: normal; overflow-x: auto;
+    }
+    .code-block-wrap pre code {
+      background: none; padding: 0; font-size: 12px; color: var(--text);
+      user-select: text; -webkit-user-select: text; -webkit-touch-callout: default;
+    }
+    .md-body { display: flex; flex-direction: column; gap: 8px; white-space: normal; user-select: text; -webkit-user-select: text; }
+    .md-text { white-space: pre-wrap; word-break: break-word; user-select: text; -webkit-user-select: text; }
     .md-code {
       font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
       font-size: 12px; background: rgba(0,0,0,.28); padding: 1px 5px; border-radius: 5px;
@@ -2666,7 +3174,7 @@ export function renderMobileFallbackHtml(): string {
       max-width: 100%; max-height: 100%; width: 100%; background: #000; border-radius: 8px;
     }
     .detail-pre { max-height: 180px; overflow-y: auto; font-size: 11px; }
-    .md { font-size: 13.5px; line-height: 1.6; color: var(--text); word-break: break-word; }
+    .md { font-size: 13.5px; line-height: 1.6; color: var(--text); word-break: break-word; user-select: text; -webkit-user-select: text; -webkit-touch-callout: default; }
     .md > *:first-child { margin-top: 0; }
     .md > *:last-child { margin-bottom: 0; }
     .md h1, .md h2, .md h3, .md h4 { margin: 12px 0 6px; line-height: 1.35; color: var(--text); }
@@ -2718,6 +3226,194 @@ export function renderMobileFallbackHtml(): string {
       font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
     }
     .tool-chip.err { background: var(--err-soft); border-color: var(--err-border); color: #fca5a5; }
+    .term-topbar {
+      display: flex; align-items: center; gap: 6px; padding: 8px 10px;
+      background: #141821; border-bottom: 1px solid #272d3d; flex-shrink: 0;
+    }
+    .term-select {
+      flex: 1; min-width: 0; background: #1d2230; color: var(--text);
+      border: 1px solid #272d3d; border-radius: 9px; padding: 6px 8px;
+      font-size: 12px; font-weight: 600; outline: none;
+    }
+    .term-status-pill {
+      display: inline-flex; align-items: center; gap: 5px;
+      padding: 4px 8px; border-radius: 99px; font-size: 11px; font-weight: 600;
+      border: 1px solid #272d3d; background: rgba(148,163,184,0.12); color: var(--muted);
+      white-space: nowrap; flex-shrink: 0; cursor: pointer;
+    }
+    .term-status-pill.connected { background: var(--ok-soft); border-color: var(--ok-border); color: #6ee7b7; cursor: default; }
+    .term-status-pill.connecting, .term-status-pill.reconnecting { background: var(--warn-soft); border-color: var(--warn-border); color: #fcd34d; }
+    .term-status-pill.error { background: var(--err-soft); border-color: var(--err-border); color: #fca5a5; }
+    .term-status-pill.exited { background: var(--warn-soft); border-color: var(--warn-border); color: #fcd34d; }
+    .term-cwd-bar {
+      display: flex; align-items: center; justify-content: space-between; gap: 8px;
+      padding: 4px 10px; background: #12151c; border-bottom: 1px solid #202636;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 10.5px; color: var(--muted);
+      flex-shrink: 0;
+    }
+    .term-viewport-wrap {
+      flex: 1; min-height: 0; position: relative; background: #0f1115; display: flex; flex-direction: column;
+    }
+    .term-output {
+      flex: 1; min-height: 0; overflow-y: auto; -webkit-overflow-scrolling: touch;
+      padding: 10px 12px; margin: 0; border: none; border-radius: 0; background: #0f1115;
+      color: #e4e4e7; font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 12.5px; line-height: 1.45; white-space: pre-wrap; word-break: break-all;
+    }
+    .term-overlay {
+      position: absolute; inset: 0; display: none; flex-direction: column;
+      align-items: center; justify-content: center; gap: 10px; padding: 24px;
+      text-align: center; background: rgba(15, 17, 21, 0.94); z-index: 4;
+    }
+    .term-overlay.open { display: flex; }
+    .term-overlay-card {
+      max-width: 360px; width: 100%; background: #161a22; border: 1px solid #272d3d;
+      border-radius: 14px; padding: 16px; display: flex; flex-direction: column;
+      align-items: center; gap: 10px;
+    }
+    .term-overlay-card.error { border-color: var(--err-border); }
+    .term-overlay-title { font-size: 14px; font-weight: 700; color: var(--text); }
+    .term-overlay-detail { font-size: 12px; color: var(--text-secondary); line-height: 1.5; word-break: break-word; }
+    .term-overlay-hint { font-size: 11px; color: var(--muted); line-height: 1.45; }
+    .term-banner {
+      display: none; align-items: center; justify-content: space-between; gap: 8px;
+      padding: 8px 12px; font-size: 12px; border-top: 1px solid #272d3d; flex-shrink: 0;
+    }
+    .term-banner.open { display: flex; }
+    .term-banner.error { background: var(--err-soft); color: #fecaca; border-top-color: var(--err-border); }
+    .term-banner.warn { background: var(--warn-soft); color: #fde68a; border-top-color: var(--warn-border); }
+    .term-aux-bar {
+      display: flex; gap: 6px; overflow-x: auto; padding: 6px 10px;
+      background: #141821; border-top: 1px solid #272d3d; flex-shrink: 0;
+    }
+    .term-aux-bar::-webkit-scrollbar { display: none; }
+    .term-key {
+      border: 1px solid #272d3d; background: #1d2230; color: #e4e4e7;
+      border-radius: 7px; padding: 5px 9px; font-size: 11.5px; font-weight: 600;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace; cursor: pointer; white-space: nowrap;
+    }
+    .term-key.danger { background: var(--err-soft); border-color: var(--err-border); color: #fca5a5; }
+    .term-key:disabled { opacity: 0.45; cursor: not-allowed; }
+    .term-input-bar {
+      display: flex; gap: 6px; align-items: center; padding: 8px 10px;
+      background: #141821; border-top: 1px solid #202636; flex-shrink: 0;
+    }
+    .term-input-bar input {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 13px;
+      padding: 8px 10px;
+    }
+    .term-jump-btn {
+      position: absolute; right: 12px; bottom: 12px; z-index: 3;
+      display: none; align-items: center; gap: 5px;
+      background: rgba(20, 24, 33, 0.95); color: #e4e4e7;
+      border: 1px solid rgba(99, 102, 241, 0.6); border-radius: 99px;
+      padding: 6px 11px; font-size: 11.5px; font-weight: 600; cursor: pointer;
+    }
+    .term-jump-btn.visible { display: inline-flex; }
+    .browser-tabs-strip {
+      display: flex; align-items: center; gap: 6px; overflow-x: auto;
+      padding: 8px 10px; background: var(--surface); border-bottom: 1px solid var(--border);
+      flex-shrink: 0;
+    }
+    .browser-tabs-strip::-webkit-scrollbar { display: none; }
+    .browser-tab-pill {
+      display: inline-flex; align-items: center; gap: 6px; max-width: 210px;
+      padding: 5px 10px; border-radius: 99px; font-size: 11.5px; font-weight: 600;
+      border: 1px solid var(--border); background: var(--surface2); color: var(--text-secondary);
+      cursor: pointer; white-space: nowrap; flex-shrink: 0;
+    }
+    .browser-tab-pill.active {
+      background: var(--accent-soft); border-color: var(--accent-border); color: #e0e7ff;
+    }
+    .browser-tab-title {
+      overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 140px;
+    }
+    .browser-tab-mac-dot {
+      width: 6px; height: 6px; border-radius: 99px; background: var(--ok); flex-shrink: 0;
+    }
+    .browser-toolbar {
+      display: flex; align-items: center; gap: 5px; padding: 7px 10px;
+      background: #141821; border-bottom: 1px solid var(--border); flex-shrink: 0;
+    }
+    .browser-url-form {
+      flex: 1; min-width: 0; display: flex; align-items: center; gap: 5px;
+      background: var(--bg); border: 1px solid var(--border); border-radius: 9px;
+      padding: 2px 6px;
+    }
+    .browser-url-form:focus-within { border-color: var(--accent); }
+    .browser-mode-badge {
+      font-size: 10px; font-weight: 700; padding: 2px 6px; border-radius: 6px;
+      background: var(--accent-soft); color: #c7d2fe; flex-shrink: 0;
+    }
+    .browser-mode-badge.direct { background: var(--sky-soft); color: #7dd3fc; }
+    .browser-url-input {
+      border: none; background: transparent; padding: 5px 4px; font-size: 12px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace; color: var(--text);
+      min-width: 0; flex: 1;
+    }
+    .browser-url-input:focus { border: none; }
+    .browser-stage {
+      flex: 1; min-height: 0; position: relative; background: #0f1115;
+      display: flex; flex-direction: column;
+    }
+    .browser-frame {
+      flex: 1; width: 100%; height: 100%; border: none; background: #fff; display: none;
+    }
+    .browser-frame.visible { display: block; }
+    .browser-empty {
+      flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center;
+      padding: 24px; text-align: center; gap: 10px; color: var(--muted);
+    }
+    .file-link {
+      color: #a5b4fc !important; text-decoration: underline; text-decoration-color: rgba(165,180,252,.5);
+      text-underline-offset: 2px; cursor: pointer;
+    }
+    .file-link code {
+      color: #c7d2fe; background: rgba(99,102,241,.18);
+    }
+    .file-viewer-bg { z-index: 85; }
+    .file-viewer-sheet {
+      max-height: 92dvh; height: 90dvh; display: flex; flex-direction: column;
+    }
+    .fv-path-bar {
+      display: flex; align-items: center; justify-content: space-between; gap: 8px;
+      padding: 6px 14px; background: #10131a; border-bottom: 1px solid var(--border);
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; color: var(--muted);
+      flex-shrink: 0;
+    }
+    .fv-path-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; min-width: 0; }
+    .fv-tabs { display: flex; align-items: center; gap: 6px; padding: 8px 14px 0; flex-shrink: 0; }
+    .fv-tab {
+      border: 1px solid var(--border); background: var(--surface2); color: var(--text-secondary);
+      border-radius: 8px; padding: 4px 10px; font-size: 11.5px; font-weight: 600; cursor: pointer;
+    }
+    .fv-tab.active {
+      background: var(--accent-soft); border-color: var(--accent-border); color: #e0e7ff;
+    }
+    .fv-body {
+      flex: 1; min-height: 0; overflow-y: auto; -webkit-overflow-scrolling: touch;
+      padding: 12px 14px; display: flex; flex-direction: column; gap: 10px;
+    }
+    .fv-code-wrap {
+      background: #0c0e14; border: 1px solid var(--border); border-radius: 10px;
+      overflow: auto; -webkit-overflow-scrolling: touch; font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 12px; line-height: 1.55;
+    }
+    .fv-code-table { width: 100%; border-collapse: collapse; }
+    .fv-code-wrap.nowrap .fv-code-cell { white-space: pre; word-break: normal; }
+    .fv-code-wrap.wrap .fv-code-cell { white-space: pre-wrap; word-break: break-word; }
+    .fv-line.hl { background: rgba(99, 102, 241, 0.22); }
+    .fv-ln {
+      user-select: none; text-align: right; color: #64748b; padding: 0 10px 0 8px;
+      border-right: 1px solid rgba(148,163,184,.12); vertical-align: top; width: 1%; white-space: nowrap;
+      font-size: 11px;
+    }
+    .fv-code-cell { padding: 0 12px; color: #e2e8f0; vertical-align: top; }
+    .tok-kw { color: #c084fc; font-weight: 600; }
+    .tok-str { color: #86efac; }
+    .tok-num { color: #fdba74; }
+    .tok-cmt { color: #64748b; font-style: italic; }
+    .tok-type { color: #7dd3fc; }
   </style>
 </head>
 <body>
@@ -2774,6 +3470,88 @@ export function renderMobileFallbackHtml(): string {
       <div id="tasksScroll" class="scroll"></div>
     </section>
 
+    <!-- Browser / Preview View -->
+    <section id="view-browser" class="view" data-testid="mobile-browser-view">
+      <div id="browserTabsStrip" class="browser-tabs-strip" data-testid="mobile-browser-tabs"></div>
+      <div class="browser-toolbar">
+        <button id="browserBackBtn" type="button" class="btn sm" onclick="browserGoBack()" title="戻る" aria-label="戻る">←</button>
+        <button id="browserForwardBtn" type="button" class="btn sm" onclick="browserGoForward()" title="進む" aria-label="進む">→</button>
+        <button id="browserReloadBtn" type="button" class="btn sm" onclick="browserReload()" title="再読み込み" aria-label="再読み込み">↻</button>
+        <form class="browser-url-form" onsubmit="event.preventDefault(); submitBrowserUrl();">
+          <span id="browserModeBadge" class="browser-mode-badge" style="display:none;">Mac</span>
+          <input id="browserUrlInput" class="browser-url-input" type="text" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" placeholder="http://127.0.0.1:8789/" data-testid="mobile-browser-url-input" />
+        </form>
+        <button id="browserExternalBtn" type="button" class="btn sm" onclick="browserOpenExternal()" title="別タブで開く" style="display:none;">↗</button>
+      </div>
+      <div class="browser-stage">
+        <iframe id="browserFrame" class="browser-frame" data-testid="mobile-browser-iframe" sandbox="allow-scripts allow-same-origin allow-forms allow-popups allow-modals allow-downloads"></iframe>
+        <div id="browserEmpty" class="browser-empty" data-testid="mobile-browser-empty">
+          <div style="font-size:14.5px;font-weight:700;color:var(--text);">Mac プレビューブラウザ</div>
+          <div style="font-size:12.5px;max-width:320px;line-height:1.55;">
+            Mac 版 Conductor の右ペインで開いているページやタスクのプレビュー URL を、Mac 経由プロキシでそのまま閲覧・操作できます。
+          </div>
+          <div style="font-size:11.5px;color:var(--muted);">
+            上のアドレスバーに <code>127.0.0.1:8789</code> 等を入力して開くこともできます。
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Terminal View -->
+    <section id="view-terminal" class="view" data-testid="mobile-terminal-view">
+      <div class="term-topbar">
+        <select id="termProjectSelect" class="term-select" onchange="onTerminalProjectChange(this.value)" aria-label="作業ディレクトリを選択">
+          <option value="">Home (~)</option>
+        </select>
+        <button id="termStatusPill" type="button" class="term-status-pill" onclick="onTerminalStatusClick()" title="タップして再接続">
+          <span id="termStatusDot" class="dot"></span>
+          <span id="termStatusLabel">未接続</span>
+        </button>
+        <button type="button" class="btn sm" onclick="clearMobileTerminal()" title="出力をクリア">クリア</button>
+        <button type="button" class="btn sm" onclick="restartMobileTerminal()" title="シェルを再起動">再起動</button>
+      </div>
+      <div class="term-cwd-bar">
+        <span id="termCwdText" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">~</span>
+        <span id="termShellMeta" style="flex-shrink:0;">shell</span>
+      </div>
+      <div id="termViewportWrap" class="term-viewport-wrap">
+        <pre id="termOutput" class="term-output" data-testid="mobile-terminal-output"></pre>
+        <div id="termOverlay" class="term-overlay" data-testid="mobile-terminal-overlay">
+          <div id="termOverlayCard" class="term-overlay-card">
+            <div id="termOverlaySpinner" class="spinner" style="width:22px;height:22px;border-width:2.5px;display:none;"></div>
+            <div id="termOverlayTitle" class="term-overlay-title">シェルに接続中...</div>
+            <div id="termOverlayDetail" class="term-overlay-detail"></div>
+            <div id="termOverlayHint" class="term-overlay-hint"></div>
+            <div id="termOverlayActions" style="display:flex;gap:8px;flex-wrap:wrap;justify-content:center;">
+              <button id="termOverlayReconnectBtn" type="button" class="btn primary" onclick="reconnectMobileTerminal()" data-testid="mobile-terminal-reconnect-btn">再接続</button>
+              <button id="termOverlayRestartBtn" type="button" class="btn" onclick="restartMobileTerminal()" style="display:none;">シェルを再起動</button>
+            </div>
+          </div>
+        </div>
+        <button id="termJumpBottomBtn" type="button" class="term-jump-btn" onclick="jumpTerminalToBottom()">↓ 最新出力へ</button>
+      </div>
+      <div id="termBanner" class="term-banner" data-testid="mobile-terminal-banner">
+        <span id="termBannerText" style="flex:1;word-break:break-word;"></span>
+        <button id="termBannerActionBtn" type="button" class="btn sm primary" onclick="onTerminalBannerAction()">再接続</button>
+      </div>
+      <div class="term-aux-bar">
+        <button type="button" class="term-key danger" data-term-ctrl="1" onclick="sendTerminalControl('\\x03')">Ctrl+C</button>
+        <button type="button" class="term-key" data-term-ctrl="1" onclick="sendTerminalTab()">Tab</button>
+        <button type="button" class="term-key" data-term-ctrl="1" onclick="sendTerminalControl('\\x1b[A')">↑</button>
+        <button type="button" class="term-key" data-term-ctrl="1" onclick="sendTerminalControl('\\x1b[B')">↓</button>
+        <button type="button" class="term-key" data-term-ctrl="1" onclick="sendTerminalControl('\\x1b')">Esc</button>
+        <button type="button" class="term-key" onclick="insertTerminalText('/')">/</button>
+        <button type="button" class="term-key" onclick="insertTerminalText('-')">-</button>
+        <button type="button" class="term-key" onclick="insertTerminalText('|')">|</button>
+        <button type="button" class="term-key" onclick="insertTerminalText('~')">~</button>
+        <button type="button" class="term-key" data-term-ctrl="1" onclick="sendTerminalControl('\\x0c')">Ctrl+L</button>
+      </div>
+      <form class="term-input-bar" onsubmit="event.preventDefault(); submitMobileTerminalCommand();">
+        <input id="termCommandInput" type="text" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" placeholder="コマンドを入力 (Enter で実行)..." data-testid="mobile-terminal-input" />
+        <button id="termSendBtn" type="submit" class="btn primary" data-testid="mobile-terminal-send-btn">実行</button>
+      </form>
+    </section>
+
     <!-- Settings View -->
     <section id="view-settings" class="view">
       <div class="scroll">
@@ -2792,6 +3570,8 @@ export function renderMobileFallbackHtml(): string {
   <nav id="bottomNav" class="tabs" style="display:none;">
     <button class="tab active" data-tab="chat" onclick="switchTab('chat')">チャット</button>
     <button class="tab" data-tab="tasks" onclick="switchTab('tasks')">タスク <span id="tasksTabBadge" class="tab-badge" style="display:none;"></span></button>
+    <button class="tab" data-tab="browser" onclick="switchTab('browser')" data-testid="mobile-tab-browser">ブラウザ <span id="browserTabBadge" class="tab-badge" style="display:none;"></span></button>
+    <button class="tab" data-tab="terminal" onclick="switchTab('terminal')" data-testid="mobile-tab-terminal">ターミナル</button>
     <button class="tab" data-tab="settings" onclick="switchTab('settings')">設定</button>
   </nav>
 
@@ -2815,6 +3595,11 @@ export function renderMobileFallbackHtml(): string {
     <div id="taskSheetShell" class="sheet" onclick="event.stopPropagation()"></div>
   </div>
 
+  <!-- In-App File Viewer Modal -->
+  <div id="fileViewerModal" class="modal-bg file-viewer-bg" data-testid="mobile-file-viewer-modal" onclick="closeFileViewer()">
+    <div id="fileViewerSheet" class="sheet file-viewer-sheet" onclick="event.stopPropagation()"></div>
+  </div>
+
   <!-- Media Lightbox Modal (Image & Video) -->
   <div id="mediaLightbox" class="lightbox-bg" onclick="closeMediaLightbox()">
     <div class="lightbox-head" onclick="event.stopPropagation()">
@@ -2827,6 +3612,7 @@ export function renderMobileFallbackHtml(): string {
   <script>
     const TOKEN_KEY = "conductor_remote_token";
     let token = localStorage.getItem(TOKEN_KEY) || "";
+    let mediaSig = "";
     let snapshot = null;
     let eventSource = null;
     let pollTimer = null;
@@ -2851,6 +3637,142 @@ export function renderMobileFallbackHtml(): string {
       return esc(s);
     }
 
+    function hasActiveSelectionWithin(root) {
+      if (!root || typeof window.getSelection !== "function") return false;
+      try {
+        const sel = window.getSelection();
+        if (!sel || sel.isCollapsed || !String(sel.toString() || "").trim()) return false;
+        return (sel.anchorNode && root.contains(sel.anchorNode)) ||
+          (sel.focusNode && root.contains(sel.focusNode));
+      } catch {
+        return false;
+      }
+    }
+
+    function fallbackExecCommandCopy(value) {
+      try {
+        const ta = document.createElement("textarea");
+        ta.value = value;
+        ta.setAttribute("readonly", "");
+        ta.style.position = "fixed";
+        ta.style.top = "0";
+        ta.style.left = "-9999px";
+        ta.style.opacity = "0";
+        document.body.appendChild(ta);
+        ta.focus();
+        ta.select();
+        ta.setSelectionRange(0, value.length);
+        const ok = document.execCommand("copy");
+        document.body.removeChild(ta);
+        return Boolean(ok);
+      } catch {
+        return false;
+      }
+    }
+
+    async function copyTextToClipboard(text) {
+      const value = String(text ?? "");
+      if (!value) return false;
+      // On non-HTTPS origins (e.g. Tailscale http://100.x.x.x:4789), run execCommand synchronously
+      // before any await so mobile browsers preserve the user-gesture activation token.
+      if (!window.isSecureContext) {
+        if (fallbackExecCommandCopy(value)) return true;
+      }
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+        try {
+          await navigator.clipboard.writeText(value);
+          return true;
+        } catch {}
+      }
+      return fallbackExecCommandCopy(value);
+    }
+
+    function flashCopyButton(btn, ok, toastMessage) {
+      if (!btn) return;
+      if (!ok) {
+        showToast("コピーに失敗しました");
+        return;
+      }
+      if (!btn.dataset.idleLabel) {
+        btn.dataset.idleLabel = btn.textContent || "コピー";
+      }
+      btn.classList.add("copied");
+      btn.textContent = "✓ コピー済み";
+      clearTimeout(btn._copyTimer);
+      btn._copyTimer = setTimeout(() => {
+        btn.classList.remove("copied");
+        btn.textContent = btn.dataset.idleLabel || "コピー";
+      }, 1600);
+      if (toastMessage) showToast(toastMessage);
+    }
+
+    async function copyCodeBlock(btn, ev) {
+      if (ev) ev.stopPropagation();
+      const wrap = btn && btn.closest(".code-block-wrap");
+      const codeEl = wrap && wrap.querySelector("pre code");
+      const text = codeEl ? (codeEl.textContent || "") : "";
+      const ok = await copyTextToClipboard(text);
+      flashCopyButton(btn, ok, "コードをコピーしました");
+    }
+
+    async function copyChatMessage(btn, msgId, ev) {
+      if (ev) ev.stopPropagation();
+      const msgs = (snapshot && snapshot.messages) || [];
+      const found = msgs.find((x) => x.id === msgId);
+      const text = found ? (found.text || "") : "";
+      const ok = await copyTextToClipboard(text);
+      flashCopyButton(btn, ok, "メッセージをコピーしました");
+    }
+
+    async function copyTaskField(btn, taskId, field, ev) {
+      if (ev) ev.stopPropagation();
+      const snapTask = ((snapshot && snapshot.tasks) || []).find((x) => x.id === taskId);
+      const cached = taskDetailCache.get(taskId);
+      const t = mergeTaskForDisplay(snapTask, cached && cached.task);
+      const wt = cached && cached.worktreeStatus;
+      let text = "";
+      let label = "コピーしました";
+      if (field === "latestOutput") {
+        text = (t && t.latestOutput) || "";
+        label = "タスク出力をコピーしました";
+      } else if (field === "summary") {
+        text = (t && t.summary) || "";
+        label = "タスク概要をコピーしました";
+      } else if (field === "worktree") {
+        text = (wt && wt.diffSummary) || (t && t.landError) || (t && t.worktreeBranch) || "";
+        label = "Worktree 情報をコピーしました";
+      } else if (field === "gitStatus") {
+        text = (cached && cached.gitStatus) || "";
+        label = "Git Status をコピーしました";
+      }
+      const ok = await copyTextToClipboard(text);
+      flashCopyButton(btn, ok, label);
+    }
+
+    async function copyActivityItem(btn, ev) {
+      if (ev) ev.stopPropagation();
+      const card = btn && btn.closest(".activity-item");
+      if (!card) return;
+      const titleEl = card.querySelector("[data-activity-title]");
+      const detailEl = card.querySelector("pre");
+      const parts = [];
+      if (titleEl && titleEl.textContent) parts.push(titleEl.textContent.trim());
+      if (detailEl && detailEl.textContent) parts.push(detailEl.textContent);
+      const ok = await copyTextToClipboard(parts.join("\\n"));
+      flashCopyButton(btn, ok, "アクティビティをコピーしました");
+    }
+
+    function renderCodeBlockHtml(lang, codeText) {
+      const label = String(lang || "").trim() || "code";
+      return '<div class="code-block-wrap">' +
+        '<div class="code-block-header">' +
+          '<span class="code-block-lang">' + esc(label) + "</span>" +
+          '<button type="button" class="copy-btn" data-testid="mobile-code-copy-btn" onclick="copyCodeBlock(this, event)">コピー</button>' +
+        "</div>" +
+        "<pre><code>" + esc(codeText) + "</code></pre>" +
+      "</div>";
+    }
+
     function isVideoSrc(raw) {
       const t = String(raw || "").trim();
       if (!t) return false;
@@ -2873,7 +3795,39 @@ export function renderMobileFallbackHtml(): string {
       return "VIDEO";
     }
 
-    function resolveMediaUrl(rawSrc, basePath, isVideo) {
+    let _cachedWebmNeedsMp4 = null;
+    function shouldRequestCompatMp4ForWebm() {
+      if (_cachedWebmNeedsMp4 !== null) return _cachedWebmNeedsMp4;
+      if (typeof navigator === "undefined" || typeof document === "undefined") {
+        return false;
+      }
+      const ua = navigator.userAgent || "";
+      const isIosOrSafari =
+        /\\b(?:iPhone|iPad|iPod)\\b/i.test(ua) ||
+        (/\\bSafari\\//i.test(ua) && !/\\b(?:Chrome|Chromium|Edg|OPR|Android|Firefox)\\b/i.test(ua));
+      if (isIosOrSafari) {
+        _cachedWebmNeedsMp4 = true;
+        return true;
+      }
+      try {
+        const probe = document.createElement("video");
+        const canVp9 = probe && typeof probe.canPlayType === "function"
+          ? probe.canPlayType('video/webm; codecs="vp9"')
+          : "";
+        _cachedWebmNeedsMp4 = !canVp9;
+        return _cachedWebmNeedsMp4;
+      } catch {
+        _cachedWebmNeedsMp4 = false;
+        return false;
+      }
+    }
+
+    function isWebmPath(raw) {
+      const cleaned = String(raw || "").trim().split("#")[0].split("?")[0].toLowerCase();
+      return cleaned.endsWith(".webm");
+    }
+
+    function resolveMediaUrl(rawSrc, basePath, isVideo, opts) {
       const trimmed = String(rawSrc || "").trim();
       if (!trimmed) return { ok: false, error: "メディアパスが空です" };
       if (/^https?:\\/\\//i.test(trimmed)) return { ok: true, url: trimmed };
@@ -2893,6 +3847,12 @@ export function renderMobileFallbackHtml(): string {
       const endpoint = isVideo ? "/api/media/video" : "/api/media/image";
       const params = new URLSearchParams({ path: trimmed });
       if (cleanBase) params.set("base", cleanBase);
+      if (isVideo && isWebmPath(trimmed) && ((opts && opts.forceMp4) || shouldRequestCompatMp4ForWebm())) {
+        params.set("format", "mp4");
+      }
+      if (mediaSig) {
+        params.set("sig", mediaSig);
+      }
       return { ok: true, url: endpoint + "?" + params.toString() };
     }
 
@@ -2958,13 +3918,13 @@ export function renderMobileFallbackHtml(): string {
       const badge = extractVideoFormatBadge(rawSrc);
       const resolved = resolveMediaUrl(rawSrc, basePath, true);
       if (!resolved.ok) {
-        return '<div class="media-error" data-testid="mobile-video-error"><span>' +
+        return '<div class="media-error" data-testid="mobile-video-error" onclick="event.stopPropagation()"><span>' +
           esc(label) + ": " + esc(resolved.error) + "</span></div>";
       }
       const posterAttr = poster ? ' poster="' + escAttr(poster) + '"' : "";
-      return '<div class="media-card video-card" data-media-type="video">' +
+      return '<div class="media-card video-card" data-media-type="video" onclick="event.stopPropagation()">' +
         '<video class="media-video" controls playsinline preload="metadata" src="' + escAttr(resolved.url) + '"' +
-        posterAttr + ' data-caption="' + escAttr(label) + '" data-badge="' + escAttr(badge) + '" data-raw-src="' + escAttr(rawSrc) + '"' +
+        posterAttr + ' data-caption="' + escAttr(label) + '" data-badge="' + escAttr(badge) + '" data-raw-src="' + escAttr(rawSrc) + '" data-base-path="' + escAttr(basePath || "") + '"' +
         ' onerror="handleMediaError(this, \\'video\\')"></video>' +
         '<div class="media-footer">' +
           '<div class="media-caption">' +
@@ -2980,10 +3940,10 @@ export function renderMobileFallbackHtml(): string {
       const label = (alt || "").trim() || extractMediaFileName(rawSrc);
       const resolved = resolveMediaUrl(rawSrc, basePath, false);
       if (!resolved.ok) {
-        return '<div class="media-error" data-testid="mobile-image-error"><span>' +
+        return '<div class="media-error" data-testid="mobile-image-error" onclick="event.stopPropagation()"><span>' +
           esc(label) + ": " + esc(resolved.error) + "</span></div>";
       }
-      return '<div class="media-card image-card" data-media-type="image">' +
+      return '<div class="media-card image-card" data-media-type="image" onclick="event.stopPropagation()">' +
         '<div class="media-img-wrap" onclick="openImageLightboxFromCard(this)">' +
           '<img class="media-img" loading="lazy" src="' + escAttr(resolved.url) + '" alt="' + escAttr(label) + '"' +
           ' onerror="handleMediaError(this, \\'image\\')" />' +
@@ -3123,6 +4083,7 @@ export function renderMobileFallbackHtml(): string {
           const marker = fenceMatch[1];
           const ch = marker[0];
           const len = marker.length;
+          const lang = fenceMatch[2] || "";
           i++;
           const codeLines = [];
           while (i < lines.length) {
@@ -3134,7 +4095,7 @@ export function renderMobileFallbackHtml(): string {
             codeLines.push(lines[i]);
             i++;
           }
-          out.push("<pre>" + esc(codeLines.join("\\n")) + "</pre>");
+          out.push(renderCodeBlockHtml(lang, codeLines.join("\\n")));
           continue;
         }
         textLines.push(lines[i]);
@@ -3150,9 +4111,30 @@ export function renderMobileFallbackHtml(): string {
       const caption = el.getAttribute("data-caption") || el.getAttribute("alt") || (kind === "video" ? "動画" : "画像");
       const badge = el.getAttribute("data-badge") || "VIDEO";
       const src = el.getAttribute("src") || "";
-      card.innerHTML = '<div class="media-error"><span>' +
+      const rawSrc = el.getAttribute("data-raw-src") || "";
+      const basePath = el.getAttribute("data-base-path") || "";
+
+      // Automatic H.264 MP4 transcoding fallback when native video playback (e.g. .webm on iOS/Android) fails
+      if (
+        kind === "video" &&
+        el.getAttribute("data-mp4-fallback") !== "1" &&
+        src.indexOf("/api/media/video") >= 0 &&
+        src.indexOf("format=mp4") < 0
+      ) {
+        const fallbackResolved = rawSrc
+          ? resolveMediaUrl(rawSrc, basePath, true, { forceMp4: true })
+          : { ok: true, url: src + (src.includes("?") ? "&" : "?") + "format=mp4" };
+        if (fallbackResolved.ok && fallbackResolved.url) {
+          el.setAttribute("data-mp4-fallback", "1");
+          el.setAttribute("src", fallbackResolved.url);
+          try { el.load(); } catch {}
+          return;
+        }
+      }
+
+      card.innerHTML = '<div class="media-error" onclick="event.stopPropagation()"><span>' +
         esc(caption) + " の読み込みに失敗しました</span>" +
-        '<button type="button" class="media-btn" data-retry-kind="' + escAttr(kind) + '" data-retry-src="' + escAttr(src) + '" data-retry-caption="' + escAttr(caption) + '" data-retry-badge="' + escAttr(badge) + '" onclick="retryMediaCard(this)">再試行</button>' +
+        '<button type="button" class="media-btn" data-retry-kind="' + escAttr(kind) + '" data-retry-src="' + escAttr(src) + '" data-retry-raw-src="' + escAttr(rawSrc) + '" data-retry-base="' + escAttr(basePath) + '" data-retry-caption="' + escAttr(caption) + '" data-retry-badge="' + escAttr(badge) + '" onclick="retryMediaCard(this)">再試行</button>' +
       "</div>";
     }
 
@@ -3160,14 +4142,19 @@ export function renderMobileFallbackHtml(): string {
       const card = btn.closest(".media-card");
       const kind = btn.getAttribute("data-retry-kind") || "image";
       const src = btn.getAttribute("data-retry-src") || "";
+      const rawSrc = btn.getAttribute("data-retry-raw-src") || "";
+      const basePath = btn.getAttribute("data-retry-base") || "";
       const caption = btn.getAttribute("data-retry-caption") || "";
       const badge = btn.getAttribute("data-retry-badge") || "VIDEO";
       if (!card || !src) return;
-      const sep = src.includes("?") ? "&" : "?";
-      const busted = src + sep + "_r=" + Date.now();
+      const nextBase = (kind === "video" && rawSrc && isWebmPath(rawSrc))
+        ? (resolveMediaUrl(rawSrc, basePath, true, { forceMp4: true }).url || src)
+        : src;
+      const sep = nextBase.includes("?") ? "&" : "?";
+      const busted = nextBase + sep + "_r=" + Date.now();
       if (kind === "video") {
         card.innerHTML = '<video class="media-video" controls playsinline preload="metadata" src="' + escAttr(busted) + '"' +
-          ' data-caption="' + escAttr(caption) + '" data-badge="' + escAttr(badge) + '" onerror="handleMediaError(this, \\'video\\')"></video>' +
+          ' data-caption="' + escAttr(caption) + '" data-badge="' + escAttr(badge) + '" data-raw-src="' + escAttr(rawSrc) + '" data-base-path="' + escAttr(basePath) + '" data-mp4-fallback="1" onerror="handleMediaError(this, \\'video\\')"></video>' +
           '<div class="media-footer"><div class="media-caption"><span class="media-badge">' + esc(badge) + '</span>' +
           '<span class="media-caption-text">' + esc(caption) + '</span></div>' +
           '<button type="button" class="media-btn" onclick="openVideoLightboxFromBtn(this)">全画面</button></div>';
@@ -3240,6 +4227,12 @@ export function renderMobileFallbackHtml(): string {
         const lb = document.getElementById("mediaLightbox");
         if (lb && lb.classList.contains("open")) {
           closeMediaLightbox();
+          return;
+        }
+        const fv = document.getElementById("fileViewerModal");
+        if (fv && fv.classList.contains("open")) {
+          closeFileViewer();
+          return;
         }
       }
     });
@@ -3388,6 +4381,76 @@ export function renderMobileFallbackHtml(): string {
       closeMediaLightbox();
     }
 
+    function isLocalFileLinkTarget(rawUrl) {
+      const t = String(rawUrl || "").trim();
+      if (!t || t.startsWith("#")) return false;
+      if (/^file:\\/\\//i.test(t)) return true;
+      if (/^(?:https?|mailto|tel|javascript|data|blob):/i.test(t)) return false;
+      if (/^\\/\\/[^/]/.test(t)) return false;
+      if (/^[a-zA-Z]:[\\\\/]/.test(t)) return true;
+      if (t.startsWith("/") || t.startsWith("~/") || t.startsWith("./") || t.startsWith("../")) return true;
+      // Relative file path (e.g. src/App.tsx, README.md, app/main.kt#L12)
+      const cleaned = t.split("#")[0].split("?")[0];
+      if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(cleaned)) return false;
+      return cleaned.includes("/") || /\\.[a-zA-Z0-9_-]{1,12}$/.test(cleaned);
+    }
+
+    function renderMarkdownLinkHtml(label, rawDest, basePath) {
+      const url = String(rawDest || "").trim().replace(/^<|>$/g, "");
+      if (!url) return esc(label);
+      if (/^https?:\\/\\//i.test(url)) {
+        if (typeof isLoopbackPreviewUrl === "function" && isLoopbackPreviewUrl(url)) {
+          return '<a href="' + escAttr(url) + '" onclick="event.preventDefault(); event.stopPropagation(); openPreviewFromTask(this.getAttribute(\\'href\\'));">' + esc(label) + "</a>";
+        }
+        return '<a href="' + escAttr(url) + '" target="_blank" rel="noopener noreferrer" onclick="event.stopPropagation()">' + esc(label) + "</a>";
+      }
+      if (/^(?:mailto|tel):/i.test(url)) {
+        return '<a href="' + escAttr(url) + '" onclick="event.stopPropagation()">' + esc(label) + "</a>";
+      }
+      if (isLocalFileLinkTarget(url)) {
+        return '<a href="#" class="file-link" data-file-target="' + escAttr(url) + '" data-file-base="' + escAttr(basePath || "") + '" onclick="event.preventDefault(); event.stopPropagation(); openFileLinkFromEl(this);">' + esc(label) + "</a>";
+      }
+      return esc(label);
+    }
+
+    function extractMarkdownLinks(text, basePath, tokens) {
+      let out = "";
+      let i = 0;
+      const n = text.length;
+      while (i < n) {
+        if (text[i] === "[" && (i === 0 || text[i - 1] !== "!")) {
+          // Find matching ]
+          let depth = 0;
+          let closeBracket = -1;
+          for (let k = i; k < n; k += 1) {
+            if (text[k] === "\\\\" && k + 1 < n) { k += 1; continue; }
+            if (text[k] === "[") depth += 1;
+            else if (text[k] === "]") {
+              depth -= 1;
+              if (depth === 0) { closeBracket = k; break; }
+            }
+          }
+          if (closeBracket > i + 1 && closeBracket + 1 < n && text[closeBracket + 1] === "(") {
+            const closeParen = findDestEnd(text, closeBracket + 1);
+            if (closeParen > closeBracket + 2) {
+              const label = text.slice(i + 1, closeBracket);
+              const rawDest = splitDestAndTitle(text.slice(closeBracket + 2, closeParen));
+              if (rawDest) {
+                const idx = tokens.length;
+                tokens.push(renderMarkdownLinkHtml(label, rawDest, basePath));
+                out += "\\u0000T" + idx + "\\u0000";
+                i = closeParen + 1;
+                continue;
+              }
+            }
+          }
+        }
+        out += text[i];
+        i += 1;
+      }
+      return out;
+    }
+
     function renderInlineMd(raw, basePath) {
       const tokens = [];
       let text = String(raw || "");
@@ -3432,17 +4495,24 @@ export function renderMobileFallbackHtml(): string {
         tokens.push(renderMediaEmbed(alt, src, basePath));
         return "\\u0000T" + idx + "\\u0000";
       });
-      // Extract links
-      text = text.replace(/\\[([^\\]]+)\\]\\((https?:\\/\\/[^)\\s]+)\\)/g, (_, label, url) => {
+      // Extract Markdown links (https://, http://, file:///, absolute & relative local files)
+      text = extractMarkdownLinks(text, basePath, tokens);
+      // Extract bare file:/// autolinks
+      text = text.replace(/(^|[\\s(])(file:\\/\\/[^\\s<>)"']+)/gi, (full, lead, fileUrl) => {
         const idx = tokens.length;
-        tokens.push('<a href="' + esc(url) + '" target="_blank" rel="noopener noreferrer">' + esc(label) + "</a>");
-        return "\\u0000T" + idx + "\\u0000";
+        tokens.push(renderMarkdownLinkHtml(extractMediaFileName(fileUrl), fileUrl, basePath));
+        return lead + "\\u0000T" + idx + "\\u0000";
       });
       let html = esc(text);
       html = html.replace(/\\*\\*([^*]+)\\*\\*/g, "<strong>$1</strong>");
       html = html.replace(/~~([^~]+)~~/g, "<del>$1</del>");
       html = html.replace(/(^|[^*])\\*([^*\\n]+)\\*/g, "$1<em>$2</em>");
-      html = html.replace(/\\u0000T(\\d+)\\u0000/g, (_, idx) => tokens[Number(idx)] || "");
+      // Substitute tokens iteratively (handles inline code nested inside link labels)
+      for (let pass = 0; pass < 3; pass += 1) {
+        const next = html.replace(/\\u0000T(\\d+)\\u0000/g, (_, idx) => tokens[Number(idx)] || "");
+        if (next === html) break;
+        html = next;
+      }
       return html;
     }
 
@@ -3464,8 +4534,39 @@ export function renderMobileFallbackHtml(): string {
             i += 1;
           }
           if (i < lines.length) i += 1;
-          out.push("<pre>" + (lang ? '<div style="font-size:10px;color:var(--muted);margin-bottom:4px;">' + esc(lang) + "</div>" : "") + "<code>" + esc(buf.join("\\n")) + "</code></pre>");
+          out.push(renderCodeBlockHtml(lang, buf.join("\\n")));
           continue;
+        }
+        // Standalone single-line or multi-line HTML <video> block
+        if (/^<video\\b/i.test(trimmed)) {
+          let videoJoined = trimmed;
+          let endIdx = i;
+          if (!/(?:\\/>|<\\/video>)$/i.test(videoJoined)) {
+            let j = i + 1;
+            const maxEnd = Math.min(lines.length, i + 20);
+            while (j < maxEnd) {
+              videoJoined += "\\n" + lines[j].trim();
+              if (/<\\/video>$/i.test(lines[j].trim())) {
+                endIdx = j;
+                break;
+              }
+              j += 1;
+            }
+          }
+          const vMatch = /^<video\\b([^>]*?)(?:\\/>|>([\\s\\S]*?)<\\/video>)$/i.exec(videoJoined);
+          if (vMatch) {
+            const attrs = parseHtmlAttrs(vMatch[1] || "");
+            let src = attrs.src || "";
+            if (!src && vMatch[2]) {
+              const sMatch = /<source\\b([^>]*?)\\/?>/i.exec(vMatch[2]);
+              if (sMatch) src = parseHtmlAttrs(sMatch[1] || "").src || "";
+            }
+            if (src) {
+              out.push(renderVideoCardHtml(attrs["aria-label"] || attrs.title || attrs.alt || "", src, basePath, attrs.poster || null));
+              i = endIdx + 1;
+              continue;
+            }
+          }
         }
         // Heading
         const hMatch = /^(#{1,4})\\s+(.+)$/.exec(trimmed);
@@ -3481,7 +4582,7 @@ export function renderMobileFallbackHtml(): string {
           i += 1;
           continue;
         }
-        // Standalone image line
+        // Standalone image/video line
         const imgLine = /^!\\[([^\\]]*)\\]\\((<[^>]+>|[^)\\s]+)(?:\\s+"[^"]*")?\\)$/.exec(trimmed);
         if (imgLine) {
           out.push(renderMediaEmbed(imgLine[1], imgLine[2], basePath));
@@ -3550,6 +4651,7 @@ export function renderMobileFallbackHtml(): string {
           i < lines.length &&
           lines[i].trim() &&
           !lines[i].trim().startsWith("\`\`\`") &&
+          !/^<video\\b/i.test(lines[i].trim()) &&
           !/^(#{1,4})\\s+/.test(lines[i].trim()) &&
           !lines[i].trim().startsWith(">") &&
           !/^[-*+]\\s+/.test(lines[i].trim()) &&
@@ -3562,6 +4664,255 @@ export function renderMobileFallbackHtml(): string {
         out.push("<p>" + pLines.map((l) => renderInlineMd(l, basePath)).join("<br />") + "</p>");
       }
       return '<div class="md">' + out.join("") + "</div>";
+    }
+
+    // --- In-App File Viewer Modal ---
+    const fileViewerState = {
+      open: false,
+      loading: false,
+      rawTarget: "",
+      basePath: "",
+      displayLabel: "",
+      doc: null,
+      error: null,
+      mode: "preview", // "preview" | "source" (for markdown)
+      wrapLines: false,
+    };
+
+    function formatFileSize(bytes) {
+      if (typeof bytes !== "number" || !Number.isFinite(bytes)) return "";
+      if (bytes < 1024) return bytes + " B";
+      if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(1) + " KB";
+      return (bytes / (1024 * 1024)).toFixed(2) + " MB";
+    }
+
+    function highlightCodeLine(rawLine, language) {
+      const line = String(rawLine ?? "");
+      if (!line) return " ";
+      const lang = String(language || "").toLowerCase();
+      // Full-line comments
+      const trimmed = line.trimStart();
+      if (
+        trimmed.startsWith("//") ||
+        trimmed.startsWith("/*") ||
+        trimmed.startsWith("* ") ||
+        ((lang === "python" || lang === "shell" || lang === "bash" || lang === "zsh" || lang === "yaml" || lang === "toml" || lang === "env" || lang === "dockerfile") && trimmed.startsWith("#"))
+      ) {
+        return '<span class="tok-cmt">' + esc(line) + "</span>";
+      }
+      const tokenRe = /("(?:\\\\.|[^"\\\\])*"|'(?:\\\\.|[^'\\\\])*'|\`(?:\\\\.|[^\`\\\\])*\`|\\/\\/.*$|\\b(?:import|export|from|default|const|let|var|function|return|if|else|for|while|switch|case|break|continue|try|catch|finally|throw|new|class|interface|type|extends|implements|async|await|public|private|protected|readonly|static|fun|val|data|sealed|object|package|when|override|suspend|def|elif|pass|with|as|yield|lambda|struct|enum|impl|fn|pub|mut|match|true|false|null|undefined|None|True|False)\\b|\\b\\d+(?:\\.\\d+)?\\b|\\b[A-Z][A-Za-z0-9_]{2,}\\b)/g;
+      let out = "";
+      let last = 0;
+      let m;
+      while ((m = tokenRe.exec(line)) !== null) {
+        if (m.index > last) out += esc(line.slice(last, m.index));
+        const tok = m[0];
+        let cls = "tok-kw";
+        if (tok.startsWith("//")) cls = "tok-cmt";
+        else if (tok[0] === '"' || tok[0] === "'" || tok[0] === "\`") cls = "tok-str";
+        else if (/^\\d/.test(tok)) cls = "tok-num";
+        else if (/^[A-Z]/.test(tok) && tok !== "True" && tok !== "False" && tok !== "None") cls = "tok-type";
+        out += '<span class="' + cls + '">' + esc(tok) + "</span>";
+        last = m.index + tok.length;
+      }
+      if (last < line.length) out += esc(line.slice(last));
+      return out || " ";
+    }
+
+    function renderFileCodeHtml(content, language, startLine, endLine, wrapLines) {
+      const lines = String(content ?? "").replace(/\\r\\n/g, "\\n").split("\\n");
+      const rows = lines.map((line, idx) => {
+        const ln = idx + 1;
+        const isHl = typeof startLine === "number" && ln >= startLine && ln <= (endLine || startLine);
+        return '<tr class="fv-line' + (isHl ? " hl" : "") + '" data-fv-line="' + ln + '">' +
+          '<td class="fv-ln">' + ln + "</td>" +
+          '<td class="fv-code-cell">' + highlightCodeLine(line, language) + "</td>" +
+        "</tr>";
+      }).join("");
+      return '<div class="fv-code-wrap ' + (wrapLines ? "wrap" : "nowrap") + '" data-testid="mobile-file-viewer-code"><table class="fv-code-table"><tbody>' + rows + "</tbody></table></div>";
+    }
+
+    function openFileLinkFromEl(el) {
+      if (!el) return;
+      const target = el.getAttribute("data-file-target") || "";
+      const base = el.getAttribute("data-file-base") || "";
+      const label = (el.textContent || "").trim();
+      openMobileFileViewer(target, base, label);
+    }
+
+    async function openMobileFileViewer(rawTarget, basePath, displayLabel) {
+      if (!rawTarget) return;
+      fileViewerState.open = true;
+      fileViewerState.loading = true;
+      fileViewerState.rawTarget = rawTarget;
+      fileViewerState.basePath = basePath || "";
+      fileViewerState.displayLabel = displayLabel || extractMediaFileName(rawTarget);
+      fileViewerState.doc = null;
+      fileViewerState.error = null;
+      fileViewerState.mode = "preview";
+      document.getElementById("fileViewerModal").classList.add("open");
+      renderFileViewer();
+
+      try {
+        const params = new URLSearchParams({ path: rawTarget });
+        if (basePath) params.set("base", basePath);
+        const res = await apiFetch("/api/media/file?" + params.toString());
+        if (!fileViewerState.open || fileViewerState.rawTarget !== rawTarget) return;
+        fileViewerState.loading = false;
+        fileViewerState.doc = res;
+        fileViewerState.mode = res.kind === "markdown" ? "preview" : "source";
+        renderFileViewer();
+        if (typeof res.startLine === "number" && res.startLine > 0) {
+          setTimeout(() => {
+            const targetRow = document.querySelector('#fileViewerSheet [data-fv-line="' + res.startLine + '"]');
+            if (targetRow && typeof targetRow.scrollIntoView === "function") {
+              targetRow.scrollIntoView({ block: "center" });
+            }
+          }, 50);
+        }
+      } catch (err) {
+        if (!fileViewerState.open || fileViewerState.rawTarget !== rawTarget) return;
+        fileViewerState.loading = false;
+        fileViewerState.error = err && err.message ? err.message : "ファイルの読み込みに失敗しました";
+        renderFileViewer();
+      }
+    }
+
+    function closeFileViewer() {
+      fileViewerState.open = false;
+      const modal = document.getElementById("fileViewerModal");
+      if (modal) modal.classList.remove("open");
+      const sheet = document.getElementById("fileViewerSheet");
+      if (sheet) {
+        const vids = sheet.querySelectorAll("video");
+        vids.forEach((v) => { try { v.pause(); v.removeAttribute("src"); v.load(); } catch {} });
+        sheet.innerHTML = "";
+      }
+    }
+
+    function setFileViewerMode(mode) {
+      fileViewerState.mode = mode;
+      renderFileViewer();
+    }
+
+    function toggleFileViewerWrap() {
+      fileViewerState.wrapLines = !fileViewerState.wrapLines;
+      renderFileViewer();
+    }
+
+    async function copyFileViewerText(mode) {
+      const doc = fileViewerState.doc;
+      const text = mode === "path"
+        ? ((doc && doc.filePath) || fileViewerState.rawTarget || "")
+        : ((doc && typeof doc.content === "string") ? doc.content : ((doc && doc.filePath) || ""));
+      if (!text) return;
+      try {
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          await navigator.clipboard.writeText(text);
+        } else {
+          const ta = document.createElement("textarea");
+          ta.value = text;
+          ta.style.position = "fixed";
+          ta.style.opacity = "0";
+          document.body.appendChild(ta);
+          ta.select();
+          document.execCommand("copy");
+          ta.remove();
+        }
+        showToast(mode === "path" ? "パスをコピーしました" : "ファイル内容をコピーしました");
+      } catch {
+        showToast("コピーに失敗しました");
+      }
+    }
+
+    function renderFileViewer() {
+      const sheet = document.getElementById("fileViewerSheet");
+      if (!sheet) return;
+      const doc = fileViewerState.doc;
+      const title = (doc && doc.fileName) || fileViewerState.displayLabel || "ファイル";
+      const filePath = (doc && doc.filePath) || fileViewerState.rawTarget || "";
+      const badge = doc
+        ? (doc.language || (doc.kind === "image" ? "IMAGE" : doc.kind === "video" ? extractVideoFormatBadge(doc.fileName || filePath) : doc.kind.toUpperCase()))
+        : "";
+      const lineBadge = doc && typeof doc.startLine === "number"
+        ? (doc.endLine && doc.endLine > doc.startLine ? ("L" + doc.startLine + "-L" + doc.endLine) : ("L" + doc.startLine))
+        : "";
+      const canCopyContent = Boolean(doc && typeof doc.content === "string");
+
+      let tabsHtml = "";
+      if (doc && doc.kind === "markdown") {
+        tabsHtml =
+          '<div class="fv-tabs">' +
+            '<button type="button" class="fv-tab' + (fileViewerState.mode === "preview" ? " active" : "") + '" onclick="setFileViewerMode(\\'preview\\')">プレビュー</button>' +
+            '<button type="button" class="fv-tab' + (fileViewerState.mode === "source" ? " active" : "") + '" onclick="setFileViewerMode(\\'source\\')">ソース</button>' +
+            (fileViewerState.mode === "source"
+              ? '<button type="button" class="fv-tab' + (fileViewerState.wrapLines ? " active" : "") + '" style="margin-left:auto;" onclick="toggleFileViewerWrap()">折り返し</button>'
+              : "") +
+          "</div>";
+      } else if (doc && doc.kind === "code") {
+        tabsHtml =
+          '<div class="fv-tabs">' +
+            '<span class="chip neutral">' + esc(doc.lineCount || 0) + " 行 · " + esc(formatFileSize(doc.sizeBytes)) + "</span>" +
+            '<button type="button" class="fv-tab' + (fileViewerState.wrapLines ? " active" : "") + '" style="margin-left:auto;" onclick="toggleFileViewerWrap()">折り返し</button>' +
+          "</div>";
+      }
+
+      let bodyHtml = "";
+      if (fileViewerState.loading) {
+        bodyHtml = '<div style="display:flex;align-items:center;justify-content:center;gap:10px;padding:36px 12px;color:var(--muted);"><span class="spinner"></span><span>ファイルを読み込み中...</span></div>';
+      } else if (fileViewerState.error) {
+        bodyHtml =
+          '<div class="media-error" data-testid="mobile-file-viewer-error" style="flex-direction:column;align-items:flex-start;gap:8px;">' +
+            "<div><strong>ファイルを開けませんでした</strong></div>" +
+            "<div>" + esc(fileViewerState.error) + "</div>" +
+            '<button type="button" class="media-btn" onclick="openMobileFileViewer(fileViewerState.rawTarget, fileViewerState.basePath, fileViewerState.displayLabel)">再試行</button>' +
+          "</div>";
+      } else if (doc) {
+        const truncNotice = doc.truncated
+          ? '<div class="step-banner" style="padding:7px 10px;font-size:11.5px;">ファイルサイズが大きいため先頭 512 KB のみ表示しています（全体: ' + esc(formatFileSize(doc.sizeBytes)) + "）</div>"
+          : "";
+        if (doc.kind === "image") {
+          bodyHtml = renderImageCardHtml(doc.fileName, doc.filePath, "");
+        } else if (doc.kind === "video") {
+          bodyHtml = renderVideoCardHtml(doc.fileName, doc.filePath, "", null);
+        } else if (doc.kind === "markdown") {
+          bodyHtml = truncNotice + (
+            fileViewerState.mode === "source"
+              ? renderFileCodeHtml(doc.content || "", "Markdown", doc.startLine, doc.endLine, fileViewerState.wrapLines)
+              : '<div class="panel-box" data-testid="mobile-file-viewer-markdown">' + renderMarkdown(doc.content || "", doc.filePath) + "</div>"
+          );
+        } else if (doc.kind === "code") {
+          bodyHtml = truncNotice + renderFileCodeHtml(doc.content || "", doc.language, doc.startLine, doc.endLine, fileViewerState.wrapLines);
+        } else {
+          bodyHtml =
+            '<div class="panel-box" style="gap:8px;">' +
+              '<div style="font-size:13.5px;font-weight:600;">バイナリファイルのためテキスト表示できません</div>' +
+              '<div style="font-size:12px;color:var(--muted);">サイズ: ' + esc(formatFileSize(doc.sizeBytes)) + "</div>" +
+              '<button type="button" class="btn sm" onclick="copyFileViewerText(\\'path\\')">パスをコピー</button>' +
+            "</div>";
+        }
+      }
+
+      sheet.innerHTML =
+        '<div class="sheet-header">' +
+          '<div class="row">' +
+            '<div class="row-left" style="min-width:0;flex:1;">' +
+              (badge ? '<span class="chip code">' + esc(badge) + "</span>" : "") +
+              (lineBadge ? '<span class="chip running">' + esc(lineBadge) + "</span>" : "") +
+              '<span style="font-size:14px;font-weight:700;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">' + esc(title) + "</span>" +
+            "</div>" +
+            '<div style="display:flex;gap:6px;flex-shrink:0;">' +
+              (canCopyContent ? '<button type="button" class="btn sm" data-testid="mobile-file-viewer-copy" onclick="copyFileViewerText(\\'content\\')">コピー</button>' : "") +
+              '<button type="button" class="btn sm" onclick="closeFileViewer()">閉じる</button>' +
+            "</div>" +
+          "</div>" +
+        "</div>" +
+        '<div class="fv-path-bar">' +
+          '<span class="fv-path-text" title="' + escAttr(filePath) + '">' + esc(filePath) + "</span>" +
+          '<button type="button" class="btn sm" style="padding:2px 7px;font-size:10.5px;" onclick="copyFileViewerText(\\'path\\')">パス</button>' +
+        "</div>" +
+        tabsHtml +
+        '<div class="fv-body">' + bodyHtml + "</div>";
     }
 
     function normalizeActivityToolName(title) {
@@ -3643,7 +4994,8 @@ export function renderMobileFallbackHtml(): string {
       token = input;
       try {
         const snap = await apiFetch("/api/snapshot");
-        await apiFetch("/api/media/session", { method: "POST" }).catch(() => {});
+        const mediaSession = await apiFetch("/api/media/session", { method: "POST" }).catch(() => null);
+        mediaSig = (mediaSession && typeof mediaSession.mediaSig === "string") ? mediaSession.mediaSig : "";
         localStorage.setItem(TOKEN_KEY, token);
         applySnapshot(snap);
         enterApp();
@@ -3662,11 +5014,15 @@ export function renderMobileFallbackHtml(): string {
 
     function disconnect() {
       stopStream();
+      disconnectMobileTerminal(true);
+      resetMobileBrowser();
       closeMediaLightbox();
+      closeFileViewer();
       closeTaskSheet();
       fetch("/api/media/session", { method: "DELETE", credentials: "same-origin" }).catch(() => {});
       localStorage.removeItem(TOKEN_KEY);
       token = "";
+      mediaSig = "";
       snapshot = null;
       taskDetailCache.clear();
       document.getElementById("chatScroll").innerHTML = "";
@@ -3711,6 +5067,9 @@ export function renderMobileFallbackHtml(): string {
     function reconnect() {
       if (!token) return;
       startStream();
+      if (termState.autoConnect) {
+        reconnectMobileTerminal();
+      }
       showToast("再接続しました");
     }
 
@@ -3721,6 +5080,11 @@ export function renderMobileFallbackHtml(): string {
       document.querySelectorAll(".tab").forEach((b) => {
         b.classList.toggle("active", b.dataset.tab === tab);
       });
+      if (tab === "terminal") {
+        ensureMobileTerminalConnected();
+      } else if (tab === "browser") {
+        ensureMobileBrowserLoaded();
+      }
     }
 
     function setTaskSearch(val) {
@@ -3756,8 +5120,16 @@ export function renderMobileFallbackHtml(): string {
         badge.style.display = runningCount > 0 ? "inline-block" : "none";
         badge.textContent = String(runningCount);
       }
+      const browserTabsCount = ((snapshot && snapshot.browserTabs) || []).filter((tab) => tab && tab.url).length;
+      const browserBadge = document.getElementById("browserTabBadge");
+      if (browserBadge) {
+        browserBadge.style.display = browserTabsCount > 0 ? "inline-block" : "none";
+        browserBadge.textContent = String(browserTabsCount);
+      }
       renderChat();
       renderTasks();
+      renderMobileBrowserTabs();
+      renderTerminalProjects();
       renderSettings();
       if (openTaskId) {
         const prevTask = prevTasksById.get(openTaskId);
@@ -3786,6 +5158,20 @@ export function renderMobileFallbackHtml(): string {
       }
     }
 
+    function resolveMessageBasePath(m, linkedTask) {
+      if (linkedTask) {
+        const taskBase = buildTaskMarkdownBasePath(linkedTask);
+        if (taskBase) return taskBase;
+      }
+      const allMentions = [].concat(m.mentions || [], m.inferredMentions || []);
+      for (const ref of allMentions) {
+        if (ref && typeof ref.projectPath === "string" && ref.projectPath.trim()) {
+          return ref.projectPath.trim().replace(/[/\\\\]+$/, "") + "/__chat__.md";
+        }
+      }
+      return "";
+    }
+
     function buildChatMessageHtml(m, tasksById) {
       const mentions = (m.mentions || []).map((ref) =>
         '<span class="chip">@' + esc(ref.kind === "task" ? ("T" + ref.taskNumber) : ref.projectName) + "</span>"
@@ -3806,23 +5192,34 @@ export function renderMobileFallbackHtml(): string {
         : m.role === "taskEvent"
           ? '<div class="meta">' +
             (linkedTask ? ('<span class="chip code">T' + esc(linkedTask.taskNumber) + '</span><span class="chip ' + esc(linkedTask.status) + '">' + esc(statusLabel(linkedTask.status)) + "</span>") : "") +
-            (m.relatedTaskId ? '<span style="color:#a5b4fc;margin-left:auto;">詳細を開く →</span>' : "") +
             "</div>"
           : (mentions ? '<div class="meta">' + mentions + "</div>" : "");
       const imgAtts = (m.attachments || []).filter((a) => a.kind === "image" && a.id);
       const attHtml = imgAtts.length > 0
         ? '<div class="att-grid">' + imgAtts.map((a) => {
-            const url = "/api/attachments/" + encodeURIComponent(a.id);
+            const url = "/api/attachments/" + encodeURIComponent(a.id) + (mediaSig ? ("?sig=" + encodeURIComponent(mediaSig)) : "");
             const label = a.label || "Image";
-            return '<img class="att-thumb" loading="lazy" src="' + escAttr(url) + '" alt="' + escAttr(label) + '" onclick="openImageLightbox(this.src, this.alt)" />';
+            return '<img class="att-thumb" loading="lazy" src="' + escAttr(url) + '" alt="' + escAttr(label) + '" onclick="event.stopPropagation(); openImageLightbox(this.src, this.alt)" />';
           }).join("") + "</div>"
         : "";
-      const basePath = linkedTask ? buildTaskMarkdownBasePath(linkedTask) : "";
-      const bodyText = m.text || (m.isStreaming ? "..." : "");
+      const basePath = resolveMessageBasePath(m, linkedTask);
+      const rawText = String(m.text || "");
+      const bodyText = rawText || (m.isStreaming ? "..." : "");
       const bodyHtml = m.role === "user"
-        ? esc(bodyText)
+        ? '<div class="msg-body user-text">' + esc(bodyText) + "</div>"
         : renderMarkdown(bodyText, basePath);
-      return meta + attHtml + toolChipsHtml + bodyHtml;
+      const hasCopyableText = rawText.trim().length > 0;
+      const copyBtnHtml = hasCopyableText
+        ? '<button type="button" class="copy-btn" data-testid="mobile-msg-copy-btn" onclick="copyChatMessage(this, \\'' + escAttr(m.id) + '\\', event)">コピー</button>'
+        : "";
+      const openTaskBtnHtml = (m.role === "taskEvent" && m.relatedTaskId)
+        ? '<button type="button" class="btn sm" data-testid="mobile-open-task-btn" onclick="openTaskFromChat(\\'' + escAttr(m.relatedTaskId) + '\\')">' +
+            (linkedTask ? ("T" + esc(linkedTask.taskNumber) + " ") : "") + "タスク詳細を開く →</button>"
+        : "";
+      const footerHtml = (openTaskBtnHtml || copyBtnHtml)
+        ? '<div class="msg-actions">' + openTaskBtnHtml + copyBtnHtml + "</div>"
+        : "";
+      return meta + attHtml + toolChipsHtml + bodyHtml + footerHtml;
     }
 
     function renderChat() {
@@ -3849,14 +5246,15 @@ export function renderMobileFallbackHtml(): string {
       msgs.forEach((m, idx) => {
         activeIds.add(m.id);
         const linkedTask = m.relatedTaskId ? tasksById.get(m.relatedTaskId) : null;
-        const basePath = linkedTask ? buildTaskMarkdownBasePath(linkedTask) : "";
-        const isClickableTask = m.role === "taskEvent" && Boolean(m.relatedTaskId);
+        const basePath = resolveMessageBasePath(m, linkedTask);
+        const hasTask = m.role === "taskEvent" && Boolean(m.relatedTaskId);
         const sig = JSON.stringify([
           m.role,
           m.provider || "",
           m.isStreaming ? 1 : 0,
           m.text || "",
           basePath,
+          mediaSig,
           linkedTask ? linkedTask.status : "",
           (m.attachments || []).map((a) => a.id),
           (m.mentions || []).length,
@@ -3867,9 +5265,9 @@ export function renderMobileFallbackHtml(): string {
           node = document.createElement("div");
           node.setAttribute("data-msg-id", m.id);
         }
-        node.className = "msg " + m.role + (isClickableTask ? " clickable" : "");
-        node.onclick = isClickableTask ? () => openTaskFromChat(m.relatedTaskId) : null;
-        if (node.getAttribute("data-render-sig") !== sig) {
+        node.className = "msg " + m.role + (hasTask ? " has-task" : "");
+        node.onclick = null;
+        if (node.getAttribute("data-render-sig") !== sig && !hasActiveSelectionWithin(node)) {
           node.setAttribute("data-render-sig", sig);
           node.innerHTML = buildChatMessageHtml(m, tasksById);
           hydrateProtectedMedia(node);
@@ -4130,7 +5528,7 @@ export function renderMobileFallbackHtml(): string {
     async function openTaskSheet(taskId) {
       openTaskId = taskId;
       document.getElementById("taskModal").classList.add("open");
-      renderTaskSheet(taskId);
+      renderTaskSheet(taskId, true);
       startOpenTaskPolling(taskId);
       await fetchTaskDetail(taskId, { skipGit: false, silent: false });
     }
@@ -4139,7 +5537,10 @@ export function renderMobileFallbackHtml(): string {
       openTaskId = null;
       stopOpenTaskPolling();
       const shell = document.getElementById("taskSheetShell");
-      if (shell) shell._lastHtml = "";
+      if (shell) {
+        shell._lastHtml = "";
+        shell._renderedTaskId = null;
+      }
       document.getElementById("taskModal").classList.remove("open");
     }
 
@@ -4152,7 +5553,7 @@ export function renderMobileFallbackHtml(): string {
       const current = prefs.toolLogExpanded === null ? defaultExpanded : prefs.toolLogExpanded;
       prefs.toolLogExpanded = !current;
       taskUiPrefs.set(taskId, prefs);
-      if (openTaskId === taskId) renderTaskSheet(taskId);
+      if (openTaskId === taskId) renderTaskSheet(taskId, true);
     }
 
     function manualRefreshOpenTask() {
@@ -4160,13 +5561,16 @@ export function renderMobileFallbackHtml(): string {
       fetchTaskDetail(openTaskId, { skipGit: false, silent: false });
     }
 
-    function renderTaskSheet(taskId) {
+    function renderTaskSheet(taskId, forceRender) {
       const snapTask = ((snapshot && snapshot.tasks) || []).find((x) => x.id === taskId);
       const cached = taskDetailCache.get(taskId);
       const t = mergeTaskForDisplay(snapTask, cached && cached.task);
       if (!t) return;
 
       const shell = document.getElementById("taskSheetShell");
+      if (!forceRender && shell._renderedTaskId === taskId && hasActiveSelectionWithin(shell)) {
+        return;
+      }
       const prevBodyEl = shell.querySelector(".sheet-body");
       const prevScrollTop = prevBodyEl ? prevBodyEl.scrollTop : 0;
 
@@ -4217,8 +5621,11 @@ export function renderMobileFallbackHtml(): string {
         "</div>";
 
       const outputSectionHtml = hasOutput
-        ? '<div class="section-label"><span>' + (isRunning ? "ストリーミング出力" : "最新出力・完了レポート") + "</span>" +
-            (isRunning ? '<span class="row-left" style="font-size:10.5px;color:#a5b4fc;text-transform:none;"><span class="live-pulse"></span>更新中</span>' : "") +
+        ? '<div class="section-label">' +
+            '<span class="row-left"><span>' + (isRunning ? "ストリーミング出力" : "最新出力・完了レポート") + "</span>" +
+              (isRunning ? '<span class="row-left" style="font-size:10.5px;color:#a5b4fc;text-transform:none;"><span class="live-pulse"></span>更新中</span>' : "") +
+            "</span>" +
+            '<button type="button" class="copy-btn" data-testid="mobile-task-output-copy-btn" onclick="copyTaskField(this, \\'' + escAttr(t.id) + '\\', \\'latestOutput\\', event)">コピー</button>' +
           "</div>" +
           '<div class="panel-box" data-testid="mobile-task-output">' + renderMarkdown(t.latestOutput, basePath) + "</div>"
         : (isRunning
@@ -4243,8 +5650,11 @@ export function renderMobileFallbackHtml(): string {
             ? '<div style="display:flex;flex-direction:column;gap:7px;" data-testid="mobile-high-signal-activities">' +
               partitioned.highSignal.map((act) =>
                 '<div class="activity-item ' + esc(act.kind || "system") + '">' +
-                  '<div class="activity-head"><span>' + highSignalIcon(act.kind) + " " + esc(act.title) + "</span>" +
-                    (act.timestamp ? '<span class="activity-time">' + esc(formatShortTime(act.timestamp)) + "</span>" : "") +
+                  '<div class="activity-head"><span data-activity-title="1">' + highSignalIcon(act.kind) + " " + esc(act.title) + "</span>" +
+                    '<span class="row-left" style="flex-shrink:0;">' +
+                      (act.timestamp ? '<span class="activity-time">' + esc(formatShortTime(act.timestamp)) + "</span>" : "") +
+                      '<button type="button" class="copy-btn" onclick="copyActivityItem(this, event)">コピー</button>' +
+                    "</span>" +
                   "</div>" +
                   (act.detail ? '<pre class="detail-pre">' + esc(act.detail) + "</pre>" : "") +
                 "</div>"
@@ -4277,13 +5687,16 @@ export function renderMobileFallbackHtml(): string {
 
       const linksHtml = (t.previewURL || t.prUrl)
         ? '<div class="row-left">' +
-            (t.previewURL ? '<a class="btn sm primary" style="text-decoration:none;" href="' + esc(t.previewURL) + '" target="_blank" rel="noopener noreferrer">プレビューを開く ↗</a>' : "") +
+            (t.previewURL ? '<button type="button" class="btn sm primary" onclick="openPreviewFromTask(\\'' + escAttr(t.previewURL) + '\\')">アプリ内でプレビュー</button>' : "") +
+            (t.previewURL && !isLoopbackPreviewUrl(t.previewURL) ? '<a class="btn sm" style="text-decoration:none;" href="' + esc(t.previewURL) + '" target="_blank" rel="noopener noreferrer">外部で開く ↗</a>' : "") +
             (t.prUrl ? '<a class="btn sm" style="text-decoration:none;" href="' + esc(t.prUrl) + '" target="_blank" rel="noopener noreferrer">PR を開く ↗</a>' : "") +
           "</div>"
         : "";
 
       const worktreeHtml = (wt && wt.hasWorktree) || t.worktreeBranch || t.landError
-        ? '<div class="section-label"><span>Git Worktree</span></div>' +
+        ? '<div class="section-label"><span>Git Worktree</span>' +
+            '<button type="button" class="copy-btn" onclick="copyTaskField(this, \\'' + escAttr(t.id) + '\\', \\'worktree\\', event)">コピー</button>' +
+          "</div>" +
           '<div class="panel-box">' +
             '<div class="row-left">' +
               (t.worktreeBranch ? '<span class="chip code">' + esc(t.worktreeBranch) + "</span>" : "") +
@@ -4296,7 +5709,15 @@ export function renderMobileFallbackHtml(): string {
         : "";
 
       const gitStatusHtml = gitStatus && !(wt && wt.diffSummary)
-        ? '<div class="section-label"><span>Git Status</span></div><pre class="detail-pre">' + esc(gitStatus) + "</pre>"
+        ? '<div class="section-label"><span>Git Status</span>' +
+            '<button type="button" class="copy-btn" onclick="copyTaskField(this, \\'' + escAttr(t.id) + '\\', \\'gitStatus\\', event)">コピー</button>' +
+          '</div><pre class="detail-pre">' + esc(gitStatus) + "</pre>"
+        : "";
+
+      const summarySectionHtml = t.summary
+        ? '<div class="section-label"><span>概要</span>' +
+            '<button type="button" class="copy-btn" data-testid="mobile-task-summary-copy-btn" onclick="copyTaskField(this, \\'' + escAttr(t.id) + '\\', \\'summary\\', event)">コピー</button>' +
+          '</div><div class="panel-box">' + renderMarkdown(t.summary, basePath) + "</div>"
         : "";
 
       const nextHtml =
@@ -4313,11 +5734,11 @@ export function renderMobileFallbackHtml(): string {
               '<button class="btn sm" onclick="closeTaskSheet()">閉じる</button>' +
             "</div>" +
           "</div>" +
-          '<div style="font-size:15px;font-weight:700;line-height:1.35;word-break:break-word;">' + esc(t.title) + "</div>" +
+          '<div class="task-detail-title">' + esc(t.title) + "</div>" +
         "</div>" +
         '<div class="sheet-body">' +
           stepBannerHtml +
-          (t.summary ? ('<div class="panel-box">' + renderMarkdown(t.summary, basePath) + "</div>") : "") +
+          summarySectionHtml +
           actionsHtml +
           linksHtml +
           outputSectionHtml +
@@ -4327,6 +5748,7 @@ export function renderMobileFallbackHtml(): string {
         "</div>";
 
       if (shell._lastHtml === nextHtml) return;
+      shell._renderedTaskId = taskId;
       shell._lastHtml = nextHtml;
       shell.innerHTML = nextHtml;
 
@@ -4399,6 +5821,952 @@ export function renderMobileFallbackHtml(): string {
         " · Projects: " + (snapshot.projects || []).length +
         " · Tasks: " + (snapshot.tasks || []).length;
     }
+
+    // --- Mobile Web UI Browser / Local Proxy Preview ---
+    const browserState = {
+      selectedTabId: null,
+      customUrl: null,
+      loadedFrameSrc: "",
+      currentDisplayUrl: "",
+      isProxied: false,
+      userPinned: false,
+    };
+
+    function isLoopbackHostName(host) {
+      const h = String(host || "").trim().toLowerCase().replace(/^\\[|\\]$/g, "").replace(/\\.+$/, "");
+      return h === "localhost" || h === "::1" || h === "127.0.0.1" || /^127\\.\\d{1,3}\\.\\d{1,3}\\.\\d{1,3}$/.test(h);
+    }
+
+    function isLoopbackPreviewUrl(rawUrl) {
+      try {
+        const u = new URL(String(rawUrl || "").trim());
+        if (u.protocol !== "http:" && u.protocol !== "https:") return false;
+        return isLoopbackHostName(u.hostname);
+      } catch {
+        return false;
+      }
+    }
+
+    function normalizeBrowserInputUrl(raw) {
+      const trimmed = String(raw || "").trim();
+      if (!trimmed) return "";
+      if (/^https?:\\/\\//i.test(trimmed)) return trimmed;
+      const hostCandidate = trimmed.split("/")[0].split("?")[0].split(":")[0];
+      const scheme = isLoopbackHostName(hostCandidate) ? "http://" : "https://";
+      return scheme + trimmed;
+    }
+
+    function buildProxyFrameSrc(rawUrl) {
+      const normalized = normalizeBrowserInputUrl(rawUrl);
+      if (!normalized) return null;
+      try {
+        const u = new URL(normalized);
+        if (u.protocol !== "http:" && u.protocol !== "https:") return null;
+        if (isLoopbackHostName(u.hostname)) {
+          const scheme = u.protocol === "https:" ? "https" : "http";
+          const port = u.port || (scheme === "https" ? "443" : "80");
+          const hostSeg = u.hostname.replace(/^\\[|\\]$/g, "");
+          const p = u.pathname && u.pathname.startsWith("/") ? u.pathname : "/";
+          return {
+            displayUrl: normalized,
+            frameSrc: "/proxy/" + scheme + "/" + hostSeg + "/" + port + p + u.search + u.hash,
+            isProxied: true,
+          };
+        }
+        return { displayUrl: normalized, frameSrc: normalized, isProxied: false };
+      } catch {
+        return null;
+      }
+    }
+
+    function resetMobileBrowser() {
+      browserState.selectedTabId = null;
+      browserState.customUrl = null;
+      browserState.loadedFrameSrc = "";
+      browserState.currentDisplayUrl = "";
+      browserState.isProxied = false;
+      browserState.userPinned = false;
+      const frame = document.getElementById("browserFrame");
+      if (frame) {
+        frame.removeAttribute("src");
+        frame.classList.remove("visible");
+      }
+      const empty = document.getElementById("browserEmpty");
+      if (empty) empty.style.display = "flex";
+    }
+
+    function resolveActiveBrowserTargetUrl() {
+      if (browserState.customUrl) return browserState.customUrl;
+      const tabs = ((snapshot && snapshot.browserTabs) || []).filter((t) => t && t.url);
+      if (tabs.length === 0) return "";
+      if (browserState.selectedTabId) {
+        const found = tabs.find((t) => t.id === browserState.selectedTabId);
+        if (found) return found.url;
+      }
+      const activeId = snapshot && snapshot.activeBrowserTabId;
+      const activeTab = activeId ? tabs.find((t) => t.id === activeId) : null;
+      const chosen = activeTab || tabs[0];
+      browserState.selectedTabId = chosen.id;
+      return chosen.url;
+    }
+
+    function renderMobileBrowserTabs() {
+      const strip = document.getElementById("browserTabsStrip");
+      if (!strip) return;
+      const tabs = ((snapshot && snapshot.browserTabs) || []).filter((t) => t && t.url);
+      const macActiveId = snapshot && snapshot.activeBrowserTabId;
+
+      if (!browserState.userPinned && !browserState.customUrl && macActiveId && tabs.some((t) => t.id === macActiveId)) {
+        browserState.selectedTabId = macActiveId;
+      } else if (browserState.selectedTabId && !tabs.some((t) => t.id === browserState.selectedTabId)) {
+        browserState.selectedTabId = macActiveId && tabs.some((t) => t.id === macActiveId)
+          ? macActiveId
+          : (tabs[0] ? tabs[0].id : null);
+      }
+
+      const parts = [];
+      if (browserState.customUrl) {
+        parts.push(
+          '<button type="button" class="browser-tab-pill active" onclick="clearCustomPreviewUrl()">' +
+            '<span class="browser-tab-title">プレビュー: ' + esc(browserState.customUrl.replace(/^https?:\\/\\//i, "")) + '</span>' +
+            '<span>×</span>' +
+          '</button>'
+        );
+      }
+      for (const tab of tabs) {
+        const isSelected = !browserState.customUrl && browserState.selectedTabId === tab.id;
+        const isMacActive = macActiveId === tab.id;
+        const label = (tab.title || tab.url || "Tab").trim();
+        parts.push(
+          '<button type="button" class="browser-tab-pill' + (isSelected ? " active" : "") + '" data-browser-tab-id="' + escAttr(tab.id) + '" onclick="selectMobileBrowserTab(\\'' + escAttr(tab.id) + '\\')">' +
+            (isMacActive ? '<span class="browser-tab-mac-dot" title="Mac でアクティブ"></span>' : "") +
+            '<span class="browser-tab-title">' + esc(label) + '</span>' +
+          '</button>'
+        );
+      }
+      strip.innerHTML = parts.length > 0
+        ? parts.join("")
+        : '<span style="font-size:11.5px;color:var(--muted);">Mac の右ペインブラウザで開いているタブはありません</span>';
+
+      if (currentTab === "browser") {
+        ensureMobileBrowserLoaded();
+      }
+    }
+
+    function loadMobileBrowserUrl(rawUrl, forceReload) {
+      const frame = document.getElementById("browserFrame");
+      const empty = document.getElementById("browserEmpty");
+      const urlInput = document.getElementById("browserUrlInput");
+      const badge = document.getElementById("browserModeBadge");
+      const extBtn = document.getElementById("browserExternalBtn");
+      if (!frame || !empty) return;
+
+      const resolved = buildProxyFrameSrc(rawUrl);
+      if (!resolved) {
+        browserState.loadedFrameSrc = "";
+        browserState.currentDisplayUrl = "";
+        browserState.isProxied = false;
+        frame.removeAttribute("src");
+        frame.classList.remove("visible");
+        empty.style.display = "flex";
+        if (badge) badge.style.display = "none";
+        if (extBtn) extBtn.style.display = "none";
+        return;
+      }
+
+      browserState.currentDisplayUrl = resolved.displayUrl;
+      browserState.isProxied = resolved.isProxied;
+      if (urlInput && document.activeElement !== urlInput) {
+        urlInput.value = resolved.displayUrl;
+      }
+      if (badge) {
+        badge.style.display = "inline-block";
+        badge.textContent = resolved.isProxied ? "Mac経由" : "Web";
+        badge.className = "browser-mode-badge" + (resolved.isProxied ? "" : " direct");
+      }
+      if (extBtn) {
+        extBtn.style.display = "inline-flex";
+      }
+      empty.style.display = "none";
+      frame.classList.add("visible");
+
+      if (forceReload || browserState.loadedFrameSrc !== resolved.frameSrc) {
+        browserState.loadedFrameSrc = resolved.frameSrc;
+        frame.src = resolved.frameSrc;
+      }
+    }
+
+    function ensureMobileBrowserLoaded() {
+      const targetUrl = resolveActiveBrowserTargetUrl();
+      loadMobileBrowserUrl(targetUrl, false);
+    }
+
+    function selectMobileBrowserTab(tabId) {
+      browserState.customUrl = null;
+      browserState.selectedTabId = tabId;
+      browserState.userPinned = true;
+      renderMobileBrowserTabs();
+      ensureMobileBrowserLoaded();
+    }
+
+    function clearCustomPreviewUrl() {
+      browserState.customUrl = null;
+      browserState.userPinned = false;
+      renderMobileBrowserTabs();
+      ensureMobileBrowserLoaded();
+    }
+
+    function openPreviewFromTask(rawUrl) {
+      const normalized = normalizeBrowserInputUrl(rawUrl);
+      if (!normalized) return;
+      closeTaskSheet();
+      browserState.customUrl = normalized;
+      browserState.userPinned = true;
+      switchTab("browser");
+      renderMobileBrowserTabs();
+      loadMobileBrowserUrl(normalized, true);
+    }
+
+    function submitBrowserUrl() {
+      const input = document.getElementById("browserUrlInput");
+      if (!input) return;
+      const normalized = normalizeBrowserInputUrl(input.value);
+      if (!normalized) return;
+      browserState.customUrl = normalized;
+      browserState.userPinned = true;
+      renderMobileBrowserTabs();
+      loadMobileBrowserUrl(normalized, true);
+    }
+
+    function browserReload() {
+      const frame = document.getElementById("browserFrame");
+      if (frame && browserState.loadedFrameSrc) {
+        try {
+          frame.contentWindow.location.reload();
+          return;
+        } catch {}
+        frame.src = browserState.loadedFrameSrc;
+      }
+    }
+
+    function browserGoBack() {
+      const frame = document.getElementById("browserFrame");
+      if (!frame) return;
+      try { frame.contentWindow.history.back(); } catch {}
+    }
+
+    function browserGoForward() {
+      const frame = document.getElementById("browserFrame");
+      if (!frame) return;
+      try { frame.contentWindow.history.forward(); } catch {}
+    }
+
+    function browserOpenExternal() {
+      const url = browserState.isProxied ? browserState.loadedFrameSrc : browserState.currentDisplayUrl;
+      if (url) window.open(url, "_blank", "noopener,noreferrer");
+    }
+
+    // --- Mobile Web UI Terminal (WebSocket PTY) ---
+    const TERM_MAX_AUTO_RETRIES = 5;
+    const TERM_CONNECT_TIMEOUT_MS = 10000;
+    const TERM_PING_INTERVAL_MS = 20000;
+    const TERM_MAX_BUFFER_LINES = 1500;
+    const TERM_ANSI_COLORS = [
+      "#27272a", "#f87171", "#34d399", "#fbbf24", "#60a5fa", "#c084fc", "#22d3ee", "#e4e4e7",
+      "#71717a", "#fca5a5", "#6ee7b7", "#fcd34d", "#93c5fd", "#d8b4fe", "#67e8f9", "#fafafa",
+    ];
+    const termState = {
+      ws: null,
+      status: "disconnected", // disconnected | connecting | connected | reconnecting | exited | error
+      statusDetail: "未接続",
+      lastError: null,
+      session: null,
+      sessionId: null,
+      selectedProjectPath: "",
+      lastSeq: -1,
+      autoConnect: false,
+      retryAttempt: 0,
+      retryTimer: null,
+      connectTimeoutTimer: null,
+      pingTimer: null,
+      lastPongAt: 0,
+      openedInAttempt: false,
+      readyInAttempt: false,
+      autoFollow: true,
+      cols: 80,
+      rows: 24,
+      rawBuffer: "",
+    };
+
+    function buildMobileTerminalWsUrl() {
+      const proto = location.protocol === "https:" ? "wss:" : "ws:";
+      const params = new URLSearchParams();
+      if (token) params.set("token", token);
+      if (termState.sessionId) params.set("sessionId", termState.sessionId);
+      if (termState.selectedProjectPath) params.set("projectPath", termState.selectedProjectPath);
+      params.set("cols", String(termState.cols));
+      params.set("rows", String(termState.rows));
+      if (termState.sessionId && termState.lastSeq >= 0) {
+        params.set("afterSeq", String(termState.lastSeq));
+      }
+      return proto + "//" + location.host + "/api/terminal/ws?" + params.toString();
+    }
+
+    function measureTerminalDimensions() {
+      const el = document.getElementById("termOutput");
+      if (!el) return { cols: 80, rows: 24 };
+      const w = Math.max(0, el.clientWidth - 24);
+      const h = Math.max(0, el.clientHeight - 20);
+      if (w < 60 || h < 60) return { cols: termState.cols, rows: termState.rows };
+      const cols = Math.max(32, Math.min(240, Math.floor(w / 7.5)));
+      const rows = Math.max(8, Math.min(120, Math.floor(h / 18.2)));
+      return { cols, rows };
+    }
+
+    function renderTerminalProjects() {
+      const select = document.getElementById("termProjectSelect");
+      if (!select) return;
+      const projects = (snapshot && snapshot.projects) || [];
+      const current = termState.selectedProjectPath || "";
+      const optionsHtml = ['<option value="">Home (~)</option>'].concat(
+        projects.map((p) => {
+          const pPath = p.path || "";
+          const label = (p.name || pPath) + (p.gitBranch ? " (" + p.gitBranch + ")" : "");
+          return '<option value="' + escAttr(pPath) + '">' + esc(label) + "</option>";
+        }),
+      ).join("");
+      if (select._lastHtml !== optionsHtml) {
+        select._lastHtml = optionsHtml;
+        select.innerHTML = optionsHtml;
+      }
+      select.value = current;
+    }
+
+    function renderAnsiToHtml(raw) {
+      const lines = [[]];
+      let curCol = 0;
+      let style = { fg: null, bg: null, bold: false, dim: false };
+      let i = 0;
+      const n = raw.length;
+      const ensureLine = () => lines[lines.length - 1];
+
+      const writeChar = (ch) => {
+        const line = ensureLine();
+        while (line.length < curCol) line.push({ ch: " ", fg: null, bg: null, bold: false, dim: false });
+        line[curCol] = { ch, fg: style.fg, bg: style.bg, bold: style.bold, dim: style.dim };
+        curCol += 1;
+      };
+
+      while (i < n) {
+        const ch = raw[i];
+        if (ch === "\\x1b") {
+          const next = raw[i + 1];
+          if (next === "[") {
+            let j = i + 2;
+            while (j < n && (raw.charCodeAt(j) < 0x40 || raw.charCodeAt(j) > 0x7e)) j += 1;
+            const paramsRaw = raw.slice(i + 2, j);
+            const cmd = j < n ? raw[j] : "";
+            i = j + 1;
+            if (!paramsRaw.startsWith("?") && !paramsRaw.startsWith(">") && !paramsRaw.startsWith("=")) {
+              const parts = paramsRaw ? paramsRaw.split(";").map((x) => parseInt(x, 10) || 0) : [0];
+              if (cmd === "m") {
+                for (let k = 0; k < parts.length; k += 1) {
+                  const c = parts[k];
+                  if (c === 0) style = { fg: null, bg: null, bold: false, dim: false };
+                  else if (c === 1) style.bold = true;
+                  else if (c === 2) style.dim = true;
+                  else if (c === 22) { style.bold = false; style.dim = false; }
+                  else if (c >= 30 && c <= 37) style.fg = TERM_ANSI_COLORS[c - 30];
+                  else if (c === 39) style.fg = null;
+                  else if (c >= 40 && c <= 47) style.bg = TERM_ANSI_COLORS[c - 40];
+                  else if (c === 49) style.bg = null;
+                  else if (c >= 90 && c <= 97) style.fg = TERM_ANSI_COLORS[8 + (c - 90)];
+                  else if (c >= 100 && c <= 107) style.bg = TERM_ANSI_COLORS[8 + (c - 100)];
+                }
+              } else if (cmd === "J" && (parts[0] === 2 || parts[0] === 3)) {
+                lines.length = 0;
+                lines.push([]);
+                curCol = 0;
+              } else if (cmd === "K") {
+                const line = ensureLine();
+                if (parts[0] === 0) line.length = Math.min(line.length, curCol);
+                else if (parts[0] === 2) line.length = 0;
+              }
+            }
+            continue;
+          }
+          if (next === "]") {
+            let j = i + 2;
+            while (j < n && raw[j] !== "\\x07") {
+              if (raw[j] === "\\x1b" && raw[j + 1] === "\\\\") { j += 1; break; }
+              j += 1;
+            }
+            i = j + 1;
+            continue;
+          }
+          if (next === "(" || next === ")" || next === "*" || next === "+") {
+            i += 3;
+            continue;
+          }
+          i += 2;
+          continue;
+        }
+        if (ch === "\\r") {
+          curCol = 0;
+          i += 1;
+          continue;
+        }
+        if (ch === "\\n") {
+          lines.push([]);
+          if (lines.length > TERM_MAX_BUFFER_LINES) lines.shift();
+          curCol = 0;
+          i += 1;
+          continue;
+        }
+        if (ch === "\\b") {
+          if (curCol > 0) curCol -= 1;
+          i += 1;
+          continue;
+        }
+        if (ch === "\\t") {
+          const stop = (Math.floor(curCol / 8) + 1) * 8;
+          while (curCol < stop) writeChar(" ");
+          i += 1;
+          continue;
+        }
+        if (ch.charCodeAt(0) >= 0x20) {
+          writeChar(ch);
+        }
+        i += 1;
+      }
+
+      return lines.map((line) => {
+        if (line.length === 0) return "";
+        let html = "";
+        let spanText = "";
+        let spanKey = "";
+        let spanStyle = "";
+        const flush = () => {
+          if (!spanText) return;
+          if (spanStyle) html += '<span style="' + spanStyle + '">' + esc(spanText) + "</span>";
+          else html += esc(spanText);
+          spanText = "";
+        };
+        for (const cell of line) {
+          const key = (cell.fg || "") + "|" + (cell.bg || "") + "|" + (cell.bold ? "1" : "0") + "|" + (cell.dim ? "1" : "0");
+          if (key !== spanKey) {
+            flush();
+            spanKey = key;
+            const css = [];
+            if (cell.fg) css.push("color:" + cell.fg);
+            if (cell.bg) css.push("background:" + cell.bg);
+            if (cell.bold) css.push("font-weight:700");
+            if (cell.dim) css.push("opacity:0.65");
+            spanStyle = css.join(";");
+          }
+          spanText += cell.ch;
+        }
+        flush();
+        return html;
+      }).join("\\n");
+    }
+
+    function renderMobileTerminal() {
+      const outEl = document.getElementById("termOutput");
+      const statusPill = document.getElementById("termStatusPill");
+      const statusDot = document.getElementById("termStatusDot");
+      const statusLabelEl = document.getElementById("termStatusLabel");
+      const cwdEl = document.getElementById("termCwdText");
+      const metaEl = document.getElementById("termShellMeta");
+      const overlay = document.getElementById("termOverlay");
+      const overlayCard = document.getElementById("termOverlayCard");
+      const overlaySpinner = document.getElementById("termOverlaySpinner");
+      const overlayTitle = document.getElementById("termOverlayTitle");
+      const overlayDetail = document.getElementById("termOverlayDetail");
+      const overlayHint = document.getElementById("termOverlayHint");
+      const overlayReconnectBtn = document.getElementById("termOverlayReconnectBtn");
+      const overlayRestartBtn = document.getElementById("termOverlayRestartBtn");
+      const banner = document.getElementById("termBanner");
+      const bannerText = document.getElementById("termBannerText");
+      const bannerBtn = document.getElementById("termBannerActionBtn");
+      const inputEl = document.getElementById("termCommandInput");
+      const sendBtn = document.getElementById("termSendBtn");
+      if (!outEl) return;
+
+      const isConnected = termState.status === "connected";
+      const labelMap = {
+        connected: "接続中",
+        connecting: "接続中...",
+        reconnecting: "再接続中",
+        exited: "終了",
+        error: "エラー",
+        disconnected: "未接続",
+      };
+      statusPill.className = "term-status-pill " + termState.status;
+      statusDot.className = "dot" + (termState.status === "connected" ? " live" : termState.status === "error" ? " err" : termState.status === "connecting" || termState.status === "reconnecting" || termState.status === "exited" ? " warn" : "");
+      statusLabelEl.textContent = labelMap[termState.status] || "未接続";
+
+      const cwdText = (termState.session && termState.session.cwd) || termState.selectedProjectPath || "~";
+      cwdEl.textContent = cwdText.replace(/^\\/(Users|home)\\/[^/]+/, "~");
+      const shellName = (termState.session && termState.session.shellName) || "shell";
+      const backend = termState.session && termState.session.backend ? " · " + termState.session.backend : "";
+      metaEl.textContent = shellName + backend;
+
+      const rendered = renderAnsiToHtml(termState.rawBuffer);
+      if (outEl._lastHtml !== rendered) {
+        outEl._lastHtml = rendered;
+        outEl.innerHTML = rendered;
+        if (termState.autoFollow) {
+          outEl.scrollTop = outEl.scrollHeight;
+        }
+      }
+
+      const hasOutput = termState.rawBuffer.trim().length > 0;
+      const showOverlay = !hasOutput && !isConnected;
+      overlay.classList.toggle("open", showOverlay);
+      if (showOverlay) {
+        const isSpinning = termState.status === "connecting" || termState.status === "reconnecting";
+        overlayCard.className = "term-overlay-card" + (termState.status === "error" ? " error" : "");
+        overlaySpinner.style.display = isSpinning ? "inline-block" : "none";
+        overlayTitle.textContent =
+          termState.status === "error" ? "ターミナルに接続できませんでした"
+          : termState.status === "reconnecting" ? ("自動再接続中 (" + termState.retryAttempt + "/" + TERM_MAX_AUTO_RETRIES + ")")
+          : termState.status === "exited" ? "シェルプロセスが終了しました"
+          : termState.status === "connecting" ? "シェルに接続中..."
+          : "ターミナル未接続";
+        overlayDetail.textContent = termState.lastError || termState.statusDetail || "";
+        overlayHint.textContent =
+          termState.status === "error" || termState.status === "reconnecting"
+            ? "デスクトップ版 Conductor のリモートアクセス状態とネットワーク接続を確認してください。"
+            : "";
+        overlayReconnectBtn.style.display = termState.status === "connecting" ? "none" : "inline-flex";
+        overlayReconnectBtn.textContent = termState.status === "reconnecting" ? "今すぐ再接続" : "再接続";
+        overlayRestartBtn.style.display = termState.status === "exited" ? "inline-flex" : "none";
+      }
+
+      let showBanner = false;
+      let bannerKind = "warn";
+      let bText = "";
+      let bAction = "再接続";
+      if (termState.status === "exited") {
+        showBanner = true;
+        bannerKind = "warn";
+        const codeText = termState.session && typeof termState.session.exitCode === "number" ? " (exit: " + termState.session.exitCode + ")" : "";
+        bText = "シェルプロセスが終了しました" + codeText;
+        bAction = "再起動";
+      } else if (termState.status === "error" && hasOutput) {
+        showBanner = true;
+        bannerKind = "error";
+        bText = termState.lastError || termState.statusDetail || "接続エラーが発生しました";
+        bAction = "再接続";
+      } else if (termState.status === "reconnecting" && hasOutput) {
+        showBanner = true;
+        bannerKind = "warn";
+        bText = (termState.lastError ? termState.lastError + " · " : "") + "再接続中 (" + termState.retryAttempt + "/" + TERM_MAX_AUTO_RETRIES + ")";
+        bAction = "今すぐ再接続";
+      } else if (termState.status === "disconnected" && hasOutput) {
+        showBanner = true;
+        bannerKind = "warn";
+        bText = termState.statusDetail || "接続が切断されました";
+        bAction = "再接続";
+      }
+      banner.className = "term-banner " + bannerKind + (showBanner ? " open" : "");
+      bannerText.textContent = bText;
+      bannerBtn.textContent = bAction;
+
+      inputEl.disabled = !isConnected;
+      sendBtn.disabled = !isConnected;
+      document.querySelectorAll("[data-term-ctrl]").forEach((btn) => { btn.disabled = !isConnected; });
+    }
+
+    function clearTerminalTimers() {
+      if (termState.retryTimer) { clearTimeout(termState.retryTimer); termState.retryTimer = null; }
+      if (termState.connectTimeoutTimer) { clearTimeout(termState.connectTimeoutTimer); termState.connectTimeoutTimer = null; }
+      if (termState.pingTimer) { clearInterval(termState.pingTimer); termState.pingTimer = null; }
+    }
+
+    function disconnectMobileTerminal(resetSession) {
+      clearTerminalTimers();
+      const ws = termState.ws;
+      termState.ws = null;
+      if (ws) {
+        ws.onopen = null;
+        ws.onmessage = null;
+        ws.onerror = null;
+        ws.onclose = null;
+        try { ws.close(1000, "Client disconnect"); } catch {}
+      }
+      if (resetSession) {
+        termState.autoConnect = false;
+        termState.session = null;
+        termState.sessionId = null;
+        termState.lastSeq = -1;
+        termState.retryAttempt = 0;
+        termState.rawBuffer = "";
+        termState.lastError = null;
+        termState.status = "disconnected";
+        termState.statusDetail = "未接続";
+        renderMobileTerminal();
+      }
+    }
+
+    function ensureMobileTerminalConnected() {
+      termState.autoConnect = true;
+      renderTerminalProjects();
+      if (!token) return;
+      if (termState.ws && (termState.ws.readyState === WebSocket.OPEN || termState.ws.readyState === WebSocket.CONNECTING)) {
+        renderMobileTerminal();
+        return;
+      }
+      if (termState.status === "exited") {
+        renderMobileTerminal();
+        return;
+      }
+      connectMobileTerminal(false);
+    }
+
+    function reconnectMobileTerminal() {
+      termState.autoConnect = true;
+      termState.retryAttempt = 0;
+      termState.lastError = null;
+      connectMobileTerminal(false);
+    }
+
+    async function diagnoseTerminalHandshakeFailure() {
+      try {
+        const res = await fetch("/api/terminal/sessions", {
+          headers: { Authorization: "Bearer " + token },
+          credentials: "same-origin",
+        });
+        if (res.status === 401 || res.status === 403) {
+          return { reason: "認証エラー (HTTP " + res.status + "): Bearer Token を確認してください", nonRetryable: true };
+        }
+        if (res.status === 404) {
+          return { reason: "サーバーがターミナル機能に対応していません (HTTP 404)。デスクトップ版 Conductor を更新してください。", nonRetryable: true };
+        }
+        if (res.status === 426) {
+          return { reason: "WebSocket アップグレードが拒否されました (HTTP 426)。プロキシ設定を確認してください。", nonRetryable: true };
+        }
+        if (!res.ok) {
+          return { reason: "ターミナルサーバーエラー (HTTP " + res.status + ")", nonRetryable: false };
+        }
+        return { reason: "WebSocket 接続が確立できませんでした（プロキシまたはネットワークにより WS が遮断された可能性があります）", nonRetryable: false };
+      } catch {
+        return { reason: "サーバーに到達できません。ネットワーク接続と Conductor の起動状態を確認してください。", nonRetryable: false };
+      }
+    }
+
+    function scheduleTerminalRetry(reason, nonRetryable) {
+      if (!termState.autoConnect) return;
+      if (nonRetryable || termState.retryAttempt >= TERM_MAX_AUTO_RETRIES) {
+        termState.status = "error";
+        termState.lastError = reason;
+        termState.statusDetail = reason;
+        renderMobileTerminal();
+        return;
+      }
+      termState.retryAttempt += 1;
+      const delayMs = Math.min(8000, 1000 * Math.pow(2, termState.retryAttempt - 1));
+      termState.status = "reconnecting";
+      termState.lastError = reason;
+      termState.statusDetail = reason + "（" + Math.round(delayMs / 1000) + "秒後に再接続）";
+      renderMobileTerminal();
+      termState.retryTimer = setTimeout(() => {
+        termState.retryTimer = null;
+        if (termState.autoConnect) {
+          connectMobileTerminal(true);
+        }
+      }, delayMs);
+    }
+
+    function connectMobileTerminal(isRetry) {
+      disconnectMobileTerminal(false);
+      if (!token) {
+        termState.status = "error";
+        termState.lastError = "Bearer Token が設定されていません";
+        termState.statusDetail = termState.lastError;
+        renderMobileTerminal();
+        return;
+      }
+
+      const dims = measureTerminalDimensions();
+      termState.cols = dims.cols;
+      termState.rows = dims.rows;
+      termState.openedInAttempt = false;
+      termState.readyInAttempt = false;
+      termState.status = isRetry || termState.sessionId ? "reconnecting" : "connecting";
+      termState.statusDetail = isRetry ? "再接続中..." : "シェルに接続中...";
+      renderMobileTerminal();
+
+      let ws;
+      try {
+        ws = new WebSocket(buildMobileTerminalWsUrl());
+      } catch (err) {
+        scheduleTerminalRetry("WebSocket URL が不正です: " + (err && err.message ? err.message : String(err)), true);
+        return;
+      }
+      termState.ws = ws;
+
+      termState.connectTimeoutTimer = setTimeout(() => {
+        if (termState.ws !== ws || termState.readyInAttempt) return;
+        const msg = termState.openedInAttempt
+          ? "ターミナルセッションの起動がタイムアウトしました（10秒）"
+          : "WebSocket 接続がタイムアウトしました（10秒）";
+        disconnectMobileTerminal(false);
+        scheduleTerminalRetry(msg, false);
+      }, TERM_CONNECT_TIMEOUT_MS);
+
+      ws.onopen = () => {
+        if (termState.ws !== ws) return;
+        termState.openedInAttempt = true;
+        termState.lastPongAt = Date.now();
+        termState.pingTimer = setInterval(() => {
+          if (termState.ws !== ws || ws.readyState !== WebSocket.OPEN) return;
+          if (Date.now() - termState.lastPongAt > TERM_PING_INTERVAL_MS * 2.5) {
+            disconnectMobileTerminal(false);
+            scheduleTerminalRetry("サーバーからの応答が途絶えました（ハートビートタイムアウト）", false);
+            return;
+          }
+          try { ws.send(JSON.stringify({ type: "ping", ts: Date.now() })); } catch {}
+        }, TERM_PING_INTERVAL_MS);
+      };
+
+      ws.onmessage = (ev) => {
+        if (termState.ws !== ws) return;
+        termState.lastPongAt = Date.now();
+        let msg;
+        try {
+          msg = JSON.parse(String(ev.data || ""));
+        } catch {
+          return;
+        }
+        if (msg.type === "pong") return;
+        if (msg.type === "ready" && msg.session) {
+          if (termState.connectTimeoutTimer) {
+            clearTimeout(termState.connectTimeoutTimer);
+            termState.connectTimeoutTimer = null;
+          }
+          termState.readyInAttempt = true;
+          termState.retryAttempt = 0;
+          termState.session = msg.session;
+          termState.sessionId = msg.session.id || termState.sessionId;
+          if (typeof msg.seq === "number") termState.lastSeq = msg.seq;
+          if (msg.replayMode === "full" || msg.recreated) {
+            termState.rawBuffer = msg.replay || "";
+          } else if (msg.replay) {
+            termState.rawBuffer += msg.replay;
+          }
+          if (termState.rawBuffer.length > 160000) {
+            termState.rawBuffer = termState.rawBuffer.slice(-160000);
+          }
+          termState.lastError = null;
+          termState.status = msg.session.status === "exited" ? "exited" : "connected";
+          termState.statusDetail = msg.session.status === "exited" ? "プロセス終了" : ((msg.session.shellName || "shell") + " 接続中");
+          const freshDims = measureTerminalDimensions();
+          if (freshDims.cols !== msg.session.cols || freshDims.rows !== msg.session.rows) {
+            termState.cols = freshDims.cols;
+            termState.rows = freshDims.rows;
+            try { ws.send(JSON.stringify({ type: "resize", cols: freshDims.cols, rows: freshDims.rows })); } catch {}
+          }
+          renderMobileTerminal();
+          return;
+        }
+        if (msg.type === "output") {
+          if (typeof msg.seq === "number" && msg.seq > termState.lastSeq) {
+            termState.lastSeq = msg.seq;
+          }
+          if (msg.data) {
+            termState.rawBuffer += msg.data;
+            if (termState.rawBuffer.length > 160000) {
+              termState.rawBuffer = termState.rawBuffer.slice(-160000);
+            }
+          }
+          renderMobileTerminal();
+          return;
+        }
+        if (msg.type === "exit") {
+          termState.status = "exited";
+          termState.statusDetail = "プロセス終了";
+          if (termState.session) {
+            termState.session = Object.assign({}, termState.session, {
+              status: "exited",
+              exitCode: typeof msg.exitCode === "number" ? msg.exitCode : null,
+            });
+          }
+          renderMobileTerminal();
+          return;
+        }
+        if (msg.type === "error") {
+          const errText = msg.message || "ターミナルエラーが発生しました";
+          termState.lastError = errText;
+          if (!termState.readyInAttempt || msg.fatal) {
+            clearTerminalTimers();
+            termState.status = "error";
+            termState.statusDetail = errText;
+            renderMobileTerminal();
+          } else {
+            showToast("ターミナル: " + errText);
+            renderMobileTerminal();
+          }
+        }
+      };
+
+      ws.onerror = () => {
+        // Detailed error handling is performed in onclose
+      };
+
+      ws.onclose = async (ev) => {
+        if (termState.ws !== ws) return;
+        termState.ws = null;
+        clearTerminalTimers();
+        if (ev.code === 4001) {
+          scheduleTerminalRetry("認証トークンが更新されました。再ログインしてください。", true);
+          return;
+        }
+        if (ev.code === 1000) {
+          if (termState.status !== "exited") {
+            termState.status = "disconnected";
+            termState.statusDetail = ev.reason || "接続を終了しました";
+            renderMobileTerminal();
+          }
+          return;
+        }
+        if (!termState.openedInAttempt) {
+          const diag = await diagnoseTerminalHandshakeFailure();
+          scheduleTerminalRetry(diag.reason, diag.nonRetryable);
+          return;
+        }
+        const closeReason = ev.reason || ("WebSocket 接続が切断されました (code " + ev.code + ")");
+        scheduleTerminalRetry(closeReason, false);
+      };
+    }
+
+    function sendTerminalWsMessage(payload) {
+      if (!termState.ws || termState.ws.readyState !== WebSocket.OPEN) return false;
+      try {
+        termState.ws.send(JSON.stringify(payload));
+        return true;
+      } catch {
+        return false;
+      }
+    }
+
+    function submitMobileTerminalCommand() {
+      const input = document.getElementById("termCommandInput");
+      if (!input) return;
+      const cmd = input.value;
+      termState.autoFollow = true;
+      if (sendTerminalWsMessage({ type: "input", data: cmd + "\\r" })) {
+        input.value = "";
+      } else {
+        showToast("ターミナルが未接続です。再接続します...");
+        reconnectMobileTerminal();
+      }
+    }
+
+    function sendTerminalControl(seq) {
+      termState.autoFollow = true;
+      if (!sendTerminalWsMessage({ type: "input", data: seq })) {
+        reconnectMobileTerminal();
+      }
+    }
+
+    function sendTerminalTab() {
+      const input = document.getElementById("termCommandInput");
+      const typed = input ? input.value : "";
+      termState.autoFollow = true;
+      if (typed) {
+        if (sendTerminalWsMessage({ type: "input", data: typed + "\\t" })) {
+          input.value = "";
+        }
+      } else {
+        sendTerminalWsMessage({ type: "input", data: "\\t" });
+      }
+    }
+
+    function insertTerminalText(ch) {
+      const input = document.getElementById("termCommandInput");
+      if (!input) return;
+      input.value += ch;
+      input.focus();
+    }
+
+    function clearMobileTerminal() {
+      termState.rawBuffer = "";
+      termState.autoFollow = true;
+      renderMobileTerminal();
+    }
+
+    function restartMobileTerminal() {
+      termState.rawBuffer = "";
+      termState.lastSeq = -1;
+      termState.lastError = null;
+      termState.autoFollow = true;
+      termState.sessionId = null;
+      if (termState.ws && termState.ws.readyState === WebSocket.OPEN) {
+        termState.status = "connecting";
+        termState.statusDetail = "シェルを再起動中...";
+        renderMobileTerminal();
+        const dims = measureTerminalDimensions();
+        if (!sendTerminalWsMessage({ type: "restart", projectPath: termState.selectedProjectPath || "", cols: dims.cols, rows: dims.rows })) {
+          reconnectMobileTerminal();
+        }
+      } else {
+        reconnectMobileTerminal();
+      }
+    }
+
+    function onTerminalProjectChange(nextPath) {
+      termState.selectedProjectPath = nextPath || "";
+      restartMobileTerminal();
+    }
+
+    function onTerminalStatusClick() {
+      if (termState.status !== "connected" && termState.status !== "connecting") {
+        reconnectMobileTerminal();
+      }
+    }
+
+    function onTerminalBannerAction() {
+      if (termState.status === "exited") restartMobileTerminal();
+      else reconnectMobileTerminal();
+    }
+
+    function jumpTerminalToBottom() {
+      const outEl = document.getElementById("termOutput");
+      termState.autoFollow = true;
+      if (outEl) outEl.scrollTop = outEl.scrollHeight;
+      const btn = document.getElementById("termJumpBottomBtn");
+      if (btn) btn.classList.remove("visible");
+    }
+
+    (function initMobileTerminalListeners() {
+      const outEl = document.getElementById("termOutput");
+      if (outEl) {
+        outEl.addEventListener("scroll", () => {
+          const atBottom = outEl.scrollHeight - outEl.scrollTop - outEl.clientHeight < 28;
+          termState.autoFollow = atBottom;
+          const btn = document.getElementById("termJumpBottomBtn");
+          if (btn) btn.classList.toggle("visible", !atBottom && termState.rawBuffer.length > 0);
+        });
+      }
+      window.addEventListener("resize", () => {
+        if (currentTab !== "terminal" || termState.status !== "connected") return;
+        const dims = measureTerminalDimensions();
+        if (dims.cols !== termState.cols || dims.rows !== termState.rows) {
+          termState.cols = dims.cols;
+          termState.rows = dims.rows;
+          sendTerminalWsMessage({ type: "resize", cols: dims.cols, rows: dims.rows });
+        }
+      });
+      document.addEventListener("visibilitychange", () => {
+        if (document.visibilityState === "visible" && currentTab === "terminal" && termState.autoConnect) {
+          if (!termState.ws || termState.ws.readyState !== WebSocket.OPEN) {
+            reconnectMobileTerminal();
+          }
+        }
+      });
+    })();
 
     // Auto-extract token from URL query/hash if present
     (function boot() {

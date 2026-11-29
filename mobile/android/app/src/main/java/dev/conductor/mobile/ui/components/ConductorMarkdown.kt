@@ -2,15 +2,12 @@ package dev.conductor.mobile.ui.components
 
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -20,41 +17,52 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.ClickableText
+import androidx.compose.foundation.text.selection.DisableSelection
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.CheckBox
 import androidx.compose.material.icons.filled.CheckBoxOutlineBlank
-import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.LinkAnnotation
 import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextLinkStyles
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextDecoration
+import androidx.compose.ui.text.withLink
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import dev.conductor.mobile.data.ClassifiedMarkdownLink
+import dev.conductor.mobile.data.FileLinkClassifier
 import dev.conductor.mobile.ui.theme.ConductorColors
 import dev.conductor.mobile.ui.theme.ConductorTheme
-import kotlinx.coroutines.delay
+
+/**
+ * Optional callback provided by the host activity to open Mac loopback URLs
+ * (e.g. `http://127.0.0.1:8789/...`) inside the in-app proxied WebView.
+ */
+val LocalConductorUrlOpener = staticCompositionLocalOf<((String) -> Unit)?> { null }
+
+/**
+ * Optional callback provided by the host activity to open local Mac file links
+ * (`file:///...`, absolute paths, or relative paths) inside the in-app File Viewer dialog.
+ */
+val LocalConductorFileOpener = staticCompositionLocalOf<((target: String, basePath: String?) -> Unit)?> { null }
 
 enum class MarkdownVariant {
     DEFAULT,
@@ -69,10 +77,62 @@ fun ConductorMarkdown(
     variant: MarkdownVariant = MarkdownVariant.DEFAULT,
     textColor: Color = ConductorTheme.colors.textPrimary,
     basePath: String? = null,
+    selectable: Boolean = true,
+) {
+    val content: @Composable () -> Unit = {
+        ConductorMarkdownContent(
+            markdown = markdown,
+            modifier = modifier,
+            variant = variant,
+            textColor = textColor,
+            basePath = basePath,
+        )
+    }
+    if (selectable) {
+        SelectionContainer {
+            content()
+        }
+    } else {
+        content()
+    }
+}
+
+@Composable
+private fun ConductorMarkdownContent(
+    markdown: String,
+    modifier: Modifier,
+    variant: MarkdownVariant,
+    textColor: Color,
+    basePath: String?,
 ) {
     val colors = ConductorTheme.colors
     val blocks = remember(markdown) { MarkdownParser.parseBlocks(markdown) }
     val uriHandler = LocalUriHandler.current
+    val inAppUrlOpener = LocalConductorUrlOpener.current
+    val inAppFileOpener = LocalConductorFileOpener.current
+    val openUrl: (String) -> Unit = remember(uriHandler, inAppUrlOpener, inAppFileOpener, basePath) {
+        { url ->
+            when (val classified = FileLinkClassifier.classify(url, basePath)) {
+                is ClassifiedMarkdownLink.WebUrl -> {
+                    if (classified.isLoopback && inAppUrlOpener != null) {
+                        inAppUrlOpener(classified.url)
+                    } else {
+                        runCatching { uriHandler.openUri(classified.url) }
+                    }
+                }
+
+                is ClassifiedMarkdownLink.LocalFile -> {
+                    inAppFileOpener?.invoke(classified.target, classified.basePath)
+                }
+
+                is ClassifiedMarkdownLink.ExternalScheme -> {
+                    runCatching { uriHandler.openUri(classified.url) }
+                }
+
+                ClassifiedMarkdownLink.Unsupported -> Unit
+            }
+        }
+    }
 
     val baseFontSize = when (variant) {
         MarkdownVariant.COMPACT -> 13.sp
@@ -109,7 +169,7 @@ fun ConductorMarkdown(
                                 fontWeight = FontWeight.SemiBold,
                                 letterSpacing = (-0.15).sp,
                             ),
-                            onOpenUrl = { url -> runCatching { uriHandler.openUri(url) } },
+                            onOpenUrl = openUrl,
                         )
                         if (block.level <= 2 && variant != MarkdownVariant.USER_BUBBLE) {
                             HorizontalDivider(
@@ -131,25 +191,29 @@ fun ConductorMarkdown(
                             lineHeight = baseLineHeight,
                         ),
                         basePath = basePath,
-                        onOpenUrl = { url -> runCatching { uriHandler.openUri(url) } },
+                        onOpenUrl = openUrl,
                     )
                 }
 
                 is MarkdownBlock.Image -> {
-                    MarkdownImageBlock(
-                        alt = block.alt,
-                        src = block.src,
-                        basePath = basePath,
-                    )
+                    DisableSelection {
+                        MarkdownImageBlock(
+                            alt = block.alt,
+                            src = block.src,
+                            basePath = basePath,
+                        )
+                    }
                 }
 
                 is MarkdownBlock.Video -> {
-                    MarkdownVideoBlock(
-                        alt = block.alt,
-                        src = block.src,
-                        basePath = basePath,
-                        poster = block.poster,
-                    )
+                    DisableSelection {
+                        MarkdownVideoBlock(
+                            alt = block.alt,
+                            src = block.src,
+                            basePath = basePath,
+                            poster = block.poster,
+                        )
+                    }
                 }
 
                 is MarkdownBlock.CodeBlock -> {
@@ -192,7 +256,7 @@ fun ConductorMarkdown(
                             modifier = Modifier
                                 .weight(1f)
                                 .padding(horizontal = 10.dp, vertical = 7.dp),
-                            onOpenUrl = { url -> runCatching { uriHandler.openUri(url) } },
+                            onOpenUrl = openUrl,
                         )
                     }
                 }
@@ -221,14 +285,16 @@ fun ConductorMarkdown(
                                             .size(15.dp),
                                     )
                                 } else {
-                                    Text(
-                                        text = "•",
-                                        color = colors.textMuted,
-                                        fontSize = baseFontSize,
-                                        lineHeight = baseLineHeight,
-                                        fontWeight = FontWeight.Bold,
-                                        modifier = Modifier.padding(start = 2.dp),
-                                    )
+                                    DisableSelection {
+                                        Text(
+                                            text = "•",
+                                            color = colors.textMuted,
+                                            fontSize = baseFontSize,
+                                            lineHeight = baseLineHeight,
+                                            fontWeight = FontWeight.Bold,
+                                            modifier = Modifier.padding(start = 2.dp),
+                                        )
+                                    }
                                 }
                                 MarkdownRichText(
                                     text = item.text,
@@ -241,7 +307,7 @@ fun ConductorMarkdown(
                                     ),
                                     basePath = basePath,
                                     modifier = Modifier.weight(1f),
-                                    onOpenUrl = { url -> runCatching { uriHandler.openUri(url) } },
+                                    onOpenUrl = openUrl,
                                 )
                             }
                         }
@@ -258,14 +324,16 @@ fun ConductorMarkdown(
                                 verticalAlignment = Alignment.Top,
                                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                             ) {
-                                Text(
-                                    text = "${item.number}.",
-                                    color = colors.textMuted,
-                                    fontSize = baseFontSize,
-                                    lineHeight = baseLineHeight,
-                                    fontWeight = FontWeight.Medium,
-                                    modifier = Modifier.widthIn(min = 18.dp),
-                                )
+                                DisableSelection {
+                                    Text(
+                                        text = "${item.number}.",
+                                        color = colors.textMuted,
+                                        fontSize = baseFontSize,
+                                        lineHeight = baseLineHeight,
+                                        fontWeight = FontWeight.Medium,
+                                        modifier = Modifier.widthIn(min = 18.dp),
+                                    )
+                                }
                                 MarkdownRichText(
                                     text = item.text,
                                     colors = colors,
@@ -277,7 +345,7 @@ fun ConductorMarkdown(
                                     ),
                                     basePath = basePath,
                                     modifier = Modifier.weight(1f),
-                                    onOpenUrl = { url -> runCatching { uriHandler.openUri(url) } },
+                                    onOpenUrl = openUrl,
                                 )
                             }
                         }
@@ -291,7 +359,7 @@ fun ConductorMarkdown(
                         colors = colors,
                         variant = variant,
                         textColor = textColor,
-                        onOpenUrl = { url -> runCatching { uriHandler.openUri(url) } },
+                        onOpenUrl = openUrl,
                     )
                 }
 
@@ -313,16 +381,6 @@ private fun MarkdownCodeBlock(
     code: String,
     colors: ConductorColors,
 ) {
-    val clipboard = LocalClipboardManager.current
-    var copied by remember(code) { mutableStateOf(false) }
-
-    LaunchedEffect(copied) {
-        if (copied) {
-            delay(1_600L)
-            copied = false
-        }
-    }
-
     Surface(
         color = colors.codeBlockBg,
         shape = RoundedCornerShape(10.dp),
@@ -330,43 +388,28 @@ private fun MarkdownCodeBlock(
         modifier = Modifier.fillMaxWidth(),
     ) {
         Column {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .background(colors.codeBlockHeaderBg)
-                    .padding(horizontal = 10.dp, vertical = 6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween,
-            ) {
-                Text(
-                    text = language?.lowercase()?.ifBlank { "code" } ?: "code",
-                    fontFamily = FontFamily.Monospace,
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.Medium,
-                    color = colors.textMuted,
-                )
+            DisableSelection {
                 Row(
                     modifier = Modifier
-                        .clip(RoundedCornerShape(6.dp))
-                        .clickable {
-                            clipboard.setText(AnnotatedString(code))
-                            copied = true
-                        }
-                        .padding(horizontal = 6.dp, vertical = 2.dp),
+                        .fillMaxWidth()
+                        .background(colors.codeBlockHeaderBg)
+                        .padding(horizontal = 10.dp, vertical = 6.dp),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
-                    Icon(
-                        imageVector = if (copied) Icons.Default.Check else Icons.Default.ContentCopy,
-                        contentDescription = "コードをコピー",
-                        tint = if (copied) colors.emerald else colors.textMuted,
-                        modifier = Modifier.size(13.dp),
-                    )
                     Text(
-                        text = if (copied) "Copied" else "Copy",
+                        text = language?.lowercase()?.ifBlank { "code" } ?: "code",
+                        fontFamily = FontFamily.Monospace,
                         fontSize = 11.sp,
                         fontWeight = FontWeight.Medium,
-                        color = if (copied) colors.emeraldText else colors.textMuted,
+                        color = colors.textMuted,
+                    )
+                    CopyTextButton(
+                        textToCopy = code,
+                        idleLabel = "コピー",
+                        copiedLabel = "コピー済み",
+                        contentDescriptionText = "コードをコピー",
+                        compact = true,
                     )
                 }
             }
@@ -569,20 +612,24 @@ private fun MarkdownRichText(
                     }
 
                     is RichSegment.ImageSegment -> {
-                        MarkdownImageBlock(
-                            alt = seg.node.alt,
-                            src = seg.node.src,
-                            basePath = basePath,
-                        )
+                        DisableSelection {
+                            MarkdownImageBlock(
+                                alt = seg.node.alt,
+                                src = seg.node.src,
+                                basePath = basePath,
+                            )
+                        }
                     }
 
                     is RichSegment.VideoSegment -> {
-                        MarkdownVideoBlock(
-                            alt = seg.node.alt,
-                            src = seg.node.src,
-                            basePath = basePath,
-                            poster = seg.node.poster,
-                        )
+                        DisableSelection {
+                            MarkdownVideoBlock(
+                                alt = seg.node.alt,
+                                src = seg.node.src,
+                                basePath = basePath,
+                                poster = seg.node.poster,
+                            )
+                        }
                     }
                 }
             }
@@ -610,7 +657,6 @@ private fun MarkdownInlineText(
     )
 }
 
-@Suppress("DEPRECATION")
 @Composable
 private fun MarkdownInlineNodesText(
     nodes: List<InlineNode>,
@@ -620,44 +666,29 @@ private fun MarkdownInlineNodesText(
     modifier: Modifier = Modifier,
     onOpenUrl: (String) -> Unit,
 ) {
-    val annotated = remember(nodes, colors, variant) {
+    val annotated = remember(nodes, colors, variant, onOpenUrl) {
         buildMarkdownAnnotatedString(
             nodes = nodes,
             colors = colors,
             isUserBubble = variant == MarkdownVariant.USER_BUBBLE,
+            onOpenUrl = onOpenUrl,
         )
     }
 
-    val hasLinks = remember(annotated) {
-        annotated.getStringAnnotations(tag = URL_TAG, start = 0, end = annotated.length).isNotEmpty()
-    }
-
-    if (hasLinks) {
-        ClickableText(
-            text = annotated,
-            style = style,
-            modifier = modifier,
-            onClick = { offset ->
-                annotated.getStringAnnotations(tag = URL_TAG, start = offset, end = offset)
-                    .firstOrNull()
-                    ?.let { onOpenUrl(it.item) }
-            },
-        )
-    } else {
-        Text(
-            text = annotated,
-            style = style,
-            modifier = modifier,
-        )
-    }
+    Text(
+        text = annotated,
+        style = style,
+        modifier = modifier,
+    )
 }
 
-private const val URL_TAG = "URL"
+internal const val URL_TAG = "URL"
 
-private fun buildMarkdownAnnotatedString(
+internal fun buildMarkdownAnnotatedString(
     nodes: List<InlineNode>,
     colors: ConductorColors,
     isUserBubble: Boolean,
+    onOpenUrl: (String) -> Unit = {},
 ): AnnotatedString = buildAnnotatedString {
     fun appendNodes(list: List<InlineNode>) {
         for (node in list) {
@@ -710,17 +741,32 @@ private fun buildMarkdownAnnotatedString(
                 }
 
                 is InlineNode.Link -> {
-                    val start = length
-                    append(node.label)
-                    addStyle(
-                        SpanStyle(
-                            color = colors.indigoText,
-                            textDecoration = TextDecoration.Underline,
-                            fontWeight = FontWeight.Medium,
-                        ),
-                        start,
-                        length,
+                    val trimmedLabel = node.label.trim()
+                    val isCodeWrapped = trimmedLabel.length >= 2 &&
+                        trimmedLabel.startsWith("`") &&
+                        trimmedLabel.endsWith("`") &&
+                        trimmedLabel.indexOf('`', 1) == trimmedLabel.lastIndex
+                    val displayLabel = if (isCodeWrapped) {
+                        trimmedLabel.substring(1, trimmedLabel.length - 1)
+                    } else {
+                        node.label
+                    }
+                    val linkStyle = SpanStyle(
+                        color = colors.indigoText,
+                        textDecoration = TextDecoration.Underline,
+                        fontWeight = FontWeight.Medium,
+                        fontFamily = if (isCodeWrapped) FontFamily.Monospace else null,
                     )
+                    val start = length
+                    withLink(
+                        LinkAnnotation.Clickable(
+                            tag = URL_TAG,
+                            styles = TextLinkStyles(style = linkStyle),
+                            linkInteractionListener = { onOpenUrl(node.url) },
+                        ),
+                    ) {
+                        append(displayLabel)
+                    }
                     addStringAnnotation(
                         tag = URL_TAG,
                         annotation = node.url,

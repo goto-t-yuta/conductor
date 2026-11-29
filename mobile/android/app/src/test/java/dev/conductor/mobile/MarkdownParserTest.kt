@@ -214,4 +214,18 @@ class MarkdownParserTest {
         )
         assertTrue(inline.any { it == InlineNode.Code("<video src=\"/tmp/ignored.mp4\"></video>") })
     }
+
+    @Test
+    fun parsesFileLinksAndBareFileAutolinks() {
+        val inline = MarkdownParser.parseInline(
+            "See [`pc-action-demo.webm`](file:///Users/dev/pc-action-demo.webm), [App.tsx](file:///Users/dev/App.tsx#L10-L20), and file:///Users/dev/README.md.",
+        )
+        val links = inline.filterIsInstance<InlineNode.Link>()
+        assertEquals(3, links.size)
+        assertEquals("`pc-action-demo.webm`", links[0].label)
+        assertEquals("file:///Users/dev/pc-action-demo.webm", links[0].url)
+        assertEquals("App.tsx", links[1].label)
+        assertEquals("file:///Users/dev/App.tsx#L10-L20", links[1].url)
+        assertEquals("file:///Users/dev/README.md", links[2].url)
+    }
 }

@@ -1,3 +1,5 @@
+import { execFile, execFileSync } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -70,6 +72,298 @@ export type InspectedLocalVideo =
       error: string;
       errorCode: LocalVideoErrorCode;
     };
+
+export type ValidInspectedLocalVideo = Extract<InspectedLocalVideo, { ok: true }>;
+
+export type CompatMp4Result =
+  | {
+      ok: true;
+      filePath: string;
+      sizeBytes: number;
+      mtimeMs: number;
+      mimeType: "video/mp4";
+      cached: boolean;
+    }
+  | {
+      ok: false;
+      error: string;
+    };
+
+export interface CompatMp4Options {
+  cacheDir?: string;
+  ffmpegBin?: string | null;
+  timeoutMs?: number;
+}
+
+const DEFAULT_VIDEO_COMPAT_CACHE_DIR = path.join(os.tmpdir(), "conductor-video-compat-cache");
+const MAX_COMPAT_CACHE_FILES = 40;
+const DEFAULT_FFMPEG_TIMEOUT_MS = 60_000;
+const inFlightCompatTranscodes = new Map<string, Promise<CompatMp4Result>>();
+let cachedFfmpegBinary: string | null | undefined;
+
+export function resolveFfmpegBinary(override?: string | null): string | null {
+  if (override !== undefined) {
+    return override && override.trim() ? override.trim() : null;
+  }
+  const envBin = process.env.CONDUCTOR_FFMPEG_PATH?.trim();
+  if (envBin) {
+    return envBin;
+  }
+  if (cachedFfmpegBinary !== undefined) {
+    return cachedFfmpegBinary;
+  }
+  const candidates = [
+    "/opt/homebrew/bin/ffmpeg",
+    "/usr/local/bin/ffmpeg",
+    "/usr/bin/ffmpeg",
+    "ffmpeg",
+  ];
+  for (const bin of candidates) {
+    try {
+      execFileSync(bin, ["-version"], {
+        stdio: ["ignore", "ignore", "ignore"],
+        timeout: 2_000,
+      });
+      cachedFfmpegBinary = bin;
+      return bin;
+    } catch {
+      // try next candidate
+    }
+  }
+  cachedFfmpegBinary = null;
+  return null;
+}
+
+/**
+ * Returns true when the HTTP client's User-Agent is likely iOS/iPadOS/Safari WebKit,
+ * where native `<video>` playback of `.webm` (VP9) fails or lacks reliable support.
+ */
+export function shouldAutoTranscodeVideoForUserAgent(
+  filePath: string,
+  userAgent: string | undefined,
+): boolean {
+  if (path.extname(filePath).toLowerCase() !== ".webm") {
+    return false;
+  }
+  const ua = userAgent?.trim() ?? "";
+  if (!ua) return false;
+  // All browsers on iPhone/iPad/iPod use WebKit / AVFoundation
+  if (/\b(?:iPhone|iPad|iPod)\b/i.test(ua)) {
+    return true;
+  }
+  // macOS / iPadOS desktop-mode Safari (contains Safari/ and AppleWebKit/ without Chrome/Chromium/Edge/Android)
+  if (
+    /\bSafari\//i.test(ua) &&
+    !/\b(?:Chrome|Chromium|Edg|OPR|Android|Firefox)\b/i.test(ua)
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function pruneCompatCacheDir(cacheDir: string): void {
+  try {
+    const entries = fs
+      .readdirSync(cacheDir, { withFileTypes: true })
+      .filter((d) => d.isFile() && d.name.endsWith(".mp4") && !d.name.includes(".tmp."))
+      .map((d) => {
+        const full = path.join(cacheDir, d.name);
+        try {
+          const st = fs.statSync(full);
+          return { full, mtimeMs: st.mtimeMs };
+        } catch {
+          return null;
+        }
+      })
+      .filter((e): e is { full: string; mtimeMs: number } => e !== null);
+
+    if (entries.length <= MAX_COMPAT_CACHE_FILES) return;
+    entries.sort((a, b) => a.mtimeMs - b.mtimeMs);
+    const excess = entries.length - MAX_COMPAT_CACHE_FILES;
+    for (let i = 0; i < excess; i += 1) {
+      try {
+        fs.unlinkSync(entries[i].full);
+      } catch {
+        // ignore concurrent cleanup error
+      }
+    }
+  } catch {
+    // ignore prune failure
+  }
+}
+
+/**
+ * Transcodes a local `.webm` (or `.mov`) video on demand into an H.264 Main Profile / AAC
+ * `.mp4` (`+faststart`, `yuv420p`, even dimensions) cached on disk for universal mobile playback
+ * (iOS Safari, Android ExoPlayer / MediaMetadataRetriever, WebView).
+ * Concurrent requests for the same source file share a single ffmpeg invocation.
+ */
+export async function ensureCompatMp4ForVideo(
+  inspected: ValidInspectedLocalVideo,
+  options: CompatMp4Options = {},
+): Promise<CompatMp4Result> {
+  const ext = path.extname(inspected.realPath).toLowerCase();
+  if (ext === ".mp4") {
+    return {
+      ok: true,
+      filePath: inspected.realPath,
+      sizeBytes: inspected.sizeBytes,
+      mtimeMs: inspected.mtimeMs,
+      mimeType: "video/mp4",
+      cached: true,
+    };
+  }
+
+  const cacheDir = options.cacheDir ?? DEFAULT_VIDEO_COMPAT_CACHE_DIR;
+  const cacheKey = crypto
+    .createHash("sha256")
+    .update(`${inspected.realPath}|${inspected.sizeBytes}|${Math.trunc(inspected.mtimeMs)}|h264-main-v1`)
+    .digest("hex")
+    .slice(0, 32);
+  const outPath = path.join(cacheDir, `${cacheKey}.mp4`);
+
+  // Fast path: reuse valid cached MP4
+  try {
+    const existing = fs.statSync(outPath);
+    if (existing.isFile() && existing.size > 0) {
+      return {
+        ok: true,
+        filePath: outPath,
+        sizeBytes: existing.size,
+        mtimeMs: existing.mtimeMs,
+        mimeType: "video/mp4",
+        cached: true,
+      };
+    }
+  } catch {
+    // cache miss
+  }
+
+  const inFlightKey = `${cacheDir}::${cacheKey}`;
+  const existingJob = inFlightCompatTranscodes.get(inFlightKey);
+  if (existingJob) {
+    return existingJob;
+  }
+
+  const job = (async (): Promise<CompatMp4Result> => {
+    const ffmpegBin = resolveFfmpegBinary(options.ffmpegBin);
+    if (!ffmpegBin) {
+      return { ok: false, error: "ffmpeg is not available on this host" };
+    }
+
+    try {
+      fs.mkdirSync(cacheDir, { recursive: true });
+    } catch (err) {
+      return {
+        ok: false,
+        error: `Failed to prepare video cache directory: ${(err as Error).message}`,
+      };
+    }
+
+    const tmpPath = path.join(
+      cacheDir,
+      `${cacheKey}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp.mp4`,
+    );
+
+    const args = [
+      "-y",
+      "-v",
+      "error",
+      "-i",
+      inspected.realPath,
+      "-map",
+      "0:v:0",
+      "-map",
+      "0:a:0?",
+      "-c:v",
+      "libx264",
+      "-profile:v",
+      "main",
+      "-level:v",
+      "4.1",
+      "-preset",
+      "veryfast",
+      "-crf",
+      "23",
+      "-pix_fmt",
+      "yuv420p",
+      "-vf",
+      "scale=trunc(iw/2)*2:trunc(ih/2)*2",
+      "-c:a",
+      "aac",
+      "-b:a",
+      "128k",
+      "-ac",
+      "2",
+      "-movflags",
+      "+faststart",
+      tmpPath,
+    ];
+
+    try {
+      await new Promise<void>((resolve, reject) => {
+        execFile(
+          ffmpegBin,
+          args,
+          {
+            timeout: options.timeoutMs ?? DEFAULT_FFMPEG_TIMEOUT_MS,
+            maxBuffer: 4 * 1024 * 1024,
+          },
+          (err, _stdout, stderr) => {
+            if (err) {
+              reject(new Error(stderr?.trim() || err.message));
+              return;
+            }
+            resolve();
+          },
+        );
+      });
+
+      const tmpStat = fs.statSync(tmpPath);
+      if (!tmpStat.isFile() || tmpStat.size === 0) {
+        try {
+          fs.unlinkSync(tmpPath);
+        } catch {
+          // ignore
+        }
+        return { ok: false, error: "ffmpeg produced an empty output file" };
+      }
+
+      fs.renameSync(tmpPath, outPath);
+      const finalStat = fs.statSync(outPath);
+      pruneCompatCacheDir(cacheDir);
+      return {
+        ok: true,
+        filePath: outPath,
+        sizeBytes: finalStat.size,
+        mtimeMs: finalStat.mtimeMs,
+        mimeType: "video/mp4",
+        cached: false,
+      };
+    } catch (err) {
+      try {
+        if (fs.existsSync(tmpPath)) {
+          fs.unlinkSync(tmpPath);
+        }
+      } catch {
+        // ignore cleanup error
+      }
+      return {
+        ok: false,
+        error: `ffmpeg transcode failed: ${(err as Error).message}`,
+      };
+    }
+  })();
+
+  inFlightCompatTranscodes.set(inFlightKey, job);
+  try {
+    return await job;
+  } finally {
+    if (inFlightCompatTranscodes.get(inFlightKey) === job) {
+      inFlightCompatTranscodes.delete(inFlightKey);
+    }
+  }
+}
 
 function expandHomePath(rawPath: string): string {
   if (rawPath === "~") {

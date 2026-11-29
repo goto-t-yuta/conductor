@@ -1,0 +1,564 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import {
+  detectCodeLanguageLabel,
+  isBufferLikelyBinary,
+  MAX_TEXT_FILE_BYTES,
+} from "../shared/file-tree.js";
+import { getMimeTypeForImagePath } from "./image-viewer.js";
+import { isAllowedMarkdownExtension } from "./markdown-viewer.js";
+import { getMimeTypeForVideoPath } from "./media-viewer.js";
+
+export const MAX_REMOTE_TEXT_FILE_SCAN_BYTES = 5 * 1024 * 1024; // 5 MB max file read for preview (truncated to MAX_TEXT_FILE_BYTES)
+export const MAX_REMOTE_TEXT_PREVIEW_BYTES = MAX_TEXT_FILE_BYTES; // 512 KB
+
+export type RemoteFileErrorCode =
+  | "invalid"
+  | "not_found"
+  | "forbidden"
+  | "too_large"
+  | "io_error";
+
+export type RemoteFileKind = "markdown" | "code" | "image" | "video" | "binary";
+
+export interface RemoteFileLineRange {
+  startLine: number | null;
+  endLine: number | null;
+  hash: string | null;
+}
+
+export type RemoteFileReadResult =
+  | {
+      ok: true;
+      kind: RemoteFileKind;
+      filePath: string;
+      fileName: string;
+      sizeBytes: number;
+      mtimeMs: number;
+      mimeType?: string;
+      language?: string;
+      content?: string;
+      lineCount?: number;
+      truncated?: boolean;
+      startLine?: number | null;
+      endLine?: number | null;
+      hash?: string | null;
+      mediaUrl?: string;
+    }
+  | {
+      ok: false;
+      filePath: string;
+      error: string;
+      errorCode: RemoteFileErrorCode;
+    };
+
+export interface InspectRemoteFileOptions {
+  baseFilePath?: string;
+  /** Additional explicitly permitted root directories (e.g. registered Conductor project/worktree paths). */
+  allowedRoots?: readonly string[];
+  /** Override home directory (used in tests). */
+  homeDir?: string;
+  /** Override temp directory (used in tests). */
+  tmpDir?: string;
+}
+
+const SENSITIVE_HOME_SUBDIRS = [
+  ".ssh",
+  ".gnupg",
+  ".aws",
+  ".kube",
+  path.join("Library", "Keychains"),
+];
+
+function expandHomePath(rawPath: string, homeDir: string): string {
+  if (rawPath === "~") return homeDir;
+  if (rawPath.startsWith("~/") || rawPath.startsWith("~\\")) {
+    return path.join(homeDir, rawPath.slice(2));
+  }
+  return rawPath;
+}
+
+function isWithinDirectory(targetPath: string, rootDir: string): boolean {
+  const rel = path.relative(rootDir, targetPath);
+  if (rel === "") return true;
+  return !rel.startsWith("..") && !path.isAbsolute(rel);
+}
+
+function safeRealpath(candidate: string): string | null {
+  try {
+    return fs.realpathSync(candidate);
+  } catch {
+    return null;
+  }
+}
+
+function findGitRoot(startDir: string): string | null {
+  let current = path.resolve(startDir);
+  while (true) {
+    if (fs.existsSync(path.join(current, ".git"))) {
+      return current;
+    }
+    const parent = path.dirname(current);
+    if (parent === current) return null;
+    current = parent;
+  }
+}
+
+function resolveBaseDirectory(baseFilePath: string | undefined, homeDir: string): string | null {
+  const trimmed = baseFilePath?.trim();
+  if (!trimmed || trimmed.includes("\0")) return null;
+  let candidate: string;
+  if (/^file:\/\//i.test(trimmed)) {
+    try {
+      const parsed = new URL(trimmed);
+      parsed.hash = "";
+      parsed.search = "";
+      const filePath = fileURLToPath(parsed);
+      if (filePath.includes("\0")) return null;
+      candidate = path.resolve(filePath);
+    } catch {
+      return null;
+    }
+  } else {
+    const expanded = expandHomePath(trimmed, homeDir);
+    if (!path.isAbsolute(expanded)) return null;
+    candidate = path.resolve(expanded);
+  }
+
+  try {
+    if (fs.statSync(candidate).isDirectory()) {
+      return candidate;
+    }
+  } catch {
+    // Non-existent path (e.g. virtual /repo/__task_report__.md): use parent directory
+  }
+  return path.dirname(candidate);
+}
+
+export function parseLineRangeHash(hash: string | null | undefined): RemoteFileLineRange {
+  const raw = hash?.trim() ?? "";
+  if (!raw) {
+    return { startLine: null, endLine: null, hash: null };
+  }
+  const cleaned = raw.startsWith("#") ? raw.slice(1).trim() : raw;
+  if (!cleaned) {
+    return { startLine: null, endLine: null, hash: null };
+  }
+  // Supports #L10, #L10-L25, #L10-25, #10-25
+  const match = /^L?(\d+)(?:-L?(\d+))?$/i.exec(cleaned);
+  if (match) {
+    const start = Number.parseInt(match[1], 10);
+    const end = match[2] ? Number.parseInt(match[2], 10) : start;
+    if (Number.isFinite(start) && start > 0) {
+      const normalizedEnd = Number.isFinite(end) && end >= start ? end : start;
+      return { startLine: start, endLine: normalizedEnd, hash: cleaned };
+    }
+  }
+  return { startLine: null, endLine: null, hash: cleaned };
+}
+
+function extractPathAndFragment(
+  rawInput: string,
+  baseDir: string | null,
+  homeDir: string,
+): { ok: true; pathPart: string; isFileUrl: boolean; lineRange: RemoteFileLineRange } | { ok: false; error: string } {
+  const trimmed = rawInput.trim();
+  if (!trimmed) {
+    return { ok: false, error: "ファイルパスが空です。" };
+  }
+  if (trimmed.includes("\0")) {
+    return { ok: false, error: "不正なファイルパスです。" };
+  }
+
+  if (/^file:\/\//i.test(trimmed)) {
+    try {
+      const parsed = new URL(trimmed);
+      const lineRange = parseLineRangeHash(parsed.hash);
+      parsed.hash = "";
+      parsed.search = "";
+      const filePath = fileURLToPath(parsed);
+      if (filePath.includes("\0")) {
+        return { ok: false, error: "不正なファイルパスです。" };
+      }
+      return { ok: true, pathPart: filePath, isFileUrl: true, lineRange };
+    } catch {
+      return { ok: false, error: `file:// URL を解析できません: ${trimmed}` };
+    }
+  }
+
+  const isWinDrive = /^[a-zA-Z]:[\\/]/.test(trimmed);
+  if (!isWinDrive && /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed)) {
+    return { ok: false, error: "未対応の URI スキームです。" };
+  }
+
+  // Strip ?query / #fragment unless a literal file with that exact name exists on disk
+  let pathPart = trimmed;
+  let lineRange: RemoteFileLineRange = { startLine: null, endLine: null, hash: null };
+
+  const hashIdx = trimmed.indexOf("#");
+  const queryIdx = trimmed.indexOf("?");
+  if (hashIdx > 0 || queryIdx > 0) {
+    const expandedLiteral = expandHomePath(trimmed, homeDir);
+    const literalCandidate = path.isAbsolute(expandedLiteral)
+      ? path.resolve(expandedLiteral)
+      : baseDir
+        ? path.resolve(baseDir, expandedLiteral)
+        : null;
+    if (!literalCandidate || !fs.existsSync(literalCandidate)) {
+      if (hashIdx > 0) {
+        lineRange = parseLineRangeHash(trimmed.slice(hashIdx + 1));
+        pathPart = trimmed.slice(0, hashIdx);
+      }
+      const qIdx = pathPart.indexOf("?");
+      if (qIdx > 0) {
+        pathPart = pathPart.slice(0, qIdx);
+      }
+    }
+  }
+
+  // Also support trailing :line or :line:col syntax (e.g. src/App.tsx:42:10) when not a literal file
+  const colonLineMatch = /^(.+?):(\d+)(?::(\d+))?$/.exec(pathPart);
+  if (colonLineMatch && lineRange.startLine === null) {
+    const withoutColon = colonLineMatch[1];
+    const expandedLiteral = expandHomePath(pathPart, homeDir);
+    const literalCandidate = path.isAbsolute(expandedLiteral)
+      ? path.resolve(expandedLiteral)
+      : baseDir
+        ? path.resolve(baseDir, expandedLiteral)
+        : null;
+    if (!literalCandidate || !fs.existsSync(literalCandidate)) {
+      const lineNum = Number.parseInt(colonLineMatch[2], 10);
+      if (Number.isFinite(lineNum) && lineNum > 0) {
+        pathPart = withoutColon;
+        lineRange = { startLine: lineNum, endLine: lineNum, hash: `L${lineNum}` };
+      }
+    }
+  }
+
+  return { ok: true, pathPart, isFileUrl: false, lineRange };
+}
+
+function isInsideSensitiveHomeDir(realPath: string, realHomeDir: string | null): boolean {
+  if (!realHomeDir) return false;
+  for (const rel of SENSITIVE_HOME_SUBDIRS) {
+    const blocked = path.resolve(realHomeDir, rel);
+    const realBlocked = safeRealpath(blocked) ?? blocked;
+    if (isWithinDirectory(realPath, realBlocked)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function collectAllowedRealRoots(options: InspectRemoteFileOptions, homeDir: string, tmpDir: string): string[] {
+  const roots = new Set<string>();
+  const addRoot = (raw: string | undefined | null) => {
+    const trimmed = raw?.trim();
+    if (!trimmed) return;
+    const expanded = expandHomePath(trimmed, homeDir);
+    if (!path.isAbsolute(expanded)) return;
+    const resolved = path.resolve(expanded);
+    const real = safeRealpath(resolved) ?? resolved;
+    roots.add(real);
+  };
+
+  addRoot(homeDir);
+  addRoot(tmpDir);
+  if (process.platform === "darwin") {
+    addRoot("/tmp");
+    addRoot("/private/tmp");
+  }
+  for (const r of options.allowedRoots ?? []) {
+    addRoot(r);
+  }
+  return Array.from(roots);
+}
+
+function tryDecodePercentPath(candidate: string): string | null {
+  if (!candidate.includes("%")) return null;
+  try {
+    const decoded = decodeURIComponent(candidate);
+    if (decoded.includes("\0")) return null;
+    return decoded;
+  } catch {
+    return null;
+  }
+}
+
+export function inspectAndReadRemoteFile(
+  rawInput: string,
+  options: InspectRemoteFileOptions = {},
+): RemoteFileReadResult {
+  const homeDir = path.resolve(options.homeDir ?? os.homedir());
+  const tmpDir = path.resolve(options.tmpDir ?? os.tmpdir());
+  const baseDir = resolveBaseDirectory(options.baseFilePath, homeDir);
+
+  const parsed = extractPathAndFragment(rawInput, baseDir, homeDir);
+  if (!parsed.ok) {
+    return { ok: false, filePath: rawInput, error: parsed.error, errorCode: "invalid" };
+  }
+
+  const { pathPart, isFileUrl, lineRange } = parsed;
+  const expanded = expandHomePath(pathPart, homeDir);
+  const isAbsoluteInput = isFileUrl || path.isAbsolute(expanded);
+
+  let targetPath: string;
+  let relativeBoundaryRoots: string[] | null = null;
+
+  if (isAbsoluteInput) {
+    let candidate = path.resolve(expanded);
+    if (!isFileUrl && !fs.existsSync(candidate)) {
+      const decoded = tryDecodePercentPath(expanded);
+      if (decoded && path.isAbsolute(decoded)) {
+        const decodedCandidate = path.resolve(decoded);
+        if (fs.existsSync(decodedCandidate)) {
+          candidate = decodedCandidate;
+        }
+      }
+    }
+    // Repo-root fallback for root-relative markdown links like `/src/App.tsx` when baseDir exists
+    if (!isFileUrl && !fs.existsSync(candidate) && pathPart.startsWith("/") && !pathPart.startsWith("//") && baseDir) {
+      const relSegment = pathPart.replace(/^\/+/, "");
+      const candidateRoots: string[] = [];
+      const gitRoot = findGitRoot(baseDir);
+      if (gitRoot) candidateRoots.push(gitRoot);
+      if (!candidateRoots.includes(baseDir)) candidateRoots.push(baseDir);
+      for (const root of candidateRoots) {
+        const repoCandidate = path.resolve(root, relSegment);
+        if (isWithinDirectory(repoCandidate, root) && fs.existsSync(repoCandidate)) {
+          candidate = repoCandidate;
+          break;
+        }
+      }
+    }
+    targetPath = candidate;
+  } else {
+    if (!baseDir) {
+      return {
+        ok: false,
+        filePath: rawInput,
+        error: "相対ファイルパスを解決するための基準ディレクトリがありません。",
+        errorCode: "invalid",
+      };
+    }
+
+    const gitRoot = findGitRoot(baseDir);
+    const boundaryRoots: string[] = [];
+    if (gitRoot) boundaryRoots.push(safeRealpath(gitRoot) ?? gitRoot);
+    const realBaseDir = safeRealpath(baseDir) ?? baseDir;
+    if (!boundaryRoots.includes(realBaseDir)) boundaryRoots.push(realBaseDir);
+    relativeBoundaryRoots = boundaryRoots;
+
+    let candidate = path.resolve(baseDir, expanded);
+    if (!fs.existsSync(candidate)) {
+      const decoded = tryDecodePercentPath(expanded);
+      if (decoded) {
+        const decodedCandidate = path.resolve(baseDir, decoded);
+        if (fs.existsSync(decodedCandidate)) {
+          candidate = decodedCandidate;
+        }
+      }
+    }
+    // Also check relative to gitRoot if baseDir is a subdirectory inside the same repo
+    if (!fs.existsSync(candidate) && gitRoot && gitRoot !== baseDir) {
+      const gitCandidate = path.resolve(gitRoot, expanded);
+      if (isWithinDirectory(gitCandidate, gitRoot) && fs.existsSync(gitCandidate)) {
+        candidate = gitCandidate;
+      }
+    }
+
+    // Immediate lexical traversal guard for relative paths before touching disk
+    const lexicalWithinBoundary =
+      isWithinDirectory(candidate, baseDir) ||
+      (gitRoot !== null && isWithinDirectory(candidate, gitRoot));
+    if (!lexicalWithinBoundary) {
+      return {
+        ok: false,
+        filePath: candidate,
+        error: "基準ディレクトリ外のパスにはアクセスできません。",
+        errorCode: "forbidden",
+      };
+    }
+
+    targetPath = candidate;
+  }
+
+  let realPath: string;
+  try {
+    realPath = fs.realpathSync(targetPath);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === "ENOENT") {
+      return {
+        ok: false,
+        filePath: targetPath,
+        error: "ファイルが見つかりません。",
+        errorCode: "not_found",
+      };
+    }
+    return {
+      ok: false,
+      filePath: targetPath,
+      error: `ファイルにアクセスできません: ${(err as Error).message}`,
+      errorCode: code === "EACCES" || code === "EPERM" ? "forbidden" : "io_error",
+    };
+  }
+
+  // Symlink-safe boundary check for relative paths
+  if (relativeBoundaryRoots) {
+    const withinRelativeBoundary = relativeBoundaryRoots.some((root) =>
+      isWithinDirectory(realPath, root),
+    );
+    if (!withinRelativeBoundary) {
+      return {
+        ok: false,
+        filePath: targetPath,
+        error: "基準ディレクトリ外のリンク先ファイルにはアクセスできません。",
+        errorCode: "forbidden",
+      };
+    }
+  }
+
+  // Global allowed-root & sensitive-path guard (symlink-safe)
+  const realHomeDir = safeRealpath(homeDir) ?? homeDir;
+  if (isInsideSensitiveHomeDir(realPath, realHomeDir)) {
+    return {
+      ok: false,
+      filePath: targetPath,
+      error: "セキュリティ保護対象ディレクトリのファイルは閲覧できません。",
+      errorCode: "forbidden",
+    };
+  }
+
+  const allowedRealRoots = collectAllowedRealRoots(options, homeDir, tmpDir);
+  const withinAllowedRoot = allowedRealRoots.some((root) => isWithinDirectory(realPath, root));
+  if (!withinAllowedRoot) {
+    return {
+      ok: false,
+      filePath: targetPath,
+      error: "許可されたディレクトリ外のファイルにはアクセスできません。",
+      errorCode: "forbidden",
+    };
+  }
+
+  let stat: fs.Stats;
+  try {
+    stat = fs.statSync(realPath);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    return {
+      ok: false,
+      filePath: targetPath,
+      error: `ファイル情報を取得できません: ${(err as Error).message}`,
+      errorCode: code === "EACCES" || code === "EPERM" ? "forbidden" : "io_error",
+    };
+  }
+
+  if (!stat.isFile()) {
+    return {
+      ok: false,
+      filePath: targetPath,
+      error: "指定されたパスは通常のファイルではありません。",
+      errorCode: "invalid",
+    };
+  }
+
+  const fileName = path.basename(targetPath);
+
+  // 1. Image files
+  const imageMime = getMimeTypeForImagePath(realPath);
+  if (imageMime) {
+    const mediaParams = new URLSearchParams({ path: realPath });
+    return {
+      ok: true,
+      kind: "image",
+      filePath: targetPath,
+      fileName,
+      sizeBytes: stat.size,
+      mtimeMs: stat.mtimeMs,
+      mimeType: imageMime,
+      mediaUrl: `/api/media/image?${mediaParams.toString()}`,
+    };
+  }
+
+  // 2. Video files
+  const videoMime = getMimeTypeForVideoPath(realPath);
+  if (videoMime) {
+    const mediaParams = new URLSearchParams({ path: realPath });
+    return {
+      ok: true,
+      kind: "video",
+      filePath: targetPath,
+      fileName,
+      sizeBytes: stat.size,
+      mtimeMs: stat.mtimeMs,
+      mimeType: videoMime,
+      mediaUrl: `/api/media/video?${mediaParams.toString()}`,
+    };
+  }
+
+  // 3. Text / Markdown / Code files
+  if (stat.size > MAX_REMOTE_TEXT_FILE_SCAN_BYTES) {
+    const mb = (stat.size / (1024 * 1024)).toFixed(1);
+    return {
+      ok: false,
+      filePath: targetPath,
+      error: `ファイルサイズが大きすぎます (${mb} MB / 上限 5.0 MB)。`,
+      errorCode: "too_large",
+    };
+  }
+
+  try {
+    const readBytes = Math.min(stat.size, MAX_REMOTE_TEXT_PREVIEW_BYTES);
+    const buf = Buffer.alloc(readBytes);
+    if (readBytes > 0) {
+      const fd = fs.openSync(realPath, "r");
+      try {
+        fs.readSync(fd, buf, 0, readBytes, 0);
+      } finally {
+        fs.closeSync(fd);
+      }
+    }
+
+    if (isBufferLikelyBinary(buf)) {
+      return {
+        ok: true,
+        kind: "binary",
+        filePath: targetPath,
+        fileName,
+        sizeBytes: stat.size,
+        mtimeMs: stat.mtimeMs,
+      };
+    }
+
+    const truncated = stat.size > MAX_REMOTE_TEXT_PREVIEW_BYTES;
+    const content = buf.toString("utf8");
+    const lineCount = content.length === 0 ? 0 : content.split(/\r?\n/).length;
+    const isMd = isAllowedMarkdownExtension(realPath);
+
+    return {
+      ok: true,
+      kind: isMd ? "markdown" : "code",
+      filePath: targetPath,
+      fileName,
+      sizeBytes: stat.size,
+      mtimeMs: stat.mtimeMs,
+      language: isMd ? "Markdown" : detectCodeLanguageLabel(fileName),
+      content,
+      lineCount,
+      truncated,
+      startLine: lineRange.startLine,
+      endLine: lineRange.endLine,
+      hash: lineRange.hash,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      filePath: targetPath,
+      error: `ファイルの読み込みに失敗しました: ${(err as Error).message}`,
+      errorCode: "io_error",
+    };
+  }
+}

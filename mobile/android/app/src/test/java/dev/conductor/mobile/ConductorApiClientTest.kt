@@ -2,8 +2,10 @@ package dev.conductor.mobile
 
 import dev.conductor.mobile.data.ApiHttpException
 import dev.conductor.mobile.data.ClassifiedImageSource
+import dev.conductor.mobile.data.ClassifiedMarkdownLink
 import dev.conductor.mobile.data.ClassifiedVideoSource
 import dev.conductor.mobile.data.ConductorApiClient
+import dev.conductor.mobile.data.FileLinkClassifier
 import dev.conductor.mobile.data.ImageSourceClassifier
 import dev.conductor.mobile.data.SseEvent
 import dev.conductor.mobile.data.VideoPlaybackTarget
@@ -12,6 +14,7 @@ import dev.conductor.mobile.model.ChatAttachment
 import dev.conductor.mobile.model.ConnectionConfig
 import dev.conductor.mobile.ui.components.ConductorImageLoader
 import dev.conductor.mobile.ui.components.ConductorVideoPlaybackCoordinator
+import dev.conductor.mobile.ui.components.FileViewerFormatting
 import dev.conductor.mobile.ui.components.VideoPlayerFormatting
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.take
@@ -800,6 +803,170 @@ class ConductorApiClientTest {
             val fullRes = client.getTaskDetail(cfg, "task-live", skipGit = false)
             assertTrue(fullRes.isSuccess)
             assertEquals("/api/tasks/task-live", seenPaths[1])
+        } finally {
+            client.close()
+        }
+    }
+
+    @Test
+    fun fetchSnapshotAndBrowserTabsParseSyncedMacRightPaneTabs() = runBlocking {
+        server.handler = { reqLine, _, out, _ ->
+            val path = reqLine.split(" ").getOrNull(1).orEmpty()
+            val body = if (path == "/api/browser/tabs") {
+                """
+                {
+                  "ok": true,
+                  "activeTabId": "tab-2",
+                  "tabs": [
+                    {"id": "tab-1", "title": "Local App", "url": "http://127.0.0.1:8789/", "projectId": "p1", "isLoading": false},
+                    {"id": "tab-2", "title": "Docs", "url": "https://example.com/docs", "isLoading": false}
+                  ]
+                }
+                """.trimIndent().toByteArray(Charsets.UTF_8)
+            } else {
+                """
+                {
+                  "activeChatSessionId": "s1",
+                  "isConnected": true,
+                  "activeBrowserTabId": "tab-1",
+                  "browserTabs": [
+                    {"id": "tab-1", "title": "Local App", "url": "http://127.0.0.1:8789/", "projectId": "p1", "isLoading": false}
+                  ]
+                }
+                """.trimIndent().toByteArray(Charsets.UTF_8)
+            }
+            val head = "HTTP/1.1 200 OK\r\n" +
+                "Content-Type: application/json; charset=utf-8\r\n" +
+                "Content-Length: ${body.size}\r\n" +
+                "Connection: close\r\n\r\n"
+            out.write(head.toByteArray(Charsets.UTF_8))
+            out.write(body)
+            out.flush()
+        }
+
+        val client = ConductorApiClient()
+        val cfg = ConnectionConfig(serverUrl = server.baseUrl, bearerToken = token)
+        try {
+            val snap = client.fetchSnapshot(cfg).getOrThrow()
+            assertEquals("tab-1", snap.activeBrowserTabId)
+            assertEquals(1, snap.browserTabs.size)
+            assertEquals("http://127.0.0.1:8789/", snap.browserTabs.first().url)
+
+            val tabsRes = client.fetchBrowserTabs(cfg).getOrThrow()
+            assertTrue(tabsRes.ok)
+            assertEquals("tab-2", tabsRes.activeTabId)
+            assertEquals(2, tabsRes.tabs.size)
+            assertEquals("Docs", tabsRes.tabs[1].title)
+        } finally {
+            client.close()
+        }
+    }
+
+    @Test
+    fun localWebmVideoRequestsCompatMp4WithRawFallback() {
+        val client = ConductorApiClient()
+        val cfg = ConnectionConfig(serverUrl = "http://100.64.0.10:4789", bearerToken = token)
+        try {
+            val webmTarget = client.resolveVideoPlaybackTarget(
+                config = cfg,
+                rawSrc = "/Users/yutagoto/.gemini/antigravity-cli/brain/850f41ec/screenshots/pc-action-demo.webm",
+                basePath = "/Users/yutagoto/Documents/poker-app/__task_report__.md",
+            ).getOrThrow() as VideoPlaybackTarget.HttpStream
+
+            assertTrue(webmTarget.requiresConductorAuth)
+            assertEquals("Bearer $token", webmTarget.headers["Authorization"])
+            assertEquals("WEBM", webmTarget.formatBadge)
+            assertTrue(webmTarget.url.contains("/api/media/video?"))
+            assertTrue(webmTarget.url.contains("format=mp4"))
+            assertNotNull(webmTarget.fallbackUrl)
+            assertTrue(webmTarget.fallbackUrl!!.contains("format=raw"))
+        } finally {
+            client.close()
+        }
+    }
+
+    @Test
+    fun fileLinkClassifierAndFetchRemoteFileHandleCodeMarkdownVideoAndErrors() = runBlocking {
+        assertEquals(
+            ClassifiedMarkdownLink.LocalFile("file:///Users/dev/app/src/App.tsx#L10-L20", "/repo/__task_report__.md"),
+            FileLinkClassifier.classify("file:///Users/dev/app/src/App.tsx#L10-L20", "/repo/__task_report__.md"),
+        )
+        assertEquals(
+            ClassifiedMarkdownLink.LocalFile("./README.md", "/repo/__task_report__.md"),
+            FileLinkClassifier.classify("./README.md", "/repo/__task_report__.md"),
+        )
+        assertEquals(
+            ClassifiedMarkdownLink.LocalFile("app/frontend/src/App.tsx", "/repo"),
+            FileLinkClassifier.classify("app/frontend/src/App.tsx", "/repo"),
+        )
+        assertEquals(
+            ClassifiedMarkdownLink.WebUrl("http://127.0.0.1:8789/game", isLoopback = true),
+            FileLinkClassifier.classify("http://127.0.0.1:8789/game"),
+        )
+        assertEquals(
+            ClassifiedMarkdownLink.WebUrl("https://example.com/docs", isLoopback = false),
+            FileLinkClassifier.classify("https://example.com/docs"),
+        )
+        assertEquals(
+            ClassifiedMarkdownLink.ExternalScheme("mailto:dev@example.com"),
+            FileLinkClassifier.classify("mailto:dev@example.com"),
+        )
+        assertEquals(
+            ClassifiedMarkdownLink.Unsupported,
+            FileLinkClassifier.classify("javascript:alert(1)"),
+        )
+        assertEquals("L10-L20", FileViewerFormatting.formatLineRangeBadge(10, 20))
+        assertEquals("L7", FileViewerFormatting.formatLineRangeBadge(7, 7))
+        assertEquals("1.5 KB", FileViewerFormatting.formatFileSize(1536L))
+
+        val seenRequests = mutableListOf<Pair<String, String?>>()
+        server.handler = { reqLine, headers, out, _ ->
+            seenRequests.add(reqLine to headers["authorization"])
+            if (reqLine.contains("forbidden")) {
+                val err = """{"ok":false,"error":"基準ディレクトリ外のパスにはアクセスできません。"}""".toByteArray(Charsets.UTF_8)
+                val head = "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: ${err.size}\r\nConnection: close\r\n\r\n"
+                out.write(head.toByteArray(Charsets.UTF_8))
+                out.write(err)
+                out.flush()
+            } else {
+                val body = """
+                    {
+                      "ok": true,
+                      "kind": "code",
+                      "filePath": "/Users/dev/app/src/App.tsx",
+                      "fileName": "App.tsx",
+                      "sizeBytes": 48,
+                      "language": "TSX",
+                      "content": "import React from 'react';\nexport const App = () => null;",
+                      "lineCount": 2,
+                      "startLine": 2,
+                      "endLine": 2
+                    }
+                """.trimIndent().toByteArray(Charsets.UTF_8)
+                val head = "HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: ${body.size}\r\nConnection: close\r\n\r\n"
+                out.write(head.toByteArray(Charsets.UTF_8))
+                out.write(body)
+                out.flush()
+            }
+        }
+
+        val client = ConductorApiClient()
+        val cfg = ConnectionConfig(serverUrl = server.baseUrl, bearerToken = token)
+        try {
+            val res = client.fetchRemoteFile(cfg, "file:///Users/dev/app/src/App.tsx#L2", "/Users/dev/app")
+            assertTrue(res.isSuccess)
+            val doc = res.getOrThrow()
+            assertEquals("code", doc.kind)
+            assertEquals("App.tsx", doc.fileName)
+            assertEquals("TSX", doc.language)
+            assertEquals(2, doc.startLine)
+            assertTrue(doc.content?.contains("export const App") == true)
+            assertEquals("Bearer $token", seenRequests[0].second)
+            assertTrue(seenRequests[0].first.startsWith("GET /api/media/file?"))
+
+            val denied = client.fetchRemoteFile(cfg, "../../forbidden.txt", "/Users/dev/app")
+            assertTrue(denied.isFailure)
+            assertTrue(denied.exceptionOrNull()?.message?.contains("アクセスできません") == true)
         } finally {
             client.close()
         }

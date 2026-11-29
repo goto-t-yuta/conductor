@@ -9,14 +9,18 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.DisableSelection
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Cancel
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.DarkMode
 import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.LightMode
@@ -27,11 +31,21 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -43,6 +57,7 @@ import dev.conductor.mobile.model.StreamTransportState
 import dev.conductor.mobile.model.ThemeMode
 import dev.conductor.mobile.ui.theme.ConductorIndigo
 import dev.conductor.mobile.ui.theme.ConductorTheme
+import kotlinx.coroutines.delay
 
 /**
  * Desktop-matched flat bordered card (white / #191D26 with subtle 1dp zinc border).
@@ -283,6 +298,80 @@ fun MentionBadgeChip(
                 color = if (isTask) colors.indigoText else colors.textSecondary,
                 maxLines = 1,
             )
+        }
+    }
+}
+
+/**
+ * One-tap copy button with brief visual confirmation ("コピー" -> "コピー済み").
+ * Wrapped in [DisableSelection] so dragging a selection handle across surrounding
+ * content never accidentally captures the button label.
+ */
+@Composable
+fun CopyTextButton(
+    textToCopy: String,
+    modifier: Modifier = Modifier,
+    idleLabel: String = "コピー",
+    copiedLabel: String = "コピー済み",
+    contentDescriptionText: String = "テキストをコピー",
+    compact: Boolean = false,
+    onCopied: (() -> Unit)? = null,
+) {
+    if (textToCopy.isEmpty()) return
+    val colors = ConductorTheme.colors
+    val clipboard = LocalClipboardManager.current
+    var copied by remember(textToCopy) { mutableStateOf(false) }
+
+    LaunchedEffect(copied) {
+        if (copied) {
+            delay(1_600L)
+            copied = false
+        }
+    }
+
+    val shape = RoundedCornerShape(if (compact) 6.dp else 8.dp)
+    val bgColor = if (copied) colors.emeraldBg else colors.surfaceSubtle
+    val borderColor = if (copied) colors.emeraldBorder else colors.borderSubtle
+    val iconTint = if (copied) colors.emerald else colors.textMuted
+    val textColor = if (copied) colors.emeraldText else colors.textMuted
+
+    DisableSelection {
+        Surface(
+            color = bgColor,
+            shape = shape,
+            border = BorderStroke(1.dp, borderColor),
+            modifier = modifier
+                .defaultMinSize(minHeight = if (compact) 24.dp else 28.dp)
+                .clip(shape)
+                .semantics { contentDescription = contentDescriptionText }
+                .clickable(role = Role.Button) {
+                    clipboard.setText(AnnotatedString(textToCopy))
+                    copied = true
+                    onCopied?.invoke()
+                },
+        ) {
+            Row(
+                modifier = Modifier.padding(
+                    horizontal = if (compact) 7.dp else 9.dp,
+                    vertical = if (compact) 3.dp else 4.dp,
+                ),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                Icon(
+                    imageVector = if (copied) Icons.Default.Check else Icons.Default.ContentCopy,
+                    contentDescription = null,
+                    tint = iconTint,
+                    modifier = Modifier.size(if (compact) 12.dp else 13.dp),
+                )
+                Text(
+                    text = if (copied) copiedLabel else idleLabel,
+                    fontSize = if (compact) 10.5.sp else 11.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = textColor,
+                    maxLines = 1,
+                )
+            }
         }
     }
 }

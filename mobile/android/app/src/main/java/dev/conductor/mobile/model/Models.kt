@@ -3,6 +3,12 @@ package dev.conductor.mobile.model
 import kotlinx.serialization.Serializable
 
 @Serializable
+data class ServerCapabilities(
+    val terminalWs: Boolean = false,
+    val browserProxy: Boolean = false,
+)
+
+@Serializable
 data class HealthResponse(
     val ok: Boolean = false,
     val service: String = "",
@@ -10,7 +16,25 @@ data class HealthResponse(
     val hostname: String = "",
     val tailscaleIp: String? = null,
     val magicDnsName: String? = null,
+    val capabilities: ServerCapabilities? = null,
     val timestamp: String = "",
+)
+
+@Serializable
+data class BrowserTab(
+    val id: String,
+    val title: String = "",
+    val url: String = "",
+    val projectId: String? = null,
+    val isLoading: Boolean = false,
+)
+
+@Serializable
+data class BrowserTabsResponse(
+    val ok: Boolean = false,
+    val tabs: List<BrowserTab> = emptyList(),
+    val activeTabId: String? = null,
+    val error: String? = null,
 )
 
 @Serializable
@@ -97,6 +121,26 @@ data class TaskDetailResponse(
     val task: AgentTask? = null,
     val worktreeStatus: TaskWorktreeStatus? = null,
     val gitStatus: String? = null,
+    val error: String? = null,
+)
+
+@Serializable
+data class RemoteFileResponse(
+    val ok: Boolean = false,
+    val kind: String = "",
+    val filePath: String = "",
+    val fileName: String = "",
+    val sizeBytes: Long = 0L,
+    val mtimeMs: Double = 0.0,
+    val mimeType: String? = null,
+    val language: String? = null,
+    val content: String? = null,
+    val lineCount: Int? = null,
+    val truncated: Boolean = false,
+    val startLine: Int? = null,
+    val endLine: Int? = null,
+    val hash: String? = null,
+    val mediaUrl: String? = null,
     val error: String? = null,
 )
 
@@ -251,6 +295,8 @@ data class AppSnapshot(
     val messages: List<ChatMessage> = emptyList(),
     val activeChatSessionId: String = "",
     val chatSessions: List<ChatSessionSummary> = emptyList(),
+    val browserTabs: List<BrowserTab> = emptyList(),
+    val activeBrowserTabId: String? = null,
     val isConnected: Boolean = false,
     val connectionStatus: String = "",
     val activeResponderCount: Int = 0,
