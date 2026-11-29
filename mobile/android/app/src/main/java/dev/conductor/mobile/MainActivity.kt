@@ -60,8 +60,11 @@ import androidx.core.view.WindowCompat
 import dev.conductor.mobile.model.AppUpdateStatus
 import dev.conductor.mobile.model.TerminalConnectionState
 import dev.conductor.mobile.ui.ConductorViewModel
+import dev.conductor.mobile.ui.components.ConductorFileViewerDialog
 import dev.conductor.mobile.ui.components.ConductorImageContext
 import dev.conductor.mobile.ui.components.ConductorVideoContext
+import dev.conductor.mobile.ui.components.FileViewerRequest
+import dev.conductor.mobile.ui.components.LocalConductorFileOpener
 import dev.conductor.mobile.ui.components.LocalConductorImageContext
 import dev.conductor.mobile.ui.components.LocalConductorUrlOpener
 import dev.conductor.mobile.ui.components.LocalConductorVideoContext
@@ -278,6 +281,8 @@ private fun ConductorMobileApp(viewModel: ConductorViewModel) {
         unselectedTextColor = colors.textMuted,
     )
 
+    var activeFileViewerRequest by remember { mutableStateOf<FileViewerRequest?>(null) }
+
     val openPreviewAndSwitchTab: (String, String?) -> Unit = remember(viewModel) {
         { url, title ->
             viewModel.openInAppPreview(url, title)
@@ -288,6 +293,10 @@ private fun ConductorMobileApp(viewModel: ConductorViewModel) {
     CompositionLocalProvider(
         LocalConductorUrlOpener provides { url ->
             openPreviewAndSwitchTab(url, null)
+        },
+        LocalConductorFileOpener provides { target, basePath ->
+            viewModel.videoPlaybackCoordinator.pauseAllInline()
+            activeFileViewerRequest = FileViewerRequest(target = target, basePath = basePath)
         },
     ) {
     Scaffold(
@@ -593,6 +602,16 @@ private fun ConductorMobileApp(viewModel: ConductorViewModel) {
                 }
             }
         }
+    }
+
+    activeFileViewerRequest?.let { req ->
+        ConductorFileViewerDialog(
+            request = req,
+            api = viewModel.api,
+            config = state.config.takeIf { it.isConfigured },
+            onDismiss = { activeFileViewerRequest = null },
+            onOpenNestedFile = { nextReq -> activeFileViewerRequest = nextReq },
+        )
     }
     }
 }

@@ -47,7 +47,8 @@ import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.withLink
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import dev.conductor.mobile.model.BrowserPreviewLogic
+import dev.conductor.mobile.data.ClassifiedMarkdownLink
+import dev.conductor.mobile.data.FileLinkClassifier
 import dev.conductor.mobile.ui.theme.ConductorColors
 import dev.conductor.mobile.ui.theme.ConductorTheme
 
@@ -56,6 +57,12 @@ import dev.conductor.mobile.ui.theme.ConductorTheme
  * (e.g. `http://127.0.0.1:8789/...`) inside the in-app proxied WebView.
  */
 val LocalConductorUrlOpener = staticCompositionLocalOf<((String) -> Unit)?> { null }
+
+/**
+ * Optional callback provided by the host activity to open local Mac file links
+ * (`file:///...`, absolute paths, or relative paths) inside the in-app File Viewer dialog.
+ */
+val LocalConductorFileOpener = staticCompositionLocalOf<((target: String, basePath: String?) -> Unit)?> { null }
 
 enum class MarkdownVariant {
     DEFAULT,
@@ -102,12 +109,27 @@ private fun ConductorMarkdownContent(
     val blocks = remember(markdown) { MarkdownParser.parseBlocks(markdown) }
     val uriHandler = LocalUriHandler.current
     val inAppUrlOpener = LocalConductorUrlOpener.current
-    val openUrl: (String) -> Unit = remember(uriHandler, inAppUrlOpener) {
+    val inAppFileOpener = LocalConductorFileOpener.current
+    val openUrl: (String) -> Unit = remember(uriHandler, inAppUrlOpener, inAppFileOpener, basePath) {
         { url ->
-            if (BrowserPreviewLogic.isLoopbackUrl(url) && inAppUrlOpener != null) {
-                inAppUrlOpener(url)
-            } else {
-                runCatching { uriHandler.openUri(url) }
+            when (val classified = FileLinkClassifier.classify(url, basePath)) {
+                is ClassifiedMarkdownLink.WebUrl -> {
+                    if (classified.isLoopback && inAppUrlOpener != null) {
+                        inAppUrlOpener(classified.url)
+                    } else {
+                        runCatching { uriHandler.openUri(classified.url) }
+                    }
+                }
+
+                is ClassifiedMarkdownLink.LocalFile -> {
+                    inAppFileOpener?.invoke(classified.target, classified.basePath)
+                }
+
+                is ClassifiedMarkdownLink.ExternalScheme -> {
+                    runCatching { uriHandler.openUri(classified.url) }
+                }
+
+                ClassifiedMarkdownLink.Unsupported -> Unit
             }
         }
     }
@@ -719,10 +741,21 @@ internal fun buildMarkdownAnnotatedString(
                 }
 
                 is InlineNode.Link -> {
+                    val trimmedLabel = node.label.trim()
+                    val isCodeWrapped = trimmedLabel.length >= 2 &&
+                        trimmedLabel.startsWith("`") &&
+                        trimmedLabel.endsWith("`") &&
+                        trimmedLabel.indexOf('`', 1) == trimmedLabel.lastIndex
+                    val displayLabel = if (isCodeWrapped) {
+                        trimmedLabel.substring(1, trimmedLabel.length - 1)
+                    } else {
+                        node.label
+                    }
                     val linkStyle = SpanStyle(
                         color = colors.indigoText,
                         textDecoration = TextDecoration.Underline,
                         fontWeight = FontWeight.Medium,
+                        fontFamily = if (isCodeWrapped) FontFamily.Monospace else null,
                     )
                     val start = length
                     withLink(
@@ -732,7 +765,7 @@ internal fun buildMarkdownAnnotatedString(
                             linkInteractionListener = { onOpenUrl(node.url) },
                         ),
                     ) {
-                        append(node.label)
+                        append(displayLabel)
                     }
                     addStringAnnotation(
                         tag = URL_TAG,

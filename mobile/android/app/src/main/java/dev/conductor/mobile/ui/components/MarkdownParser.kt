@@ -402,8 +402,11 @@ object MarkdownParser {
                 }
             }
 
-            // Autolink: https://... or http://...
-            if (text.startsWith("https://", i) || text.startsWith("http://", i)) {
+            // Autolink: https://..., http://..., or file:///...
+            if (text.startsWith("https://", i) ||
+                text.startsWith("http://", i) ||
+                text.startsWith("file://", i, ignoreCase = true)
+            ) {
                 var end = i
                 while (end < n && !text[end].isWhitespace() && text[end] !in "<>()[]{}\"") {
                     end++

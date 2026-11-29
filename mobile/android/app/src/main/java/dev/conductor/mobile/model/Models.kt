@@ -125,6 +125,26 @@ data class TaskDetailResponse(
 )
 
 @Serializable
+data class RemoteFileResponse(
+    val ok: Boolean = false,
+    val kind: String = "",
+    val filePath: String = "",
+    val fileName: String = "",
+    val sizeBytes: Long = 0L,
+    val mtimeMs: Double = 0.0,
+    val mimeType: String? = null,
+    val language: String? = null,
+    val content: String? = null,
+    val lineCount: Int? = null,
+    val truncated: Boolean = false,
+    val startLine: Int? = null,
+    val endLine: Int? = null,
+    val hash: String? = null,
+    val mediaUrl: String? = null,
+    val error: String? = null,
+)
+
+@Serializable
 data class ApiActionResponse(
     val ok: Boolean = false,
     val updated: Boolean = false,

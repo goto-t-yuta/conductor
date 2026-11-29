@@ -13,10 +13,16 @@ import {
   type LocalImageErrorCode,
 } from "./image-viewer.js";
 import {
+  ensureCompatMp4ForVideo,
   inspectLocalVideoFile,
   parseHttpByteRange,
+  shouldAutoTranscodeVideoForUserAgent,
   type LocalVideoErrorCode,
 } from "./media-viewer.js";
+import {
+  inspectAndReadRemoteFile,
+  type RemoteFileErrorCode,
+} from "./remote-file-viewer.js";
 import {
   MEDIA_COOKIE_NAME,
   PROXY_AUTH_COOKIE_NAME,
@@ -1163,6 +1169,18 @@ export class RemoteBridgeServer {
       .digest("hex");
   }
 
+  private computeMediaSigValue(): string {
+    return crypto
+      .createHmac("sha256", this.token)
+      .update("conductor-remote-media-sig-v1")
+      .digest("hex");
+  }
+
+  private hasValidMediaSig(parsedUrl: URL): boolean {
+    const sig = parsedUrl.searchParams.get("sig");
+    return timingSafeTokenEquals(this.computeMediaSigValue(), sig);
+  }
+
   private computeProxyCookieValue(): string {
     return crypto
       .createHmac("sha256", this.token)
@@ -1422,7 +1440,7 @@ export class RemoteBridgeServer {
           /^\/api\/attachments\/[^/]+$/.test(pathname));
       if (
         !this.isAuthorized(req, parsedUrl, allowQueryToken) &&
-        !(allowMediaCookie && this.hasValidMediaCookie(req))
+        !(allowMediaCookie && (this.hasValidMediaCookie(req) || this.hasValidMediaSig(parsedUrl)))
       ) {
         this.sendJson(res, 401, { ok: false, error: "Unauthorized" });
         return;
@@ -1542,7 +1560,7 @@ export class RemoteBridgeServer {
         `${MEDIA_COOKIE_NAME}=${this.computeMediaCookieValue()}; HttpOnly; SameSite=Strict; Path=/api`,
         this.buildProxyAuthSetCookie(),
       ]);
-      this.sendJson(res, 200, { ok: true }, req);
+      this.sendJson(res, 200, { ok: true, mediaSig: this.computeMediaSigValue() }, req);
       return;
     }
 
@@ -1559,7 +1577,12 @@ export class RemoteBridgeServer {
     }
 
     if ((method === "GET" || method === "HEAD") && pathname === "/api/media/video") {
-      this.handleLocalVideoMedia(method, parsedUrl, req, res);
+      await this.handleLocalVideoMedia(method, parsedUrl, req, res);
+      return;
+    }
+
+    if (method === "GET" && pathname === "/api/media/file") {
+      this.handleLocalFileRead(parsedUrl, req, res);
       return;
     }
 
@@ -2006,7 +2029,9 @@ export class RemoteBridgeServer {
     this.sendJson(res, 404, { ok: false, error: "Not Found" });
   }
 
-  private mapMediaErrorToHttpStatus(errorCode: LocalImageErrorCode | LocalVideoErrorCode): number {
+  private mapMediaErrorToHttpStatus(
+    errorCode: LocalImageErrorCode | LocalVideoErrorCode | RemoteFileErrorCode,
+  ): number {
     switch (errorCode) {
       case "invalid":
         return 400;
@@ -2019,6 +2044,54 @@ export class RemoteBridgeServer {
       case "io_error":
         return 500;
     }
+  }
+
+  private collectAllowedFileRoots(): string[] {
+    const snap = this.controller.getSnapshot();
+    const roots = new Set<string>();
+    for (const p of snap.projects ?? []) {
+      if (typeof p.path === "string" && p.path.trim()) {
+        roots.add(p.path.trim());
+      }
+    }
+    for (const t of snap.tasks ?? []) {
+      if (typeof t.projectPath === "string" && t.projectPath.trim()) {
+        roots.add(t.projectPath.trim());
+      }
+      if (typeof t.worktreePath === "string" && t.worktreePath.trim()) {
+        roots.add(t.worktreePath.trim());
+      }
+    }
+    return Array.from(roots);
+  }
+
+  private handleLocalFileRead(
+    parsedUrl: URL,
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+  ): void {
+    const rawPath = parsedUrl.searchParams.get("path")?.trim() ?? "";
+    const rawBase = parsedUrl.searchParams.get("base")?.trim() || undefined;
+    if (!rawPath) {
+      this.sendJson(res, 400, { ok: false, error: "path query parameter is required" }, req);
+      return;
+    }
+
+    const result = inspectAndReadRemoteFile(rawPath, {
+      baseFilePath: rawBase,
+      allowedRoots: this.collectAllowedFileRoots(),
+    });
+    if (!result.ok) {
+      this.sendJson(
+        res,
+        this.mapMediaErrorToHttpStatus(result.errorCode),
+        { ok: false, error: result.error, filePath: result.filePath },
+        req,
+      );
+      return;
+    }
+
+    this.sendJson(res, 200, result, req);
   }
 
   private handleLocalImageMedia(
@@ -2089,14 +2162,15 @@ export class RemoteBridgeServer {
     stream.pipe(res);
   }
 
-  private handleLocalVideoMedia(
+  private async handleLocalVideoMedia(
     method: string,
     parsedUrl: URL,
     req: http.IncomingMessage,
     res: http.ServerResponse,
-  ): void {
+  ): Promise<void> {
     const rawPath = parsedUrl.searchParams.get("path")?.trim() ?? "";
     const rawBase = parsedUrl.searchParams.get("base")?.trim() || undefined;
+    const requestedFormat = parsedUrl.searchParams.get("format")?.trim().toLowerCase() ?? "";
     if (!rawPath) {
       this.sendJson(res, 400, { ok: false, error: "path query parameter is required" }, req);
       return;
@@ -2113,19 +2187,45 @@ export class RemoteBridgeServer {
       return;
     }
 
-    const fileSize = inspected.sizeBytes;
-    const etag = `"${fileSize}-${Math.trunc(inspected.mtimeMs)}"`;
+    const userAgent = typeof req.headers["user-agent"] === "string" ? req.headers["user-agent"] : undefined;
+    const wantsCompatMp4 =
+      requestedFormat === "mp4" ||
+      (requestedFormat !== "raw" && shouldAutoTranscodeVideoForUserAgent(inspected.realPath, userAgent));
+
+    let servePath = inspected.realPath;
+    let fileSize = inspected.sizeBytes;
+    let mtimeMs = inspected.mtimeMs;
+    let contentType = inspected.playbackContentType;
+    let transcoded = false;
+
+    if (wantsCompatMp4) {
+      const compat = await ensureCompatMp4ForVideo(inspected);
+      if (compat.ok) {
+        servePath = compat.filePath;
+        fileSize = compat.sizeBytes;
+        mtimeMs = compat.mtimeMs;
+        contentType = compat.mimeType;
+        transcoded = compat.filePath !== inspected.realPath;
+      }
+    }
+
+    if (res.writableEnded || res.destroyed) {
+      return;
+    }
+
+    const etag = `"${fileSize}-${Math.trunc(mtimeMs)}${transcoded ? "-mp4" : ""}"`;
     this.applyCorsHeaders(res);
 
     const commonHeaders: http.OutgoingHttpHeaders = {
-      "Content-Type": inspected.playbackContentType,
+      "Content-Type": contentType,
       "Accept-Ranges": "bytes",
       "Content-Disposition": "inline",
       "Cache-Control": "private, max-age=300",
       ETag: etag,
-      Vary: "Range",
+      Vary: "Range, User-Agent",
       "X-Content-Type-Options": "nosniff",
-      "Content-Security-Policy": "default-src 'none'; sandbox",
+      "Content-Security-Policy": "default-src 'none'; media-src 'self'",
+      ...(transcoded ? { "X-Conductor-Transcoded": "h264-mp4" } : {}),
     };
 
     const rawRangeHeader = typeof req.headers.range === "string" ? req.headers.range.trim() : "";
@@ -2165,7 +2265,7 @@ export class RemoteBridgeServer {
         res.end();
         return;
       }
-      const stream = fs.createReadStream(inspected.realPath, { start, end });
+      const stream = fs.createReadStream(servePath, { start, end });
       stream.on("error", () => {
         if (!res.headersSent) {
           this.sendJson(res, 500, { ok: false, error: "Failed to stream video file" }, req);
@@ -2191,7 +2291,7 @@ export class RemoteBridgeServer {
       return;
     }
 
-    const stream = fs.createReadStream(inspected.realPath);
+    const stream = fs.createReadStream(servePath);
     stream.on("error", () => {
       if (!res.headersSent) {
         this.sendJson(res, 500, { ok: false, error: "Failed to stream video file" }, req);
@@ -3264,6 +3364,56 @@ export function renderMobileFallbackHtml(): string {
       flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center;
       padding: 24px; text-align: center; gap: 10px; color: var(--muted);
     }
+    .file-link {
+      color: #a5b4fc !important; text-decoration: underline; text-decoration-color: rgba(165,180,252,.5);
+      text-underline-offset: 2px; cursor: pointer;
+    }
+    .file-link code {
+      color: #c7d2fe; background: rgba(99,102,241,.18);
+    }
+    .file-viewer-bg { z-index: 85; }
+    .file-viewer-sheet {
+      max-height: 92dvh; height: 90dvh; display: flex; flex-direction: column;
+    }
+    .fv-path-bar {
+      display: flex; align-items: center; justify-content: space-between; gap: 8px;
+      padding: 6px 14px; background: #10131a; border-bottom: 1px solid var(--border);
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; color: var(--muted);
+      flex-shrink: 0;
+    }
+    .fv-path-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; min-width: 0; }
+    .fv-tabs { display: flex; align-items: center; gap: 6px; padding: 8px 14px 0; flex-shrink: 0; }
+    .fv-tab {
+      border: 1px solid var(--border); background: var(--surface2); color: var(--text-secondary);
+      border-radius: 8px; padding: 4px 10px; font-size: 11.5px; font-weight: 600; cursor: pointer;
+    }
+    .fv-tab.active {
+      background: var(--accent-soft); border-color: var(--accent-border); color: #e0e7ff;
+    }
+    .fv-body {
+      flex: 1; min-height: 0; overflow-y: auto; -webkit-overflow-scrolling: touch;
+      padding: 12px 14px; display: flex; flex-direction: column; gap: 10px;
+    }
+    .fv-code-wrap {
+      background: #0c0e14; border: 1px solid var(--border); border-radius: 10px;
+      overflow: auto; -webkit-overflow-scrolling: touch; font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 12px; line-height: 1.55;
+    }
+    .fv-code-table { width: 100%; border-collapse: collapse; }
+    .fv-code-wrap.nowrap .fv-code-cell { white-space: pre; word-break: normal; }
+    .fv-code-wrap.wrap .fv-code-cell { white-space: pre-wrap; word-break: break-word; }
+    .fv-line.hl { background: rgba(99, 102, 241, 0.22); }
+    .fv-ln {
+      user-select: none; text-align: right; color: #64748b; padding: 0 10px 0 8px;
+      border-right: 1px solid rgba(148,163,184,.12); vertical-align: top; width: 1%; white-space: nowrap;
+      font-size: 11px;
+    }
+    .fv-code-cell { padding: 0 12px; color: #e2e8f0; vertical-align: top; }
+    .tok-kw { color: #c084fc; font-weight: 600; }
+    .tok-str { color: #86efac; }
+    .tok-num { color: #fdba74; }
+    .tok-cmt { color: #64748b; font-style: italic; }
+    .tok-type { color: #7dd3fc; }
   </style>
 </head>
 <body>
@@ -3445,6 +3595,11 @@ export function renderMobileFallbackHtml(): string {
     <div id="taskSheetShell" class="sheet" onclick="event.stopPropagation()"></div>
   </div>
 
+  <!-- In-App File Viewer Modal -->
+  <div id="fileViewerModal" class="modal-bg file-viewer-bg" data-testid="mobile-file-viewer-modal" onclick="closeFileViewer()">
+    <div id="fileViewerSheet" class="sheet file-viewer-sheet" onclick="event.stopPropagation()"></div>
+  </div>
+
   <!-- Media Lightbox Modal (Image & Video) -->
   <div id="mediaLightbox" class="lightbox-bg" onclick="closeMediaLightbox()">
     <div class="lightbox-head" onclick="event.stopPropagation()">
@@ -3457,6 +3612,7 @@ export function renderMobileFallbackHtml(): string {
   <script>
     const TOKEN_KEY = "conductor_remote_token";
     let token = localStorage.getItem(TOKEN_KEY) || "";
+    let mediaSig = "";
     let snapshot = null;
     let eventSource = null;
     let pollTimer = null;
@@ -3639,7 +3795,39 @@ export function renderMobileFallbackHtml(): string {
       return "VIDEO";
     }
 
-    function resolveMediaUrl(rawSrc, basePath, isVideo) {
+    let _cachedWebmNeedsMp4 = null;
+    function shouldRequestCompatMp4ForWebm() {
+      if (_cachedWebmNeedsMp4 !== null) return _cachedWebmNeedsMp4;
+      if (typeof navigator === "undefined" || typeof document === "undefined") {
+        return false;
+      }
+      const ua = navigator.userAgent || "";
+      const isIosOrSafari =
+        /\\b(?:iPhone|iPad|iPod)\\b/i.test(ua) ||
+        (/\\bSafari\\//i.test(ua) && !/\\b(?:Chrome|Chromium|Edg|OPR|Android|Firefox)\\b/i.test(ua));
+      if (isIosOrSafari) {
+        _cachedWebmNeedsMp4 = true;
+        return true;
+      }
+      try {
+        const probe = document.createElement("video");
+        const canVp9 = probe && typeof probe.canPlayType === "function"
+          ? probe.canPlayType('video/webm; codecs="vp9"')
+          : "";
+        _cachedWebmNeedsMp4 = !canVp9;
+        return _cachedWebmNeedsMp4;
+      } catch {
+        _cachedWebmNeedsMp4 = false;
+        return false;
+      }
+    }
+
+    function isWebmPath(raw) {
+      const cleaned = String(raw || "").trim().split("#")[0].split("?")[0].toLowerCase();
+      return cleaned.endsWith(".webm");
+    }
+
+    function resolveMediaUrl(rawSrc, basePath, isVideo, opts) {
       const trimmed = String(rawSrc || "").trim();
       if (!trimmed) return { ok: false, error: "メディアパスが空です" };
       if (/^https?:\\/\\//i.test(trimmed)) return { ok: true, url: trimmed };
@@ -3659,6 +3847,12 @@ export function renderMobileFallbackHtml(): string {
       const endpoint = isVideo ? "/api/media/video" : "/api/media/image";
       const params = new URLSearchParams({ path: trimmed });
       if (cleanBase) params.set("base", cleanBase);
+      if (isVideo && isWebmPath(trimmed) && ((opts && opts.forceMp4) || shouldRequestCompatMp4ForWebm())) {
+        params.set("format", "mp4");
+      }
+      if (mediaSig) {
+        params.set("sig", mediaSig);
+      }
       return { ok: true, url: endpoint + "?" + params.toString() };
     }
 
@@ -3724,13 +3918,13 @@ export function renderMobileFallbackHtml(): string {
       const badge = extractVideoFormatBadge(rawSrc);
       const resolved = resolveMediaUrl(rawSrc, basePath, true);
       if (!resolved.ok) {
-        return '<div class="media-error" data-testid="mobile-video-error"><span>' +
+        return '<div class="media-error" data-testid="mobile-video-error" onclick="event.stopPropagation()"><span>' +
           esc(label) + ": " + esc(resolved.error) + "</span></div>";
       }
       const posterAttr = poster ? ' poster="' + escAttr(poster) + '"' : "";
-      return '<div class="media-card video-card" data-media-type="video">' +
+      return '<div class="media-card video-card" data-media-type="video" onclick="event.stopPropagation()">' +
         '<video class="media-video" controls playsinline preload="metadata" src="' + escAttr(resolved.url) + '"' +
-        posterAttr + ' data-caption="' + escAttr(label) + '" data-badge="' + escAttr(badge) + '" data-raw-src="' + escAttr(rawSrc) + '"' +
+        posterAttr + ' data-caption="' + escAttr(label) + '" data-badge="' + escAttr(badge) + '" data-raw-src="' + escAttr(rawSrc) + '" data-base-path="' + escAttr(basePath || "") + '"' +
         ' onerror="handleMediaError(this, \\'video\\')"></video>' +
         '<div class="media-footer">' +
           '<div class="media-caption">' +
@@ -3746,10 +3940,10 @@ export function renderMobileFallbackHtml(): string {
       const label = (alt || "").trim() || extractMediaFileName(rawSrc);
       const resolved = resolveMediaUrl(rawSrc, basePath, false);
       if (!resolved.ok) {
-        return '<div class="media-error" data-testid="mobile-image-error"><span>' +
+        return '<div class="media-error" data-testid="mobile-image-error" onclick="event.stopPropagation()"><span>' +
           esc(label) + ": " + esc(resolved.error) + "</span></div>";
       }
-      return '<div class="media-card image-card" data-media-type="image">' +
+      return '<div class="media-card image-card" data-media-type="image" onclick="event.stopPropagation()">' +
         '<div class="media-img-wrap" onclick="openImageLightboxFromCard(this)">' +
           '<img class="media-img" loading="lazy" src="' + escAttr(resolved.url) + '" alt="' + escAttr(label) + '"' +
           ' onerror="handleMediaError(this, \\'image\\')" />' +
@@ -3917,9 +4111,30 @@ export function renderMobileFallbackHtml(): string {
       const caption = el.getAttribute("data-caption") || el.getAttribute("alt") || (kind === "video" ? "動画" : "画像");
       const badge = el.getAttribute("data-badge") || "VIDEO";
       const src = el.getAttribute("src") || "";
-      card.innerHTML = '<div class="media-error"><span>' +
+      const rawSrc = el.getAttribute("data-raw-src") || "";
+      const basePath = el.getAttribute("data-base-path") || "";
+
+      // Automatic H.264 MP4 transcoding fallback when native video playback (e.g. .webm on iOS/Android) fails
+      if (
+        kind === "video" &&
+        el.getAttribute("data-mp4-fallback") !== "1" &&
+        src.indexOf("/api/media/video") >= 0 &&
+        src.indexOf("format=mp4") < 0
+      ) {
+        const fallbackResolved = rawSrc
+          ? resolveMediaUrl(rawSrc, basePath, true, { forceMp4: true })
+          : { ok: true, url: src + (src.includes("?") ? "&" : "?") + "format=mp4" };
+        if (fallbackResolved.ok && fallbackResolved.url) {
+          el.setAttribute("data-mp4-fallback", "1");
+          el.setAttribute("src", fallbackResolved.url);
+          try { el.load(); } catch {}
+          return;
+        }
+      }
+
+      card.innerHTML = '<div class="media-error" onclick="event.stopPropagation()"><span>' +
         esc(caption) + " の読み込みに失敗しました</span>" +
-        '<button type="button" class="media-btn" data-retry-kind="' + escAttr(kind) + '" data-retry-src="' + escAttr(src) + '" data-retry-caption="' + escAttr(caption) + '" data-retry-badge="' + escAttr(badge) + '" onclick="retryMediaCard(this)">再試行</button>' +
+        '<button type="button" class="media-btn" data-retry-kind="' + escAttr(kind) + '" data-retry-src="' + escAttr(src) + '" data-retry-raw-src="' + escAttr(rawSrc) + '" data-retry-base="' + escAttr(basePath) + '" data-retry-caption="' + escAttr(caption) + '" data-retry-badge="' + escAttr(badge) + '" onclick="retryMediaCard(this)">再試行</button>' +
       "</div>";
     }
 
@@ -3927,14 +4142,19 @@ export function renderMobileFallbackHtml(): string {
       const card = btn.closest(".media-card");
       const kind = btn.getAttribute("data-retry-kind") || "image";
       const src = btn.getAttribute("data-retry-src") || "";
+      const rawSrc = btn.getAttribute("data-retry-raw-src") || "";
+      const basePath = btn.getAttribute("data-retry-base") || "";
       const caption = btn.getAttribute("data-retry-caption") || "";
       const badge = btn.getAttribute("data-retry-badge") || "VIDEO";
       if (!card || !src) return;
-      const sep = src.includes("?") ? "&" : "?";
-      const busted = src + sep + "_r=" + Date.now();
+      const nextBase = (kind === "video" && rawSrc && isWebmPath(rawSrc))
+        ? (resolveMediaUrl(rawSrc, basePath, true, { forceMp4: true }).url || src)
+        : src;
+      const sep = nextBase.includes("?") ? "&" : "?";
+      const busted = nextBase + sep + "_r=" + Date.now();
       if (kind === "video") {
         card.innerHTML = '<video class="media-video" controls playsinline preload="metadata" src="' + escAttr(busted) + '"' +
-          ' data-caption="' + escAttr(caption) + '" data-badge="' + escAttr(badge) + '" onerror="handleMediaError(this, \\'video\\')"></video>' +
+          ' data-caption="' + escAttr(caption) + '" data-badge="' + escAttr(badge) + '" data-raw-src="' + escAttr(rawSrc) + '" data-base-path="' + escAttr(basePath) + '" data-mp4-fallback="1" onerror="handleMediaError(this, \\'video\\')"></video>' +
           '<div class="media-footer"><div class="media-caption"><span class="media-badge">' + esc(badge) + '</span>' +
           '<span class="media-caption-text">' + esc(caption) + '</span></div>' +
           '<button type="button" class="media-btn" onclick="openVideoLightboxFromBtn(this)">全画面</button></div>';
@@ -4007,6 +4227,12 @@ export function renderMobileFallbackHtml(): string {
         const lb = document.getElementById("mediaLightbox");
         if (lb && lb.classList.contains("open")) {
           closeMediaLightbox();
+          return;
+        }
+        const fv = document.getElementById("fileViewerModal");
+        if (fv && fv.classList.contains("open")) {
+          closeFileViewer();
+          return;
         }
       }
     });
@@ -4155,6 +4381,76 @@ export function renderMobileFallbackHtml(): string {
       closeMediaLightbox();
     }
 
+    function isLocalFileLinkTarget(rawUrl) {
+      const t = String(rawUrl || "").trim();
+      if (!t || t.startsWith("#")) return false;
+      if (/^file:\\/\\//i.test(t)) return true;
+      if (/^(?:https?|mailto|tel|javascript|data|blob):/i.test(t)) return false;
+      if (/^\\/\\/[^/]/.test(t)) return false;
+      if (/^[a-zA-Z]:[\\\\/]/.test(t)) return true;
+      if (t.startsWith("/") || t.startsWith("~/") || t.startsWith("./") || t.startsWith("../")) return true;
+      // Relative file path (e.g. src/App.tsx, README.md, app/main.kt#L12)
+      const cleaned = t.split("#")[0].split("?")[0];
+      if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(cleaned)) return false;
+      return cleaned.includes("/") || /\\.[a-zA-Z0-9_-]{1,12}$/.test(cleaned);
+    }
+
+    function renderMarkdownLinkHtml(label, rawDest, basePath) {
+      const url = String(rawDest || "").trim().replace(/^<|>$/g, "");
+      if (!url) return esc(label);
+      if (/^https?:\\/\\//i.test(url)) {
+        if (typeof isLoopbackPreviewUrl === "function" && isLoopbackPreviewUrl(url)) {
+          return '<a href="' + escAttr(url) + '" onclick="event.preventDefault(); event.stopPropagation(); openPreviewFromTask(this.getAttribute(\\'href\\'));">' + esc(label) + "</a>";
+        }
+        return '<a href="' + escAttr(url) + '" target="_blank" rel="noopener noreferrer" onclick="event.stopPropagation()">' + esc(label) + "</a>";
+      }
+      if (/^(?:mailto|tel):/i.test(url)) {
+        return '<a href="' + escAttr(url) + '" onclick="event.stopPropagation()">' + esc(label) + "</a>";
+      }
+      if (isLocalFileLinkTarget(url)) {
+        return '<a href="#" class="file-link" data-file-target="' + escAttr(url) + '" data-file-base="' + escAttr(basePath || "") + '" onclick="event.preventDefault(); event.stopPropagation(); openFileLinkFromEl(this);">' + esc(label) + "</a>";
+      }
+      return esc(label);
+    }
+
+    function extractMarkdownLinks(text, basePath, tokens) {
+      let out = "";
+      let i = 0;
+      const n = text.length;
+      while (i < n) {
+        if (text[i] === "[" && (i === 0 || text[i - 1] !== "!")) {
+          // Find matching ]
+          let depth = 0;
+          let closeBracket = -1;
+          for (let k = i; k < n; k += 1) {
+            if (text[k] === "\\\\" && k + 1 < n) { k += 1; continue; }
+            if (text[k] === "[") depth += 1;
+            else if (text[k] === "]") {
+              depth -= 1;
+              if (depth === 0) { closeBracket = k; break; }
+            }
+          }
+          if (closeBracket > i + 1 && closeBracket + 1 < n && text[closeBracket + 1] === "(") {
+            const closeParen = findDestEnd(text, closeBracket + 1);
+            if (closeParen > closeBracket + 2) {
+              const label = text.slice(i + 1, closeBracket);
+              const rawDest = splitDestAndTitle(text.slice(closeBracket + 2, closeParen));
+              if (rawDest) {
+                const idx = tokens.length;
+                tokens.push(renderMarkdownLinkHtml(label, rawDest, basePath));
+                out += "\\u0000T" + idx + "\\u0000";
+                i = closeParen + 1;
+                continue;
+              }
+            }
+          }
+        }
+        out += text[i];
+        i += 1;
+      }
+      return out;
+    }
+
     function renderInlineMd(raw, basePath) {
       const tokens = [];
       let text = String(raw || "");
@@ -4199,17 +4495,24 @@ export function renderMobileFallbackHtml(): string {
         tokens.push(renderMediaEmbed(alt, src, basePath));
         return "\\u0000T" + idx + "\\u0000";
       });
-      // Extract links
-      text = text.replace(/\\[([^\\]]+)\\]\\((https?:\\/\\/[^)\\s]+)\\)/g, (_, label, url) => {
+      // Extract Markdown links (https://, http://, file:///, absolute & relative local files)
+      text = extractMarkdownLinks(text, basePath, tokens);
+      // Extract bare file:/// autolinks
+      text = text.replace(/(^|[\\s(])(file:\\/\\/[^\\s<>)"']+)/gi, (full, lead, fileUrl) => {
         const idx = tokens.length;
-        tokens.push('<a href="' + esc(url) + '" target="_blank" rel="noopener noreferrer">' + esc(label) + "</a>");
-        return "\\u0000T" + idx + "\\u0000";
+        tokens.push(renderMarkdownLinkHtml(extractMediaFileName(fileUrl), fileUrl, basePath));
+        return lead + "\\u0000T" + idx + "\\u0000";
       });
       let html = esc(text);
       html = html.replace(/\\*\\*([^*]+)\\*\\*/g, "<strong>$1</strong>");
       html = html.replace(/~~([^~]+)~~/g, "<del>$1</del>");
       html = html.replace(/(^|[^*])\\*([^*\\n]+)\\*/g, "$1<em>$2</em>");
-      html = html.replace(/\\u0000T(\\d+)\\u0000/g, (_, idx) => tokens[Number(idx)] || "");
+      // Substitute tokens iteratively (handles inline code nested inside link labels)
+      for (let pass = 0; pass < 3; pass += 1) {
+        const next = html.replace(/\\u0000T(\\d+)\\u0000/g, (_, idx) => tokens[Number(idx)] || "");
+        if (next === html) break;
+        html = next;
+      }
       return html;
     }
 
@@ -4234,6 +4537,37 @@ export function renderMobileFallbackHtml(): string {
           out.push(renderCodeBlockHtml(lang, buf.join("\\n")));
           continue;
         }
+        // Standalone single-line or multi-line HTML <video> block
+        if (/^<video\\b/i.test(trimmed)) {
+          let videoJoined = trimmed;
+          let endIdx = i;
+          if (!/(?:\\/>|<\\/video>)$/i.test(videoJoined)) {
+            let j = i + 1;
+            const maxEnd = Math.min(lines.length, i + 20);
+            while (j < maxEnd) {
+              videoJoined += "\\n" + lines[j].trim();
+              if (/<\\/video>$/i.test(lines[j].trim())) {
+                endIdx = j;
+                break;
+              }
+              j += 1;
+            }
+          }
+          const vMatch = /^<video\\b([^>]*?)(?:\\/>|>([\\s\\S]*?)<\\/video>)$/i.exec(videoJoined);
+          if (vMatch) {
+            const attrs = parseHtmlAttrs(vMatch[1] || "");
+            let src = attrs.src || "";
+            if (!src && vMatch[2]) {
+              const sMatch = /<source\\b([^>]*?)\\/?>/i.exec(vMatch[2]);
+              if (sMatch) src = parseHtmlAttrs(sMatch[1] || "").src || "";
+            }
+            if (src) {
+              out.push(renderVideoCardHtml(attrs["aria-label"] || attrs.title || attrs.alt || "", src, basePath, attrs.poster || null));
+              i = endIdx + 1;
+              continue;
+            }
+          }
+        }
         // Heading
         const hMatch = /^(#{1,4})\\s+(.+)$/.exec(trimmed);
         if (hMatch) {
@@ -4248,7 +4582,7 @@ export function renderMobileFallbackHtml(): string {
           i += 1;
           continue;
         }
-        // Standalone image line
+        // Standalone image/video line
         const imgLine = /^!\\[([^\\]]*)\\]\\((<[^>]+>|[^)\\s]+)(?:\\s+"[^"]*")?\\)$/.exec(trimmed);
         if (imgLine) {
           out.push(renderMediaEmbed(imgLine[1], imgLine[2], basePath));
@@ -4317,6 +4651,7 @@ export function renderMobileFallbackHtml(): string {
           i < lines.length &&
           lines[i].trim() &&
           !lines[i].trim().startsWith("\`\`\`") &&
+          !/^<video\\b/i.test(lines[i].trim()) &&
           !/^(#{1,4})\\s+/.test(lines[i].trim()) &&
           !lines[i].trim().startsWith(">") &&
           !/^[-*+]\\s+/.test(lines[i].trim()) &&
@@ -4329,6 +4664,255 @@ export function renderMobileFallbackHtml(): string {
         out.push("<p>" + pLines.map((l) => renderInlineMd(l, basePath)).join("<br />") + "</p>");
       }
       return '<div class="md">' + out.join("") + "</div>";
+    }
+
+    // --- In-App File Viewer Modal ---
+    const fileViewerState = {
+      open: false,
+      loading: false,
+      rawTarget: "",
+      basePath: "",
+      displayLabel: "",
+      doc: null,
+      error: null,
+      mode: "preview", // "preview" | "source" (for markdown)
+      wrapLines: false,
+    };
+
+    function formatFileSize(bytes) {
+      if (typeof bytes !== "number" || !Number.isFinite(bytes)) return "";
+      if (bytes < 1024) return bytes + " B";
+      if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(1) + " KB";
+      return (bytes / (1024 * 1024)).toFixed(2) + " MB";
+    }
+
+    function highlightCodeLine(rawLine, language) {
+      const line = String(rawLine ?? "");
+      if (!line) return " ";
+      const lang = String(language || "").toLowerCase();
+      // Full-line comments
+      const trimmed = line.trimStart();
+      if (
+        trimmed.startsWith("//") ||
+        trimmed.startsWith("/*") ||
+        trimmed.startsWith("* ") ||
+        ((lang === "python" || lang === "shell" || lang === "bash" || lang === "zsh" || lang === "yaml" || lang === "toml" || lang === "env" || lang === "dockerfile") && trimmed.startsWith("#"))
+      ) {
+        return '<span class="tok-cmt">' + esc(line) + "</span>";
+      }
+      const tokenRe = /("(?:\\\\.|[^"\\\\])*"|'(?:\\\\.|[^'\\\\])*'|\`(?:\\\\.|[^\`\\\\])*\`|\\/\\/.*$|\\b(?:import|export|from|default|const|let|var|function|return|if|else|for|while|switch|case|break|continue|try|catch|finally|throw|new|class|interface|type|extends|implements|async|await|public|private|protected|readonly|static|fun|val|data|sealed|object|package|when|override|suspend|def|elif|pass|with|as|yield|lambda|struct|enum|impl|fn|pub|mut|match|true|false|null|undefined|None|True|False)\\b|\\b\\d+(?:\\.\\d+)?\\b|\\b[A-Z][A-Za-z0-9_]{2,}\\b)/g;
+      let out = "";
+      let last = 0;
+      let m;
+      while ((m = tokenRe.exec(line)) !== null) {
+        if (m.index > last) out += esc(line.slice(last, m.index));
+        const tok = m[0];
+        let cls = "tok-kw";
+        if (tok.startsWith("//")) cls = "tok-cmt";
+        else if (tok[0] === '"' || tok[0] === "'" || tok[0] === "\`") cls = "tok-str";
+        else if (/^\\d/.test(tok)) cls = "tok-num";
+        else if (/^[A-Z]/.test(tok) && tok !== "True" && tok !== "False" && tok !== "None") cls = "tok-type";
+        out += '<span class="' + cls + '">' + esc(tok) + "</span>";
+        last = m.index + tok.length;
+      }
+      if (last < line.length) out += esc(line.slice(last));
+      return out || " ";
+    }
+
+    function renderFileCodeHtml(content, language, startLine, endLine, wrapLines) {
+      const lines = String(content ?? "").replace(/\\r\\n/g, "\\n").split("\\n");
+      const rows = lines.map((line, idx) => {
+        const ln = idx + 1;
+        const isHl = typeof startLine === "number" && ln >= startLine && ln <= (endLine || startLine);
+        return '<tr class="fv-line' + (isHl ? " hl" : "") + '" data-fv-line="' + ln + '">' +
+          '<td class="fv-ln">' + ln + "</td>" +
+          '<td class="fv-code-cell">' + highlightCodeLine(line, language) + "</td>" +
+        "</tr>";
+      }).join("");
+      return '<div class="fv-code-wrap ' + (wrapLines ? "wrap" : "nowrap") + '" data-testid="mobile-file-viewer-code"><table class="fv-code-table"><tbody>' + rows + "</tbody></table></div>";
+    }
+
+    function openFileLinkFromEl(el) {
+      if (!el) return;
+      const target = el.getAttribute("data-file-target") || "";
+      const base = el.getAttribute("data-file-base") || "";
+      const label = (el.textContent || "").trim();
+      openMobileFileViewer(target, base, label);
+    }
+
+    async function openMobileFileViewer(rawTarget, basePath, displayLabel) {
+      if (!rawTarget) return;
+      fileViewerState.open = true;
+      fileViewerState.loading = true;
+      fileViewerState.rawTarget = rawTarget;
+      fileViewerState.basePath = basePath || "";
+      fileViewerState.displayLabel = displayLabel || extractMediaFileName(rawTarget);
+      fileViewerState.doc = null;
+      fileViewerState.error = null;
+      fileViewerState.mode = "preview";
+      document.getElementById("fileViewerModal").classList.add("open");
+      renderFileViewer();
+
+      try {
+        const params = new URLSearchParams({ path: rawTarget });
+        if (basePath) params.set("base", basePath);
+        const res = await apiFetch("/api/media/file?" + params.toString());
+        if (!fileViewerState.open || fileViewerState.rawTarget !== rawTarget) return;
+        fileViewerState.loading = false;
+        fileViewerState.doc = res;
+        fileViewerState.mode = res.kind === "markdown" ? "preview" : "source";
+        renderFileViewer();
+        if (typeof res.startLine === "number" && res.startLine > 0) {
+          setTimeout(() => {
+            const targetRow = document.querySelector('#fileViewerSheet [data-fv-line="' + res.startLine + '"]');
+            if (targetRow && typeof targetRow.scrollIntoView === "function") {
+              targetRow.scrollIntoView({ block: "center" });
+            }
+          }, 50);
+        }
+      } catch (err) {
+        if (!fileViewerState.open || fileViewerState.rawTarget !== rawTarget) return;
+        fileViewerState.loading = false;
+        fileViewerState.error = err && err.message ? err.message : "ファイルの読み込みに失敗しました";
+        renderFileViewer();
+      }
+    }
+
+    function closeFileViewer() {
+      fileViewerState.open = false;
+      const modal = document.getElementById("fileViewerModal");
+      if (modal) modal.classList.remove("open");
+      const sheet = document.getElementById("fileViewerSheet");
+      if (sheet) {
+        const vids = sheet.querySelectorAll("video");
+        vids.forEach((v) => { try { v.pause(); v.removeAttribute("src"); v.load(); } catch {} });
+        sheet.innerHTML = "";
+      }
+    }
+
+    function setFileViewerMode(mode) {
+      fileViewerState.mode = mode;
+      renderFileViewer();
+    }
+
+    function toggleFileViewerWrap() {
+      fileViewerState.wrapLines = !fileViewerState.wrapLines;
+      renderFileViewer();
+    }
+
+    async function copyFileViewerText(mode) {
+      const doc = fileViewerState.doc;
+      const text = mode === "path"
+        ? ((doc && doc.filePath) || fileViewerState.rawTarget || "")
+        : ((doc && typeof doc.content === "string") ? doc.content : ((doc && doc.filePath) || ""));
+      if (!text) return;
+      try {
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          await navigator.clipboard.writeText(text);
+        } else {
+          const ta = document.createElement("textarea");
+          ta.value = text;
+          ta.style.position = "fixed";
+          ta.style.opacity = "0";
+          document.body.appendChild(ta);
+          ta.select();
+          document.execCommand("copy");
+          ta.remove();
+        }
+        showToast(mode === "path" ? "パスをコピーしました" : "ファイル内容をコピーしました");
+      } catch {
+        showToast("コピーに失敗しました");
+      }
+    }
+
+    function renderFileViewer() {
+      const sheet = document.getElementById("fileViewerSheet");
+      if (!sheet) return;
+      const doc = fileViewerState.doc;
+      const title = (doc && doc.fileName) || fileViewerState.displayLabel || "ファイル";
+      const filePath = (doc && doc.filePath) || fileViewerState.rawTarget || "";
+      const badge = doc
+        ? (doc.language || (doc.kind === "image" ? "IMAGE" : doc.kind === "video" ? extractVideoFormatBadge(doc.fileName || filePath) : doc.kind.toUpperCase()))
+        : "";
+      const lineBadge = doc && typeof doc.startLine === "number"
+        ? (doc.endLine && doc.endLine > doc.startLine ? ("L" + doc.startLine + "-L" + doc.endLine) : ("L" + doc.startLine))
+        : "";
+      const canCopyContent = Boolean(doc && typeof doc.content === "string");
+
+      let tabsHtml = "";
+      if (doc && doc.kind === "markdown") {
+        tabsHtml =
+          '<div class="fv-tabs">' +
+            '<button type="button" class="fv-tab' + (fileViewerState.mode === "preview" ? " active" : "") + '" onclick="setFileViewerMode(\\'preview\\')">プレビュー</button>' +
+            '<button type="button" class="fv-tab' + (fileViewerState.mode === "source" ? " active" : "") + '" onclick="setFileViewerMode(\\'source\\')">ソース</button>' +
+            (fileViewerState.mode === "source"
+              ? '<button type="button" class="fv-tab' + (fileViewerState.wrapLines ? " active" : "") + '" style="margin-left:auto;" onclick="toggleFileViewerWrap()">折り返し</button>'
+              : "") +
+          "</div>";
+      } else if (doc && doc.kind === "code") {
+        tabsHtml =
+          '<div class="fv-tabs">' +
+            '<span class="chip neutral">' + esc(doc.lineCount || 0) + " 行 · " + esc(formatFileSize(doc.sizeBytes)) + "</span>" +
+            '<button type="button" class="fv-tab' + (fileViewerState.wrapLines ? " active" : "") + '" style="margin-left:auto;" onclick="toggleFileViewerWrap()">折り返し</button>' +
+          "</div>";
+      }
+
+      let bodyHtml = "";
+      if (fileViewerState.loading) {
+        bodyHtml = '<div style="display:flex;align-items:center;justify-content:center;gap:10px;padding:36px 12px;color:var(--muted);"><span class="spinner"></span><span>ファイルを読み込み中...</span></div>';
+      } else if (fileViewerState.error) {
+        bodyHtml =
+          '<div class="media-error" data-testid="mobile-file-viewer-error" style="flex-direction:column;align-items:flex-start;gap:8px;">' +
+            "<div><strong>ファイルを開けませんでした</strong></div>" +
+            "<div>" + esc(fileViewerState.error) + "</div>" +
+            '<button type="button" class="media-btn" onclick="openMobileFileViewer(fileViewerState.rawTarget, fileViewerState.basePath, fileViewerState.displayLabel)">再試行</button>' +
+          "</div>";
+      } else if (doc) {
+        const truncNotice = doc.truncated
+          ? '<div class="step-banner" style="padding:7px 10px;font-size:11.5px;">ファイルサイズが大きいため先頭 512 KB のみ表示しています（全体: ' + esc(formatFileSize(doc.sizeBytes)) + "）</div>"
+          : "";
+        if (doc.kind === "image") {
+          bodyHtml = renderImageCardHtml(doc.fileName, doc.filePath, "");
+        } else if (doc.kind === "video") {
+          bodyHtml = renderVideoCardHtml(doc.fileName, doc.filePath, "", null);
+        } else if (doc.kind === "markdown") {
+          bodyHtml = truncNotice + (
+            fileViewerState.mode === "source"
+              ? renderFileCodeHtml(doc.content || "", "Markdown", doc.startLine, doc.endLine, fileViewerState.wrapLines)
+              : '<div class="panel-box" data-testid="mobile-file-viewer-markdown">' + renderMarkdown(doc.content || "", doc.filePath) + "</div>"
+          );
+        } else if (doc.kind === "code") {
+          bodyHtml = truncNotice + renderFileCodeHtml(doc.content || "", doc.language, doc.startLine, doc.endLine, fileViewerState.wrapLines);
+        } else {
+          bodyHtml =
+            '<div class="panel-box" style="gap:8px;">' +
+              '<div style="font-size:13.5px;font-weight:600;">バイナリファイルのためテキスト表示できません</div>' +
+              '<div style="font-size:12px;color:var(--muted);">サイズ: ' + esc(formatFileSize(doc.sizeBytes)) + "</div>" +
+              '<button type="button" class="btn sm" onclick="copyFileViewerText(\\'path\\')">パスをコピー</button>' +
+            "</div>";
+        }
+      }
+
+      sheet.innerHTML =
+        '<div class="sheet-header">' +
+          '<div class="row">' +
+            '<div class="row-left" style="min-width:0;flex:1;">' +
+              (badge ? '<span class="chip code">' + esc(badge) + "</span>" : "") +
+              (lineBadge ? '<span class="chip running">' + esc(lineBadge) + "</span>" : "") +
+              '<span style="font-size:14px;font-weight:700;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">' + esc(title) + "</span>" +
+            "</div>" +
+            '<div style="display:flex;gap:6px;flex-shrink:0;">' +
+              (canCopyContent ? '<button type="button" class="btn sm" data-testid="mobile-file-viewer-copy" onclick="copyFileViewerText(\\'content\\')">コピー</button>' : "") +
+              '<button type="button" class="btn sm" onclick="closeFileViewer()">閉じる</button>' +
+            "</div>" +
+          "</div>" +
+        "</div>" +
+        '<div class="fv-path-bar">' +
+          '<span class="fv-path-text" title="' + escAttr(filePath) + '">' + esc(filePath) + "</span>" +
+          '<button type="button" class="btn sm" style="padding:2px 7px;font-size:10.5px;" onclick="copyFileViewerText(\\'path\\')">パス</button>' +
+        "</div>" +
+        tabsHtml +
+        '<div class="fv-body">' + bodyHtml + "</div>";
     }
 
     function normalizeActivityToolName(title) {
@@ -4410,7 +4994,8 @@ export function renderMobileFallbackHtml(): string {
       token = input;
       try {
         const snap = await apiFetch("/api/snapshot");
-        await apiFetch("/api/media/session", { method: "POST" }).catch(() => {});
+        const mediaSession = await apiFetch("/api/media/session", { method: "POST" }).catch(() => null);
+        mediaSig = (mediaSession && typeof mediaSession.mediaSig === "string") ? mediaSession.mediaSig : "";
         localStorage.setItem(TOKEN_KEY, token);
         applySnapshot(snap);
         enterApp();
@@ -4432,10 +5017,12 @@ export function renderMobileFallbackHtml(): string {
       disconnectMobileTerminal(true);
       resetMobileBrowser();
       closeMediaLightbox();
+      closeFileViewer();
       closeTaskSheet();
       fetch("/api/media/session", { method: "DELETE", credentials: "same-origin" }).catch(() => {});
       localStorage.removeItem(TOKEN_KEY);
       token = "";
+      mediaSig = "";
       snapshot = null;
       taskDetailCache.clear();
       document.getElementById("chatScroll").innerHTML = "";
@@ -4571,6 +5158,20 @@ export function renderMobileFallbackHtml(): string {
       }
     }
 
+    function resolveMessageBasePath(m, linkedTask) {
+      if (linkedTask) {
+        const taskBase = buildTaskMarkdownBasePath(linkedTask);
+        if (taskBase) return taskBase;
+      }
+      const allMentions = [].concat(m.mentions || [], m.inferredMentions || []);
+      for (const ref of allMentions) {
+        if (ref && typeof ref.projectPath === "string" && ref.projectPath.trim()) {
+          return ref.projectPath.trim().replace(/[/\\\\]+$/, "") + "/__chat__.md";
+        }
+      }
+      return "";
+    }
+
     function buildChatMessageHtml(m, tasksById) {
       const mentions = (m.mentions || []).map((ref) =>
         '<span class="chip">@' + esc(ref.kind === "task" ? ("T" + ref.taskNumber) : ref.projectName) + "</span>"
@@ -4596,12 +5197,12 @@ export function renderMobileFallbackHtml(): string {
       const imgAtts = (m.attachments || []).filter((a) => a.kind === "image" && a.id);
       const attHtml = imgAtts.length > 0
         ? '<div class="att-grid">' + imgAtts.map((a) => {
-            const url = "/api/attachments/" + encodeURIComponent(a.id);
+            const url = "/api/attachments/" + encodeURIComponent(a.id) + (mediaSig ? ("?sig=" + encodeURIComponent(mediaSig)) : "");
             const label = a.label || "Image";
-            return '<img class="att-thumb" loading="lazy" src="' + escAttr(url) + '" alt="' + escAttr(label) + '" onclick="openImageLightbox(this.src, this.alt)" />';
+            return '<img class="att-thumb" loading="lazy" src="' + escAttr(url) + '" alt="' + escAttr(label) + '" onclick="event.stopPropagation(); openImageLightbox(this.src, this.alt)" />';
           }).join("") + "</div>"
         : "";
-      const basePath = linkedTask ? buildTaskMarkdownBasePath(linkedTask) : "";
+      const basePath = resolveMessageBasePath(m, linkedTask);
       const rawText = String(m.text || "");
       const bodyText = rawText || (m.isStreaming ? "..." : "");
       const bodyHtml = m.role === "user"
@@ -4645,7 +5246,7 @@ export function renderMobileFallbackHtml(): string {
       msgs.forEach((m, idx) => {
         activeIds.add(m.id);
         const linkedTask = m.relatedTaskId ? tasksById.get(m.relatedTaskId) : null;
-        const basePath = linkedTask ? buildTaskMarkdownBasePath(linkedTask) : "";
+        const basePath = resolveMessageBasePath(m, linkedTask);
         const hasTask = m.role === "taskEvent" && Boolean(m.relatedTaskId);
         const sig = JSON.stringify([
           m.role,
@@ -4653,6 +5254,7 @@ export function renderMobileFallbackHtml(): string {
           m.isStreaming ? 1 : 0,
           m.text || "",
           basePath,
+          mediaSig,
           linkedTask ? linkedTask.status : "",
           (m.attachments || []).map((a) => a.id),
           (m.mentions || []).length,

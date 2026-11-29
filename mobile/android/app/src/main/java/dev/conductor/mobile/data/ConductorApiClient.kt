@@ -2,6 +2,7 @@ package dev.conductor.mobile.data
 
 import dev.conductor.mobile.model.ApiActionResponse
 import dev.conductor.mobile.model.AppSnapshot
+import dev.conductor.mobile.model.BrowserPreviewLogic
 import dev.conductor.mobile.model.BrowserTabsResponse
 import dev.conductor.mobile.model.ChatAttachment
 import dev.conductor.mobile.model.ChatSendRequest
@@ -11,6 +12,7 @@ import dev.conductor.mobile.model.ConnectUriParser
 import dev.conductor.mobile.model.ConnectionConfig
 import dev.conductor.mobile.model.ExplicitMentionTarget
 import dev.conductor.mobile.model.HealthResponse
+import dev.conductor.mobile.model.RemoteFileResponse
 import dev.conductor.mobile.model.TaskDetailResponse
 import dev.conductor.mobile.model.TaskLandRequest
 import dev.conductor.mobile.model.TaskStatusRequest
@@ -54,6 +56,68 @@ sealed interface ClassifiedVideoSource {
     data class Invalid(val reason: String) : ClassifiedVideoSource
 }
 
+sealed interface ClassifiedMarkdownLink {
+    data class WebUrl(val url: String, val isLoopback: Boolean) : ClassifiedMarkdownLink
+    data class LocalFile(val target: String, val basePath: String? = null) : ClassifiedMarkdownLink
+    data class ExternalScheme(val url: String) : ClassifiedMarkdownLink
+    data object Unsupported : ClassifiedMarkdownLink
+}
+
+object FileLinkClassifier {
+    private val windowsDriveRegex = Regex("""^[A-Za-z]:[\\/]""")
+    private val urlSchemeRegex = Regex("""^[A-Za-z][A-Za-z0-9+.-]*:""")
+    private val relativeFileExtRegex = Regex("""\.[A-Za-z0-9_-]{1,12}$""")
+
+    fun classify(rawHref: String?, basePath: String? = null): ClassifiedMarkdownLink {
+        val trimmed = rawHref?.trim().orEmpty()
+        if (trimmed.isEmpty() || trimmed.startsWith("#")) {
+            return ClassifiedMarkdownLink.Unsupported
+        }
+        if (trimmed.startsWith("http://", ignoreCase = true) ||
+            trimmed.startsWith("https://", ignoreCase = true)
+        ) {
+            return ClassifiedMarkdownLink.WebUrl(
+                url = trimmed,
+                isLoopback = BrowserPreviewLogic.isLoopbackUrl(trimmed),
+            )
+        }
+        if (trimmed.startsWith("//") && trimmed.length > 2 && trimmed[2] != '/') {
+            val normalized = "https:$trimmed"
+            return ClassifiedMarkdownLink.WebUrl(
+                url = normalized,
+                isLoopback = BrowserPreviewLogic.isLoopbackUrl(normalized),
+            )
+        }
+        if (trimmed.startsWith("mailto:", ignoreCase = true) ||
+            trimmed.startsWith("tel:", ignoreCase = true)
+        ) {
+            return ClassifiedMarkdownLink.ExternalScheme(trimmed)
+        }
+        val cleanBase = basePath?.trim()?.ifBlank { null }
+        if (trimmed.startsWith("file://", ignoreCase = true)) {
+            return ClassifiedMarkdownLink.LocalFile(target = trimmed, basePath = cleanBase)
+        }
+        val isWinDrive = windowsDriveRegex.containsMatchIn(trimmed)
+        if (!isWinDrive && urlSchemeRegex.containsMatchIn(trimmed)) {
+            return ClassifiedMarkdownLink.Unsupported
+        }
+        if (trimmed.startsWith("/") ||
+            trimmed.startsWith("~/") ||
+            trimmed.startsWith("~\\") ||
+            trimmed.startsWith("./") ||
+            trimmed.startsWith("../") ||
+            isWinDrive
+        ) {
+            return ClassifiedMarkdownLink.LocalFile(target = trimmed, basePath = cleanBase)
+        }
+        val pathWithoutFragment = trimmed.substringBefore('#').substringBefore('?')
+        if (pathWithoutFragment.contains('/') || relativeFileExtRegex.containsMatchIn(pathWithoutFragment)) {
+            return ClassifiedMarkdownLink.LocalFile(target = trimmed, basePath = cleanBase)
+        }
+        return ClassifiedMarkdownLink.Unsupported
+    }
+}
+
 sealed interface VideoPlaybackTarget {
     data class HttpStream(
         val url: String,
@@ -61,6 +125,7 @@ sealed interface VideoPlaybackTarget {
         val requiresConductorAuth: Boolean,
         val displayFileName: String,
         val formatBadge: String,
+        val fallbackUrl: String? = null,
     ) : VideoPlaybackTarget
 
     data class InlineData(
@@ -320,6 +385,7 @@ class ConductorApiClient(
         config: ConnectionConfig,
         localPath: String,
         basePath: String? = null,
+        format: String? = null,
     ): String {
         val base = baseUrl(config)
         val parsed = "$base/api/media/video".toHttpUrlOrNull()
@@ -329,7 +395,66 @@ class ConductorApiClient(
         if (!basePath.isNullOrBlank()) {
             builder.addQueryParameter("base", basePath)
         }
+        if (!format.isNullOrBlank()) {
+            builder.addQueryParameter("format", format)
+        }
         return builder.build().toString()
+    }
+
+    fun buildMediaFileUrl(
+        config: ConnectionConfig,
+        localPath: String,
+        basePath: String? = null,
+    ): String {
+        val base = baseUrl(config)
+        val parsed = "$base/api/media/file".toHttpUrlOrNull()
+            ?: throw IllegalArgumentException("サーバー URL が不正です: $base")
+        val builder = parsed.newBuilder()
+            .addQueryParameter("path", localPath)
+        if (!basePath.isNullOrBlank()) {
+            builder.addQueryParameter("base", basePath)
+        }
+        return builder.build().toString()
+    }
+
+    suspend fun fetchRemoteFile(
+        config: ConnectionConfig?,
+        rawPath: String,
+        basePath: String? = null,
+    ): Result<RemoteFileResponse> = withContext(Dispatchers.IO) {
+        runCatching {
+            if (config == null || !config.isConfigured) {
+                throw IOException("サーバー未接続のためローカルファイルを開けません")
+            }
+            val url = buildMediaFileUrl(
+                config = config,
+                localPath = rawPath.trim(),
+                basePath = basePath?.trim()?.ifBlank { null },
+            )
+            val req = Request.Builder()
+                .url(url)
+                .header("Authorization", "Bearer ${config.bearerToken.trim()}")
+                .get()
+                .build()
+            restClient.newCall(req).execute().use { res ->
+                val body = res.body?.string().orEmpty()
+                if (!res.isSuccessful) {
+                    val msg = when (res.code) {
+                        401 -> "認証エラー (401): 再接続してください"
+                        403 -> extractError(body, "ファイルへのアクセスが拒否されました (403)")
+                        404 -> extractError(body, "ファイルが見つかりません (404)")
+                        413 -> extractError(body, "ファイルサイズが大きすぎます (413)")
+                        else -> extractError(body, "HTTP ${res.code}")
+                    }
+                    throw IOException(msg)
+                }
+                val parsed = json.decodeFromString<RemoteFileResponse>(body)
+                if (!parsed.ok) {
+                    throw IOException(parsed.error ?: "ファイルを読み込めませんでした")
+                }
+                parsed
+            }
+        }
     }
 
     fun resolveVideoPlaybackTarget(
@@ -360,17 +485,37 @@ class ConductorApiClient(
                 if (config == null || !config.isConfigured) {
                     throw IOException("サーバー未接続のためローカル動画を再生できません")
                 }
+                // Request H.264 MP4 compatibility stream for .webm so MediaMetadataRetriever thumbnails,
+                // duration, seeking, and hardware decoding work reliably across all Android devices.
+                val preferMp4Compat = formatBadge == "WEBM"
                 val url = buildMediaVideoUrl(
                     config = config,
                     localPath = classified.path,
                     basePath = classified.basePath,
+                    format = if (preferMp4Compat) "mp4" else null,
                 )
+                val fallbackUrl = when (formatBadge) {
+                    "WEBM" -> buildMediaVideoUrl(
+                        config = config,
+                        localPath = classified.path,
+                        basePath = classified.basePath,
+                        format = "raw",
+                    )
+                    "MOV" -> buildMediaVideoUrl(
+                        config = config,
+                        localPath = classified.path,
+                        basePath = classified.basePath,
+                        format = "mp4",
+                    )
+                    else -> null
+                }
                 VideoPlaybackTarget.HttpStream(
                     url = url,
                     headers = mapOf("Authorization" to "Bearer ${config.bearerToken.trim()}"),
                     requiresConductorAuth = true,
                     displayFileName = displayFileName,
                     formatBadge = formatBadge,
+                    fallbackUrl = fallbackUrl,
                 )
             }
         }

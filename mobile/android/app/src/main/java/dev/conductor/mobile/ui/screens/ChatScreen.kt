@@ -837,9 +837,15 @@ private fun ChatMessageRow(
     onStop: () -> Unit,
     onOpenTask: (String) -> Unit,
 ) {
+    val messageBasePath = linkedTask?.worktreePath?.takeIf { it.isNotBlank() }
+        ?: linkedTask?.projectPath?.takeIf { it.isNotBlank() }
+        ?: (message.mentions + message.inferredMentions)
+            .firstNotNullOfOrNull { it.projectPath?.trim()?.takeIf(String::isNotEmpty) }
+
     when (message.role) {
         "user" -> UserMessageItem(
             message = message,
+            basePath = messageBasePath,
             getCachedAttachmentImage = getCachedAttachmentImage,
             loadAttachmentImage = loadAttachmentImage,
             onPreviewImage = onPreviewImage,
@@ -854,7 +860,7 @@ private fun ChatMessageRow(
         "system" -> SystemMessageItem(message = message)
         else -> AssistantMessageItem(
             message = message,
-            basePath = linkedTask?.worktreePath ?: linkedTask?.projectPath,
+            basePath = messageBasePath,
             onStop = onStop,
         )
     }
@@ -864,6 +870,7 @@ private fun ChatMessageRow(
 @Composable
 private fun UserMessageItem(
     message: ChatMessage,
+    basePath: String? = null,
     getCachedAttachmentImage: (String) -> ByteArray?,
     loadAttachmentImage: suspend (String) -> ByteArray?,
     onPreviewImage: (label: String, bytes: ByteArray) -> Unit,
@@ -945,6 +952,7 @@ private fun UserMessageItem(
                     markdown = message.text,
                     variant = MarkdownVariant.USER_BUBBLE,
                     textColor = colors.textPrimary,
+                    basePath = basePath,
                     modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
                 )
             }
