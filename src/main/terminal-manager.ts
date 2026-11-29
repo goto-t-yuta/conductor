@@ -19,6 +19,7 @@ import {
   type TerminalSessionInfo,
   type TerminalWriteResult,
 } from "../shared/terminal.js";
+import { isExecutableFile, terminateProcessTree } from "./platform.js";
 import { canonicalDirectory, enrichedEnvironment } from "./shell-env.js";
 
 export interface NodePtyDisposable {
@@ -44,6 +45,8 @@ export interface NodePtyModuleLike {
       rows?: number;
       cwd?: string;
       env?: Record<string, string>;
+      useConpty?: boolean;
+      useConptyDll?: boolean;
     },
   ): NodePtyProcessLike;
 }
@@ -253,36 +256,36 @@ function getModuleRequire(): NodeRequire {
   return createRequire(import.meta.url);
 }
 
-function isExecutableFile(filePath: string): boolean {
-  try {
-    const stat = fs.statSync(filePath);
-    if (!stat.isFile()) return false;
-    if (process.platform !== "win32") {
-      fs.accessSync(filePath, fs.constants.X_OK);
-    }
-    return true;
-  } catch {
-    return false;
-  }
-}
-
 export function resolveDefaultShell(
   platform: NodeJS.Platform = process.platform,
   env: NodeJS.ProcessEnv = process.env,
-  checkExecutable: (filePath: string) => boolean = isExecutableFile,
+  checkExecutable?: (filePath: string) => boolean,
 ): { shell: string; args: string[] } {
+  const isExec = checkExecutable ?? ((filePath: string) => isExecutableFile(filePath, platform));
+
   if (platform === "win32") {
     const sysRoot = env.SystemRoot || env.WINDIR || "C:\\Windows";
-    const psCandidates = [
+    const programFiles = env.ProgramFiles?.trim() || "C:\\Program Files";
+    const programFilesX86 = env["ProgramFiles(x86)"]?.trim() || "C:\\Program Files (x86)";
+    const winShellCandidates = [
+      path.win32.join(programFiles, "PowerShell", "7", "pwsh.exe"),
+      path.win32.join(programFilesX86, "PowerShell", "7", "pwsh.exe"),
       path.win32.join(sysRoot, "System32", "WindowsPowerShell", "v1.0", "powershell.exe"),
     ];
-    for (const candidate of psCandidates) {
-      if (checkExecutable(candidate)) {
+    for (const candidate of winShellCandidates) {
+      if (isExec(candidate)) {
         return { shell: candidate, args: [] };
       }
     }
     const comspec = env.COMSPEC?.trim();
-    return { shell: comspec || "powershell.exe", args: [] };
+    if (comspec) {
+      return { shell: comspec, args: [] };
+    }
+    const cmdExe = path.win32.join(sysRoot, "System32", "cmd.exe");
+    if (isExec(cmdExe)) {
+      return { shell: cmdExe, args: [] };
+    }
+    return { shell: "powershell.exe", args: [] };
   }
 
   const envShell = env.SHELL?.trim();
@@ -297,7 +300,7 @@ export function resolveDefaultShell(
 
   let resolved = "/bin/sh";
   for (const candidate of candidates) {
-    if (checkExecutable(candidate)) {
+    if (isExec(candidate)) {
       resolved = candidate;
       break;
     }
@@ -335,7 +338,7 @@ export function buildTerminalEnvironment(
   baseEnv?: NodeJS.ProcessEnv,
 ): Record<string, string> {
   const sourceEnv: NodeJS.ProcessEnv =
-    baseEnv ?? (platform === "win32" ? process.env : enrichedEnvironment());
+    baseEnv ?? enrichedEnvironment({}, { platform });
 
   const result: Record<string, string> = {};
   for (const [key, value] of Object.entries(sourceEnv)) {
@@ -398,14 +401,36 @@ function defaultLoadNodePty(): NodePtyModuleLike | null {
   }
 }
 
-function createNodePtyHandle(mod: NodePtyModuleLike, req: TerminalSpawnRequest): PtyHandle {
-  const proc = mod.spawn(req.shell, req.args, {
+function createNodePtyHandle(
+  mod: NodePtyModuleLike,
+  req: TerminalSpawnRequest,
+  platform: NodeJS.Platform = process.platform,
+): PtyHandle {
+  const baseSpawnOpts = {
     name: "xterm-256color",
     cols: req.cols,
     rows: req.rows,
     cwd: req.cwd,
     env: req.env,
-  });
+  };
+
+  let proc: NodePtyProcessLike;
+  if (platform === "win32") {
+    try {
+      // Prefer Windows ConPTY (Windows 10 1809+ / Windows 11); fall back to WinPTY if unavailable
+      proc = mod.spawn(req.shell, req.args, {
+        ...baseSpawnOpts,
+        useConpty: true,
+      });
+    } catch {
+      proc = mod.spawn(req.shell, req.args, {
+        ...baseSpawnOpts,
+        useConpty: false,
+      });
+    }
+  } else {
+    proc = mod.spawn(req.shell, req.args, baseSpawnOpts);
+  }
 
   let dataDisposer: NodePtyDisposable | null = null;
   let exitDisposer: NodePtyDisposable | null = null;
@@ -428,6 +453,9 @@ function createNodePtyHandle(mod: NodePtyModuleLike, req: TerminalSpawnRequest):
         proc.kill();
       } catch {
         // ignore if already exited
+      }
+      if (platform === "win32" && typeof proc.pid === "number" && proc.pid > 0) {
+        terminateProcessTree(proc.pid, { platform: "win32" });
       }
     },
     onData: (listener) => {
@@ -582,6 +610,7 @@ function defaultSpawnPipeShell(req: TerminalSpawnRequest): PtyHandle {
     cwd: req.cwd,
     env: req.env,
     stdio: ["pipe", "pipe", "pipe"],
+    windowsHide: true,
   });
 
   const stdoutDecoder = new StringDecoder("utf8");
@@ -630,20 +659,11 @@ function defaultSpawnPipeShell(req: TerminalSpawnRequest): PtyHandle {
       // Pipe fallback does not support PTY window size ioctl
     },
     kill: () => {
-      try {
-        child.kill("SIGTERM");
-      } catch {
-        // ignore
-      }
-      setTimeout(() => {
-        if (!exited) {
-          try {
-            child.kill("SIGKILL");
-          } catch {
-            // ignore
-          }
-        }
-      }, 300).unref();
+      terminateProcessTree(child, {
+        initialSignal: "SIGTERM",
+        forceAfterMs: 300,
+        isExited: () => exited,
+      });
     },
     onData: (listener) => {
       dataListener = listener;
@@ -703,7 +723,7 @@ export class TerminalManager {
     try {
       const nodePty = this.loadNodePty();
       if (nodePty) {
-        handle = createNodePtyHandle(nodePty, req);
+        handle = createNodePtyHandle(nodePty, req, this.platform);
       }
     } catch (err) {
       errors.push(`node-pty: ${err instanceof Error ? err.message : String(err)}`);

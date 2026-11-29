@@ -6,6 +6,7 @@ import type {
   ProviderQuotaWindow,
 } from "../shared/types.js";
 import { normalizeRawTokenUsage, type NormalizedRawUsage } from "../shared/usage.js";
+import { prepareSpawnCommand, terminateProcessTree } from "./platform.js";
 import { enrichedEnvironment, resolveCodexExecutable } from "./shell-env.js";
 
 export interface CodexNotification {
@@ -272,9 +273,13 @@ export class CodexAppServerClient {
       extraEnv[mcpConfig.bearerTokenEnvVar] = mcpConfig.bearerToken;
     }
 
-    const proc = spawn(codexBin, args, {
+    const env = enrichedEnvironment(extraEnv);
+    const prepared = prepareSpawnCommand(codexBin, args, { env });
+    const proc = spawn(prepared.command, prepared.args, {
       stdio: ["pipe", "pipe", "pipe"],
-      env: enrichedEnvironment(extraEnv),
+      env: prepared.envPatch ? { ...env, ...prepared.envPatch } : env,
+      shell: prepared.shell,
+      windowsHide: prepared.windowsHide,
     });
 
     this.proc = proc;
@@ -344,7 +349,7 @@ export class CodexAppServerClient {
     this.proc = null;
     this.rejectAllPending(new Error("Codex client stopped"));
     if (proc && !proc.killed) {
-      proc.kill("SIGTERM");
+      terminateProcessTree(proc, { initialSignal: "SIGTERM" });
     }
   }
 

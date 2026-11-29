@@ -11,9 +11,12 @@
 
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
+import { createRequire } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+
+const require = createRequire(import.meta.url);
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(__dirname, "..");
@@ -39,6 +42,14 @@ const ICNS_ENTRIES = [
 ];
 
 function resolveElectronBinary() {
+  try {
+    const electronPath = require("electron");
+    if (typeof electronPath === "string" && fs.existsSync(electronPath)) {
+      return electronPath;
+    }
+  } catch {
+    // fall back to local .bin entry
+  }
   const localBin = path.join(
     rootDir,
     "node_modules",

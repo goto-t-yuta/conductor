@@ -67,6 +67,7 @@ import {
 } from "../../shared/usage.js";
 import { resolveUiLocale, t, type UiLocale } from "../../shared/i18n.js";
 import { getEffectiveProjectMode } from "../lib/integration-mode.js";
+import { isMacDesktopPlatform } from "../lib/platform.js";
 import {
   buildToolChipDisplayPlan,
   formatToolChipsSummary,
@@ -1031,7 +1032,7 @@ const UnifiedChatHeader: React.FC<UnifiedChatHeaderProps> = React.memo(({
         {/* Row 1 Left: Sidebar toggle + Brand + Connection status */}
         <div
           className={`no-drag order-1 h-11 flex items-center gap-2 min-w-0 flex-1 @[840px]:flex-initial pr-1 @[840px]:pr-0 ${
-            showTaskSidebar
+            showTaskSidebar || !isMacDesktopPlatform()
               ? "pl-3 @[840px]:pl-0"
               : "pl-[78px] @[840px]:pl-[66px]"
           }`}

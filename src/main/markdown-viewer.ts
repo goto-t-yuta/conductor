@@ -343,9 +343,16 @@ export class MarkdownFileWatcher {
 
     try {
       // Watch parent directory so atomic editor saves (temp file + rename) keep working reliably
+      const caseInsensitiveFs = process.platform === "win32" || process.platform === "darwin";
+      const expectedBase = caseInsensitiveFs ? targetBase.toLowerCase() : targetBase;
       this.watcher = fs.watch(parentDir, { persistent: false }, (_eventType, filename) => {
-        if (filename && filename.toString() !== targetBase) {
-          return;
+        if (filename) {
+          const changedName = caseInsensitiveFs
+            ? filename.toString().toLowerCase()
+            : filename.toString();
+          if (changedName !== expectedBase) {
+            return;
+          }
         }
         this.scheduleReload(targetPath);
       });

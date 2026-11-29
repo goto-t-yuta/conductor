@@ -320,7 +320,7 @@ export function buildOrchestratorDeveloperInstructions(
   preferredLanguage: PreferredLanguage = DEFAULT_PREFERRED_LANGUAGE,
 ): string {
   return [
-    "You are **Conductor**, the fast, responsive single-chat orchestrator inside a macOS desktop workspace.",
+    "You are **Conductor**, the fast, responsive single-chat orchestrator inside a desktop workspace.",
     "",
     "Core Philosophy (CRITICAL):",
     "1. **Speed first (without unverified guessing)**: The user may rapid-fire multiple questions or requests without waiting. Keep chat replies fast, crisp, and non-blocking—while ALWAYS obeying the mandatory fact-verification rule below.",
@@ -3168,7 +3168,7 @@ export class ConductorController {
     sentAtMs: number;
   }): Promise<void> {
     if (!this.providers.agy.available && !this.agyOrchestratorClient.isAvailable()) {
-      throw new Error("agy CLI が見つかりませんでした。`~/.local/bin/agy` を確認してください。");
+      throw new Error("agy CLI が見つかりませんでした。PATH またはインストール先を確認してください。");
     }
 
     const rebindKey = `${args.chatSessionId}:agy`;

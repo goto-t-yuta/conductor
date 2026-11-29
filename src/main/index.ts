@@ -36,6 +36,7 @@ import {
   formatDataDirectoryLockConflictMessage,
   resolveConductorUserDataPath,
 } from "./instance-lock.js";
+import { normalizePathForOsShell } from "./platform.js";
 import { registerProjectFileTreeIpcHandlers } from "./project-files.js";
 import { QuitGuard, buildUpdateRestartConfirmationDialog } from "./quit-guard.js";
 import { StateStore } from "./state-store.js";
@@ -74,8 +75,8 @@ function getAppUpdater(): AppUpdater {
     isPackaged: app.isPackaged,
     execPath: process.execPath,
     downloadsDir,
-    openPath: (filePath) => shell.openPath(filePath),
-    showItemInFolder: (filePath) => shell.showItemInFolder(filePath),
+    openPath: (filePath) => shell.openPath(normalizePathForOsShell(filePath)),
+    showItemInFolder: (filePath) => shell.showItemInFolder(normalizePathForOsShell(filePath)),
     openExternal: (url) => shell.openExternal(url),
     onStateChange: (state) => sendToRenderer("updater:stateChanged", state),
     requestRestartForUpdate: async ({ versionTag, onConfirmed }) => {
@@ -251,8 +252,26 @@ function createApplicationMenu(): void {
     },
     {
       label: "Window",
-      submenu: [{ role: "minimize" }, { role: "zoom" }, { role: "front" }],
+      submenu: isMac
+        ? [{ role: "minimize" }, { role: "zoom" }, { role: "front" }]
+        : [{ role: "minimize" }, { role: "close" }],
     },
+    ...(!isMac
+      ? [
+          {
+            label: "Help",
+            submenu: [
+              {
+                label: "アップデートを確認...",
+                click: () => {
+                  sendToRenderer("conductor:shortcut", "check-updates");
+                  void getAppUpdater().checkForUpdates({ silent: false });
+                },
+              },
+            ],
+          },
+        ]
+      : []),
   ];
   Menu.setApplicationMenu(Menu.buildFromTemplate(template));
 }
@@ -305,7 +324,10 @@ function registerIpcHandlers(): void {
 
   ipcMain.handle("conductor:removeProject", (_e, projectId: string) => controller?.removeProject(projectId));
   ipcMain.handle("conductor:openPathInFinder", (_e, targetPath: string) => {
-    shell.showItemInFolder(targetPath);
+    const normalized = normalizePathForOsShell(targetPath);
+    if (normalized) {
+      shell.showItemInFolder(normalized);
+    }
   });
 
   ipcMain.handle("conductor:sendMessage", (_e, payload: SendMessagePayload) => controller?.sendMessage(payload));
@@ -602,6 +624,7 @@ async function createWindow(): Promise<void> {
     stateStore = new StateStore(path.join(app.getPath("userData"), "conductor-data"));
     const windowIcon = loadAppIcon();
 
+    const isMac = process.platform === "darwin";
     mainWindow = new BrowserWindow({
       width: 1520,
       height: 920,
@@ -609,8 +632,12 @@ async function createWindow(): Promise<void> {
       minHeight: 620,
       title: "Conductor",
       ...(windowIcon ? { icon: windowIcon } : {}),
-      titleBarStyle: "hiddenInset",
-      trafficLightPosition: { x: 14, y: 12 },
+      ...(isMac
+        ? {
+            titleBarStyle: "hiddenInset" as const,
+            trafficLightPosition: { x: 14, y: 12 },
+          }
+        : {}),
       backgroundColor: "#0f1115",
       webPreferences: {
         preload: path.join(__dirname, "../preload/index.cjs"),

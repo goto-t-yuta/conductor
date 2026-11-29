@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type { AgentTask } from "../shared/types.js";
+import { enrichedEnvironment, resolveGitExecutable } from "./shell-env.js";
 
 const DEFAULT_PROMPT_MAX_CHARS = 2_000;
 const DEFAULT_DIFF_STAT_MAX_CHARS = 4_000;
@@ -43,9 +44,11 @@ export function resolveTaskWorkingDir(
 
 function execGitReadOnly(dir: string, args: string[], timeoutMs = 2500): { ok: boolean; stdout: string } {
   try {
-    const stdout = execFileSync("/usr/bin/git", ["-C", dir, ...args], {
+    const stdout = execFileSync(resolveGitExecutable(), ["-C", dir, ...args], {
       encoding: "utf8",
       timeout: timeoutMs,
+      env: enrichedEnvironment({ GIT_TERMINAL_PROMPT: "0" }),
+      windowsHide: true,
       stdio: ["ignore", "pipe", "ignore"],
     });
     return { ok: true, stdout: stdout.trimEnd() };

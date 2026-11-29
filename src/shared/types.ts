@@ -552,6 +552,7 @@ export interface SendMessagePayload {
 }
 
 export interface ConductorAPI {
+  platform?: NodeJS.Platform;
   getSnapshot(): Promise<AppSnapshot>;
   onSnapshot(listener: (snapshot: AppSnapshot) => void): () => void;
   onAttachmentFromBrowser(listener: (attachment: ChatAttachment) => void): () => void;

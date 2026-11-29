@@ -6,6 +6,7 @@ import path from "node:path";
 import { Readable } from "node:stream";
 import { fileURLToPath } from "node:url";
 import type { VideoReadResult } from "../shared/types.js";
+import { resolveExecutableInPath } from "./platform.js";
 
 export const CONDUCTOR_MEDIA_PROTOCOL = "conductor-media";
 export const CONDUCTOR_MEDIA_HOST = "local";
@@ -112,17 +113,35 @@ export function resolveFfmpegBinary(override?: string | null): string | null {
   if (cachedFfmpegBinary !== undefined) {
     return cachedFfmpegBinary;
   }
-  const candidates = [
-    "/opt/homebrew/bin/ffmpeg",
-    "/usr/local/bin/ffmpeg",
-    "/usr/bin/ffmpeg",
-    "ffmpeg",
-  ];
+  const candidates: string[] = [];
+  if (process.platform === "win32") {
+    const home = process.env.USERPROFILE?.trim() || os.homedir();
+    const localAppData = process.env.LOCALAPPDATA?.trim() || path.win32.join(home, "AppData", "Local");
+    const programFiles = process.env.ProgramFiles?.trim() || "C:\\Program Files";
+    const fromPath = resolveExecutableInPath("ffmpeg");
+    if (fromPath) candidates.push(fromPath);
+    candidates.push(
+      path.win32.join(localAppData, "Microsoft", "WinGet", "Links", "ffmpeg.exe"),
+      path.win32.join(home, "scoop", "shims", "ffmpeg.exe"),
+      path.win32.join(programFiles, "ffmpeg", "bin", "ffmpeg.exe"),
+      "C:\\ProgramData\\chocolatey\\bin\\ffmpeg.exe",
+      "ffmpeg.exe",
+      "ffmpeg",
+    );
+  } else {
+    candidates.push(
+      "/opt/homebrew/bin/ffmpeg",
+      "/usr/local/bin/ffmpeg",
+      "/usr/bin/ffmpeg",
+      "ffmpeg",
+    );
+  }
   for (const bin of candidates) {
     try {
       execFileSync(bin, ["-version"], {
         stdio: ["ignore", "ignore", "ignore"],
         timeout: 2_000,
+        windowsHide: true,
       });
       cachedFfmpegBinary = bin;
       return bin;
@@ -308,6 +327,7 @@ export async function ensureCompatMp4ForVideo(
           {
             timeout: options.timeoutMs ?? DEFAULT_FFMPEG_TIMEOUT_MS,
             maxBuffer: 4 * 1024 * 1024,
+            windowsHide: true,
           },
           (err, _stdout, stderr) => {
             if (err) {

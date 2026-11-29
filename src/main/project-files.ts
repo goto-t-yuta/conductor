@@ -14,6 +14,7 @@ import {
   type ProjectFileEntry,
   type TextFileReadResult,
 } from "../shared/file-tree.js";
+import { isWithinDirectoryCrossPlatform } from "./platform.js";
 
 export interface IpcMainHandleLike {
   handle: (
@@ -32,9 +33,7 @@ function expandHome(raw: string): string {
 }
 
 function isWithinRoot(targetPath: string, rootPath: string): boolean {
-  const rel = path.relative(rootPath, targetPath);
-  if (rel === "") return true;
-  return !rel.startsWith("..") && !path.isAbsolute(rel);
+  return isWithinDirectoryCrossPlatform(targetPath, rootPath);
 }
 
 function resolveSafeAbsolutePath(

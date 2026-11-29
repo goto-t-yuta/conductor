@@ -29,6 +29,7 @@ import {
 } from "../shared/usage.js";
 import { DEFAULT_VOICE_READBACK_ENABLED } from "../shared/voice.js";
 import { defaultIsProcessAlive } from "./instance-lock.js";
+import { normalizePathForCompare } from "./platform.js";
 
 const DEFAULT_REMOTE_ACCESS_PORT = 4789;
 const STATE_LOCK_MAX_WAIT_MS = 800;
@@ -197,7 +198,7 @@ function mergeProjects(
 
   const upsert = (proj: Project, isIncoming: boolean) => {
     if (!proj?.id) return;
-    const normPath = proj.path ? path.resolve(proj.path) : "";
+    const normPath = proj.path ? normalizePathForCompare(path.resolve(proj.path)) : "";
     const mappedId = (normPath && idByNormalizedPath.get(normPath)) || proj.id;
     const existing = byId.get(mappedId) ?? byId.get(proj.id);
     if (!existing) {
@@ -873,7 +874,29 @@ export class StateStore {
             // best-effort backup of previous valid state
           }
         }
-        fs.renameSync(tmp, this.stateFile);
+        let renameErr: unknown = null;
+        for (let attempt = 0; attempt < 4; attempt += 1) {
+          try {
+            fs.renameSync(tmp, this.stateFile);
+            renameErr = null;
+            break;
+          } catch (err) {
+            const code = (err as NodeJS.ErrnoException | null)?.code;
+            renameErr = err;
+            if (
+              process.platform === "win32" &&
+              (code === "EPERM" || code === "EACCES" || code === "EBUSY") &&
+              attempt < 3
+            ) {
+              sleepSync(20 * (attempt + 1));
+              continue;
+            }
+            break;
+          }
+        }
+        if (renameErr) {
+          throw renameErr;
+        }
 
         const nextStatSig = readFileStatSig(this.stateFile);
         this.recordKnownDiskState(nextRevision, nextStatSig, contentHash);

@@ -20,6 +20,7 @@ import {
   MENTION_POPOVER_INITIAL_LIMIT,
   computeMentionPopoverVisibleCount,
 } from "../lib/composer-perf.js";
+import { compactDisplayPath } from "../lib/platform.js";
 import { ProjectNamePill, TaskCodePill } from "./MentionChips.js";
 
 interface MentionPopoverProps {
@@ -48,10 +49,7 @@ function MentionTaskStatusIcon({ status }: { status: AgentTask["status"] }) {
 }
 
 function compactPath(fullPath: string): string {
-  const normalized = fullPath.replace(/^\/Users\/[^/]+/, "~");
-  const parts = normalized.split("/");
-  if (parts.length <= 3) return normalized;
-  return `${parts[0]}/…/${parts.slice(-2).join("/")}`;
+  return compactDisplayPath(fullPath);
 }
 
 export const MentionPopover: React.FC<MentionPopoverProps> = React.memo(({

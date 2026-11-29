@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { PROJECT_PALETTE, type Project, type ProjectSource } from "../shared/types.js";
+import { isFilesystemRoot, normalizePathForCompare } from "./platform.js";
 import { canonicalDirectory, getGitBranch } from "./shell-env.js";
 
 export interface DiscoveredProjectSeed {
@@ -12,18 +13,36 @@ export interface DiscoveredProjectSeed {
   lastActiveAt: number; // epoch ms
 }
 
-const SKIP_HOME_DIRS = new Set([
-  "Applications",
-  "Backups",
-  "Desktop",
-  "Documents",
-  "Downloads",
-  "Library",
-  "Movies",
-  "Music",
-  "Pictures",
-  "Public",
-  "Sites",
+const SKIP_HOME_DIRS_LOWER = new Set([
+  "applications",
+  "appdata",
+  "application data",
+  "backups",
+  "contacts",
+  "desktop",
+  "documents",
+  "downloads",
+  "favorites",
+  "library",
+  "links",
+  "local settings",
+  "movies",
+  "music",
+  "my documents",
+  "nethood",
+  "onedrive",
+  "pictures",
+  "printhood",
+  "public",
+  "recent",
+  "saved games",
+  "searches",
+  "sendto",
+  "sites",
+  "start menu",
+  "templates",
+  "videos",
+  "3d objects",
   "bin",
   "go",
   "tmp",
@@ -88,13 +107,13 @@ export function scanLocalProjectSeeds(options?: {
     for (const entry of entries) {
       if (!entry.isDirectory()) continue;
       if (entry.name.startsWith(".")) continue;
-      if (root.dir === home && SKIP_HOME_DIRS.has(entry.name)) continue;
+      if (root.dir === home && SKIP_HOME_DIRS_LOWER.has(entry.name.toLowerCase())) continue;
 
       const fullPath = path.join(root.dir, entry.name);
       if (!isProjectDirectory(fullPath, root.requireGitOnly)) continue;
 
       const canonical = canonicalDirectory(fullPath);
-      if (!canonical || excluded.has(canonical)) continue;
+      if (!canonical || excluded.has(canonical) || isFilesystemRoot(canonical)) continue;
 
       const mtime = directoryMtimeMs(canonical);
       const prev = found.get(canonical);
@@ -122,23 +141,27 @@ export function mergeDiscoveredProjects(options: {
   const excluded = new Set(
     (options.excludePaths ?? [])
       .map((p) => canonicalDirectory(p))
-      .filter((p): p is string => Boolean(p)),
+      .filter((p): p is string => Boolean(p))
+      .map((p) => normalizePathForCompare(p)),
   );
-  excluded.add(home);
-  excluded.add("/");
+  excluded.add(normalizePathForCompare(home));
 
   const byPath = new Map<string, Project>();
   for (const p of options.existing) {
     const canonical = canonicalDirectory(p.path);
-    if (!canonical || excluded.has(canonical)) continue;
-    byPath.set(canonical, { ...p, path: canonical });
+    if (!canonical || isFilesystemRoot(canonical)) continue;
+    const key = normalizePathForCompare(canonical);
+    if (excluded.has(key)) continue;
+    byPath.set(key, { ...p, path: canonical });
   }
 
   for (const seed of options.seeds) {
     const canonical = canonicalDirectory(seed.path);
-    if (!canonical || excluded.has(canonical)) continue;
+    if (!canonical || isFilesystemRoot(canonical)) continue;
+    const key = normalizePathForCompare(canonical);
+    if (excluded.has(key)) continue;
 
-    const existing = byPath.get(canonical);
+    const existing = byPath.get(key);
     const seedIso = new Date(seed.lastActiveAt || Date.now()).toISOString();
 
     if (existing) {
@@ -149,14 +172,14 @@ export function mergeDiscoveredProjects(options: {
           : seed.source === "codex_history"
             ? "codex_history"
             : existing.source ?? seed.source;
-      byPath.set(canonical, {
+      byPath.set(key, {
         ...existing,
         source: mergedSource,
         lastActiveAt: seed.lastActiveAt > existingTime ? seedIso : existing.lastActiveAt ?? seedIso,
       });
     } else {
       const colorIndex = byPath.size % PROJECT_PALETTE.length;
-      byPath.set(canonical, {
+      byPath.set(key, {
         id: crypto.randomUUID(),
         name: seed.name?.trim() || path.basename(canonical) || canonical,
         path: canonical,

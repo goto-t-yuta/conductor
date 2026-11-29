@@ -20,6 +20,7 @@ import type {
 } from "../shared/types.js";
 
 const api: ConductorAPI = {
+  platform: process.platform,
   getSnapshot: () => ipcRenderer.invoke("conductor:getSnapshot"),
   onSnapshot: (listener) => {
     const handler = (_event: Electron.IpcRendererEvent, snapshot: AppSnapshot) => listener(snapshot);

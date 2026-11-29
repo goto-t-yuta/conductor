@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import type { ModelOption, ProviderQuotaWindow } from "../shared/types.js";
 import { normalizeRawTokenUsage, type NormalizedRawUsage } from "../shared/usage.js";
+import { prepareSpawnCommand, terminateProcessTree } from "./platform.js";
 import {
   enrichedEnvironment,
   resolveAgyExecutable,
@@ -272,18 +273,27 @@ export function defaultClaudeModels(): ModelOption[] {
 export async function listAgyModels(): Promise<ModelOption[]> {
   const agyBin = resolveAgyExecutable();
   if (!agyBin) return [];
+  const env = enrichedEnvironment();
+  const prepared = prepareSpawnCommand(agyBin, ["models"], { env });
+  const effectiveEnv = prepared.envPatch ? { ...env, ...prepared.envPatch } : env;
   return new Promise((resolve) => {
     execFile(
-      agyBin,
-      ["models"],
-      { encoding: "utf8", timeout: 10_000, env: enrichedEnvironment() },
+      prepared.command,
+      prepared.args,
+      {
+        encoding: "utf8",
+        timeout: 10_000,
+        env: effectiveEnv,
+        shell: prepared.shell,
+        windowsHide: prepared.windowsHide,
+      },
       (err, stdout) => {
         if (err || !stdout) {
           resolve(fallbackAgyModels());
           return;
         }
         const parsed: ModelOption[] = [];
-        for (const rawLine of stdout.split("\n")) {
+        for (const rawLine of stdout.split(/\r?\n/)) {
           const line = rawLine.trim();
           if (!line || line.startsWith("Fetching")) continue;
           const parts = line.split("\t");
@@ -443,7 +453,7 @@ export function runAgyTurn(
     callbacks.onComplete?.({
       ok: false,
       finalText: "",
-      errorMessage: "agy CLI が見つかりませんでした。`~/.local/bin/agy` を確認してください。",
+      errorMessage: "agy CLI が見つかりませんでした。PATH またはインストール先を確認してください。",
     });
     return { cancel: () => {}, waitForExit: () => Promise.resolve() };
   }
@@ -471,10 +481,14 @@ export function runAgyTurn(
   }
   args.push(`-p=${effectivePrompt}`);
 
-  const proc = spawn(agyBin, args, {
+  const env = enrichedEnvironment();
+  const prepared = prepareSpawnCommand(agyBin, args, { env });
+  const proc = spawn(prepared.command, prepared.args, {
     cwd: options.cwd,
     stdio: ["ignore", "pipe", "pipe"],
-    env: enrichedEnvironment(),
+    env: prepared.envPatch ? { ...env, ...prepared.envPatch } : env,
+    shell: prepared.shell,
+    windowsHide: prepared.windowsHide,
   });
 
   let stdoutBuf = "";
@@ -484,7 +498,7 @@ export function runAgyTurn(
   let completed = false;
   let cancelled = false;
   let exited = false;
-  let forceKillTimer: NodeJS.Timeout | null = null;
+  let cancelForceKill: (() => void) | null = null;
   let resolveExit!: () => void;
   const exitPromise = new Promise<void>((resolve) => {
     resolveExit = resolve;
@@ -493,9 +507,9 @@ export function runAgyTurn(
   const markExited = () => {
     if (exited) return;
     exited = true;
-    if (forceKillTimer) {
-      clearTimeout(forceKillTimer);
-      forceKillTimer = null;
+    if (cancelForceKill) {
+      cancelForceKill();
+      cancelForceKill = null;
     }
     resolveExit();
   };
@@ -633,20 +647,12 @@ export function runAgyTurn(
     cancel() {
       cancelled = true;
       if (!exited && !proc.killed) {
-        proc.kill("SIGTERM");
-        if (!forceKillTimer) {
-          forceKillTimer = setTimeout(() => {
-            forceKillTimer = null;
-            if (!exited) {
-              try {
-                proc.kill("SIGKILL");
-              } catch {
-                // process already exited
-              }
-            }
-          }, 1200);
-          forceKillTimer.unref?.();
-        }
+        cancelForceKill?.();
+        cancelForceKill = terminateProcessTree(proc, {
+          initialSignal: "SIGTERM",
+          forceAfterMs: 1200,
+          isExited: () => exited,
+        });
       }
     },
     waitForExit: () => exitPromise,
@@ -710,10 +716,14 @@ export function runClaudeTurn(
   }
   args.push(effectivePrompt);
 
-  const proc = spawn(claudeBin, args, {
+  const env = enrichedEnvironment();
+  const prepared = prepareSpawnCommand(claudeBin, args, { env });
+  const proc = spawn(prepared.command, prepared.args, {
     cwd: options.cwd,
     stdio: ["ignore", "pipe", "pipe"],
-    env: enrichedEnvironment(),
+    env: prepared.envPatch ? { ...env, ...prepared.envPatch } : env,
+    shell: prepared.shell,
+    windowsHide: prepared.windowsHide,
   });
 
   let stdoutBuf = "";
@@ -724,7 +734,7 @@ export function runClaudeTurn(
   let completed = false;
   let cancelled = false;
   let exited = false;
-  let forceKillTimer: NodeJS.Timeout | null = null;
+  let cancelForceKill: (() => void) | null = null;
   let resolveExit!: () => void;
   const exitPromise = new Promise<void>((resolve) => {
     resolveExit = resolve;
@@ -734,9 +744,9 @@ export function runClaudeTurn(
   const markExited = () => {
     if (exited) return;
     exited = true;
-    if (forceKillTimer) {
-      clearTimeout(forceKillTimer);
-      forceKillTimer = null;
+    if (cancelForceKill) {
+      cancelForceKill();
+      cancelForceKill = null;
     }
     resolveExit();
   };
@@ -919,20 +929,12 @@ export function runClaudeTurn(
     cancel() {
       cancelled = true;
       if (!exited && !proc.killed) {
-        proc.kill("SIGTERM");
-        if (!forceKillTimer) {
-          forceKillTimer = setTimeout(() => {
-            forceKillTimer = null;
-            if (!exited) {
-              try {
-                proc.kill("SIGKILL");
-              } catch {
-                // process already exited
-              }
-            }
-          }, 1200);
-          forceKillTimer.unref?.();
-        }
+        cancelForceKill?.();
+        cancelForceKill = terminateProcessTree(proc, {
+          initialSignal: "SIGTERM",
+          forceAfterMs: 1200,
+          isExited: () => exited,
+        });
       }
     },
     waitForExit: () => exitPromise,
