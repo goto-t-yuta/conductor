@@ -2110,4 +2110,101 @@ describe("RemoteBridgeServer authenticated local video streaming (/api/media/vid
     expect(rendered).not.toContain("/api/media/video?path=%2Ftmp%2Fcode.mp4");
     expect(rendered).not.toContain("/api/media/video?path=%2Ftmp%2Ffenced.webm");
   });
+
+  it("enables text selection and renders message, code block, and task output copy controls in mobile Web UI", async () => {
+    const task = makeTask({
+      id: "task-copy-1",
+      taskNumber: 42,
+      title: "Copyable Task",
+      summary: "Summary with `inline` code",
+      latestOutput: "完了しました。\n\n```ts\nconst ok = true;\n```",
+    });
+    const { controller } = createMockBridgeController([task]);
+    const srv = new RemoteBridgeServer(controller, {
+      host: "127.0.0.1",
+      port: 0,
+      token: "web-ui-copy-token-123456",
+      detectNetwork: () => ({ tailscaleIp: null, magicDnsName: null, lanIp: "127.0.0.1" }),
+    });
+    activeServers.push(srv);
+    await srv.start();
+    const baseUrl = `http://127.0.0.1:${srv.getPort()}`;
+
+    const html = await (await fetch(`${baseUrl}/`)).text();
+    expect(html).toContain("user-select: text");
+    expect(html).toContain("-webkit-user-select: text");
+    expect(html).toContain('document.execCommand("copy")');
+    expect(html).toContain("hasActiveSelectionWithin");
+    expect(html).toContain('data-testid="mobile-task-output-copy-btn"');
+    expect(html).toContain('data-testid="mobile-task-summary-copy-btn"');
+
+    const scriptMatch = /<script>([\s\S]*?)<\/script>/.exec(html);
+    expect(scriptMatch).not.toBeNull();
+    const scriptBody = scriptMatch![1]!;
+    expect(() => new Function(scriptBody)).not.toThrow();
+
+    const helpersOnly = scriptBody.slice(0, scriptBody.indexOf("function renderChat("));
+    const loadHelpers = new Function(
+      "localStorage",
+      "document",
+      `${helpersOnly}\nreturn { renderMarkdown, renderCodeBlockHtml, buildChatMessageHtml };`,
+    ) as (
+      ls: { getItem: (k: string) => string | null },
+      doc: { addEventListener: () => void },
+    ) => {
+      renderMarkdown: (md: string, base: string) => string;
+      renderCodeBlockHtml: (lang: string, code: string) => string;
+      buildChatMessageHtml: (m: Record<string, unknown>, tasksById: Map<string, AgentTask>) => string;
+    };
+    const helpers = loadHelpers({ getItem: () => null }, { addEventListener: () => {} });
+
+    const renderedMd = helpers.renderMarkdown(
+      "確認コマンド:\n\n```bash\npnpm check\n```",
+      "",
+    );
+    expect(renderedMd).toContain('class="code-block-wrap"');
+    expect(renderedMd).toContain('class="code-block-lang">bash</span>');
+    expect(renderedMd).toContain('data-testid="mobile-code-copy-btn"');
+    expect(renderedMd).toContain("copyCodeBlock(this, event)");
+    expect(renderedMd).toContain("<pre><code>pnpm check</code></pre>");
+
+    const tasksById = new Map<string, AgentTask>([[task.id, task]]);
+    const assistantHtml = helpers.buildChatMessageHtml(
+      {
+        id: "msg-a1",
+        role: "assistant",
+        provider: "codex",
+        text: "応答テキスト\n```ts\nconsole.log(1);\n```",
+        isStreaming: false,
+      },
+      tasksById,
+    );
+    expect(assistantHtml).toContain('data-testid="mobile-msg-copy-btn"');
+    expect(assistantHtml).toContain("copyChatMessage(this, 'msg-a1', event)");
+    expect(assistantHtml).toContain('data-testid="mobile-code-copy-btn"');
+
+    const userHtml = helpers.buildChatMessageHtml(
+      {
+        id: "msg-u1",
+        role: "user",
+        text: "ユーザーの指示",
+      },
+      tasksById,
+    );
+    expect(userHtml).toContain('class="msg-body user-text">ユーザーの指示</div>');
+    expect(userHtml).toContain('data-testid="mobile-msg-copy-btn"');
+
+    const taskEventHtml = helpers.buildChatMessageHtml(
+      {
+        id: "msg-te1",
+        role: "taskEvent",
+        relatedTaskId: task.id,
+        text: "T42 の出力結果",
+      },
+      tasksById,
+    );
+    expect(taskEventHtml).toContain('data-testid="mobile-open-task-btn"');
+    expect(taskEventHtml).toContain('data-testid="mobile-msg-copy-btn"');
+    expect(scriptBody).not.toContain("node.onclick = isClickableTask");
+  });
 });

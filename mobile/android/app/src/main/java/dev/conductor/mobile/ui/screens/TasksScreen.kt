@@ -27,6 +27,8 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.selection.DisableSelection
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.CallMerge
@@ -98,6 +100,7 @@ import dev.conductor.mobile.model.TaskStatusActions
 import dev.conductor.mobile.model.WorkerActivityEntry
 import dev.conductor.mobile.ui.components.ConductorCard
 import dev.conductor.mobile.ui.components.ConductorMarkdown
+import dev.conductor.mobile.ui.components.CopyTextButton
 import dev.conductor.mobile.ui.components.MarkdownVariant
 import dev.conductor.mobile.ui.components.ProjectPill
 import dev.conductor.mobile.ui.components.ProviderPill
@@ -1274,13 +1277,15 @@ private fun TaskDetailBottomSheet(
                 }
             }
 
-            Text(
-                text = task.title,
-                fontSize = 18.sp,
-                lineHeight = 24.sp,
-                fontWeight = FontWeight.SemiBold,
-                color = colors.textPrimary,
-            )
+            SelectionContainer {
+                Text(
+                    text = task.title,
+                    fontSize = 18.sp,
+                    lineHeight = 24.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = colors.textPrimary,
+                )
+            }
 
             // Live status & current step card
             if (isRunning || !task.currentStep.isNullOrBlank()) {
@@ -1320,14 +1325,15 @@ private fun TaskDetailBottomSheet(
                                     color = colors.indigo,
                                 )
                             }
-                            Text(
-                                text = task.currentStep?.takeIf { it.isNotBlank() }
-                                    ?: if (isRunning) "ワーカー実行中..." else "",
-                                fontSize = 12.5.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                color = bannerFg,
-                                modifier = Modifier.weight(1f),
-                            )
+                            SelectionContainer(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = task.currentStep?.takeIf { it.isNotBlank() }
+                                        ?: if (isRunning) "ワーカー実行中..." else "",
+                                    fontSize = 12.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = bannerFg,
+                                )
+                            }
                         }
                         val metaParts = buildList {
                             if (isRunning) add("リアルタイム同期中")
@@ -1346,12 +1352,31 @@ private fun TaskDetailBottomSheet(
             }
 
             if (task.summary.isNotBlank()) {
-                ConductorMarkdown(
-                    markdown = task.summary,
-                    variant = MarkdownVariant.DEFAULT,
-                    textColor = colors.textSecondary,
-                    basePath = markdownBasePath,
-                )
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Text(
+                            text = "概要",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = colors.textSecondary,
+                        )
+                        CopyTextButton(
+                            textToCopy = task.summary,
+                            contentDescriptionText = "タスク概要をコピー",
+                            compact = true,
+                        )
+                    }
+                    ConductorMarkdown(
+                        markdown = task.summary,
+                        variant = MarkdownVariant.DEFAULT,
+                        textColor = colors.textSecondary,
+                        basePath = markdownBasePath,
+                    )
+                }
             }
 
             // Action buttons row
@@ -1526,13 +1551,14 @@ private fun TaskDetailBottomSheet(
                             tint = colors.rose,
                             modifier = Modifier.size(15.dp),
                         )
-                        Text(
-                            text = actionError,
-                            fontSize = 11.5.sp,
-                            lineHeight = 16.sp,
-                            color = colors.roseText,
-                            modifier = Modifier.weight(1f),
-                        )
+                        SelectionContainer(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = actionError,
+                                fontSize = 11.5.sp,
+                                lineHeight = 16.sp,
+                                color = colors.roseText,
+                            )
+                        }
                         Icon(
                             imageVector = Icons.Default.Close,
                             contentDescription = "エラーを閉じる",
@@ -1618,26 +1644,36 @@ private fun TaskDetailBottomSheet(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
-                    Text(
-                        text = if (isRunning) "ストリーミング出力" else "最新レポート・出力",
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = colors.textSecondary,
-                    )
-                    if (isRunning) {
-                        Surface(
-                            color = colors.indigoBg,
-                            shape = RoundedCornerShape(99.dp),
-                        ) {
-                            Text(
-                                text = "● 更新中",
-                                fontSize = 10.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                color = colors.indigoText,
-                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
-                            )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text(
+                            text = if (isRunning) "ストリーミング出力" else "最新レポート・出力",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = colors.textSecondary,
+                        )
+                        if (isRunning) {
+                            Surface(
+                                color = colors.indigoBg,
+                                shape = RoundedCornerShape(99.dp),
+                            ) {
+                                Text(
+                                    text = "● 更新中",
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = colors.indigoText,
+                                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+                                )
+                            }
                         }
                     }
+                    CopyTextButton(
+                        textToCopy = task.latestOutput,
+                        contentDescriptionText = "タスク出力をコピー",
+                        compact = true,
+                    )
                 }
                 ConductorCard(
                     containerColor = colors.surfaceSecondary,
@@ -1766,66 +1802,87 @@ private fun TaskDetailBottomSheet(
             // Git Worktree panel
             val wt = detail?.worktreeStatus
             if ((wt != null && wt.hasWorktree) || !task.landError.isNullOrBlank()) {
+                val worktreeCopyText = wt?.diffSummary?.takeIf { it.isNotBlank() }
+                    ?: task.landError?.takeIf { it.isNotBlank() }
+                    ?: wt?.worktreeBranch?.takeIf { it.isNotBlank() }
+                    ?: ""
                 ConductorCard(
                     containerColor = colors.surfaceSecondary,
                     cornerRadius = 12.dp,
                     modifier = Modifier.fillMaxWidth(),
                 ) {
-                    Column(
-                        modifier = Modifier.padding(12.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        Text(
-                            text = "GIT WORKTREE",
-                            fontSize = 10.5.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            letterSpacing = 0.5.sp,
-                            color = colors.textMuted,
-                        )
-                        if (wt != null && wt.hasWorktree) {
-                            Text(
-                                text = "${wt.worktreeBranch ?: "-"} → ${wt.suggestedTargetBranch ?: wt.parentBranch ?: "-"}",
-                                fontSize = 12.sp,
-                                fontFamily = FontFamily.Monospace,
-                                color = colors.textPrimary,
-                            )
-                            Text(
-                                text = "Ahead commits: ${wt.aheadCommits} · Changed files: ${wt.changedFilesCount}",
-                                fontSize = 11.5.sp,
-                                color = colors.textMuted,
-                            )
-                        }
-                        if (!task.landError.isNullOrBlank() &&
-                            (task.landStatus == "conflict" || task.landStatus == "error")
+                    SelectionContainer {
+                        Column(
+                            modifier = Modifier.padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
                         ) {
-                            Surface(
-                                color = colors.roseBg,
-                                shape = RoundedCornerShape(8.dp),
-                                border = BorderStroke(1.dp, colors.roseBorder),
-                                modifier = Modifier.fillMaxWidth(),
-                            ) {
+                            DisableSelection {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                ) {
+                                    Text(
+                                        text = "GIT WORKTREE",
+                                        fontSize = 10.5.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        letterSpacing = 0.5.sp,
+                                        color = colors.textMuted,
+                                    )
+                                    if (worktreeCopyText.isNotBlank()) {
+                                        CopyTextButton(
+                                            textToCopy = worktreeCopyText,
+                                            contentDescriptionText = "Git Worktree 情報をコピー",
+                                            compact = true,
+                                        )
+                                    }
+                                }
+                            }
+                            if (wt != null && wt.hasWorktree) {
                                 Text(
-                                    text = task.landError,
+                                    text = "${wt.worktreeBranch ?: "-"} → ${wt.suggestedTargetBranch ?: wt.parentBranch ?: "-"}",
+                                    fontSize = 12.sp,
+                                    fontFamily = FontFamily.Monospace,
+                                    color = colors.textPrimary,
+                                )
+                                Text(
+                                    text = "Ahead commits: ${wt.aheadCommits} · Changed files: ${wt.changedFilesCount}",
                                     fontSize = 11.5.sp,
-                                    color = colors.roseText,
-                                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp),
+                                    color = colors.textMuted,
                                 )
                             }
-                        }
-                        if (!wt?.diffSummary.isNullOrBlank()) {
-                            Surface(
-                                color = colors.codeBlockBg,
-                                shape = RoundedCornerShape(8.dp),
-                                modifier = Modifier.fillMaxWidth(),
+                            if (!task.landError.isNullOrBlank() &&
+                                (task.landStatus == "conflict" || task.landStatus == "error")
                             ) {
-                                Text(
-                                    text = wt?.diffSummary.orEmpty(),
-                                    fontSize = 11.sp,
-                                    lineHeight = 16.sp,
-                                    fontFamily = FontFamily.Monospace,
-                                    color = colors.textSecondary,
-                                    modifier = Modifier.padding(9.dp),
-                                )
+                                Surface(
+                                    color = colors.roseBg,
+                                    shape = RoundedCornerShape(8.dp),
+                                    border = BorderStroke(1.dp, colors.roseBorder),
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    Text(
+                                        text = task.landError,
+                                        fontSize = 11.5.sp,
+                                        color = colors.roseText,
+                                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp),
+                                    )
+                                }
+                            }
+                            if (!wt?.diffSummary.isNullOrBlank()) {
+                                Surface(
+                                    color = colors.codeBlockBg,
+                                    shape = RoundedCornerShape(8.dp),
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    Text(
+                                        text = wt?.diffSummary.orEmpty(),
+                                        fontSize = 11.sp,
+                                        lineHeight = 16.sp,
+                                        fontFamily = FontFamily.Monospace,
+                                        color = colors.textSecondary,
+                                        modifier = Modifier.padding(9.dp),
+                                    )
+                                }
                             }
                         }
                     }
@@ -1834,26 +1891,39 @@ private fun TaskDetailBottomSheet(
 
             val gitStatus = detail?.gitStatus
             if (!gitStatus.isNullOrBlank() && wt?.diffSummary.isNullOrBlank()) {
-                Text(
-                    text = "GIT STATUS",
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    letterSpacing = 0.5.sp,
-                    color = colors.textMuted,
-                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text(
+                        text = "GIT STATUS",
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        letterSpacing = 0.5.sp,
+                        color = colors.textMuted,
+                    )
+                    CopyTextButton(
+                        textToCopy = gitStatus,
+                        contentDescriptionText = "Git Status をコピー",
+                        compact = true,
+                    )
+                }
                 ConductorCard(
                     containerColor = colors.codeBlockBg,
                     cornerRadius = 10.dp,
                     modifier = Modifier.fillMaxWidth(),
                 ) {
-                    Text(
-                        text = gitStatus,
-                        fontSize = 11.5.sp,
-                        lineHeight = 17.sp,
-                        fontFamily = FontFamily.Monospace,
-                        color = colors.textPrimary,
-                        modifier = Modifier.padding(12.dp),
-                    )
+                    SelectionContainer {
+                        Text(
+                            text = gitStatus,
+                            fontSize = 11.5.sp,
+                            lineHeight = 17.sp,
+                            fontFamily = FontFamily.Monospace,
+                            color = colors.textPrimary,
+                            modifier = Modifier.padding(12.dp),
+                        )
+                    }
                 }
             }
 
@@ -1898,59 +1968,83 @@ private fun TaskHighSignalActivityCard(
         TaskDetailSync.formatActivityShortTime(activity.timestamp)
     }
 
+    val activityCopyText = remember(activity.title, activity.detail) {
+        if (!activity.detail.isNullOrBlank()) {
+            "${activity.title}\n${activity.detail}"
+        } else {
+            activity.title
+        }
+    }
+
     Surface(
         color = bgColor,
         shape = RoundedCornerShape(10.dp),
         border = BorderStroke(1.dp, borderColor),
         modifier = Modifier.fillMaxWidth(),
     ) {
-        Column(
-            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
-            verticalArrangement = Arrangement.spacedBy(5.dp),
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
+        SelectionContainer {
+            Column(
+                modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(5.dp),
             ) {
-                Icon(
-                    imageVector = icon,
-                    contentDescription = null,
-                    tint = iconTint,
-                    modifier = Modifier.size(14.dp),
-                )
-                Text(
-                    text = activity.title,
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = titleColor,
-                    modifier = Modifier.weight(1f),
-                )
-                if (shortTime.isNotBlank()) {
-                    Text(
-                        text = shortTime,
-                        fontFamily = FontFamily.Monospace,
-                        fontSize = 10.sp,
-                        color = colors.textMuted,
-                    )
-                }
-            }
-            if (!activity.detail.isNullOrBlank()) {
-                Surface(
-                    color = colors.codeBlockBg,
-                    shape = RoundedCornerShape(7.dp),
+                Row(
                     modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    Text(
-                        text = activity.detail,
-                        fontFamily = FontFamily.Monospace,
-                        fontSize = 11.sp,
-                        lineHeight = 16.sp,
-                        color = colors.textSecondary,
-                        maxLines = 8,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.padding(8.dp),
+                    Icon(
+                        imageVector = icon,
+                        contentDescription = null,
+                        tint = iconTint,
+                        modifier = Modifier.size(14.dp),
                     )
+                    Text(
+                        text = activity.title,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = titleColor,
+                        modifier = Modifier.weight(1f),
+                    )
+                    DisableSelection {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            if (shortTime.isNotBlank()) {
+                                Text(
+                                    text = shortTime,
+                                    fontFamily = FontFamily.Monospace,
+                                    fontSize = 10.sp,
+                                    color = colors.textMuted,
+                                )
+                            }
+                            if (activityCopyText.isNotBlank()) {
+                                CopyTextButton(
+                                    textToCopy = activityCopyText,
+                                    contentDescriptionText = "アクティビティをコピー",
+                                    compact = true,
+                                )
+                            }
+                        }
+                    }
+                }
+                if (!activity.detail.isNullOrBlank()) {
+                    Surface(
+                        color = colors.codeBlockBg,
+                        shape = RoundedCornerShape(7.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text(
+                            text = activity.detail,
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 11.sp,
+                            lineHeight = 16.sp,
+                            color = colors.textSecondary,
+                            maxLines = 8,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.padding(8.dp),
+                        )
+                    }
                 }
             }
         }
@@ -1966,64 +2060,70 @@ private fun TaskToolLogEntryRow(
     val shortTime = remember(activity.timestamp) {
         TaskDetailSync.formatActivityShortTime(activity.timestamp)
     }
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 11.dp, vertical = 8.dp),
-        verticalArrangement = Arrangement.spacedBy(4.dp),
-    ) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
+    SelectionContainer {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 11.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
-            Text(
-                text = "#$index",
-                fontFamily = FontFamily.Monospace,
-                fontSize = 10.sp,
-                color = colors.textSubtle,
-            )
-            Icon(
-                imageVector = Icons.Default.Terminal,
-                contentDescription = null,
-                tint = colors.textSubtle,
-                modifier = Modifier.size(12.dp),
-            )
-            Text(
-                text = activity.title,
-                fontFamily = FontFamily.Monospace,
-                fontSize = 11.5.sp,
-                fontWeight = FontWeight.Medium,
-                color = colors.textPrimary,
-                maxLines = 2,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f),
-            )
-            if (shortTime.isNotBlank()) {
-                Text(
-                    text = shortTime,
-                    fontFamily = FontFamily.Monospace,
-                    fontSize = 10.sp,
-                    color = colors.textMuted,
-                )
-            }
-        }
-        if (!activity.detail.isNullOrBlank()) {
-            Surface(
-                color = colors.codeBlockBg,
-                shape = RoundedCornerShape(6.dp),
+            Row(
                 modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                Text(
-                    text = activity.detail,
-                    fontFamily = FontFamily.Monospace,
-                    fontSize = 10.5.sp,
-                    lineHeight = 15.sp,
-                    color = colors.textMuted,
-                    maxLines = 6,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+                DisableSelection {
+                    Text(
+                        text = "#$index",
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 10.sp,
+                        color = colors.textSubtle,
+                    )
+                }
+                Icon(
+                    imageVector = Icons.Default.Terminal,
+                    contentDescription = null,
+                    tint = colors.textSubtle,
+                    modifier = Modifier.size(12.dp),
                 )
+                Text(
+                    text = activity.title,
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = 11.5.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = colors.textPrimary,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                if (shortTime.isNotBlank()) {
+                    DisableSelection {
+                        Text(
+                            text = shortTime,
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 10.sp,
+                            color = colors.textMuted,
+                        )
+                    }
+                }
+            }
+            if (!activity.detail.isNullOrBlank()) {
+                Surface(
+                    color = colors.codeBlockBg,
+                    shape = RoundedCornerShape(6.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(
+                        text = activity.detail,
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 10.5.sp,
+                        lineHeight = 15.sp,
+                        color = colors.textMuted,
+                        maxLines = 6,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+                    )
+                }
             }
         }
     }

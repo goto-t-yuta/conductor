@@ -2792,15 +2792,43 @@ export function renderMobileFallbackHtml(): string {
     .msg {
       max-width: 92%; padding: 10px 12px; border-radius: 14px;
       font-size: 13.5px; line-height: 1.55; word-break: break-word;
+      user-select: text; -webkit-user-select: text; -webkit-touch-callout: default;
     }
-    .msg.user { align-self: flex-end; background: var(--accent); color: #fff; border-bottom-right-radius: 4px; white-space: pre-wrap; }
+    .msg.user { align-self: flex-end; background: var(--accent); color: #fff; border-bottom-right-radius: 4px; }
+    .msg-body.user-text { white-space: pre-wrap; word-break: break-word; user-select: text; -webkit-user-select: text; }
     .msg.assistant { align-self: flex-start; background: var(--surface2); border: 1px solid var(--border); border-bottom-left-radius: 4px; width: 100%; max-width: 96%; }
     .msg.system, .msg.taskEvent {
       align-self: stretch; max-width: 100%; background: var(--surface);
       border: 1px solid var(--border); font-size: 12.5px; color: var(--text-secondary);
     }
-    .msg.taskEvent.clickable { cursor: pointer; border-color: var(--accent-border); }
-    .meta { font-size: 11px; color: var(--muted); margin-bottom: 5px; display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+    .msg.taskEvent.has-task { border-color: var(--accent-border); }
+    .meta {
+      font-size: 11px; color: var(--muted); margin-bottom: 5px; display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
+      user-select: none; -webkit-user-select: none;
+    }
+    .msg-actions {
+      display: flex; align-items: center; justify-content: flex-start; gap: 6px; margin-top: 8px; flex-wrap: wrap;
+      user-select: none; -webkit-user-select: none;
+    }
+    .msg.user .msg-actions { justify-content: flex-end; margin-top: 6px; }
+    .msg.taskEvent .msg-actions { justify-content: space-between; }
+    .copy-btn {
+      border: 1px solid var(--border); background: rgba(255,255,255,0.04); color: var(--muted);
+      border-radius: 7px; padding: 3px 8px; font-size: 11px; font-weight: 600;
+      cursor: pointer; display: inline-flex; align-items: center; gap: 4px; white-space: nowrap;
+      user-select: none; -webkit-user-select: none; transition: background 0.15s, border-color 0.15s, color 0.15s;
+    }
+    .copy-btn:active { opacity: 0.8; }
+    .copy-btn.copied { background: var(--ok-soft); border-color: var(--ok-border); color: #6ee7b7; }
+    .msg.user .copy-btn {
+      background: rgba(255,255,255,0.14); border-color: rgba(255,255,255,0.28); color: rgba(255,255,255,0.92);
+    }
+    .msg.user .copy-btn.copied {
+      background: rgba(16,185,129,0.28); border-color: rgba(110,231,183,0.65); color: #ecfdf5;
+    }
+    button, .btn, .tab, .filter-pill, .chip, .tool-log-toggle {
+      user-select: none; -webkit-user-select: none;
+    }
     .chip {
       display: inline-flex; align-items: center; gap: 4px; font-size: 11px; font-weight: 600;
       padding: 2px 8px; border-radius: 99px; background: var(--accent-soft); color: #c7d2fe;
@@ -2906,10 +2934,16 @@ export function renderMobileFallbackHtml(): string {
     .panel-box {
       background: var(--surface3); border: 1px solid var(--border); border-radius: 12px;
       padding: 12px; display: flex; flex-direction: column; gap: 8px;
+      user-select: text; -webkit-user-select: text; -webkit-touch-callout: default;
+    }
+    .task-detail-title {
+      font-size: 15px; font-weight: 700; line-height: 1.35; word-break: break-word;
+      user-select: text; -webkit-user-select: text; -webkit-touch-callout: default;
     }
     .activity-item {
       border-radius: 10px; border: 1px solid var(--border); padding: 9px 11px;
       background: var(--surface2); display: flex; flex-direction: column; gap: 5px;
+      user-select: text; -webkit-user-select: text; -webkit-touch-callout: default;
     }
     .activity-item.error { background: var(--err-soft); border-color: var(--err-border); }
     .activity-item.message { background: rgba(99, 102, 241, 0.09); border-color: var(--accent-border); }
@@ -2935,6 +2969,7 @@ export function renderMobileFallbackHtml(): string {
     .tool-log-item {
       padding: 9px 11px; border-bottom: 1px solid var(--border-soft);
       display: flex; flex-direction: column; gap: 4px;
+      user-select: text; -webkit-user-select: text; -webkit-touch-callout: default;
     }
     .tool-log-item:last-child { border-bottom: none; }
     .tool-log-title {
@@ -2948,9 +2983,31 @@ export function renderMobileFallbackHtml(): string {
       padding: 9px 10px; font-size: 11.5px; line-height: 1.5;
       font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
       overflow-x: auto; white-space: pre-wrap; word-break: break-word; color: var(--text-secondary);
+      user-select: text; -webkit-user-select: text; -webkit-touch-callout: default;
     }
-    .md-body { display: flex; flex-direction: column; gap: 8px; white-space: normal; }
-    .md-text { white-space: pre-wrap; word-break: break-word; }
+    .code-block-wrap {
+      margin: 8px 0; border: 1px solid var(--border); border-radius: 10px; overflow: hidden;
+      background: var(--bg);
+    }
+    .code-block-header {
+      display: flex; align-items: center; justify-content: space-between; gap: 8px;
+      padding: 5px 10px; background: var(--surface); border-bottom: 1px solid var(--border-soft);
+      user-select: none; -webkit-user-select: none;
+    }
+    .code-block-lang {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px;
+      font-weight: 600; color: var(--muted); text-transform: lowercase;
+    }
+    .code-block-wrap pre {
+      margin: 0; border: none; border-radius: 0; padding: 10px 11px;
+      white-space: pre; word-break: normal; overflow-x: auto;
+    }
+    .code-block-wrap pre code {
+      background: none; padding: 0; font-size: 12px; color: var(--text);
+      user-select: text; -webkit-user-select: text; -webkit-touch-callout: default;
+    }
+    .md-body { display: flex; flex-direction: column; gap: 8px; white-space: normal; user-select: text; -webkit-user-select: text; }
+    .md-text { white-space: pre-wrap; word-break: break-word; user-select: text; -webkit-user-select: text; }
     .md-code {
       font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
       font-size: 12px; background: rgba(0,0,0,.28); padding: 1px 5px; border-radius: 5px;
@@ -3017,7 +3074,7 @@ export function renderMobileFallbackHtml(): string {
       max-width: 100%; max-height: 100%; width: 100%; background: #000; border-radius: 8px;
     }
     .detail-pre { max-height: 180px; overflow-y: auto; font-size: 11px; }
-    .md { font-size: 13.5px; line-height: 1.6; color: var(--text); word-break: break-word; }
+    .md { font-size: 13.5px; line-height: 1.6; color: var(--text); word-break: break-word; user-select: text; -webkit-user-select: text; -webkit-touch-callout: default; }
     .md > *:first-child { margin-top: 0; }
     .md > *:last-child { margin-bottom: 0; }
     .md h1, .md h2, .md h3, .md h4 { margin: 12px 0 6px; line-height: 1.35; color: var(--text); }
@@ -3424,6 +3481,142 @@ export function renderMobileFallbackHtml(): string {
       return esc(s);
     }
 
+    function hasActiveSelectionWithin(root) {
+      if (!root || typeof window.getSelection !== "function") return false;
+      try {
+        const sel = window.getSelection();
+        if (!sel || sel.isCollapsed || !String(sel.toString() || "").trim()) return false;
+        return (sel.anchorNode && root.contains(sel.anchorNode)) ||
+          (sel.focusNode && root.contains(sel.focusNode));
+      } catch {
+        return false;
+      }
+    }
+
+    function fallbackExecCommandCopy(value) {
+      try {
+        const ta = document.createElement("textarea");
+        ta.value = value;
+        ta.setAttribute("readonly", "");
+        ta.style.position = "fixed";
+        ta.style.top = "0";
+        ta.style.left = "-9999px";
+        ta.style.opacity = "0";
+        document.body.appendChild(ta);
+        ta.focus();
+        ta.select();
+        ta.setSelectionRange(0, value.length);
+        const ok = document.execCommand("copy");
+        document.body.removeChild(ta);
+        return Boolean(ok);
+      } catch {
+        return false;
+      }
+    }
+
+    async function copyTextToClipboard(text) {
+      const value = String(text ?? "");
+      if (!value) return false;
+      // On non-HTTPS origins (e.g. Tailscale http://100.x.x.x:4789), run execCommand synchronously
+      // before any await so mobile browsers preserve the user-gesture activation token.
+      if (!window.isSecureContext) {
+        if (fallbackExecCommandCopy(value)) return true;
+      }
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+        try {
+          await navigator.clipboard.writeText(value);
+          return true;
+        } catch {}
+      }
+      return fallbackExecCommandCopy(value);
+    }
+
+    function flashCopyButton(btn, ok, toastMessage) {
+      if (!btn) return;
+      if (!ok) {
+        showToast("コピーに失敗しました");
+        return;
+      }
+      if (!btn.dataset.idleLabel) {
+        btn.dataset.idleLabel = btn.textContent || "コピー";
+      }
+      btn.classList.add("copied");
+      btn.textContent = "✓ コピー済み";
+      clearTimeout(btn._copyTimer);
+      btn._copyTimer = setTimeout(() => {
+        btn.classList.remove("copied");
+        btn.textContent = btn.dataset.idleLabel || "コピー";
+      }, 1600);
+      if (toastMessage) showToast(toastMessage);
+    }
+
+    async function copyCodeBlock(btn, ev) {
+      if (ev) ev.stopPropagation();
+      const wrap = btn && btn.closest(".code-block-wrap");
+      const codeEl = wrap && wrap.querySelector("pre code");
+      const text = codeEl ? (codeEl.textContent || "") : "";
+      const ok = await copyTextToClipboard(text);
+      flashCopyButton(btn, ok, "コードをコピーしました");
+    }
+
+    async function copyChatMessage(btn, msgId, ev) {
+      if (ev) ev.stopPropagation();
+      const msgs = (snapshot && snapshot.messages) || [];
+      const found = msgs.find((x) => x.id === msgId);
+      const text = found ? (found.text || "") : "";
+      const ok = await copyTextToClipboard(text);
+      flashCopyButton(btn, ok, "メッセージをコピーしました");
+    }
+
+    async function copyTaskField(btn, taskId, field, ev) {
+      if (ev) ev.stopPropagation();
+      const snapTask = ((snapshot && snapshot.tasks) || []).find((x) => x.id === taskId);
+      const cached = taskDetailCache.get(taskId);
+      const t = mergeTaskForDisplay(snapTask, cached && cached.task);
+      const wt = cached && cached.worktreeStatus;
+      let text = "";
+      let label = "コピーしました";
+      if (field === "latestOutput") {
+        text = (t && t.latestOutput) || "";
+        label = "タスク出力をコピーしました";
+      } else if (field === "summary") {
+        text = (t && t.summary) || "";
+        label = "タスク概要をコピーしました";
+      } else if (field === "worktree") {
+        text = (wt && wt.diffSummary) || (t && t.landError) || (t && t.worktreeBranch) || "";
+        label = "Worktree 情報をコピーしました";
+      } else if (field === "gitStatus") {
+        text = (cached && cached.gitStatus) || "";
+        label = "Git Status をコピーしました";
+      }
+      const ok = await copyTextToClipboard(text);
+      flashCopyButton(btn, ok, label);
+    }
+
+    async function copyActivityItem(btn, ev) {
+      if (ev) ev.stopPropagation();
+      const card = btn && btn.closest(".activity-item");
+      if (!card) return;
+      const titleEl = card.querySelector("[data-activity-title]");
+      const detailEl = card.querySelector("pre");
+      const parts = [];
+      if (titleEl && titleEl.textContent) parts.push(titleEl.textContent.trim());
+      if (detailEl && detailEl.textContent) parts.push(detailEl.textContent);
+      const ok = await copyTextToClipboard(parts.join("\\n"));
+      flashCopyButton(btn, ok, "アクティビティをコピーしました");
+    }
+
+    function renderCodeBlockHtml(lang, codeText) {
+      const label = String(lang || "").trim() || "code";
+      return '<div class="code-block-wrap">' +
+        '<div class="code-block-header">' +
+          '<span class="code-block-lang">' + esc(label) + "</span>" +
+          '<button type="button" class="copy-btn" data-testid="mobile-code-copy-btn" onclick="copyCodeBlock(this, event)">コピー</button>' +
+        "</div>" +
+        "<pre><code>" + esc(codeText) + "</code></pre>" +
+      "</div>";
+    }
+
     function isVideoSrc(raw) {
       const t = String(raw || "").trim();
       if (!t) return false;
@@ -3696,6 +3889,7 @@ export function renderMobileFallbackHtml(): string {
           const marker = fenceMatch[1];
           const ch = marker[0];
           const len = marker.length;
+          const lang = fenceMatch[2] || "";
           i++;
           const codeLines = [];
           while (i < lines.length) {
@@ -3707,7 +3901,7 @@ export function renderMobileFallbackHtml(): string {
             codeLines.push(lines[i]);
             i++;
           }
-          out.push("<pre>" + esc(codeLines.join("\\n")) + "</pre>");
+          out.push(renderCodeBlockHtml(lang, codeLines.join("\\n")));
           continue;
         }
         textLines.push(lines[i]);
@@ -4037,7 +4231,7 @@ export function renderMobileFallbackHtml(): string {
             i += 1;
           }
           if (i < lines.length) i += 1;
-          out.push("<pre>" + (lang ? '<div style="font-size:10px;color:var(--muted);margin-bottom:4px;">' + esc(lang) + "</div>" : "") + "<code>" + esc(buf.join("\\n")) + "</code></pre>");
+          out.push(renderCodeBlockHtml(lang, buf.join("\\n")));
           continue;
         }
         // Heading
@@ -4397,7 +4591,6 @@ export function renderMobileFallbackHtml(): string {
         : m.role === "taskEvent"
           ? '<div class="meta">' +
             (linkedTask ? ('<span class="chip code">T' + esc(linkedTask.taskNumber) + '</span><span class="chip ' + esc(linkedTask.status) + '">' + esc(statusLabel(linkedTask.status)) + "</span>") : "") +
-            (m.relatedTaskId ? '<span style="color:#a5b4fc;margin-left:auto;">詳細を開く →</span>' : "") +
             "</div>"
           : (mentions ? '<div class="meta">' + mentions + "</div>" : "");
       const imgAtts = (m.attachments || []).filter((a) => a.kind === "image" && a.id);
@@ -4409,11 +4602,23 @@ export function renderMobileFallbackHtml(): string {
           }).join("") + "</div>"
         : "";
       const basePath = linkedTask ? buildTaskMarkdownBasePath(linkedTask) : "";
-      const bodyText = m.text || (m.isStreaming ? "..." : "");
+      const rawText = String(m.text || "");
+      const bodyText = rawText || (m.isStreaming ? "..." : "");
       const bodyHtml = m.role === "user"
-        ? esc(bodyText)
+        ? '<div class="msg-body user-text">' + esc(bodyText) + "</div>"
         : renderMarkdown(bodyText, basePath);
-      return meta + attHtml + toolChipsHtml + bodyHtml;
+      const hasCopyableText = rawText.trim().length > 0;
+      const copyBtnHtml = hasCopyableText
+        ? '<button type="button" class="copy-btn" data-testid="mobile-msg-copy-btn" onclick="copyChatMessage(this, \\'' + escAttr(m.id) + '\\', event)">コピー</button>'
+        : "";
+      const openTaskBtnHtml = (m.role === "taskEvent" && m.relatedTaskId)
+        ? '<button type="button" class="btn sm" data-testid="mobile-open-task-btn" onclick="openTaskFromChat(\\'' + escAttr(m.relatedTaskId) + '\\')">' +
+            (linkedTask ? ("T" + esc(linkedTask.taskNumber) + " ") : "") + "タスク詳細を開く →</button>"
+        : "";
+      const footerHtml = (openTaskBtnHtml || copyBtnHtml)
+        ? '<div class="msg-actions">' + openTaskBtnHtml + copyBtnHtml + "</div>"
+        : "";
+      return meta + attHtml + toolChipsHtml + bodyHtml + footerHtml;
     }
 
     function renderChat() {
@@ -4441,7 +4646,7 @@ export function renderMobileFallbackHtml(): string {
         activeIds.add(m.id);
         const linkedTask = m.relatedTaskId ? tasksById.get(m.relatedTaskId) : null;
         const basePath = linkedTask ? buildTaskMarkdownBasePath(linkedTask) : "";
-        const isClickableTask = m.role === "taskEvent" && Boolean(m.relatedTaskId);
+        const hasTask = m.role === "taskEvent" && Boolean(m.relatedTaskId);
         const sig = JSON.stringify([
           m.role,
           m.provider || "",
@@ -4458,9 +4663,9 @@ export function renderMobileFallbackHtml(): string {
           node = document.createElement("div");
           node.setAttribute("data-msg-id", m.id);
         }
-        node.className = "msg " + m.role + (isClickableTask ? " clickable" : "");
-        node.onclick = isClickableTask ? () => openTaskFromChat(m.relatedTaskId) : null;
-        if (node.getAttribute("data-render-sig") !== sig) {
+        node.className = "msg " + m.role + (hasTask ? " has-task" : "");
+        node.onclick = null;
+        if (node.getAttribute("data-render-sig") !== sig && !hasActiveSelectionWithin(node)) {
           node.setAttribute("data-render-sig", sig);
           node.innerHTML = buildChatMessageHtml(m, tasksById);
           hydrateProtectedMedia(node);
@@ -4721,7 +4926,7 @@ export function renderMobileFallbackHtml(): string {
     async function openTaskSheet(taskId) {
       openTaskId = taskId;
       document.getElementById("taskModal").classList.add("open");
-      renderTaskSheet(taskId);
+      renderTaskSheet(taskId, true);
       startOpenTaskPolling(taskId);
       await fetchTaskDetail(taskId, { skipGit: false, silent: false });
     }
@@ -4730,7 +4935,10 @@ export function renderMobileFallbackHtml(): string {
       openTaskId = null;
       stopOpenTaskPolling();
       const shell = document.getElementById("taskSheetShell");
-      if (shell) shell._lastHtml = "";
+      if (shell) {
+        shell._lastHtml = "";
+        shell._renderedTaskId = null;
+      }
       document.getElementById("taskModal").classList.remove("open");
     }
 
@@ -4743,7 +4951,7 @@ export function renderMobileFallbackHtml(): string {
       const current = prefs.toolLogExpanded === null ? defaultExpanded : prefs.toolLogExpanded;
       prefs.toolLogExpanded = !current;
       taskUiPrefs.set(taskId, prefs);
-      if (openTaskId === taskId) renderTaskSheet(taskId);
+      if (openTaskId === taskId) renderTaskSheet(taskId, true);
     }
 
     function manualRefreshOpenTask() {
@@ -4751,13 +4959,16 @@ export function renderMobileFallbackHtml(): string {
       fetchTaskDetail(openTaskId, { skipGit: false, silent: false });
     }
 
-    function renderTaskSheet(taskId) {
+    function renderTaskSheet(taskId, forceRender) {
       const snapTask = ((snapshot && snapshot.tasks) || []).find((x) => x.id === taskId);
       const cached = taskDetailCache.get(taskId);
       const t = mergeTaskForDisplay(snapTask, cached && cached.task);
       if (!t) return;
 
       const shell = document.getElementById("taskSheetShell");
+      if (!forceRender && shell._renderedTaskId === taskId && hasActiveSelectionWithin(shell)) {
+        return;
+      }
       const prevBodyEl = shell.querySelector(".sheet-body");
       const prevScrollTop = prevBodyEl ? prevBodyEl.scrollTop : 0;
 
@@ -4808,8 +5019,11 @@ export function renderMobileFallbackHtml(): string {
         "</div>";
 
       const outputSectionHtml = hasOutput
-        ? '<div class="section-label"><span>' + (isRunning ? "ストリーミング出力" : "最新出力・完了レポート") + "</span>" +
-            (isRunning ? '<span class="row-left" style="font-size:10.5px;color:#a5b4fc;text-transform:none;"><span class="live-pulse"></span>更新中</span>' : "") +
+        ? '<div class="section-label">' +
+            '<span class="row-left"><span>' + (isRunning ? "ストリーミング出力" : "最新出力・完了レポート") + "</span>" +
+              (isRunning ? '<span class="row-left" style="font-size:10.5px;color:#a5b4fc;text-transform:none;"><span class="live-pulse"></span>更新中</span>' : "") +
+            "</span>" +
+            '<button type="button" class="copy-btn" data-testid="mobile-task-output-copy-btn" onclick="copyTaskField(this, \\'' + escAttr(t.id) + '\\', \\'latestOutput\\', event)">コピー</button>' +
           "</div>" +
           '<div class="panel-box" data-testid="mobile-task-output">' + renderMarkdown(t.latestOutput, basePath) + "</div>"
         : (isRunning
@@ -4834,8 +5048,11 @@ export function renderMobileFallbackHtml(): string {
             ? '<div style="display:flex;flex-direction:column;gap:7px;" data-testid="mobile-high-signal-activities">' +
               partitioned.highSignal.map((act) =>
                 '<div class="activity-item ' + esc(act.kind || "system") + '">' +
-                  '<div class="activity-head"><span>' + highSignalIcon(act.kind) + " " + esc(act.title) + "</span>" +
-                    (act.timestamp ? '<span class="activity-time">' + esc(formatShortTime(act.timestamp)) + "</span>" : "") +
+                  '<div class="activity-head"><span data-activity-title="1">' + highSignalIcon(act.kind) + " " + esc(act.title) + "</span>" +
+                    '<span class="row-left" style="flex-shrink:0;">' +
+                      (act.timestamp ? '<span class="activity-time">' + esc(formatShortTime(act.timestamp)) + "</span>" : "") +
+                      '<button type="button" class="copy-btn" onclick="copyActivityItem(this, event)">コピー</button>' +
+                    "</span>" +
                   "</div>" +
                   (act.detail ? '<pre class="detail-pre">' + esc(act.detail) + "</pre>" : "") +
                 "</div>"
@@ -4875,7 +5092,9 @@ export function renderMobileFallbackHtml(): string {
         : "";
 
       const worktreeHtml = (wt && wt.hasWorktree) || t.worktreeBranch || t.landError
-        ? '<div class="section-label"><span>Git Worktree</span></div>' +
+        ? '<div class="section-label"><span>Git Worktree</span>' +
+            '<button type="button" class="copy-btn" onclick="copyTaskField(this, \\'' + escAttr(t.id) + '\\', \\'worktree\\', event)">コピー</button>' +
+          "</div>" +
           '<div class="panel-box">' +
             '<div class="row-left">' +
               (t.worktreeBranch ? '<span class="chip code">' + esc(t.worktreeBranch) + "</span>" : "") +
@@ -4888,7 +5107,15 @@ export function renderMobileFallbackHtml(): string {
         : "";
 
       const gitStatusHtml = gitStatus && !(wt && wt.diffSummary)
-        ? '<div class="section-label"><span>Git Status</span></div><pre class="detail-pre">' + esc(gitStatus) + "</pre>"
+        ? '<div class="section-label"><span>Git Status</span>' +
+            '<button type="button" class="copy-btn" onclick="copyTaskField(this, \\'' + escAttr(t.id) + '\\', \\'gitStatus\\', event)">コピー</button>' +
+          '</div><pre class="detail-pre">' + esc(gitStatus) + "</pre>"
+        : "";
+
+      const summarySectionHtml = t.summary
+        ? '<div class="section-label"><span>概要</span>' +
+            '<button type="button" class="copy-btn" data-testid="mobile-task-summary-copy-btn" onclick="copyTaskField(this, \\'' + escAttr(t.id) + '\\', \\'summary\\', event)">コピー</button>' +
+          '</div><div class="panel-box">' + renderMarkdown(t.summary, basePath) + "</div>"
         : "";
 
       const nextHtml =
@@ -4905,11 +5132,11 @@ export function renderMobileFallbackHtml(): string {
               '<button class="btn sm" onclick="closeTaskSheet()">閉じる</button>' +
             "</div>" +
           "</div>" +
-          '<div style="font-size:15px;font-weight:700;line-height:1.35;word-break:break-word;">' + esc(t.title) + "</div>" +
+          '<div class="task-detail-title">' + esc(t.title) + "</div>" +
         "</div>" +
         '<div class="sheet-body">' +
           stepBannerHtml +
-          (t.summary ? ('<div class="panel-box">' + renderMarkdown(t.summary, basePath) + "</div>") : "") +
+          summarySectionHtml +
           actionsHtml +
           linksHtml +
           outputSectionHtml +
@@ -4919,6 +5146,7 @@ export function renderMobileFallbackHtml(): string {
         "</div>";
 
       if (shell._lastHtml === nextHtml) return;
+      shell._renderedTaskId = taskId;
       shell._lastHtml = nextHtml;
       shell.innerHTML = nextHtml;
 

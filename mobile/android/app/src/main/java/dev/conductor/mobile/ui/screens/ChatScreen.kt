@@ -46,6 +46,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AccountTree
 import androidx.compose.material.icons.filled.AddComment
@@ -129,6 +130,7 @@ import dev.conductor.mobile.model.StreamTransportState
 import dev.conductor.mobile.model.ToolActivityChip
 import dev.conductor.mobile.ui.components.ConductorCard
 import dev.conductor.mobile.ui.components.ConductorMarkdown
+import dev.conductor.mobile.ui.components.CopyTextButton
 import dev.conductor.mobile.ui.components.MarkdownVariant
 import dev.conductor.mobile.ui.components.MentionBadgeChip
 import dev.conductor.mobile.ui.components.ProjectPill
@@ -465,14 +467,15 @@ fun ChatScreen(
                     tint = colors.rose,
                     modifier = Modifier.size(16.dp),
                 )
-                Text(
-                    text = errorBanner,
-                    fontSize = 12.sp,
-                    color = colors.roseText,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f),
-                )
+                SelectionContainer(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = errorBanner,
+                        fontSize = 12.sp,
+                        color = colors.roseText,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
             }
             HorizontalDivider(thickness = 1.dp, color = colors.roseBorder)
         }
@@ -945,6 +948,11 @@ private fun UserMessageItem(
                     modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
                 )
             }
+            CopyTextButton(
+                textToCopy = message.text,
+                contentDescriptionText = "送信メッセージをコピー",
+                compact = true,
+            )
         }
     }
 }
@@ -1151,25 +1159,38 @@ private fun AssistantMessageItem(
         if (!message.reasoningSummary.isNullOrBlank()) {
             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Row(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(6.dp))
-                        .clickable { showReasoning = !showReasoning }
-                        .padding(vertical = 2.dp),
+                    modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
-                    Icon(
-                        imageVector = if (showReasoning) Icons.Default.ExpandMore else Icons.Default.ChevronRight,
-                        contentDescription = null,
-                        tint = colors.textSubtle,
-                        modifier = Modifier.size(14.dp),
-                    )
-                    Text(
-                        text = "思考プロセス",
-                        fontSize = 11.5.sp,
-                        fontWeight = FontWeight.Medium,
-                        color = colors.textMuted,
-                    )
+                    Row(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .clickable { showReasoning = !showReasoning }
+                            .padding(vertical = 2.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Icon(
+                            imageVector = if (showReasoning) Icons.Default.ExpandMore else Icons.Default.ChevronRight,
+                            contentDescription = null,
+                            tint = colors.textSubtle,
+                            modifier = Modifier.size(14.dp),
+                        )
+                        Text(
+                            text = "思考プロセス",
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = colors.textMuted,
+                        )
+                    }
+                    if (showReasoning) {
+                        CopyTextButton(
+                            textToCopy = message.reasoningSummary,
+                            contentDescriptionText = "思考プロセスをコピー",
+                            compact = true,
+                        )
+                    }
                 }
                 if (showReasoning) {
                     Surface(
@@ -1178,13 +1199,15 @@ private fun AssistantMessageItem(
                         border = BorderStroke(1.dp, colors.borderSubtle),
                         modifier = Modifier.fillMaxWidth(),
                     ) {
-                        Text(
-                            text = message.reasoningSummary,
-                            fontSize = 12.sp,
-                            lineHeight = 18.sp,
-                            color = colors.textMuted,
-                            modifier = Modifier.padding(10.dp),
-                        )
+                        SelectionContainer {
+                            Text(
+                                text = message.reasoningSummary,
+                                fontSize = 12.sp,
+                                lineHeight = 18.sp,
+                                color = colors.textMuted,
+                                modifier = Modifier.padding(10.dp),
+                            )
+                        }
                     }
                 }
             }
@@ -1247,6 +1270,17 @@ private fun AssistantMessageItem(
                 basePath = basePath,
                 modifier = Modifier.fillMaxWidth(),
             )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.Start,
+            ) {
+                CopyTextButton(
+                    textToCopy = message.text,
+                    contentDescriptionText = "メッセージをコピー",
+                    compact = true,
+                )
+            }
         } else if (message.isStreaming) {
             Text(
                 text = "応答を準備中...",
@@ -1398,34 +1432,51 @@ private fun TaskEventCard(
                 basePath = linkedTask?.worktreePath ?: linkedTask?.projectPath,
             )
 
-            if (targetTaskId != null) {
-                Surface(
-                    color = colors.card,
-                    shape = RoundedCornerShape(8.dp),
-                    border = BorderStroke(1.dp, colors.border),
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(8.dp))
-                        .clickable { onOpenTask(targetTaskId) },
+            if (targetTaskId != null || message.text.isNotBlank()) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        if (linkedTask != null) {
-                            Text(
-                                text = "T${linkedTask.taskNumber}",
-                                fontFamily = FontFamily.Monospace,
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                color = colors.indigoText,
-                            )
+                    if (targetTaskId != null) {
+                        Surface(
+                            color = colors.card,
+                            shape = RoundedCornerShape(8.dp),
+                            border = BorderStroke(1.dp, colors.border),
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .clickable { onOpenTask(targetTaskId) },
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                if (linkedTask != null) {
+                                    Text(
+                                        text = "T${linkedTask.taskNumber}",
+                                        fontFamily = FontFamily.Monospace,
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = colors.indigoText,
+                                    )
+                                }
+                                Text(
+                                    text = "タスク詳細を開く",
+                                    fontSize = 11.5.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    color = colors.textPrimary,
+                                )
+                            }
                         }
-                        Text(
-                            text = "タスク詳細を開く",
-                            fontSize = 11.5.sp,
-                            fontWeight = FontWeight.Medium,
-                            color = colors.textPrimary,
+                    } else {
+                        Spacer(modifier = Modifier.width(1.dp))
+                    }
+                    if (message.text.isNotBlank()) {
+                        CopyTextButton(
+                            textToCopy = message.text,
+                            contentDescriptionText = "タスク通知をコピー",
+                            compact = true,
                         )
                     }
                 }
