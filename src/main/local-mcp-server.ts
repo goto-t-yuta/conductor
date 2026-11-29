@@ -321,7 +321,7 @@ export function conductorMCPTools(): MCPToolDefinition[] {
     {
       name: "start_worker",
       description:
-        "DEFAULT tool for creating and immediately executing tasks: creates a task card in the left sidebar (or starts an existing `queued` task when `task_id` is passed) and immediately dispatches an asynchronous background coding worker in the project's directory. Use this instead of `create_task` for all implementation, fix, investigation, and work requests.",
+        "DEFAULT tool for creating and immediately executing tasks: creates a task card in the left sidebar (or starts an existing `queued` task when `task_id` is passed) and immediately dispatches an asynchronous background coding worker in the project's directory. Use this instead of `create_task` for all implementation, fix, investigation, fact-checking/validation (including immediate background verification after giving an unverified provisional view), and work requests.",
       inputSchema: schema(
         {
           project_name: s("Registered project name"),
