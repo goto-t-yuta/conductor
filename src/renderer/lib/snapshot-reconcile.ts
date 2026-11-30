@@ -13,6 +13,9 @@ import type {
   ProviderQuotasMap,
   ProviderStatus,
   RemoteAccessStatus,
+  SubagentGuardrailConfig,
+  TaskSubagentRun,
+  TaskSubagentSummaryCounts,
   ToolActivityChip,
   UsageBudgetSettings,
   UsageRecord,
@@ -148,12 +151,109 @@ function areActivitiesEqual(
       x.kind !== y.kind ||
       x.title !== y.title ||
       x.detail !== y.detail ||
-      x.timestamp !== y.timestamp
+      x.timestamp !== y.timestamp ||
+      x.subagentId !== y.subagentId ||
+      x.subagentLabel !== y.subagentLabel
     ) {
       return false;
     }
   }
   return true;
+}
+
+function areSubagentSummaryEqual(
+  a: TaskSubagentSummaryCounts | undefined,
+  b: TaskSubagentSummaryCounts | undefined,
+): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return (
+    a.total === b.total &&
+    a.queued === b.queued &&
+    a.running === b.running &&
+    a.completed === b.completed &&
+    a.failed === b.failed &&
+    a.totalCostUsd === b.totalCostUsd &&
+    a.totalTokens === b.totalTokens
+  );
+}
+
+function areSubagentsEqual(
+  a: readonly TaskSubagentRun[] | undefined,
+  b: readonly TaskSubagentRun[] | undefined,
+): boolean {
+  if (a === b) return true;
+  if (!a || !b) return (a?.length ?? 0) === (b?.length ?? 0);
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    const x = a[i];
+    const y = b[i];
+    if (x === y) continue;
+    if (
+      x.id !== y.id ||
+      x.parentTaskId !== y.parentTaskId ||
+      x.role !== y.role ||
+      x.title !== y.title ||
+      x.status !== y.status ||
+      x.provider !== y.provider ||
+      x.model !== y.model ||
+      x.modelTier !== y.modelTier ||
+      x.workspaceMode !== y.workspaceMode ||
+      x.readOnly !== y.readOnly ||
+      x.worktreePath !== y.worktreePath ||
+      x.worktreeBranch !== y.worktreeBranch ||
+      x.merged !== y.merged ||
+      x.currentStep !== y.currentStep ||
+      x.outputPreview !== y.outputPreview ||
+      x.activityCount !== y.activityCount ||
+      x.errorMessage !== y.errorMessage ||
+      x.createdAt !== y.createdAt ||
+      x.startedAt !== y.startedAt ||
+      x.finishedAt !== y.finishedAt ||
+      x.updatedAt !== y.updatedAt ||
+      !areStringArraysEqual(x.ownedPaths, y.ownedPaths) ||
+      !areStringArraysEqual(x.changedFiles, y.changedFiles) ||
+      !areStringArraysEqual(x.violationPaths, y.violationPaths) ||
+      !areActivitiesEqual(x.recentActivities, y.recentActivities)
+    ) {
+      return false;
+    }
+    if (x.usage !== y.usage) {
+      if (!x.usage || !y.usage) return false;
+      if (
+        x.usage.inputTokens !== y.usage.inputTokens ||
+        x.usage.cachedInputTokens !== y.usage.cachedInputTokens ||
+        x.usage.outputTokens !== y.usage.outputTokens ||
+        x.usage.costUsd !== y.usage.costUsd ||
+        x.usage.isEstimated !== y.usage.isEstimated
+      ) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+function areSubagentGuardrailsEqual(
+  a: SubagentGuardrailConfig | undefined,
+  b: SubagentGuardrailConfig | undefined,
+): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return (
+    a.enabled === b.enabled &&
+    a.maxConcurrentPerTask === b.maxConcurrentPerTask &&
+    a.maxConcurrentGlobal === b.maxConcurrentGlobal &&
+    a.maxTotalSpawnsPerTask === b.maxTotalSpawnsPerTask &&
+    a.maxNestingDepth === b.maxNestingDepth &&
+    a.defaultTimeoutMs === b.defaultTimeoutMs &&
+    a.maxTimeoutMs === b.maxTimeoutMs &&
+    a.inactivityTimeoutMs === b.inactivityTimeoutMs &&
+    a.taskBudgetSoftWarnUsd === b.taskBudgetSoftWarnUsd &&
+    a.taskBudgetHardCapUsd === b.taskBudgetHardCapUsd &&
+    a.taskTokenHardCap === b.taskTokenHardCap &&
+    a.defaultModelTier === b.defaultModelTier
+  );
 }
 
 export function areAgentTasksEqual(a: AgentTask, b: AgentTask): boolean {
@@ -193,7 +293,9 @@ export function areAgentTasksEqual(a: AgentTask, b: AgentTask): boolean {
     a.createdAt === b.createdAt &&
     a.updatedAt === b.updatedAt &&
     areStringArraysEqual(a.conflictFiles, b.conflictFiles) &&
-    areActivitiesEqual(a.activities, b.activities)
+    areActivitiesEqual(a.activities, b.activities) &&
+    areSubagentsEqual(a.subagents, b.subagents) &&
+    areSubagentSummaryEqual(a.subagentSummary, b.subagentSummary)
   );
 }
 
@@ -263,6 +365,7 @@ function areUsageRecordsEqual(a: UsageRecord, b: UsageRecord): boolean {
     a.source === b.source &&
     a.projectName === b.projectName &&
     a.taskId === b.taskId &&
+    a.subagentId === b.subagentId &&
     a.inputTokens === b.inputTokens &&
     a.cachedInputTokens === b.cachedInputTokens &&
     a.cacheCreationInputTokens === b.cacheCreationInputTokens &&
@@ -511,6 +614,12 @@ export function reconcileAppSnapshot(
   const providerQuotas = areProviderQuotasMapEqual(prev.providerQuotas, next.providerQuotas)
     ? prev.providerQuotas
     : next.providerQuotas;
+  const subagentGuardrails = areSubagentGuardrailsEqual(
+    prev.subagentGuardrails,
+    next.subagentGuardrails,
+  )
+    ? prev.subagentGuardrails
+    : next.subagentGuardrails;
 
   const unchanged =
     prev.snapshotEpoch === next.snapshotEpoch &&
@@ -547,6 +656,7 @@ export function reconcileAppSnapshot(
     usageRecords === prev.usageRecords &&
     usageBudgets === prev.usageBudgets &&
     providerQuotas === prev.providerQuotas &&
+    subagentGuardrails === prev.subagentGuardrails &&
     prev.lastErrorBanner === next.lastErrorBanner;
 
   if (unchanged) {
@@ -567,5 +677,6 @@ export function reconcileAppSnapshot(
     usageRecords,
     usageBudgets,
     providerQuotas,
+    subagentGuardrails,
   };
 }

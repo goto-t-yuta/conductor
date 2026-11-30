@@ -11,6 +11,8 @@ import type {
   MarkdownWatchEvent,
   PreferredLanguage,
   SendMessagePayload,
+  SubagentGuardrailConfig,
+  SubagentRealtimeEvent,
   TaskStatusUpdateOptions,
   TerminalCreateOptions,
   TerminalDataEvent,
@@ -86,6 +88,8 @@ const api: ConductorAPI = {
   setUsageBudgets: (budgets: UsageBudgetSettings) =>
     ipcRenderer.invoke("conductor:setUsageBudgets", budgets),
   refreshProviderQuotas: () => ipcRenderer.invoke("conductor:refreshProviderQuotas"),
+  setSubagentGuardrails: (config: Partial<SubagentGuardrailConfig>) =>
+    ipcRenderer.invoke("conductor:setSubagentGuardrails", config),
 
   voiceSpeak: (request: VoiceSpeakRequest) => ipcRenderer.invoke("voice:speak", request),
   voiceStop: () => ipcRenderer.invoke("voice:stop"),
@@ -102,6 +106,16 @@ const api: ConductorAPI = {
   resolveTaskConflictWithAI: (taskId) =>
     ipcRenderer.invoke("conductor:resolveTaskConflictWithAI", taskId),
   cleanupTaskWorktree: (taskId) => ipcRenderer.invoke("conductor:cleanupTaskWorktree", taskId),
+  getSubagentDetail: (taskId, subagentId) =>
+    ipcRenderer.invoke("conductor:getSubagentDetail", taskId, subagentId),
+  cancelSubagent: (taskId, subagentId, reason) =>
+    ipcRenderer.invoke("conductor:cancelSubagent", taskId, subagentId, reason),
+  onSubagentEvent: (listener) => {
+    const handler = (_event: Electron.IpcRendererEvent, event: SubagentRealtimeEvent) =>
+      listener(event);
+    ipcRenderer.on("conductor:subagentEvent", handler);
+    return () => ipcRenderer.off("conductor:subagentEvent", handler);
+  },
 
   browserSetBounds: (bounds: BrowserBounds) => ipcRenderer.invoke("browser:setBounds", bounds),
   browserNavigate: (url, newTab, projectId) =>

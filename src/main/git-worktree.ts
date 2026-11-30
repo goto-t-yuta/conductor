@@ -208,7 +208,7 @@ export interface ParentOverlapCheckResult {
   error?: string;
 }
 
-function normalizeGitRelPath(rawPath: string): string {
+export function normalizeGitRelPath(rawPath: string): string {
   return rawPath
     .replace(/\\/g, "/")
     .replace(/^\.\//, "")

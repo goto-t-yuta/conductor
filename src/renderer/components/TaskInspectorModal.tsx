@@ -32,6 +32,7 @@ import type {
   SyncTaskLandStatusResult,
   TaskLandStatus,
   TaskStatusUpdateResult,
+  TaskSubagentDetail,
   TaskWorktreeStatus,
   WorkerActivityEntry,
 } from "../../shared/types.js";
@@ -43,9 +44,12 @@ import {
   validateManualTaskStatusTransition,
 } from "../../shared/task-status.js";
 import {
+  filterTaskActivitiesBySource,
   formatToolLogSummary,
   partitionTaskActivities,
+  type ActivitySourceFilter,
 } from "../lib/activity-log.js";
+import { ParallelSubagentsPanel } from "./ParallelSubagentsPanel.js";
 import {
   getEffectiveProjectMode,
   getIntegrationModeOption,
@@ -261,6 +265,8 @@ export interface TaskInspectorModalProps {
   onForceMarkDone?: () => TaskInspectorStatusUpdateResult;
   onResolveConflictWithAI?: () => Promise<{ ok: boolean; error?: string } | void> | void;
   onCleanupWorktree?: () => Promise<void> | void;
+  onGetSubagentDetail?: (subagentId: string) => Promise<TaskSubagentDetail | null>;
+  onCancelSubagent?: (subagentId: string) => Promise<{ ok: boolean; error?: string } | void> | void;
   imageCache?: MarkdownImageCache;
   videoCache?: MarkdownVideoCache;
 }
@@ -284,6 +290,8 @@ export const TaskInspectorModal: React.FC<TaskInspectorModalProps> = ({
   onForceMarkDone,
   onResolveConflictWithAI,
   onCleanupWorktree,
+  onGetSubagentDetail,
+  onCancelSubagent,
   imageCache,
   videoCache,
 }) => {
@@ -367,9 +375,21 @@ export const TaskInspectorModal: React.FC<TaskInspectorModalProps> = ({
     }
   }, [locale, onClose, onForceMarkDone]);
 
+  const subagents = task.subagents ?? [];
+  const [activitySourceFilter, setActivitySourceFilter] = useState<ActivitySourceFilter>("all");
+
+  useEffect(() => {
+    setActivitySourceFilter("all");
+  }, [task.id]);
+
+  const filteredActivities = useMemo(
+    () => filterTaskActivitiesBySource(task.activities, activitySourceFilter),
+    [task.activities, activitySourceFilter],
+  );
+
   const partitionedActivities = useMemo(
-    () => partitionTaskActivities(task.activities),
-    [task.activities],
+    () => partitionTaskActivities(filteredActivities),
+    [filteredActivities],
   );
   const [isToolLogExpanded, setIsToolLogExpanded] = useState(
     defaultToolLogExpanded ?? !partitionedActivities.defaultToolLogCollapsed,
@@ -459,7 +479,7 @@ export const TaskInspectorModal: React.FC<TaskInspectorModalProps> = ({
       onClick={onClose}
     >
       <div
-        className="w-full max-w-2xl max-h-[84vh] flex flex-col rounded-2xl bg-white dark:bg-[#161a22] border border-zinc-200 dark:border-zinc-800 shadow-2xl overflow-hidden"
+        className={`w-full ${subagents.length > 0 ? "max-w-3xl" : "max-w-2xl"} max-h-[86vh] flex flex-col rounded-2xl bg-white dark:bg-[#161a22] border border-zinc-200 dark:border-zinc-800 shadow-2xl overflow-hidden`}
         onClick={(e) => e.stopPropagation()}
       >
         {/* Header */}
@@ -818,6 +838,18 @@ export const TaskInspectorModal: React.FC<TaskInspectorModalProps> = ({
             </div>
           )}
 
+          {/* Parallel Subagents Panel */}
+          {subagents.length > 0 && (
+            <ParallelSubagentsPanel
+              taskId={task.id}
+              subagents={subagents}
+              summary={task.subagentSummary}
+              locale={locale}
+              onGetDetail={onGetSubagentDetail}
+              onCancelSubagent={onCancelSubagent}
+            />
+          )}
+
           {task.summary && (
             <div>
               <div className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400 mb-1">
@@ -870,8 +902,61 @@ export const TaskInspectorModal: React.FC<TaskInspectorModalProps> = ({
 
           {task.activities.length > 0 && (
             <div data-testid="inspector-activity-section" className="space-y-2">
-              <div className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
-                {t(locale, "inspector.activityLog", { count: task.activities.length })}
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400">
+                  {t(locale, "inspector.activityLog", { count: filteredActivities.length })}
+                </div>
+                {subagents.length > 0 && (
+                  <div
+                    data-testid="inspector-activity-filters"
+                    className="flex flex-wrap items-center gap-1"
+                  >
+                    <button
+                      type="button"
+                      data-testid="inspector-activity-filter-all"
+                      onClick={() => setActivitySourceFilter("all")}
+                      className={`px-2 py-0.5 rounded-md text-[10.5px] font-medium transition-colors cursor-pointer ${
+                        activitySourceFilter === "all"
+                          ? "bg-indigo-500/15 text-indigo-700 dark:text-indigo-300 border border-indigo-500/30"
+                          : "bg-zinc-100 dark:bg-zinc-800/80 text-zinc-500 dark:text-zinc-400 border border-transparent hover:text-zinc-800 dark:hover:text-zinc-200"
+                      }`}
+                    >
+                      {t(locale, "inspector.activityFilterAll")}
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="inspector-activity-filter-parent"
+                      onClick={() => setActivitySourceFilter("parent")}
+                      className={`px-2 py-0.5 rounded-md text-[10.5px] font-medium transition-colors cursor-pointer ${
+                        activitySourceFilter === "parent"
+                          ? "bg-indigo-500/15 text-indigo-700 dark:text-indigo-300 border border-indigo-500/30"
+                          : "bg-zinc-100 dark:bg-zinc-800/80 text-zinc-500 dark:text-zinc-400 border border-transparent hover:text-zinc-800 dark:hover:text-zinc-200"
+                      }`}
+                    >
+                      {t(locale, "inspector.activityFilterParent")}
+                    </button>
+                    {subagents.map((sub) => {
+                      const filterKey: ActivitySourceFilter = `subagent:${sub.id}`;
+                      const active = activitySourceFilter === filterKey;
+                      return (
+                        <button
+                          key={sub.id}
+                          type="button"
+                          data-testid={`inspector-activity-filter-subagent-${sub.id}`}
+                          onClick={() => setActivitySourceFilter(filterKey)}
+                          className={`px-2 py-0.5 rounded-md text-[10.5px] font-medium transition-colors cursor-pointer max-w-[140px] truncate ${
+                            active
+                              ? "bg-indigo-500/15 text-indigo-700 dark:text-indigo-300 border border-indigo-500/30"
+                              : "bg-zinc-100 dark:bg-zinc-800/80 text-zinc-500 dark:text-zinc-400 border border-transparent hover:text-zinc-800 dark:hover:text-zinc-200"
+                          }`}
+                          title={`${sub.role} (${sub.id})`}
+                        >
+                          {sub.role}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
               </div>
 
               {partitionedActivities.highSignal.length > 0 && (
@@ -1020,6 +1105,11 @@ const HighSignalActivityItem: React.FC<{ activity: WorkerActivityEntry }> = ({ a
           <Info className="w-3.5 h-3.5 text-sky-500 shrink-0" />
         ) : (
           <FileText className="w-3.5 h-3.5 text-emerald-500 shrink-0" />
+        )}
+        {activity.subagentLabel && (
+          <span className="px-1.5 py-0.2 rounded text-[10px] font-medium bg-indigo-500/12 text-indigo-700 dark:text-indigo-300 shrink-0">
+            {activity.subagentLabel}
+          </span>
         )}
         <span>{activity.title}</span>
       </div>

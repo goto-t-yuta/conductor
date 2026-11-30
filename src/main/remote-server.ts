@@ -132,6 +132,7 @@ export interface RemoteBridgeController {
   syncTaskLandStatus?(taskId: string): SyncTaskLandStatusResult;
   getTaskGitStatus(taskId: string): string | null;
   getTaskWorktreeStatus(taskId: string): TaskWorktreeStatus | null;
+  getSubagentDetail?(taskId: string, subagentId: string): unknown | null;
 }
 
 export interface RemoteBridgeServerOptions {
@@ -607,6 +608,23 @@ export function buildRemoteSnapshot(snapshot: AppSnapshot): Record<string, unkno
       activities: [],
       activityCount: rawActivities.length,
       ...(latestActivity ? { latestActivity } : {}),
+      ...(Array.isArray(t.subagents) && t.subagents.length > 0
+        ? {
+            subagents: t.subagents.map((sub) => ({
+              id: sub.id,
+              role: sub.role,
+              title: sub.title,
+              status: sub.status,
+              currentStep: sub.currentStep,
+              provider: sub.provider,
+              model: sub.model,
+              startedAt: sub.startedAt ?? null,
+              finishedAt: sub.finishedAt ?? null,
+              activityCount: sub.activityCount,
+            })),
+            ...(t.subagentSummary ? { subagentSummary: t.subagentSummary } : {}),
+          }
+        : {}),
       ...(t.worktreePath !== undefined ? { worktreePath: t.worktreePath } : {}),
       ...(t.worktreeBranch !== undefined ? { worktreeBranch: t.worktreeBranch } : {}),
       ...(t.baseBranch !== undefined ? { baseBranch: t.baseBranch } : {}),
@@ -703,10 +721,12 @@ function computeSnapshotPriorityKey(snapshot: AppSnapshot): string {
   const msgs = snapshot.messages ?? [];
   const lastMsg = msgs.length > 0 ? msgs[msgs.length - 1] : null;
   const taskSig = (snapshot.tasks ?? [])
-    .map(
-      (t) =>
-        `${t.id}:${t.status}:${t.landStatus ?? ""}:${t.title}:${Array.isArray(t.activities) ? t.activities.length : 0}`,
-    )
+    .map((t) => {
+      const subSig = Array.isArray(t.subagents)
+        ? t.subagents.map((s) => `${s.id}:${s.status}:${s.activityCount}`).join(",")
+        : "";
+      return `${t.id}:${t.status}:${t.landStatus ?? ""}:${t.title}:${Array.isArray(t.activities) ? t.activities.length : 0}:${subSig}`;
+    })
     .join("|");
   const sessionSig = (snapshot.chatSessions ?? [])
     .map((s) => `${s.id}:${s.messageCount}`)
@@ -1801,6 +1821,30 @@ export class RemoteBridgeServer {
         },
         req,
       );
+      return;
+    }
+
+    // GET /api/tasks/:id/subagents/:subId
+    const subagentDetailMatch = /^\/api\/tasks\/([^/]+)\/subagents\/([^/]+)$/.exec(pathname);
+    if (subagentDetailMatch && method === "GET") {
+      this.controller.syncExternalState?.();
+      const rawTaskId = decodeURIComponent(subagentDetailMatch[1]);
+      const rawSubId = decodeURIComponent(subagentDetailMatch[2]);
+      const snapshot = this.controller.getSnapshot();
+      const task = resolveTaskByIdOrCode(snapshot.tasks, rawTaskId);
+      if (!task) {
+        this.sendJson(res, 404, { ok: false, error: "Task not found" });
+        return;
+      }
+      const detail =
+        this.controller.getSubagentDetail?.(task.id, rawSubId) ??
+        task.subagents?.find((s) => s.id === rawSubId) ??
+        null;
+      if (!detail) {
+        this.sendJson(res, 404, { ok: false, error: "Subagent not found" });
+        return;
+      }
+      this.sendJson(res, 200, { ok: true, subagent: detail }, req);
       return;
     }
 

@@ -24,14 +24,19 @@ import type {
   ProviderStatus,
   RemoteAccessStatus,
   SendMessagePayload,
+  SubagentGuardrailConfig,
+  SubagentRealtimeEvent,
   SyncTaskLandStatusResult,
   TaskStatusUpdateOptions,
   TaskStatusUpdateResult,
+  TaskSubagentDetail,
+  TaskSubagentRun,
   TaskWorktreeStatus,
   TokenUsage,
   UsageBudgetSettings,
   UsageRecord,
   UsageSource,
+  WorkerActivityEntry,
 } from "../shared/types.js";
 import { PROJECT_PALETTE } from "../shared/types.js";
 import {
@@ -41,6 +46,7 @@ import {
   normalizeRawTokenUsage,
   normalizeUsageBudgetSettings,
   normalizeUsageRecords,
+  summarizeTaskUsage,
   type NormalizedRawUsage,
 } from "../shared/usage.js";
 import {
@@ -92,11 +98,13 @@ import {
   defaultClaudeModels,
   fastestAgyModel,
   listAgyModels,
+  removeWorkerClaudeMcpConfig,
   runAgyTurn,
   runClaudeTurn,
   strongestAgyModel,
   writeAgyOrchestratorMcpPlugin,
   writeClaudeMcpConfig,
+  writeWorkerClaudeMcpConfig,
   type CliTurnUsage,
   type RunningCliTurn,
 } from "./cli-agent-runner.js";
@@ -121,9 +129,20 @@ import {
 import {
   LocalMCPServer,
   conductorMCPTools,
+  workerSubagentMCPTools,
   type MCPToolCallContext,
   type MCPToolResult,
 } from "./local-mcp-server.js";
+import { SubagentManager } from "./subagents/subagent-manager.js";
+import {
+  DEFAULT_SUBAGENT_GUARDRAIL_CONFIG,
+  normalizeSubagentGuardrailConfig,
+  type SpawnSubagentSpec,
+  type SubagentExecutionHandle,
+  type SubagentExecutionOutcome,
+  type SubagentExecutor,
+  type WorkerSessionTokenInfo,
+} from "./subagents/subagent-types.js";
 import { getMimeTypeForImagePath, MAX_IMAGE_FILE_BYTES } from "./image-viewer.js";
 import { mergeDiscoveredProjects, scanLocalProjectSeeds } from "./project-discovery.js";
 import {
@@ -411,12 +430,37 @@ export function buildWorkerVisualVerificationInstruction(): string {
   ].join("\n");
 }
 
+function buildWorkerSubagentProtocolInstruction(options: {
+  workerToken?: string | null;
+  provider?: AgentProvider;
+}): string {
+  const lines = [
+    "Autonomous In-Task Parallel Subagents (Conductor Worker MCP — depth=0 parent worker):",
+    "- You are the single task owner (depth=0). For large tasks with 2+ independent deliverables (multiple components, modules, files, tests, or parallel research + implementation), you may autonomously split work and run depth=1 subagents in parallel using ONLY the Conductor Worker MCP tools (`spawn_subagents`, `wait_subagents`, `get_subagent_status`, `cancel_subagent`).",
+    "- Do NOT use CLI-native subagent/workflow tools (`invoke_subagent` / `run_workflow`) alongside Conductor Worker MCP so progress remains unified and visible in Conductor.",
+    "- For small fixes (1-2 files or tight sequential debugging), do the work directly without spawning subagents.",
+    "- Contract-First & Path Ownership: Before spawning writable subagents in `shared` mode, establish shared types/interfaces first and keep shared files (`package.json`, root `index.ts`, router configs, shared types) owned exclusively by you (the parent worker). Assign non-overlapping `owned_paths` to each writable subagent, or set `read_only: true` for research/review subagents.",
+    "- Partial failures do not abort sibling subagents: inspect `wait_subagents` results, recover/complete any failed piece, wire everything together, and ALWAYS run final typecheck/tests/build (and UI visual verification if frontend changed) yourself before completing the task.",
+  ];
+  if (options.workerToken) {
+    lines.push(
+      `- Worker MCP session token (pass as \`worker_token\` if required by your MCP client, e.g. Codex): ${options.workerToken}`,
+    );
+  }
+  return lines.join("\n");
+}
+
 export function buildWorkerDeveloperInstructions(options: {
   projectName: string;
   cwd: string;
   projectPath?: string | null;
   worktreeBranch?: string | null;
   preferredLanguage?: PreferredLanguage;
+  subagentProtocol?: {
+    enabled: boolean;
+    workerToken?: string | null;
+    provider?: AgentProvider;
+  };
 }): string {
   const base = options.worktreeBranch
     ? `You are a focused coding worker for project "${options.projectName}" working in an isolated git worktree at ${options.cwd} (branch "${options.worktreeBranch}"). Complete the assigned task thoroughly, run checks/tests, and return a concise summary including changed files or local preview URLs.`
@@ -427,6 +471,12 @@ export function buildWorkerDeveloperInstructions(options: {
   );
   const factVerificationInstruction = buildWorkerFactVerificationInstruction();
   const visualInstruction = buildWorkerVisualVerificationInstruction();
+  const subagentInstruction = options.subagentProtocol?.enabled
+    ? buildWorkerSubagentProtocolInstruction({
+        workerToken: options.subagentProtocol.workerToken,
+        provider: options.subagentProtocol.provider,
+      })
+    : null;
   const langInstruction = buildWorkerLanguageInstruction(
     options.preferredLanguage ?? DEFAULT_PREFERRED_LANGUAGE,
   );
@@ -435,6 +485,7 @@ export function buildWorkerDeveloperInstructions(options: {
     repoGuidelinesInstruction,
     factVerificationInstruction,
     visualInstruction,
+    subagentInstruction,
     langInstruction,
   ]
     .filter((section): section is string => Boolean(section))
@@ -739,6 +790,7 @@ export class ConductorController {
   private remoteAccessToken = generateRemoteAccessToken();
   private usageRecords: UsageRecord[] = [];
   private usageBudgets: UsageBudgetSettings = normalizeUsageBudgetSettings(undefined);
+  private subagentGuardrails: SubagentGuardrailConfig = { ...DEFAULT_SUBAGENT_GUARDRAIL_CONFIG };
   private providerQuotas: ProviderQuotasMap = {};
   private readonly codexThreadLastTotalUsage = new Map<string, NormalizedRawUsage>();
   private readonly codexWorkerPendingUsage = new Map<string, TokenUsage>();
@@ -753,12 +805,45 @@ export class ConductorController {
   private agyMcpConfig: AgyAcpMcpServerConfig | null = null;
   private readonly orchestratorClient: CodexAppServerClient;
   private readonly workerClient: CodexAppServerClient;
+  private readonly subagentCodexClient: CodexAppServerClient;
   private readonly agyOrchestratorClient: AgyAcpClient;
+  private readonly agyWorkerClient: AgyAcpClient;
   private readonly runClaudeOrchestratorTurn: typeof runClaudeTurn;
   private readonly cliWorkerRunner: {
     runAgyTurn: typeof runAgyTurn;
     runClaudeTurn: typeof runClaudeTurn;
   };
+  private readonly hasCustomAgyWorkerRunner: boolean;
+  private readonly subagentManager: SubagentManager;
+  private readonly emitSubagentEvent?: (event: SubagentRealtimeEvent) => void;
+  private readonly workerClaudeMcpConfigPaths = new Map<string, string>();
+  private readonly activeCodexSubagentTurns = new Map<
+    string,
+    {
+      threadId: string;
+      turnId: string;
+      finalText: string;
+      usage: TokenUsage | null;
+      onTextDelta?: (delta: string) => void;
+      onActivity?: (act: { kind: WorkerActivityEntry["kind"]; title: string; detail?: string | null }) => void;
+      onComplete: (outcome: SubagentExecutionOutcome) => void;
+    }
+  >();
+  private readonly activeAgyWorkerSessions = new Map<
+    string,
+    {
+      taskId: string;
+      generation: number;
+      onTextDelta: (delta: string) => void;
+      onToolEvent: (ev: {
+        id: string;
+        name: string;
+        detail?: string;
+        completed: boolean;
+        isError?: boolean;
+      }) => void;
+    }
+  >();
   private responderLanes: ResponderLane[] = [];
   private agyResponderLanes: AgyResponderLane[] = [];
   private claudeResponderLanes: ClaudeResponderLane[] = [];
@@ -784,9 +869,13 @@ export class ConductorController {
     store: StateStore;
     browser: BrowserManager;
     onSnapshot: (snapshot: AppSnapshot) => void;
+    onSubagentEvent?: (event: SubagentRealtimeEvent) => void;
     orchestratorClient?: CodexAppServerClient;
     agyOrchestratorClient?: AgyAcpClient;
     workerClient?: CodexAppServerClient;
+    subagentCodexClient?: CodexAppServerClient;
+    agyWorkerClient?: AgyAcpClient;
+    subagentExecutor?: SubagentExecutor;
     claudeOrchestratorRunner?: typeof runClaudeTurn;
     cliWorkerRunner?: {
       runAgyTurn?: typeof runAgyTurn;
@@ -801,10 +890,14 @@ export class ConductorController {
     this.store = options.store;
     this.browser = options.browser;
     this.emitSnapshot = options.onSnapshot;
+    this.emitSubagentEvent = options.onSubagentEvent;
     this.orchestratorClient = options.orchestratorClient ?? new CodexAppServerClient("orchestrator");
     this.agyOrchestratorClient = options.agyOrchestratorClient ?? new AgyAcpClient("orchestrator");
     this.workerClient = options.workerClient ?? new CodexAppServerClient("worker");
+    this.subagentCodexClient = options.subagentCodexClient ?? new CodexAppServerClient("subagent");
+    this.agyWorkerClient = options.agyWorkerClient ?? new AgyAcpClient("worker");
     this.runClaudeOrchestratorTurn = options.claudeOrchestratorRunner ?? runClaudeTurn;
+    this.hasCustomAgyWorkerRunner = Boolean(options.cliWorkerRunner?.runAgyTurn);
     this.cliWorkerRunner = {
       runAgyTurn: options.cliWorkerRunner?.runAgyTurn ?? runAgyTurn,
       runClaudeTurn: options.cliWorkerRunner?.runClaudeTurn ?? runClaudeTurn,
@@ -820,6 +913,58 @@ export class ConductorController {
     this.detectRemoteNetwork = options.detectRemoteNetwork;
 
     this.loadPersisted();
+
+    this.subagentManager = new SubagentManager(
+      {
+        executeSubagent:
+          options.subagentExecutor ?? ((req, cb) => this.executeSubagentInternal(req, cb)),
+        getAvailableModels: (provider) => this.providers[provider]?.models ?? [],
+        getTaskUsage: (taskId) => summarizeTaskUsage(this.usageRecords, taskId),
+        onTaskSubagentsChanged: ({ taskId, subagents, summary, persist, highSignalActivity }) => {
+          this.updateTask(taskId, (tTask) => {
+            tTask.subagents = subagents;
+            tTask.subagentSummary = summary;
+            if (highSignalActivity) {
+              tTask.activities.push(highSignalActivity);
+            }
+            if (summary.running > 0) {
+              const runningRoles = subagents
+                .filter((s) => s.status === "running")
+                .slice(0, 3)
+                .map((s) => s.role)
+                .join(" / ");
+              tTask.currentStep = `並列実行中 (${summary.running}/${summary.total}): ${runningRoles}`;
+            }
+            tTask.updatedAt = new Date().toISOString();
+          });
+          if (persist) {
+            this.persist();
+            this.broadcastSnapshot();
+          } else {
+            this.scheduleBroadcast();
+          }
+        },
+        onSubagentEvent: (event) => {
+          this.emitSubagentEvent?.(event);
+        },
+        onSubagentUsage: (usageInput) => {
+          this.recordTurnUsage({
+            source: "subagent",
+            provider: usageInput.provider,
+            model: usageInput.model,
+            projectName: usageInput.projectName,
+            taskId: usageInput.parentTaskId,
+            subagentId: usageInput.subagentId,
+            tokens: usageInput.tokens,
+            exactCostUsd: usageInput.exactCostUsd,
+          });
+        },
+        now: this.now,
+      },
+      this.subagentGuardrails,
+    );
+    this.subagentManager.hydrateFromTasks(this.tasks);
+
     this.remoteServer = new RemoteBridgeServer(this, {
       port: this.remoteAccessPort,
       token: this.remoteAccessToken,
@@ -847,6 +992,7 @@ export class ConductorController {
 
     this.agyOrchestratorClient.onSessionUpdate((update) => this.handleAgySessionUpdate(update));
     this.agyOrchestratorClient.onDisconnect((reason) => this.handleAgyOrchestratorDisconnect(reason));
+    this.agyWorkerClient.onSessionUpdate((update) => this.handleAgyWorkerSessionUpdate(update));
 
     this.workerClient.onNotification((n) => this.handleWorkerNotification(n));
     this.workerClient.onDisconnect((reason) => {
@@ -854,6 +1000,8 @@ export class ConductorController {
       this.lastErrorBanner = `Worker接続エラー: ${reason}`;
       this.broadcastSnapshot();
     });
+
+    this.subagentCodexClient.onNotification((n) => this.handleSubagentCodexNotification(n));
   }
 
   public getRunningTasks(): AgentTask[] {
@@ -899,6 +1047,7 @@ export class ConductorController {
       usageRecords: this.usageRecords,
       usageBudgets: this.usageBudgets,
       providerQuotas: this.providerQuotas,
+      subagentGuardrails: this.subagentGuardrails,
       lastErrorBanner: this.lastErrorBanner,
     };
   }
@@ -937,8 +1086,17 @@ export class ConductorController {
 
     try {
       if (!this.mcpServer) {
-        this.mcpServer = new LocalMCPServer(conductorMCPTools(), (name, args, context) =>
-          this.handleMCPToolCall(name, args, context),
+        this.mcpServer = new LocalMCPServer(
+          conductorMCPTools(),
+          (name, args, context) => this.handleMCPToolCall(name, args, context),
+          {
+            workerEndpoint: {
+              tools: workerSubagentMCPTools(),
+              handler: (name, args, auth) => this.handleWorkerMCPToolCall(name, args, auth),
+              validateToken: (token, expected) =>
+                this.subagentManager.validateWorkerToken(token, expected),
+            },
+          },
         );
         await this.mcpServer.start();
       }
@@ -1036,6 +1194,7 @@ export class ConductorController {
       return;
     }
     try {
+      const workerMcpUrl = this.mcpServer?.getWorkerUrl();
       await Promise.all([
         this.orchestratorClient.connect({
           serverName: "conductor",
@@ -1043,7 +1202,16 @@ export class ConductorController {
           bearerTokenEnvVar: "CONDUCTOR_MCP_TOKEN",
           bearerToken,
         }),
-        this.workerClient.connect(),
+        this.workerClient.connect(
+          workerMcpUrl
+            ? {
+                serverName: "conductor_worker",
+                url: workerMcpUrl,
+                bearerTokenEnvVar: "CONDUCTOR_WORKER_MCP_TOKEN",
+                bearerToken,
+              }
+            : undefined,
+        ),
       ]);
       const models = await this.orchestratorClient.listModels().catch(() => []);
       this.providers = {
@@ -1279,6 +1447,12 @@ export class ConductorController {
     this.activeConflictResolveTaskIds.clear();
     // Persist auto-resume flags BEFORE terminating any child worker processes
     this.persist();
+    await this.subagentManager.cancelAll("Conductor の終了により中断されました");
+    for (const [taskId] of [...this.workerClaudeMcpConfigPaths.entries()]) {
+      this.cleanupWorkerClaudeMcpConfig(taskId);
+    }
+    this.activeCodexSubagentTurns.clear();
+    this.activeAgyWorkerSessions.clear();
     for (const r of this.activeCliResponders.values()) r.cancel();
     this.activeCliResponders.clear();
     for (const assistantId of [...this.claudeTurnMcpConfigPaths.keys()]) {
@@ -1302,8 +1476,10 @@ export class ConductorController {
     this.activeTurnMetrics.clear();
     this.agyPrewarmPromise = null;
     this.agyOrchestratorClient.stop();
+    this.agyWorkerClient.stop();
     this.orchestratorClient.stop();
     this.workerClient.stop();
+    this.subagentCodexClient.stop();
     if (this.remoteServer) {
       await this.remoteServer.stop();
     }
@@ -1431,6 +1607,43 @@ export class ConductorController {
     this.usageBudgets = normalizeUsageBudgetSettings(budgets);
     this.persist();
     this.broadcastSnapshot();
+  }
+
+  public getSubagentGuardrails(): SubagentGuardrailConfig {
+    return this.subagentManager.getConfig();
+  }
+
+  public setSubagentGuardrails(
+    patch: Partial<SubagentGuardrailConfig>,
+  ): SubagentGuardrailConfig {
+    const updated = this.subagentManager.updateConfig(patch);
+    this.subagentGuardrails = updated;
+    this.persist();
+    this.broadcastSnapshot();
+    return updated;
+  }
+
+  public getSubagentDetail(taskId: string, subagentId: string): TaskSubagentDetail | null {
+    return this.subagentManager.getSubagentDetail(taskId, subagentId);
+  }
+
+  public async cancelSubagent(
+    taskId: string,
+    subagentId: string,
+    reason = "ユーザーにより停止",
+  ): Promise<{ ok: boolean; error?: string }> {
+    return this.subagentManager.cancelSubagent(taskId, subagentId, reason);
+  }
+
+  public getSubagentManager(): SubagentManager {
+    return this.subagentManager;
+  }
+
+  private cleanupWorkerClaudeMcpConfig(taskId: string): void {
+    const existing = this.workerClaudeMcpConfigPaths.get(taskId);
+    if (!existing) return;
+    this.workerClaudeMcpConfigPaths.delete(taskId);
+    removeWorkerClaudeMcpConfig(existing);
   }
 
   private updateProviderQuota(snapshot: ProviderQuotaSnapshot): void {
@@ -1609,6 +1822,7 @@ export class ConductorController {
     model?: string | null;
     projectName?: string | null;
     taskId?: string | null;
+    subagentId?: string | null;
     tokens: TokenUsage;
     exactCostUsd?: number | null;
   }): void {
@@ -4384,6 +4598,8 @@ export class ConductorController {
   public async stopTaskWorker(taskId: string): Promise<void> {
     this.pendingAutoResumeTaskIds = this.pendingAutoResumeTaskIds.filter((id) => id !== taskId);
     this.activeConflictResolveTaskIds.delete(taskId);
+    await this.subagentManager.cancelAllForTask(taskId, "親タスクがユーザーにより停止されました");
+    this.cleanupWorkerClaudeMcpConfig(taskId);
     const cliWorker = this.activeCliWorkers.get(taskId);
     if (cliWorker) {
       this.bumpCliWorkerGeneration(taskId);
@@ -4422,6 +4638,7 @@ export class ConductorController {
   public async deleteTask(taskId: string): Promise<void> {
     this.pendingAutoResumeTaskIds = this.pendingAutoResumeTaskIds.filter((id) => id !== taskId);
     await this.stopTaskWorker(taskId);
+    this.subagentManager.clearTask(taskId);
     const task = this.tasks.find((t) => t.id === taskId);
     if (task && (task.worktreePath || task.worktreeBranch)) {
       removeTaskWorktree({
@@ -5495,6 +5712,12 @@ export class ConductorController {
         const turnStatus = asString(asRecord(notification.params.turn)?.status) ?? "completed";
         const wasConflictResolveTurn = this.activeConflictResolveTaskIds.has(taskId);
         this.activeConflictResolveTaskIds.delete(taskId);
+        void this.subagentManager.cancelAllForTask(
+          taskId,
+          turnStatus === "completed"
+            ? "親ワーカーのターンが完了しました"
+            : "親ワーカーのターンが終了しました",
+        );
 
         if (turnStatus === "failed" || turnStatus === "interrupted") {
           if (wasConflictResolveTurn) {
@@ -5903,12 +6126,35 @@ export class ConductorController {
 
         const wt = this.provisionWorktreeForTask(task.id, project);
         const workerCwd = wt.cwd;
+        const canUseSubagents =
+          this.subagentGuardrails.enabled && Boolean(this.mcpServer?.getWorkerUrl());
+        const codexWorkerToken =
+          chosenProvider === "codex" && canUseSubagents
+            ? this.subagentManager.issueWorkerToken({
+                taskId: task.id,
+                generation: this.bumpCliWorkerGeneration(task.id),
+                cwd: workerCwd,
+                projectName: project.name,
+                provider: "codex",
+                model: effectiveModel,
+                effort: effectiveEffort,
+              }).token
+            : null;
         const workerInstructions = buildWorkerDeveloperInstructions({
           projectName: project.name,
           cwd: workerCwd,
           projectPath: project.path,
           worktreeBranch: wt.worktreeBranch,
           preferredLanguage: this.preferredLanguage,
+          ...(canUseSubagents
+            ? {
+                subagentProtocol: {
+                  enabled: true,
+                  workerToken: codexWorkerToken,
+                  provider: chosenProvider,
+                },
+              }
+            : {}),
         });
 
         if (chosenProvider === "agy" || chosenProvider === "claude") {
@@ -6040,6 +6286,26 @@ export class ConductorController {
               transcript_path: transcriptPath,
               recent_transcript_excerpt: recentTranscriptExcerpt,
               recent_activities: task.activities.slice(-20),
+              ...(task.subagents && task.subagents.length > 0
+                ? {
+                    subagent_summary: task.subagentSummary ?? null,
+                    subagents: task.subagents.map((s) => ({
+                      id: s.id,
+                      role: s.role,
+                      title: s.title,
+                      status: s.status,
+                      provider: s.provider,
+                      model: s.model,
+                      current_step: s.currentStep,
+                      owned_paths: s.ownedPaths,
+                      changed_files: s.changedFiles,
+                      violation_paths: s.violationPaths ?? [],
+                      error_message: s.errorMessage ?? null,
+                      started_at: s.startedAt ?? null,
+                      finished_at: s.finishedAt ?? null,
+                    })),
+                  }
+                : {}),
             },
             null,
             2,
@@ -6811,6 +7077,11 @@ export class ConductorController {
         // and cannot clobber the replacement worker or mark the task failed/needs_review.
         const steerGen = this.bumpCliWorkerGeneration(task.id);
         this.activeCliWorkers.delete(task.id);
+        await this.subagentManager.cancelAllForTask(
+          task.id,
+          "親タスクへのステア指示により中断されました",
+        );
+        this.cleanupWorkerClaudeMcpConfig(task.id);
         existingWorker.cancel();
         await this.waitForCliWorkerExit(existingWorker, 1500);
         if (this.isShuttingDown || !this.isCurrentCliWorkerGeneration(task.id, steerGen)) {
@@ -6831,12 +7102,22 @@ export class ConductorController {
 
       const originalPrompt = latestTask.workerPrompt ?? null;
       const resumeSessionId = latestTask.workerThreadId ?? null;
+      const canUseSubagents =
+        this.subagentGuardrails.enabled && Boolean(this.mcpServer?.getWorkerUrl());
       const fullWorkerInstructions = buildWorkerDeveloperInstructions({
         projectName: project.name,
         cwd: workerCwd,
         projectPath: project.path,
         worktreeBranch: latestTask.worktreeBranch,
         preferredLanguage: this.preferredLanguage,
+        ...(canUseSubagents
+          ? {
+              subagentProtocol: {
+                enabled: true,
+                provider: prov,
+              },
+            }
+          : {}),
       });
       const workerInstructions = resumeSessionId
         ? buildWorkerLanguageInstruction(this.preferredLanguage)
@@ -7106,6 +7387,11 @@ export class ConductorController {
         }
         finishedSync = true;
         this.activeCliWorkers.delete(args.taskId);
+        this.cleanupWorkerClaudeMcpConfig(args.taskId);
+        void this.subagentManager.cancelAllForTask(
+          args.taskId,
+          outcome.ok ? "親ワーカーが完了しました" : "親ワーカーが終了しました",
+        );
         if (this.isShuttingDown) {
           return;
         }
@@ -7280,34 +7566,553 @@ export class ConductorController {
       },
     };
 
+    // Issue a per-task depth=0 Worker MCP token & wire per-provider MCP config when enabled
+    let workerClaudeMcpPath: string | null = null;
+    let workerTokenInfo: WorkerSessionTokenInfo | null = null;
+    let workerMcpUrlForTask: string | null = null;
+    if (this.subagentGuardrails.enabled && this.mcpServer?.getWorkerUrl()) {
+      workerTokenInfo = this.subagentManager.issueWorkerToken({
+        taskId: args.taskId,
+        generation,
+        cwd: args.cwd,
+        projectName: args.project.name,
+        provider: args.provider,
+        model: args.model,
+        effort: args.effort,
+      });
+      workerMcpUrlForTask = this.mcpServer.getWorkerUrl({
+        taskId: args.taskId,
+        generation,
+        token: workerTokenInfo.token,
+      });
+      if (args.provider === "claude" && workerMcpUrlForTask) {
+        this.cleanupWorkerClaudeMcpConfig(args.taskId);
+        workerClaudeMcpPath = writeWorkerClaudeMcpConfig(
+          this.store.baseDir,
+          args.taskId,
+          workerMcpUrlForTask,
+          workerTokenInfo.token,
+        );
+        this.workerClaudeMcpConfigPaths.set(args.taskId, workerClaudeMcpPath);
+      }
+    }
+
+    const useAgyAcpWorker =
+      args.provider === "agy" &&
+      !this.hasCustomAgyWorkerRunner &&
+      Boolean(workerMcpUrlForTask && workerTokenInfo) &&
+      this.agyWorkerClient.isAvailable();
+
     const running =
-      args.provider === "agy"
-        ? this.cliWorkerRunner.runAgyTurn(
-            {
-              cwd: args.cwd,
-              prompt: args.workerInstructions
-                ? `${args.workerInstructions}\n\n${args.prompt}`
-                : args.prompt,
-              model: args.model,
-              effort: args.effort,
-              conversationId: args.resumeSessionId,
-            },
+      useAgyAcpWorker && workerMcpUrlForTask && workerTokenInfo
+        ? this.launchAgyAcpParentWorker({
+            taskId: args.taskId,
+            generation,
+            cwd: args.cwd,
+            prompt: args.prompt,
+            workerInstructions: args.workerInstructions,
+            model: args.model,
+            effort: args.effort,
+            resumeSessionId: args.resumeSessionId,
+            workerMcpUrl: workerMcpUrlForTask,
+            workerToken: workerTokenInfo.token,
             callbacks,
-          )
-        : this.cliWorkerRunner.runClaudeTurn(
-            {
-              cwd: args.cwd,
-              prompt: args.prompt,
-              systemPrompt: args.workerInstructions || undefined,
-              model: args.model,
-              effort: args.effort,
-              sessionId: args.resumeSessionId,
-            },
-            callbacks,
-          );
+          })
+        : args.provider === "agy"
+          ? this.cliWorkerRunner.runAgyTurn(
+              {
+                cwd: args.cwd,
+                prompt: args.workerInstructions
+                  ? `${args.workerInstructions}\n\n${args.prompt}`
+                  : args.prompt,
+                model: args.model,
+                effort: args.effort,
+                conversationId: args.resumeSessionId,
+              },
+              callbacks,
+            )
+          : this.cliWorkerRunner.runClaudeTurn(
+              {
+                cwd: args.cwd,
+                prompt: args.prompt,
+                systemPrompt: args.workerInstructions || undefined,
+                model: args.model,
+                effort: args.effort,
+                sessionId: args.resumeSessionId,
+                mcpConfigPath: workerClaudeMcpPath,
+              },
+              callbacks,
+            );
 
     if (!finishedSync && this.isCurrentCliWorkerGeneration(args.taskId, generation)) {
       this.activeCliWorkers.set(args.taskId, running);
+    }
+  }
+
+  private launchAgyAcpParentWorker(args: {
+    taskId: string;
+    generation: number;
+    cwd: string;
+    prompt: string;
+    workerInstructions: string;
+    model: string | null;
+    effort: string | null;
+    resumeSessionId: string | null;
+    workerMcpUrl: string;
+    workerToken: string;
+    callbacks: {
+      onSessionId: (sid: string) => void;
+      onTextDelta: (delta: string) => void;
+      onToolEvent: (ev: {
+        id: string;
+        name: string;
+        detail?: string;
+        completed: boolean;
+        isError?: boolean;
+      }) => void;
+      onComplete: (outcome: {
+        ok: boolean;
+        finalText: string;
+        errorMessage?: string;
+        interrupted?: boolean;
+        usage?: CliTurnUsage;
+      }) => void;
+    };
+  }): RunningCliTurn {
+    let cancelled = false;
+    let activeSessionId: string | null = null;
+    let fallbackTurn: RunningCliTurn | null = null;
+    let accumulated = "";
+    let resolveDone!: () => void;
+    const donePromise = new Promise<void>((resolve) => {
+      resolveDone = resolve;
+    });
+
+    void (async () => {
+      try {
+        await this.agyWorkerClient.connect();
+        if (cancelled) {
+          args.callbacks.onComplete({ ok: false, finalText: "", interrupted: true });
+          resolveDone();
+          return;
+        }
+        const mcpServers: AgyAcpMcpServerConfig[] = [
+          {
+            name: "conductor_worker",
+            url: args.workerMcpUrl,
+            bearerToken: args.workerToken,
+          },
+        ];
+        const session = args.resumeSessionId
+          ? await this.agyWorkerClient
+              .resumeSession({
+                sessionId: args.resumeSessionId,
+                cwd: args.cwd,
+                mcpServers,
+                systemPromptAppend: args.workerInstructions || undefined,
+              })
+              .catch(() =>
+                this.agyWorkerClient.createSession({
+                  cwd: args.cwd,
+                  mcpServers,
+                  systemPromptAppend: args.workerInstructions || undefined,
+                }),
+              )
+          : await this.agyWorkerClient.createSession({
+              cwd: args.cwd,
+              mcpServers,
+              systemPromptAppend: args.workerInstructions || undefined,
+            });
+
+        if (cancelled) {
+          args.callbacks.onComplete({ ok: false, finalText: "", interrupted: true });
+          resolveDone();
+          return;
+        }
+
+        activeSessionId = session.sessionId;
+        args.callbacks.onSessionId(session.sessionId);
+        if (args.model) {
+          await this.agyWorkerClient.setModel(session.sessionId, args.model).catch(() => {});
+        }
+        this.activeAgyWorkerSessions.set(session.sessionId, {
+          taskId: args.taskId,
+          generation: args.generation,
+          onTextDelta: (delta) => {
+            accumulated += delta;
+            args.callbacks.onTextDelta(delta);
+          },
+          onToolEvent: args.callbacks.onToolEvent,
+        });
+
+        const promptRes = await this.agyWorkerClient.prompt({
+          sessionId: session.sessionId,
+          text: args.prompt,
+        });
+        this.activeAgyWorkerSessions.delete(session.sessionId);
+        const stopReason = promptRes.stopReason ?? "end_turn";
+        const normalizedUsage = promptRes.usage
+          ? normalizeRawTokenUsage(promptRes.usage, "agy")
+          : null;
+        args.callbacks.onComplete({
+          ok: stopReason !== "cancelled" && !cancelled,
+          finalText: accumulated,
+          interrupted: cancelled || stopReason === "cancelled",
+          ...(normalizedUsage ? { usage: normalizedUsage } : {}),
+        });
+        resolveDone();
+      } catch {
+        if (activeSessionId) {
+          this.activeAgyWorkerSessions.delete(activeSessionId);
+        }
+        if (cancelled) {
+          args.callbacks.onComplete({ ok: false, finalText: accumulated, interrupted: true });
+          resolveDone();
+          return;
+        }
+        // Seamless fallback to runAgyTurn if ACP connection/session fails
+        fallbackTurn = this.cliWorkerRunner.runAgyTurn(
+          {
+            cwd: args.cwd,
+            prompt: args.workerInstructions
+              ? `${args.workerInstructions}\n\n${args.prompt}`
+              : args.prompt,
+            model: args.model,
+            effort: args.effort,
+            conversationId: args.resumeSessionId,
+          },
+          {
+            ...args.callbacks,
+            onComplete: (outcome) => {
+              args.callbacks.onComplete(outcome);
+              resolveDone();
+            },
+          },
+        );
+      }
+    })();
+
+    return {
+      cancel: () => {
+        cancelled = true;
+        if (fallbackTurn) {
+          fallbackTurn.cancel();
+          return;
+        }
+        if (activeSessionId) {
+          this.activeAgyWorkerSessions.delete(activeSessionId);
+          this.agyWorkerClient.cancelSession(activeSessionId);
+        }
+      },
+      waitForExit: () => donePromise,
+    };
+  }
+
+  private handleAgyWorkerSessionUpdate(update: AgyAcpSessionUpdate): void {
+    const entry = this.activeAgyWorkerSessions.get(update.sessionId);
+    if (!entry) return;
+    if (this.isShuttingDown || !this.isCurrentCliWorkerGeneration(entry.taskId, entry.generation)) {
+      return;
+    }
+    const parsed = parseAgySessionUpdate(update.raw);
+    if (parsed.kind === "textDelta" && parsed.text) {
+      entry.onTextDelta(parsed.text);
+    } else if (parsed.kind === "toolEvent") {
+      entry.onToolEvent({
+        id: parsed.id || "agy-worker-tool",
+        name: parsed.name || "tool",
+        detail: parsed.detail ?? undefined,
+        completed: parsed.completed,
+        isError: parsed.isError,
+      });
+    }
+  }
+
+  private async handleWorkerMCPToolCall(
+    name: string,
+    args: Record<string, unknown>,
+    auth: WorkerSessionTokenInfo,
+  ): Promise<MCPToolResult> {
+    switch (name) {
+      case "spawn_subagents": {
+        const rawList = Array.isArray(args.subagents) ? args.subagents : [];
+        const specs: SpawnSubagentSpec[] = rawList
+          .map((item) => asRecord(item))
+          .filter((rec): rec is Record<string, unknown> => Boolean(rec))
+          .map((rec) => ({
+            role: asString(rec.role) ?? "",
+            title: asString(rec.title) ?? "",
+            prompt: asString(rec.prompt) ?? "",
+            workspace_mode:
+              rec.workspace_mode === "isolated" ? ("isolated" as const) : ("shared" as const),
+            owned_paths: Array.isArray(rec.owned_paths)
+              ? rec.owned_paths.filter((p): p is string => typeof p === "string")
+              : undefined,
+            read_only: rec.read_only === true,
+            model_tier:
+              rec.model_tier === "inherit" ||
+              rec.model_tier === "strong" ||
+              rec.model_tier === "balanced" ||
+              rec.model_tier === "fast"
+                ? rec.model_tier
+                : undefined,
+            timeout_sec:
+              typeof rec.timeout_sec === "number" && Number.isFinite(rec.timeout_sec)
+                ? rec.timeout_sec
+                : undefined,
+          }));
+        const result = this.subagentManager.spawnSubagents(auth, specs);
+        return {
+          text: JSON.stringify(result, null, 2),
+          isError: !result.ok,
+        };
+      }
+
+      case "wait_subagents": {
+        const subagentIds = Array.isArray(args.subagent_ids)
+          ? args.subagent_ids.filter((id): id is string => typeof id === "string" && Boolean(id.trim()))
+          : undefined;
+        const mode = args.mode === "any" ? "any" : "all";
+        const timeoutSec =
+          typeof args.timeout_sec === "number" && Number.isFinite(args.timeout_sec)
+            ? args.timeout_sec
+            : undefined;
+        const result = await this.subagentManager.waitSubagents(auth.taskId, {
+          subagentIds,
+          mode,
+          timeoutSec,
+        });
+        return {
+          text: JSON.stringify(result, null, 2),
+          isError: !result.ok,
+        };
+      }
+
+      case "get_subagent_status": {
+        const subagentId = asString(args.subagent_id) ?? undefined;
+        const runs = this.subagentManager.getSubagentStatus(auth.taskId, subagentId);
+        return {
+          text: JSON.stringify(
+            {
+              ok: true,
+              subagents: runs,
+              budget: this.subagentManager.getTaskBudgetInfo(auth.taskId),
+            },
+            null,
+            2,
+          ),
+        };
+      }
+
+      case "cancel_subagent": {
+        const subagentId = asString(args.subagent_id);
+        if (!subagentId) {
+          return { text: JSON.stringify({ ok: false, error: "Missing subagent_id" }), isError: true };
+        }
+        const reason = asString(args.reason) ?? "Cancelled by parent worker";
+        const result = await this.subagentManager.cancelSubagent(auth.taskId, subagentId, reason);
+        return {
+          text: JSON.stringify(result, null, 2),
+          isError: !result.ok,
+        };
+      }
+
+      default:
+        return {
+          text: JSON.stringify({ ok: false, error: `Unknown worker MCP tool: ${name}` }),
+          isError: true,
+        };
+    }
+  }
+
+  /**
+   * Executes a single depth=1 subagent WITHOUT injecting any MCP server (physical depth=1 guard).
+   */
+  private async executeSubagentInternal(
+    request: Parameters<SubagentExecutor>[0],
+    callbacks: Parameters<SubagentExecutor>[1],
+  ): Promise<SubagentExecutionHandle> {
+    if (request.provider === "agy") {
+      const running = this.cliWorkerRunner.runAgyTurn(
+        {
+          cwd: request.cwd,
+          prompt: `${request.systemInstructions}\n\n${request.prompt}`,
+          model: request.model,
+          effort: request.effort,
+          conversationId: null,
+        },
+        {
+          onTextDelta: (delta) => callbacks.onTextDelta?.(delta),
+          onToolEvent: (ev) => {
+            callbacks.onStep?.(ev.completed ? `完了: ${ev.name}` : `実行中: ${ev.name}`);
+            if (ev.completed) {
+              callbacks.onActivity?.({
+                kind: ev.isError ? "error" : "command",
+                title: ev.name,
+                detail: ev.detail ?? null,
+              });
+            }
+          },
+          onComplete: (outcome) => {
+            callbacks.onComplete({
+              ok: outcome.ok,
+              finalText: outcome.finalText,
+              errorMessage: outcome.errorMessage,
+              interrupted: outcome.interrupted,
+              ...(outcome.usage
+                ? {
+                    usage: {
+                      tokens: outcome.usage,
+                      exactCostUsd: outcome.usage.costUsd,
+                      model: outcome.usage.model ?? request.model,
+                    },
+                  }
+                : {}),
+            });
+          },
+        },
+      );
+      return { cancel: () => running.cancel() };
+    }
+
+    if (request.provider === "claude") {
+      const running = this.cliWorkerRunner.runClaudeTurn(
+        {
+          cwd: request.cwd,
+          prompt: request.prompt,
+          systemPrompt: request.systemInstructions,
+          model: request.model,
+          effort: request.effort,
+          sessionId: null,
+          mcpConfigPath: null, // Depth=1: strictly NO MCP servers
+        },
+        {
+          onTextDelta: (delta) => callbacks.onTextDelta?.(delta),
+          onToolEvent: (ev) => {
+            callbacks.onStep?.(ev.completed ? `完了: ${ev.name}` : `実行中: ${ev.name}`);
+            if (ev.completed) {
+              callbacks.onActivity?.({
+                kind: ev.isError ? "error" : "command",
+                title: ev.name,
+                detail: ev.detail ?? null,
+              });
+            }
+          },
+          onComplete: (outcome) => {
+            callbacks.onComplete({
+              ok: outcome.ok,
+              finalText: outcome.finalText,
+              errorMessage: outcome.errorMessage,
+              interrupted: outcome.interrupted,
+              ...(outcome.usage
+                ? {
+                    usage: {
+                      tokens: outcome.usage,
+                      exactCostUsd: outcome.usage.costUsd,
+                      model: outcome.usage.model ?? request.model,
+                    },
+                  }
+                : {}),
+            });
+          },
+        },
+      );
+      return { cancel: () => running.cancel() };
+    }
+
+    // Codex subagent: lazy-connect dedicated MCP-less Codex client (depth=1 guard)
+    if (!this.subagentCodexClient.isConnected()) {
+      await this.subagentCodexClient.connect();
+    }
+    const threadId = await this.subagentCodexClient.startThread({
+      cwd: request.cwd,
+      model: request.model,
+      developerInstructions: request.systemInstructions,
+    });
+    const turnId = await this.subagentCodexClient.startTurn({
+      threadId,
+      text: request.prompt,
+      model: request.model,
+      effort: request.effort,
+    });
+
+    this.activeCodexSubagentTurns.set(threadId, {
+      threadId,
+      turnId,
+      finalText: "",
+      usage: null,
+      onTextDelta: callbacks.onTextDelta,
+      onActivity: callbacks.onActivity,
+      onComplete: callbacks.onComplete,
+    });
+
+    return {
+      cancel: async () => {
+        const active = this.activeCodexSubagentTurns.get(threadId);
+        if (active) {
+          this.activeCodexSubagentTurns.delete(threadId);
+        }
+        await this.subagentCodexClient.interruptTurn(threadId, turnId).catch(() => {});
+      },
+    };
+  }
+
+  private handleSubagentCodexNotification(notification: CodexNotification): void {
+    const threadId = notification.threadId;
+    if (!threadId) return;
+    const active = this.activeCodexSubagentTurns.get(threadId);
+    if (!active) return;
+
+    const extractedUsage = extractCodexTokenUsage(notification);
+    if (extractedUsage) {
+      active.usage = this.accumulateCodexUsage(threadId, active.usage, extractedUsage);
+    }
+
+    switch (notification.method) {
+      case "item/agentMessage/delta": {
+        const delta = asString(notification.params.delta) ?? "";
+        if (delta) {
+          active.finalText += delta;
+          active.onTextDelta?.(delta);
+        }
+        break;
+      }
+      case "item/completed": {
+        const item = asRecord(notification.params.item);
+        const itemType = asString(item?.type) ?? "";
+        if (itemType === "commandExecution") {
+          const cmd = asString(item?.command) ?? "command";
+          const exitCode = typeof item?.exitCode === "number" ? item.exitCode : 0;
+          active.onActivity?.({
+            kind: exitCode === 0 ? "command" : "error",
+            title: `$ ${cmd}`,
+            detail: asString(item?.aggregatedOutput)?.slice(0, 400) ?? null,
+          });
+        } else if (itemType === "fileChange") {
+          active.onActivity?.({
+            kind: "file",
+            title: "file_change",
+            detail: asString(item?.path) ?? null,
+          });
+        }
+        break;
+      }
+      case "turn/completed": {
+        this.activeCodexSubagentTurns.delete(threadId);
+        const turnStatus = asString(asRecord(notification.params.turn)?.status) ?? "completed";
+        const errMsg =
+          asString(asRecord(asRecord(notification.params.turn)?.error)?.message) ?? undefined;
+        active.onComplete({
+          ok: turnStatus === "completed",
+          finalText: active.finalText,
+          errorMessage: errMsg,
+          interrupted: turnStatus === "interrupted",
+          ...(active.usage ? { usage: { tokens: active.usage } } : {}),
+        });
+        break;
+      }
+      default:
+        break;
     }
   }
 
@@ -7359,6 +8164,7 @@ export class ConductorController {
         : generateRemoteAccessToken();
     this.usageRecords = normalizeUsageRecords(saved.usageRecords);
     this.usageBudgets = normalizeUsageBudgetSettings(saved.usageBudgets);
+    this.subagentGuardrails = normalizeSubagentGuardrailConfig(saved.subagentGuardrails);
     this.browser.restore(saved.browserTabs, saved.activeBrowserTabId);
     if (normalized.changed || normalizedChats.changed || resumePrep.changed) {
       this.persist();
@@ -7398,6 +8204,7 @@ export class ConductorController {
       remoteAccessToken: this.remoteAccessToken,
       usageRecords: this.usageRecords,
       usageBudgets: this.usageBudgets,
+      subagentGuardrails: this.subagentGuardrails,
     };
   }
 
@@ -7418,6 +8225,8 @@ export class ConductorController {
     const activeChat = this.chatSessions.find((s) => s.id === this.activeChatSessionId);
     this.messages = activeChat ? activeChat.messages : [];
     this.usageRecords = normalizeUsageRecords(merged.usageRecords);
+    this.subagentGuardrails = normalizeSubagentGuardrailConfig(merged.subagentGuardrails);
+    this.subagentManager?.updateConfig(this.subagentGuardrails);
   }
 
   /**
@@ -7450,10 +8259,11 @@ export class ConductorController {
 
   private scheduleBroadcast(): void {
     if (this.snapshotTimer) return;
+    const delayMs = this.subagentManager.getRunningCountGlobal() > 0 ? 120 : 50;
     this.snapshotTimer = setTimeout(() => {
       this.snapshotTimer = null;
       this.broadcastSnapshot();
-    }, 50);
+    }, delayMs);
   }
 
   private broadcastSnapshot(): void {

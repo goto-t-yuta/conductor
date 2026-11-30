@@ -413,14 +413,16 @@ export function writeClaudeMcpConfig(
   mcpUrl: string,
   bearerToken: string,
   filename = "claude-mcp.json",
+  serverName = "conductor",
 ): string {
   const configPath = path.join(baseDir, filename);
+  fs.mkdirSync(path.dirname(configPath), { recursive: true });
   fs.writeFileSync(
     configPath,
     JSON.stringify(
       {
         mcpServers: {
-          conductor: {
+          [serverName]: {
             type: "http",
             url: mcpUrl,
             headers: {
@@ -435,6 +437,39 @@ export function writeClaudeMcpConfig(
     "utf8",
   );
   return configPath;
+}
+
+/**
+ * Writes a per-task temporary MCP config file for a depth=0 Claude parent worker
+ * inside Conductor's userData directory (never inside the project worktree).
+ */
+export function writeWorkerClaudeMcpConfig(
+  baseDir: string,
+  taskId: string,
+  workerMcpUrl: string,
+  workerToken: string,
+): string {
+  const safeTaskId = taskId.replace(/[^a-zA-Z0-9_-]/g, "_");
+  const dir = path.join(baseDir, "worker-mcp");
+  fs.mkdirSync(dir, { recursive: true });
+  return writeClaudeMcpConfig(
+    dir,
+    workerMcpUrl,
+    workerToken,
+    `task-${safeTaskId}.json`,
+    "conductor_worker",
+  );
+}
+
+export function removeWorkerClaudeMcpConfig(configPath: string | null | undefined): void {
+  if (!configPath) return;
+  try {
+    if (fs.existsSync(configPath)) {
+      fs.unlinkSync(configPath);
+    }
+  } catch {
+    // ignore cleanup errors
+  }
 }
 
 export function runAgyTurn(
@@ -598,18 +633,35 @@ export function runAgyTurn(
           callbacks.onReasoningDelta?.(thought);
         }
       } else if (stepType && stepType !== "user_input") {
-        const toolName =
+        const rawToolName =
           asString(update.tool_name) ??
           asString(asRecord(update.tool_call)?.name) ??
           stepType;
-        const detail =
+        const toolArgs = asRecord(asRecord(update.tool_call)?.arguments);
+        const normalizedToolName = rawToolName
+          .replace(/^default_api:/, "")
+          .replace(/^mcp_+conductor_worker_+/, "");
+        let detail =
           asString(update.summary) ??
           asString(update.command) ??
           asString(update.path) ??
           undefined;
+        // Failsafe observation for native AGY subagents/workflows and Conductor worker MCP tools
+        if (normalizedToolName === "invoke_subagent" && !detail) {
+          const role = asString(toolArgs?.Role) ?? asString(toolArgs?.role);
+          const typeName = asString(toolArgs?.TypeName) ?? asString(toolArgs?.type_name);
+          detail = [role, typeName ? `(${typeName})` : null].filter(Boolean).join(" ") || undefined;
+        } else if (normalizedToolName === "run_workflow" && !detail) {
+          detail = asString(toolArgs?.Description) ?? asString(toolArgs?.description) ?? undefined;
+        } else if (normalizedToolName === "spawn_subagents" && !detail) {
+          const subs = Array.isArray(toolArgs?.subagents) ? toolArgs.subagents : [];
+          if (subs.length > 0) {
+            detail = `${subs.length} subagent(s)`;
+          }
+        }
         callbacks.onToolEvent?.({
           id: `agy-step-${stepIndex}`,
-          name: toolName,
+          name: rawToolName,
           detail,
           completed: state === "DONE" || state === "ERROR" || state === "CANCELLED",
           isError: state === "ERROR",

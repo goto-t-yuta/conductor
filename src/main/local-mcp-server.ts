@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
+import type { WorkerSessionTokenInfo } from "./subagents/subagent-types.js";
 
 export interface MCPToolDefinition {
   name: string;
@@ -25,26 +26,64 @@ export type MCPToolHandler = (
   context?: MCPToolCallContext,
 ) => Promise<MCPToolResult>;
 
+export type WorkerMCPToolHandler = (
+  name: string,
+  args: Record<string, unknown>,
+  auth: WorkerSessionTokenInfo,
+) => Promise<MCPToolResult>;
+
+export interface WorkerMCPEndpointConfig {
+  tools: MCPToolDefinition[];
+  handler: WorkerMCPToolHandler;
+  validateToken: (
+    token: string | null | undefined,
+    expected?: { taskId?: string; generation?: number; depth?: number },
+  ) => WorkerSessionTokenInfo | null;
+}
+
 /**
  * Embedded loopback-only Streamable HTTP MCP server.
- * Exposes Conductor's project, task, worker, and real Chromium CDP browser automation tools
- * to the non-blocking Orchestrator responder threads.
+ * - `/mcp`: Orchestrator tools (projects, tasks, workers, Chromium CDP browser)
+ * - `/mcp/worker`: Parent Worker (depth=0) scoped subagent orchestration tools
  */
 export class LocalMCPServer {
   public readonly bearerToken: string;
   private readonly tools: MCPToolDefinition[];
   private readonly handler: MCPToolHandler;
+  private readonly workerEndpoint: WorkerMCPEndpointConfig | null;
   private server: http.Server | null = null;
   private url: string | null = null;
+  private workerBaseUrl: string | null = null;
 
-  constructor(tools: MCPToolDefinition[], handler: MCPToolHandler) {
+  constructor(
+    tools: MCPToolDefinition[],
+    handler: MCPToolHandler,
+    options?: { workerEndpoint?: WorkerMCPEndpointConfig },
+  ) {
     this.tools = tools;
     this.handler = handler;
+    this.workerEndpoint = options?.workerEndpoint ?? null;
     this.bearerToken = crypto.randomBytes(24).toString("hex");
   }
 
   public getUrl(): string | null {
     return this.url;
+  }
+
+  public getWorkerUrl(params?: {
+    taskId?: string;
+    generation?: number;
+    token?: string;
+  }): string | null {
+    if (!this.workerBaseUrl) return null;
+    if (!params) return this.workerBaseUrl;
+    const u = new URL(this.workerBaseUrl);
+    if (params.taskId) u.searchParams.set("taskId", params.taskId);
+    if (typeof params.generation === "number") {
+      u.searchParams.set("gen", String(params.generation));
+    }
+    if (params.token) u.searchParams.set("token", params.token);
+    return u.toString();
   }
 
   public async start(): Promise<string> {
@@ -65,6 +104,7 @@ export class LocalMCPServer {
 
     const address = server.address() as AddressInfo;
     this.url = `http://127.0.0.1:${address.port}/mcp`;
+    this.workerBaseUrl = `http://127.0.0.1:${address.port}/mcp/worker`;
     return this.url;
   }
 
@@ -73,26 +113,91 @@ export class LocalMCPServer {
     const srv = this.server;
     this.server = null;
     this.url = null;
+    this.workerBaseUrl = null;
     await new Promise<void>((resolve) => {
       srv.close(() => resolve());
       srv.closeAllConnections?.();
     });
   }
 
+  private extractBearerToken(req: http.IncomingMessage): string | null {
+    const auth = req.headers.authorization;
+    if (typeof auth === "string" && auth.startsWith("Bearer ")) {
+      const tok = auth.slice("Bearer ".length).trim();
+      return tok || null;
+    }
+    return null;
+  }
+
   private async handleHttpRequest(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
     const parsedUrl = new URL(req.url ?? "/", "http://127.0.0.1");
-    const auth = req.headers.authorization;
-    const queryToken = parsedUrl.searchParams.get("token");
-    if (auth !== `Bearer ${this.bearerToken}` && queryToken !== this.bearerToken) {
-      res.writeHead(401, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ error: "Unauthorized" }));
-      return;
-    }
+    const isWorkerPath = parsedUrl.pathname === "/mcp/worker";
+    const isOrchestratorPath = parsedUrl.pathname === "/mcp";
 
-    if (parsedUrl.pathname !== "/mcp") {
+    if (!isOrchestratorPath && !isWorkerPath) {
       res.writeHead(404, { "Content-Type": "application/json" });
       res.end(JSON.stringify({ error: "Not Found" }));
       return;
+    }
+
+    if (isWorkerPath && !this.workerEndpoint) {
+      res.writeHead(404, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: "Worker MCP endpoint is not enabled" }));
+      return;
+    }
+
+    const bearer = this.extractBearerToken(req);
+    const queryToken = parsedUrl.searchParams.get("token")?.trim() || null;
+    const hasGlobalBearer =
+      bearer === this.bearerToken || queryToken === this.bearerToken;
+
+    let httpWorkerAuth: WorkerSessionTokenInfo | null = null;
+    if (isOrchestratorPath) {
+      if (!hasGlobalBearer) {
+        res.writeHead(401, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "Unauthorized" }));
+        return;
+      }
+    } else if (isWorkerPath && this.workerEndpoint) {
+      const readHeader = (headerName: string): string | undefined => {
+        const val = req.headers[headerName];
+        if (typeof val === "string" && val.trim()) return val.trim();
+        if (Array.isArray(val) && val[0]?.trim()) return val[0].trim();
+        return undefined;
+      };
+      const expectedTaskId =
+        parsedUrl.searchParams.get("taskId")?.trim() || readHeader("x-conductor-task-id");
+      const rawGen = parsedUrl.searchParams.get("gen") ?? readHeader("x-conductor-generation");
+      const expectedGeneration =
+        rawGen !== undefined && rawGen !== null && rawGen !== "" && Number.isFinite(Number(rawGen))
+          ? Number(rawGen)
+          : undefined;
+      const rawDepth = parsedUrl.searchParams.get("depth") ?? readHeader("x-conductor-depth");
+      const expectedDepth =
+        rawDepth !== undefined && rawDepth !== null && rawDepth !== "" && Number.isFinite(Number(rawDepth))
+          ? Number(rawDepth)
+          : undefined;
+
+      const candidateToken =
+        (queryToken && queryToken !== this.bearerToken ? queryToken : null) ??
+        (bearer && bearer !== this.bearerToken ? bearer : null);
+
+      if (candidateToken) {
+        httpWorkerAuth = this.workerEndpoint.validateToken(candidateToken, {
+          ...(expectedTaskId ? { taskId: expectedTaskId } : {}),
+          ...(expectedGeneration !== undefined ? { generation: expectedGeneration } : {}),
+          ...(expectedDepth !== undefined ? { depth: expectedDepth } : {}),
+        });
+        if (!httpWorkerAuth) {
+          res.writeHead(403, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "Forbidden: invalid or expired worker token" }));
+          return;
+        }
+      } else if (!hasGlobalBearer) {
+        res.writeHead(401, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "Unauthorized" }));
+        return;
+      }
     }
 
     const method = (req.method ?? "GET").toUpperCase();
@@ -147,7 +252,10 @@ export class LocalMCPServer {
           result: {
             protocolVersion: "2025-03-26",
             capabilities: { tools: { listChanged: false } },
-            serverInfo: { name: "conductor", version: "0.1.0" },
+            serverInfo: {
+              name: isWorkerPath ? "conductor_worker" : "conductor",
+              version: "0.1.0",
+            },
           },
         });
         return;
@@ -160,7 +268,9 @@ export class LocalMCPServer {
         this.sendJsonRpc(res, {
           jsonrpc: "2.0",
           id,
-          result: { tools: this.tools },
+          result: {
+            tools: isWorkerPath && this.workerEndpoint ? this.workerEndpoint.tools : this.tools,
+          },
         });
         return;
 
@@ -179,6 +289,70 @@ export class LocalMCPServer {
           });
           return;
         }
+
+        if (isWorkerPath && this.workerEndpoint) {
+          const argToken =
+            typeof args.worker_token === "string" && args.worker_token.trim()
+              ? args.worker_token.trim()
+              : null;
+          const argDepth =
+            typeof args.depth === "number" && Number.isFinite(args.depth)
+              ? args.depth
+              : undefined;
+          const resolvedAuth =
+            httpWorkerAuth ??
+            (argToken
+              ? this.workerEndpoint.validateToken(argToken, {
+                  ...(argDepth !== undefined ? { depth: argDepth } : {}),
+                })
+              : null);
+
+          if (!resolvedAuth || (argDepth !== undefined && argDepth !== 0)) {
+            this.sendJsonRpc(res, {
+              jsonrpc: "2.0",
+              id,
+              result: {
+                content: [
+                  {
+                    type: "text",
+                    text: JSON.stringify({
+                      ok: false,
+                      code: "unauthorized",
+                      error:
+                        "Invalid, missing, or expired worker_token (or forbidden nesting depth). Only active depth=0 parent workers may call Worker MCP tools.",
+                    }),
+                  },
+                ],
+                isError: true,
+              },
+            });
+            return;
+          }
+
+          try {
+            const outcome = await this.workerEndpoint.handler(toolName, args, resolvedAuth);
+            this.sendJsonRpc(res, {
+              jsonrpc: "2.0",
+              id,
+              result: {
+                content: [{ type: "text", text: outcome.text }],
+                isError: Boolean(outcome.isError),
+              },
+            });
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            this.sendJsonRpc(res, {
+              jsonrpc: "2.0",
+              id,
+              result: {
+                content: [{ type: "text", text: msg }],
+                isError: true,
+              },
+            });
+          }
+          return;
+        }
+
         const readHeader = (headerName: string): string | undefined => {
           const val = req.headers[headerName];
           if (typeof val === "string" && val.trim()) return val.trim();
@@ -434,6 +608,99 @@ export function conductorMCPTools(): MCPToolDefinition[] {
       name: "browser_console_errors",
       description: "Return recent console errors/warnings and failed network requests (4xx/5xx) captured via CDP on the active tab.",
       inputSchema: schema({}),
+    },
+  ];
+}
+
+/**
+ * Worker-scoped MCP tools exposed exclusively on `/mcp/worker` to depth=0 parent workers.
+ * Leaf subagents (depth=1) never receive this MCP server.
+ */
+export function workerSubagentMCPTools(): MCPToolDefinition[] {
+  const s = (description: string) => ({ type: "string", description });
+  const b = (description: string) => ({ type: "boolean", description });
+  const n = (description: string) => ({ type: "number", description });
+  const schema = (properties: Record<string, unknown>, required: string[] = []) => ({
+    type: "object",
+    properties,
+    required,
+  });
+
+  return [
+    {
+      name: "spawn_subagents",
+      description:
+        "Spawn one or more depth=1 parallel subagents inside your current task workspace. Each writable subagent in shared mode MUST declare non-overlapping `owned_paths` (directories or files relative to workspace root) so concurrent edits never collide. Read-only research/review subagents can set `read_only: true` without path leases.",
+      inputSchema: schema(
+        {
+          subagents: {
+            type: "array",
+            description: "List of independent subagents to launch in parallel",
+            items: {
+              type: "object",
+              properties: {
+                role: s("Short role name shown in the UI (e.g. 'Tree Model', 'API Tests')"),
+                title: s("Concise subtask title describing the concrete deliverable"),
+                prompt: s(
+                  "Detailed self-contained instructions, contract/interface references, and acceptance criteria for this subagent",
+                ),
+                workspace_mode: s("shared (default) | isolated"),
+                owned_paths: {
+                  type: "array",
+                  items: { type: "string" },
+                  description:
+                    "Relative file or directory paths exclusively owned by this subagent (required when read_only is false in shared mode)",
+                },
+                read_only: b("Set true for research/inspection subagents that do not write files (default false)"),
+                model_tier: s("inherit | strong | balanced | fast (default: configured tier)"),
+                timeout_sec: n("Optional per-subagent timeout in seconds (default 600, max 1200)"),
+              },
+              required: ["role", "title", "prompt"],
+            },
+          },
+          worker_token: s(
+            "Per-task worker session token provided in your system instructions (required for Codex workers; auto-attached via URL/header for AGY and Claude)",
+          ),
+        },
+        ["subagents"],
+      ),
+    },
+    {
+      name: "wait_subagents",
+      description:
+        "Wait for spawned subagents to finish and return their structured outcomes (status, duration, changed_files, violation_paths, final summary, error, and usage). By default waits for all without fail-fast so surviving subagents complete cleanly.",
+      inputSchema: schema({
+        subagent_ids: {
+          type: "array",
+          items: { type: "string" },
+          description: "Optional list of subagent_ids to wait for (defaults to all subagents in this task)",
+        },
+        mode: s("all (default) | any"),
+        timeout_sec: n("Optional wait timeout in seconds (default 600)"),
+        worker_token: s("Per-task worker session token (required for Codex workers)"),
+      }),
+    },
+    {
+      name: "get_subagent_status",
+      description:
+        "Non-blocking check of current status, currentStep, elapsed time, changed files, and output preview for subagents in this task.",
+      inputSchema: schema({
+        subagent_id: s("Optional subagent_id (omit to list all subagents in this task)"),
+        worker_token: s("Per-task worker session token (required for Codex workers)"),
+      }),
+    },
+    {
+      name: "cancel_subagent",
+      description:
+        "Immediately cancel a running or queued subagent and release its path leases.",
+      inputSchema: schema(
+        {
+          subagent_id: s("Subagent ID to cancel"),
+          reason: s("Optional cancellation reason"),
+          worker_token: s("Per-task worker session token (required for Codex workers)"),
+        },
+        ["subagent_id"],
+      ),
     },
   ];
 }
