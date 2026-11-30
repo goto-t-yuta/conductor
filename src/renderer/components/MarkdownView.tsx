@@ -1,8 +1,10 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import ReactMarkdown, { defaultUrlTransform } from "react-markdown";
+import rehypeKatex from "rehype-katex";
 import rehypeRaw from "rehype-raw";
 import rehypeSanitize, { defaultSchema } from "rehype-sanitize";
 import remarkGfm from "remark-gfm";
+import remarkMath from "remark-math";
 import { Check, Copy, Film, FileText, FolderOpen, Globe, Image as ImageIcon, ImageOff, RotateCw, VideoOff } from "lucide-react";
 import type { AgentTask, Project } from "../../shared/types.js";
 import {
@@ -71,7 +73,7 @@ export const CONDUCTOR_SANITIZE_SCHEMA = {
   },
   attributes: {
     ...defaultSchema.attributes,
-    code: [["className", /^language-./]],
+    code: [["className", /^language-./, "math-inline", "math-display"]],
     img: [...(defaultSchema.attributes?.img ?? []), "loading", "decoding"],
     source: [
       ...(defaultSchema.attributes?.source ?? []),
@@ -978,7 +980,10 @@ export const MarkdownView: React.FC<MarkdownViewProps> = React.memo(({
   slugCountsRef.current = new Map();
 
   const remarkPlugins = useMemo(
-    () => (enableSingleLineBreaks ? [remarkGfm, remarkSingleLineBreaks] : [remarkGfm]),
+    () =>
+      enableSingleLineBreaks
+        ? [remarkGfm, remarkMath, remarkSingleLineBreaks]
+        : [remarkGfm, remarkMath],
     [enableSingleLineBreaks],
   );
 
@@ -988,6 +993,7 @@ export const MarkdownView: React.FC<MarkdownViewProps> = React.memo(({
     if (mentionContext) {
       plugins.push(createRehypeHighlightMentions(mentionContext.projects, mentionContext.tasks));
     }
+    plugins.push(rehypeKatex);
     return plugins;
   }, [isUserBubble, mentionContext]);
 
