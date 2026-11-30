@@ -102,6 +102,28 @@ export function appendVoiceTranscript(currentText: string, addition: string): st
   return `${currentText} ${cleanAddition}`;
 }
 
+function detectDefaultVoicePlatform(): string {
+  const g = globalThis as unknown as {
+    window?: {
+      conductor?: { platform?: string };
+      navigator?: { platform?: string; userAgent?: string };
+    };
+    navigator?: { platform?: string; userAgent?: string };
+  };
+  const conductorPlatform = g.window?.conductor?.platform;
+  if (typeof conductorPlatform === "string" && conductorPlatform.trim()) {
+    return conductorPlatform.trim();
+  }
+  const nav = g.window ? (g.window.navigator ?? g.navigator) : undefined;
+  if (nav && !/^Node\.js\//i.test(nav.userAgent ?? "")) {
+    const hint = `${nav.platform ?? ""} ${nav.userAgent ?? ""}`;
+    if (/win/i.test(hint)) return "win32";
+    if (/mac/i.test(hint)) return "darwin";
+    if (/linux/i.test(hint)) return "linux";
+  }
+  return "darwin";
+}
+
 /**
  * Returns a friendly, actionable error/hint message for Web Speech API failures in Electron.
  */
@@ -111,11 +133,7 @@ export function formatSpeechRecognitionError(
   platform?: string,
 ): string {
   const isEn = language === "en";
-  const resolvedPlatform =
-    platform ??
-    (typeof navigator !== "undefined" && /win/i.test(navigator.platform || navigator.userAgent)
-      ? "win32"
-      : "darwin");
+  const resolvedPlatform = platform ?? detectDefaultVoicePlatform();
   const isWin = resolvedPlatform === "win32";
 
   switch (errorCode) {
