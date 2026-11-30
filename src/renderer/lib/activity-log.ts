@@ -134,6 +134,26 @@ export function formatToolCountBreakdown(
   return parts.join(", ");
 }
 
+export type ActivitySourceFilter = "all" | "parent" | `subagent:${string}`;
+
+/**
+ * Filters task activities by source:
+ * - `"all"`: all activities (parent worker + subagent high-signal events)
+ * - `"parent"`: only entries without a `subagentId`
+ * - `"subagent:<id>"`: only entries matching that subagentId
+ */
+export function filterTaskActivitiesBySource(
+  activities: readonly WorkerActivityEntry[],
+  filter: ActivitySourceFilter,
+): WorkerActivityEntry[] {
+  if (filter === "all") return [...activities];
+  if (filter === "parent") {
+    return activities.filter((act) => !act.subagentId);
+  }
+  const targetId = filter.slice("subagent:".length);
+  return activities.filter((act) => act.subagentId === targetId);
+}
+
 /**
  * Partitions task activities into high-signal events (immediately visible, newest first)
  * and routine tool execution logs (chronological, collapsed by default with aggregated counts).

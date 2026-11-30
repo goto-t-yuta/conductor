@@ -149,12 +149,123 @@ export const PROJECT_PALETTE = [
 
 export type AgentTaskStatus = "queued" | "running" | "needs_review" | "done" | "failed";
 
+export type TaskSubagentStatus =
+  | "queued"
+  | "running"
+  | "completed"
+  | "failed"
+  | "cancelled"
+  | "timed_out"
+  | "interrupted";
+
+export type SubagentWorkspaceMode = "shared" | "isolated";
+export type SubagentModelTier = "inherit" | "strong" | "balanced" | "fast";
+
+export interface TaskSubagentUsageSummary {
+  inputTokens: number;
+  cachedInputTokens: number;
+  outputTokens: number;
+  costUsd: number;
+  isEstimated: boolean;
+}
+
+export interface TaskSubagentSummaryCounts {
+  total: number;
+  queued: number;
+  running: number;
+  completed: number;
+  failed: number;
+  totalCostUsd: number;
+  totalTokens: number;
+}
+
+/**
+ * Lightweight subagent summary carried in AppSnapshot / state.json.
+ * Full prompt, output, and complete tool logs are retrieved on demand via IPC.
+ */
+export interface TaskSubagentRun {
+  id: string;
+  parentTaskId: string;
+  depth: 1;
+  role: string;
+  title: string;
+  status: TaskSubagentStatus;
+  provider: AgentProvider;
+  model: string | null;
+  modelTier: SubagentModelTier;
+  workspaceMode: SubagentWorkspaceMode;
+  readOnly: boolean;
+  ownedPaths: string[];
+  worktreePath?: string | null;
+  worktreeBranch?: string | null;
+  merged?: boolean;
+  currentStep: string | null;
+  /** Tail preview (up to 1,000 chars) of output */
+  outputPreview: string;
+  changedFiles: string[];
+  violationPaths?: string[];
+  /** Ring buffer of recent activities (up to 10 entries) */
+  recentActivities: WorkerActivityEntry[];
+  activityCount: number;
+  usage?: TaskSubagentUsageSummary;
+  errorMessage?: string | null;
+  createdAt: string;
+  startedAt?: string | null;
+  finishedAt?: string | null;
+  updatedAt: string;
+}
+
+/** Full detail returned on-demand when inspecting a subagent */
+export interface TaskSubagentDetail extends TaskSubagentRun {
+  prompt: string;
+  fullOutput: string;
+  activities: WorkerActivityEntry[];
+}
+
+export interface SubagentGuardrailConfig {
+  enabled: boolean;
+  /** Max concurrent subagents per parent task. null = unlimited (default). */
+  maxConcurrentPerTask: number | null;
+  /** Max concurrent subagents across the entire app. null = unlimited (default). */
+  maxConcurrentGlobal: number | null;
+  /** Max cumulative subagent spawns per task. null = unlimited (default). */
+  maxTotalSpawnsPerTask: number | null;
+  /** Strictly fixed to 1 (no recursive subagent spawning). */
+  maxNestingDepth: 1;
+  /** Default execution timeout per subagent in ms (default: 600_000 = 10 min). */
+  defaultTimeoutMs: number;
+  /** Hard ceiling for per-subagent timeout in ms (default: 1_200_000 = 20 min). */
+  maxTimeoutMs: number;
+  /** Inactivity watchdog timeout in ms (default: 300_000 = 5 min). */
+  inactivityTimeoutMs: number;
+  /** Soft budget warning threshold per task in USD. null = unlimited (default). */
+  taskBudgetSoftWarnUsd: number | null;
+  /** Hard budget cap per task in USD. null = unlimited (default). */
+  taskBudgetHardCapUsd: number | null;
+  /** Hard token cap per task. null = unlimited (default). */
+  taskTokenHardCap: number | null;
+  /** Default model tier for subagents. */
+  defaultModelTier: SubagentModelTier;
+}
+
+export interface SubagentRealtimeEvent {
+  taskId: string;
+  subagentId: string;
+  kind: "status" | "activity" | "output_delta" | "completed";
+  run: TaskSubagentRun;
+  activity?: WorkerActivityEntry;
+  outputDelta?: string;
+  timestamp: string;
+}
+
 export interface WorkerActivityEntry {
   id: string;
   kind: "command" | "file" | "message" | "reasoning" | "error" | "system";
   title: string;
   detail: string | null;
   timestamp: string;
+  subagentId?: string;
+  subagentLabel?: string;
 }
 
 export interface AgentTask {
@@ -178,6 +289,8 @@ export interface AgentTask {
   previewURL: string | null;
   latestOutput: string;
   activities: WorkerActivityEntry[];
+  subagents?: TaskSubagentRun[];
+  subagentSummary?: TaskSubagentSummaryCounts;
   worktreePath?: string | null;
   worktreeBranch?: string | null;
   baseBranch?: string | null;
@@ -485,6 +598,7 @@ export interface AppSnapshot {
   usageRecords?: UsageRecord[];
   usageBudgets?: UsageBudgetSettings;
   providerQuotas?: ProviderQuotasMap;
+  subagentGuardrails?: SubagentGuardrailConfig;
   lastErrorBanner: string | null;
 }
 
@@ -518,6 +632,7 @@ export interface PersistedState {
   remoteAccessToken?: string;
   usageRecords?: UsageRecord[];
   usageBudgets?: UsageBudgetSettings;
+  subagentGuardrails?: SubagentGuardrailConfig;
 }
 
 export interface TaskStatusUpdateResult {
@@ -599,6 +714,9 @@ export interface ConductorAPI {
   clearUsageRecords(): Promise<void>;
   setUsageBudgets(budgets: UsageBudgetSettings): Promise<void>;
   refreshProviderQuotas(): Promise<ProviderQuotasMap>;
+  setSubagentGuardrails(
+    config: Partial<SubagentGuardrailConfig>,
+  ): Promise<SubagentGuardrailConfig>;
 
   // Voice (TTS & macOS Microphone Permission)
   voiceSpeak(request: VoiceSpeakRequest): Promise<VoiceSpeakResult>;
@@ -619,6 +737,13 @@ export interface ConductorAPI {
   syncTaskLandStatus(taskId: string): Promise<SyncTaskLandStatusResult>;
   resolveTaskConflictWithAI(taskId: string): Promise<{ ok: boolean; error?: string }>;
   cleanupTaskWorktree(taskId: string): Promise<{ ok: boolean; error?: string }>;
+  getSubagentDetail(taskId: string, subagentId: string): Promise<TaskSubagentDetail | null>;
+  cancelSubagent(
+    taskId: string,
+    subagentId: string,
+    reason?: string,
+  ): Promise<{ ok: boolean; error?: string }>;
+  onSubagentEvent(listener: (event: SubagentRealtimeEvent) => void): () => void;
 
   // In-App Chromium Browser (WebContentsView + CDP)
   browserSetBounds(bounds: BrowserBounds): Promise<void>;

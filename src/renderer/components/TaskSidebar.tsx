@@ -26,6 +26,7 @@ import {
   Trash2,
   X,
   XCircle,
+  Zap,
 } from "lucide-react";
 import type { AgentTask, AgentTaskStatus, IntegrationMode, Project } from "../../shared/types.js";
 import { t, type UiLocale } from "../../shared/i18n.js";
@@ -1135,7 +1136,48 @@ export const TaskCard: React.FC<TaskCardProps> = ({
   onLand,
 }) => {
   const quickTransition = getQuickStatusTransition(task.status, locale);
-  const subtitle = getTaskCardSubtitle(task);
+  const subagents = task.subagents ?? [];
+  const subagentStats = (() => {
+    if (subagents.length === 0) return null;
+    if (task.subagentSummary && task.subagentSummary.total === subagents.length) {
+      return task.subagentSummary;
+    }
+    let queued = 0;
+    let running = 0;
+    let completed = 0;
+    let failed = 0;
+    for (const s of subagents) {
+      if (s.status === "queued") queued += 1;
+      else if (s.status === "running") running += 1;
+      else if (s.status === "completed") completed += 1;
+      else failed += 1;
+    }
+    return {
+      total: subagents.length,
+      queued,
+      running,
+      completed,
+      failed,
+      totalCostUsd: 0,
+      totalTokens: 0,
+    };
+  })();
+  const runningSubagentRoles =
+    subagents.length > 0
+      ? subagents
+          .filter((s) => s.status === "running")
+          .slice(0, 3)
+          .map((s) => s.role)
+      : [];
+  const rawSubtitle = getTaskCardSubtitle(task);
+  const subtitle =
+    subagentStats && subagentStats.running > 0 && runningSubagentRoles.length > 0
+      ? t(locale, "sidebar.subagentsDynamicStep", {
+          running: subagentStats.running,
+          total: subagentStats.total,
+          labels: runningSubagentRoles.join(" / "),
+        })
+      : rawSubtitle;
   const isDone = task.status === "done";
   const hasActiveWorktree = Boolean(task.worktreePath?.trim() || task.worktreeBranch?.trim());
   const isLanding = task.landStatus === "landing";
@@ -1311,6 +1353,68 @@ export const TaskCard: React.FC<TaskCardProps> = ({
                 )}
               </>
             )
+          )}
+        </div>
+      )}
+
+      {subagentStats && subagentStats.total > 0 && (
+        <div className="mt-1 flex items-center min-w-0">
+          {subagentStats.running > 0 ? (
+            <span
+              data-testid="task-subagents-pill"
+              className="inline-flex items-center gap-1.5 px-1.5 py-0.5 rounded-md text-[10px] font-medium bg-indigo-500/12 text-indigo-700 dark:text-indigo-300 border border-indigo-500/20 max-w-full truncate"
+            >
+              <span className="w-1.5 h-1.5 rounded-full bg-indigo-500 animate-pulse shrink-0" />
+              <Zap className="w-2.5 h-2.5 shrink-0" />
+              <span className="truncate tabular-nums">
+                {t(locale, "sidebar.subagentsRunning", {
+                  running: subagentStats.running,
+                  completed: subagentStats.completed,
+                  total: subagentStats.total,
+                })}
+              </span>
+            </span>
+          ) : subagentStats.queued > 0 ? (
+            <span
+              data-testid="task-subagents-pill"
+              className="inline-flex items-center gap-1.5 px-1.5 py-0.5 rounded-md text-[10px] font-medium bg-amber-500/12 text-amber-700 dark:text-amber-300 border border-amber-500/20 max-w-full truncate"
+            >
+              <Clock className="w-2.5 h-2.5 shrink-0" />
+              <span className="truncate tabular-nums">
+                {t(locale, "sidebar.subagentsQueuedOnly", {
+                  queued: subagentStats.queued,
+                  completed: subagentStats.completed,
+                  total: subagentStats.total,
+                })}
+              </span>
+            </span>
+          ) : subagentStats.failed > 0 ? (
+            <span
+              data-testid="task-subagents-pill"
+              className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md text-[10px] font-medium bg-amber-500/12 text-amber-700 dark:text-amber-300 border border-amber-500/25 max-w-full truncate"
+            >
+              <AlertTriangle className="w-2.5 h-2.5 shrink-0" />
+              <span className="truncate tabular-nums">
+                {t(locale, "sidebar.subagentsWithFailures", {
+                  completed: subagentStats.completed,
+                  failed: subagentStats.failed,
+                  total: subagentStats.total,
+                })}
+              </span>
+            </span>
+          ) : (
+            <span
+              data-testid="task-subagents-pill"
+              className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md text-[10px] font-medium bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 border border-emerald-500/20 max-w-full truncate"
+            >
+              <CheckCircle2 className="w-2.5 h-2.5 shrink-0" />
+              <span className="truncate tabular-nums">
+                {t(locale, "sidebar.subagentsDone", {
+                  completed: subagentStats.completed,
+                  total: subagentStats.total,
+                })}
+              </span>
+            </span>
           )}
         </div>
       )}

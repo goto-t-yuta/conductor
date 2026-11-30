@@ -30,6 +30,12 @@ import {
 import { DEFAULT_VOICE_READBACK_ENABLED } from "../shared/voice.js";
 import { defaultIsProcessAlive } from "./instance-lock.js";
 import { normalizePathForCompare } from "./platform.js";
+import {
+  DEFAULT_SUBAGENT_GUARDRAIL_CONFIG,
+  MAX_SUBAGENT_OUTPUT_PREVIEW_CHARS,
+  MAX_SUBAGENT_RECENT_ACTIVITIES,
+  normalizeSubagentGuardrailConfig,
+} from "./subagents/subagent-types.js";
 
 const DEFAULT_REMOTE_ACCESS_PORT = 4789;
 const STATE_LOCK_MAX_WAIT_MS = 800;
@@ -105,6 +111,7 @@ const DEFAULT_STATE: PersistedState = {
   remoteAccessToken: "",
   usageRecords: [],
   usageBudgets: DEFAULT_USAGE_BUDGETS,
+  subagentGuardrails: DEFAULT_SUBAGENT_GUARDRAIL_CONFIG,
 };
 
 export interface SaveStateResult {
@@ -115,6 +122,24 @@ export interface SaveStateResult {
   error?: string;
 }
 
+function sanitizeTaskSubagentsForPersistence(task: AgentTask): AgentTask {
+  if (!Array.isArray(task.subagents) || task.subagents.length === 0) {
+    return task;
+  }
+  const trimmed = task.subagents.map((sub) => ({
+    ...sub,
+    outputPreview:
+      typeof sub.outputPreview === "string" &&
+      sub.outputPreview.length > MAX_SUBAGENT_OUTPUT_PREVIEW_CHARS
+        ? sub.outputPreview.slice(-MAX_SUBAGENT_OUTPUT_PREVIEW_CHARS)
+        : sub.outputPreview ?? "",
+    recentActivities: Array.isArray(sub.recentActivities)
+      ? sub.recentActivities.slice(-MAX_SUBAGENT_RECENT_ACTIVITIES)
+      : [],
+  }));
+  return { ...task, subagents: trimmed };
+}
+
 function pickPreferredTask(
   diskTask: AgentTask,
   incomingTask: AgentTask,
@@ -123,22 +148,31 @@ function pickPreferredTask(
   const diskMs = parseIsoMs(diskTask.updatedAt) || parseIsoMs(diskTask.createdAt);
   const incomingMs = parseIsoMs(incomingTask.updatedAt) || parseIsoMs(incomingTask.createdAt);
   if (diskMs !== incomingMs) {
-    return diskMs > incomingMs ? diskTask : incomingTask;
+    return sanitizeTaskSubagentsForPersistence(diskMs > incomingMs ? diskTask : incomingTask);
+  }
+  const diskSubs = Array.isArray(diskTask.subagents) ? diskTask.subagents.length : 0;
+  const incomingSubs = Array.isArray(incomingTask.subagents) ? incomingTask.subagents.length : 0;
+  if (diskSubs !== incomingSubs) {
+    return sanitizeTaskSubagentsForPersistence(diskSubs > incomingSubs ? diskTask : incomingTask);
   }
   const diskActivities = Array.isArray(diskTask.activities) ? diskTask.activities.length : 0;
   const incomingActivities = Array.isArray(incomingTask.activities)
     ? incomingTask.activities.length
     : 0;
   if (diskActivities !== incomingActivities) {
-    return diskActivities > incomingActivities ? diskTask : incomingTask;
+    return sanitizeTaskSubagentsForPersistence(
+      diskActivities > incomingActivities ? diskTask : incomingTask,
+    );
   }
   const diskOutputLen = typeof diskTask.latestOutput === "string" ? diskTask.latestOutput.length : 0;
   const incomingOutputLen =
     typeof incomingTask.latestOutput === "string" ? incomingTask.latestOutput.length : 0;
   if (diskOutputLen !== incomingOutputLen) {
-    return diskOutputLen > incomingOutputLen ? diskTask : incomingTask;
+    return sanitizeTaskSubagentsForPersistence(
+      diskOutputLen > incomingOutputLen ? diskTask : incomingTask,
+    );
   }
-  return preferDiskOnTie ? diskTask : incomingTask;
+  return sanitizeTaskSubagentsForPersistence(preferDiskOnTie ? diskTask : incomingTask);
 }
 
 function mergeTasks(
@@ -501,6 +535,9 @@ export function mergePersistedStates(
     usageBudgets: normalizeUsageBudgetSettings(
       scalarSource.usageBudgets ?? scalarFallback.usageBudgets,
     ),
+    subagentGuardrails: normalizeSubagentGuardrailConfig(
+      scalarSource.subagentGuardrails ?? scalarFallback.subagentGuardrails,
+    ),
     stateRevision: Math.max(
       typeof disk.stateRevision === "number" ? disk.stateRevision : 0,
       typeof incoming.stateRevision === "number" ? incoming.stateRevision : 0,
@@ -599,6 +636,7 @@ export class StateStore {
       remoteAccessToken,
       usageRecords: normalizeUsageRecords(parsed.usageRecords),
       usageBudgets: normalizeUsageBudgetSettings(parsed.usageBudgets),
+      subagentGuardrails: normalizeSubagentGuardrailConfig(parsed.subagentGuardrails),
     };
     return {
       state,

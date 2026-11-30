@@ -1,6 +1,6 @@
 import type { AgentProvider } from "./types.js";
 
-export type UsageSource = "chat" | "worker";
+export type UsageSource = "chat" | "worker" | "subagent";
 
 export type UsagePeriod = "today" | "week" | "month" | "all";
 
@@ -102,6 +102,7 @@ export interface UsageRecord extends TokenUsage {
   model: string;
   projectName?: string | null;
   taskId?: string | null;
+  subagentId?: string | null;
   costUsd: number;
   isEstimated: boolean;
   /** Number of turns represented by this record (defaults to 1; >1 when compacted). */
@@ -356,7 +357,7 @@ function isValidProvider(value: unknown): value is AgentProvider {
 }
 
 function isValidSource(value: unknown): value is UsageSource {
-  return value === "chat" || value === "worker";
+  return value === "chat" || value === "worker" || value === "subagent";
 }
 
 export function resolveModelPricing(
@@ -568,6 +569,7 @@ export function createUsageRecord(input: {
   model?: string | null;
   projectName?: string | null;
   taskId?: string | null;
+  subagentId?: string | null;
   tokens: TokenUsage;
   exactCostUsd?: number | null;
 }): UsageRecord | null {
@@ -618,6 +620,7 @@ export function createUsageRecord(input: {
     model: normalizedModel,
     projectName: normalizedProject,
     taskId: input.taskId ?? null,
+    ...(input.subagentId ? { subagentId: input.subagentId } : {}),
     inputTokens,
     cachedInputTokens,
     ...(cacheCreationInputTokens > 0 ? { cacheCreationInputTokens } : {}),
@@ -670,6 +673,8 @@ export function normalizeUsageRecords(raw: unknown): UsageRecord[] {
         ? rec.projectName.trim()
         : null;
     const taskId = typeof rec.taskId === "string" && rec.taskId.trim() ? rec.taskId.trim() : null;
+    const subagentId =
+      typeof rec.subagentId === "string" && rec.subagentId.trim() ? rec.subagentId.trim() : null;
 
     valid.push({
       id: typeof rec.id === "string" && rec.id ? rec.id : `usage-${valid.length}`,
@@ -679,6 +684,7 @@ export function normalizeUsageRecords(raw: unknown): UsageRecord[] {
       model,
       projectName,
       taskId,
+      ...(subagentId ? { subagentId } : {}),
       inputTokens,
       cachedInputTokens,
       ...(cacheCreationInputTokens > 0 ? { cacheCreationInputTokens } : {}),
@@ -1255,4 +1261,37 @@ export function formatUsdCost(
     return `${prefix}${safe.toFixed(1)}`;
   }
   return `${prefix}${safe.toFixed(2)}`;
+}
+
+export interface TaskUsageAggregate {
+  totalCostUsd: number;
+  totalTokens: number;
+  subagentCostUsd: number;
+  subagentTokens: number;
+}
+
+export function summarizeTaskUsage(
+  records: readonly UsageRecord[],
+  taskId: string,
+): TaskUsageAggregate {
+  let totalCostUsd = 0;
+  let totalTokens = 0;
+  let subagentCostUsd = 0;
+  let subagentTokens = 0;
+  for (const rec of records) {
+    if (rec.taskId !== taskId) continue;
+    const recTokens =
+      (rec.inputTokens || 0) +
+      (rec.cachedInputTokens || 0) +
+      (rec.cacheCreationInputTokens || 0) +
+      (rec.outputTokens || 0);
+    const recCost = Number.isFinite(rec.costUsd) ? rec.costUsd : 0;
+    totalCostUsd += recCost;
+    totalTokens += recTokens;
+    if (rec.source === "subagent") {
+      subagentCostUsd += recCost;
+      subagentTokens += recTokens;
+    }
+  }
+  return { totalCostUsd, totalTokens, subagentCostUsd, subagentTokens };
 }

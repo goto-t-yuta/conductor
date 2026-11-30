@@ -2615,6 +2615,12 @@ export const App: React.FC = () => {
           onCleanupWorktree={async () => {
             await window.conductor.cleanupTaskWorktree(selectedTask.id);
           }}
+          onGetSubagentDetail={(subagentId) =>
+            window.conductor.getSubagentDetail(selectedTask.id, subagentId)
+          }
+          onCancelSubagent={(subagentId) =>
+            window.conductor.cancelSubagent(selectedTask.id, subagentId)
+          }
         />
       )}
 
@@ -2633,8 +2639,12 @@ export const App: React.FC = () => {
           usageRecords={snapshot.usageRecords ?? []}
           usageBudgets={snapshot.usageBudgets}
           providerQuotas={snapshot.providerQuotas}
+          subagentGuardrails={snapshot.subagentGuardrails}
           onClearUsage={() => void window.conductor.clearUsageRecords()}
           onUpdateUsageBudgets={(budgets) => void window.conductor.setUsageBudgets(budgets)}
+          onUpdateSubagentGuardrails={(patch) =>
+            void window.conductor.setSubagentGuardrails(patch)
+          }
           onRefreshProviderQuotas={() => window.conductor.refreshProviderQuotas()}
           onClose={() => setSettingsModalTab(null)}
           onSetDefaultIntegrationMode={(mode) =>

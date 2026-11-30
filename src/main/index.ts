@@ -9,6 +9,7 @@ import type {
   IntegrationMode,
   PreferredLanguage,
   SendMessagePayload,
+  SubagentGuardrailConfig,
   TaskStatusUpdateOptions,
   TerminalCreateOptions,
   UsageBudgetSettings,
@@ -417,6 +418,10 @@ function registerIpcHandlers(): void {
     "conductor:refreshProviderQuotas",
     () => controller?.refreshProviderQuotas() ?? {},
   );
+  ipcMain.handle(
+    "conductor:setSubagentGuardrails",
+    (_e, config: Partial<SubagentGuardrailConfig>) => controller?.setSubagentGuardrails(config),
+  );
 
   // Voice IPC (OS-standard TTS & macOS Microphone permission)
   ipcMain.handle("voice:speak", (_e, request: VoiceSpeakRequest) =>
@@ -488,6 +493,17 @@ function registerIpcHandlers(): void {
   );
   ipcMain.handle("conductor:cleanupTaskWorktree", (_e, taskId: string) =>
     controller?.cleanupTaskWorktree(taskId) ?? { ok: false, error: "Controller not initialized" },
+  );
+  ipcMain.handle("conductor:getSubagentDetail", (_e, taskId: string, subagentId: string) =>
+    controller?.getSubagentDetail(taskId, subagentId) ?? null,
+  );
+  ipcMain.handle(
+    "conductor:cancelSubagent",
+    (_e, taskId: string, subagentId: string, reason?: string) =>
+      controller?.cancelSubagent(taskId, subagentId, reason) ?? {
+        ok: false,
+        error: "Controller not initialized",
+      },
   );
 
   // Browser IPC
@@ -667,6 +683,10 @@ async function createWindow(): Promise<void> {
       onSnapshot: (snapshot) => {
         if (controller !== nextController) return;
         sendToRenderer("conductor:snapshot", snapshot);
+      },
+      onSubagentEvent: (event) => {
+        if (controller !== nextController) return;
+        sendToRenderer("conductor:subagentEvent", event);
       },
     });
     controller = nextController;

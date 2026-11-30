@@ -1,5 +1,6 @@
 @import "tailwindcss";
 @import "@xterm/xterm/css/xterm.css";
+@import "katex/dist/katex.min.css";
 
 @layer base {
   html,
@@ -171,6 +172,27 @@
   height: auto;
   display: block;
   margin: 0 auto;
+}
+
+/* KaTeX math rendering polish */
+.conductor-markdown .katex {
+  font-size: 1.05em;
+  line-height: 1.3;
+}
+
+.conductor-markdown .katex-display {
+  margin: 0.8em 0;
+  padding: 0.25em 0.1em;
+  overflow-x: auto;
+  overflow-y: hidden;
+}
+
+.conductor-markdown .katex-display > .katex {
+  white-space: nowrap;
+}
+
+.conductor-markdown-user .katex-display {
+  margin: 0.55em 0;
 }
 
 .conductor-markdown input[type="checkbox"] {

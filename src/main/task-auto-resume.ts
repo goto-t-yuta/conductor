@@ -1,8 +1,51 @@
 import crypto from "node:crypto";
-import type { AgentTask } from "../shared/types.js";
+import type { AgentTask, TaskSubagentRun } from "../shared/types.js";
+import { computeTaskSubagentSummary } from "./subagents/subagent-types.js";
 
 export const SHUTDOWN_INTERRUPTED_STEP = "終了により中断（次回起動時に自動再開）";
 export const STARTUP_AUTO_RESUME_PENDING_STEP = "再起動後の自動再開を待機中...";
+
+function markActiveSubagentsInterrupted(
+  subagents: readonly TaskSubagentRun[] | undefined,
+  nowIso: string,
+): { subagents: TaskSubagentRun[] | undefined; changed: boolean } {
+  if (!Array.isArray(subagents) || subagents.length === 0) {
+    return { subagents: subagents ? [...subagents] : undefined, changed: false };
+  }
+  let changed = false;
+  const next = subagents.map((sub) => {
+    if (sub.status === "running" || sub.status === "queued") {
+      changed = true;
+      return {
+        ...sub,
+        status: "interrupted" as const,
+        currentStep: "終了により中断",
+        finishedAt: sub.finishedAt ?? nowIso,
+        updatedAt: nowIso,
+      };
+    }
+    return sub;
+  });
+  return { subagents: changed ? next : [...subagents], changed };
+}
+
+function formatPreviousSubagentProgressSection(
+  subagents: readonly TaskSubagentRun[] | undefined,
+): string | null {
+  if (!Array.isArray(subagents) || subagents.length === 0) return null;
+  const lines = [
+    "[Previous Subagent Progress Before Restart]",
+    "Do NOT repeat already-completed subagent work unless verification reveals an issue:",
+  ];
+  for (const sub of subagents.slice(-20)) {
+    const files =
+      sub.changedFiles && sub.changedFiles.length > 0
+        ? ` | changed: ${sub.changedFiles.join(", ")}`
+        : "";
+    lines.push(`- ${sub.role} (${sub.id}): ${sub.status} — ${sub.title}${files}`);
+  }
+  return lines.join("\n");
+}
 
 export function markTasksForAutoResumeOnShutdown(
   tasks: readonly AgentTask[],
@@ -33,6 +76,13 @@ export function markTasksForAutoResumeOnShutdown(
         ]
       : [...task.activities];
 
+    const subMarked = markActiveSubagentsInterrupted(task.subagents, nowIso);
+    const nextSubagents = subMarked.subagents;
+    const nextSubagentSummary =
+      nextSubagents && nextSubagents.length > 0
+        ? computeTaskSubagentSummary(nextSubagents)
+        : task.subagentSummary;
+
     return {
       ...task,
       status: "queued" as const,
@@ -40,6 +90,7 @@ export function markTasksForAutoResumeOnShutdown(
       activeTurnId: null,
       currentStep: SHUTDOWN_INTERRUPTED_STEP,
       activities,
+      ...(nextSubagents ? { subagents: nextSubagents, subagentSummary: nextSubagentSummary } : {}),
       updatedAt: nowIso,
     };
   });
@@ -64,6 +115,17 @@ export function prepareTasksForStartupAutoResume(
 
     if (next.landStatus === "landing") {
       next = { ...next, landStatus: "unlanded" };
+      changed = true;
+    }
+
+    const nowIso = new Date().toISOString();
+    const subMarked = markActiveSubagentsInterrupted(next.subagents, nowIso);
+    if (subMarked.changed && subMarked.subagents) {
+      next = {
+        ...next,
+        subagents: subMarked.subagents,
+        subagentSummary: computeTaskSubagentSummary(subMarked.subagents),
+      };
       changed = true;
     }
 
@@ -110,7 +172,7 @@ export function extractTaskPromptForRerun(
 }
 
 export function buildSessionResumePrompt(
-  task: Pick<AgentTask, "title" | "taskNumber" | "projectName" | "worktreeBranch">,
+  task: Pick<AgentTask, "title" | "taskNumber" | "projectName" | "worktreeBranch" | "subagents">,
 ): string {
   const lines = [
     "Conductor was restarted while this task was running, so your previous turn was interrupted.",
@@ -119,13 +181,17 @@ export function buildSessionResumePrompt(
   if (task.worktreeBranch) {
     lines.push(`Continue working in the isolated git worktree branch "${task.worktreeBranch}".`);
   }
+  const subSection = formatPreviousSubagentProgressSection(task.subagents);
+  if (subSection) {
+    lines.push("", subSection);
+  }
   return lines.join("\n");
 }
 
 export function buildFallbackRerunPrompt(
   task: Pick<
     AgentTask,
-    "title" | "summary" | "workerPrompt" | "lastWorkerPrompt" | "activities" | "worktreeBranch"
+    "title" | "summary" | "workerPrompt" | "lastWorkerPrompt" | "activities" | "worktreeBranch" | "subagents"
   >,
 ): string {
   const originalPrompt = extractTaskPromptForRerun(task);
@@ -142,6 +208,11 @@ export function buildFallbackRerunPrompt(
     headerLines.join("\n"),
     `[Original Task Instructions]\n${originalPrompt}`,
   ];
+
+  const subSection = formatPreviousSubagentProgressSection(task.subagents);
+  if (subSection) {
+    sections.push(subSection);
+  }
 
   const followUp = task.lastWorkerPrompt?.trim();
   if (followUp && followUp !== originalPrompt.trim()) {
