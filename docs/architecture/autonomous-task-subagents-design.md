@@ -358,12 +358,16 @@ export interface SubagentGuardrailConfig {
   defaultTimeoutMs: number;            // デフォルト: 600_000 (10分)
   maxTimeoutMs: number;                // デフォルト: 1_200_000 (20分)
   inactivityTimeoutMs: number;         // デフォルト: 300_000 (5分間イベント無応答で停止)
-  taskBudgetSoftWarnUsd: number;       // デフォルト: 2.00 USD
-  taskBudgetHardCapUsd: number;        // デフォルト: 5.00 USD
-  taskTokenHardCap: number;            // デフォルト: 2_500_000 tokens
+  taskBudgetSoftWarnUsd: number | null;// デフォルト: null（無制限・ユーザー指定時のみ警告）
+  taskBudgetHardCapUsd: number | null; // デフォルト: null（無制限・ユーザー指定時のみ停止）
+  taskTokenHardCap: number | null;     // デフォルト: null（無制限・ユーザー指定時のみ制限）
   defaultModelTier: SubagentModelTier; // デフォルト: "balanced"
 }
 ```
+
+> [!NOTE]
+> **コスト・予算ポリシー（ユーザー要望反映）**:
+> サブエージェントの利用にあたり、タスクを途中で勝手にキャップして中断させないため、**コスト・トークン上限はデフォルトで「無制限（`null`）」** とします。ユーザーが設定画面で明示的に上限値を指定した場合のみガードレールを作動させます。
 
 ### 5.2 各安全装置の動作仕様
 
