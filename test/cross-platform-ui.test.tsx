@@ -2,11 +2,12 @@ import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { TaskSidebar } from "../src/renderer/components/TaskSidebar.js";
-import { compactDisplayPath, isMacDesktopPlatform } from "../src/renderer/lib/platform.js";
+import { compactDisplayPath, getDesktopPlatform, isMacDesktopPlatform } from "../src/renderer/lib/platform.js";
 import { inferProjectFromFilePath } from "../src/renderer/lib/right-pane-tabs.js";
 
 afterEach(() => {
   delete (globalThis as Record<string, unknown>).window;
+  vi.unstubAllGlobals();
 });
 
 function renderSidebar() {
@@ -57,7 +58,7 @@ describe("Renderer cross-platform layout & Windows path handling", () => {
     expect(proj?.id).toBe("p1");
   });
 
-  it("omits macOS traffic-light left padding on Windows (win32) while keeping it on macOS (darwin)", () => {
+  it("omits macOS traffic-light left padding on Windows (win32) and Linux while keeping it on macOS (darwin)", () => {
     (globalThis as Record<string, unknown>).window = {
       conductor: { platform: "win32" },
     };
@@ -68,11 +69,47 @@ describe("Renderer cross-platform layout & Windows path handling", () => {
     expect(winHtml).toContain("pl-3");
 
     (globalThis as Record<string, unknown>).window = {
+      conductor: { platform: "linux" },
+    };
+    expect(isMacDesktopPlatform()).toBe(false);
+
+    const linuxHtml = renderSidebar();
+    expect(linuxHtml).not.toContain("pl-[78px]");
+    expect(linuxHtml).toContain("pl-3");
+
+    (globalThis as Record<string, unknown>).window = {
       conductor: { platform: "darwin" },
     };
     expect(isMacDesktopPlatform()).toBe(true);
 
     const macHtml = renderSidebar();
     expect(macHtml).toContain("pl-[78px]");
+  });
+
+  it("ignores Node.js built-in host navigator in SSR tests regardless of CI runner OS", () => {
+    delete (globalThis as Record<string, unknown>).window;
+
+    vi.stubGlobal("navigator", { platform: "Linux x86_64", userAgent: "Node.js/22" });
+    expect(getDesktopPlatform()).toBe("darwin");
+    expect(isMacDesktopPlatform()).toBe(true);
+    expect(renderSidebar()).toContain("pl-[78px]");
+
+    vi.stubGlobal("navigator", { platform: "Win32", userAgent: "Node.js/22" });
+    expect(getDesktopPlatform()).toBe("darwin");
+    expect(isMacDesktopPlatform()).toBe(true);
+
+    // Real browser window (non-Node UA) still falls back to navigator when window.conductor is absent
+    (globalThis as Record<string, unknown>).window = {
+      navigator: { platform: "Linux x86_64", userAgent: "Mozilla/5.0 (X11; Linux x86_64)" },
+    };
+    expect(getDesktopPlatform()).toBe("linux");
+    expect(isMacDesktopPlatform()).toBe(false);
+    expect(renderSidebar()).not.toContain("pl-[78px]");
+
+    (globalThis as Record<string, unknown>).window = {
+      navigator: { platform: "Win32", userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64)" },
+    };
+    expect(getDesktopPlatform()).toBe("win32");
+    expect(isMacDesktopPlatform()).toBe(false);
   });
 });

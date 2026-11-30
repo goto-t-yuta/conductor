@@ -1,9 +1,14 @@
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { UnifiedChat } from "../src/renderer/components/UnifiedChat.js";
 import type { AppSnapshot, BrowserTab } from "../src/shared/types.js";
 import { createUsageRecord } from "../src/shared/usage.js";
+
+afterEach(() => {
+  delete (globalThis as Record<string, unknown>).window;
+  vi.unstubAllGlobals();
+});
 
 const SAMPLE_BROWSER_TAB: BrowserTab = {
   id: "bt-1",
@@ -212,12 +217,33 @@ describe("UnifiedChat narrow-pane responsive header & composer layout", () => {
   });
 
   it("preserves macOS traffic-light clearance only on row 1 left when sidebar is hidden", () => {
-    const htmlHidden = renderChat({ snapshot: { showTaskSidebar: false } });
-    expect(htmlHidden).toContain("pl-[78px]");
-    expect(htmlHidden).toContain("@[840px]:pl-[66px]");
+    // Explicitly mock macOS desktop platform
+    (globalThis as Record<string, unknown>).window = {
+      conductor: { platform: "darwin" },
+    };
+    const htmlHiddenMac = renderChat({ snapshot: { showTaskSidebar: false } });
+    expect(htmlHiddenMac).toContain("pl-[78px]");
+    expect(htmlHiddenMac).toContain("@[840px]:pl-[66px]");
 
-    const htmlVisible = renderChat({ snapshot: { showTaskSidebar: true } });
-    expect(htmlVisible).not.toContain("pl-[78px]");
+    const htmlVisibleMac = renderChat({ snapshot: { showTaskSidebar: true } });
+    expect(htmlVisibleMac).not.toContain("pl-[78px]");
+
+    // Non-macOS platforms omit traffic-light padding even when sidebar is hidden
+    for (const nonMacPlatform of ["linux", "win32"] as const) {
+      (globalThis as Record<string, unknown>).window = {
+        conductor: { platform: nonMacPlatform },
+      };
+      const htmlHiddenOther = renderChat({ snapshot: { showTaskSidebar: false } });
+      expect(htmlHiddenOther).not.toContain("pl-[78px]");
+      expect(htmlHiddenOther).not.toContain("@[840px]:pl-[66px]");
+    }
+
+    // Headless Node SSR without window stays deterministic even on Linux/Windows CI runners
+    delete (globalThis as Record<string, unknown>).window;
+    vi.stubGlobal("navigator", { platform: "Linux x86_64", userAgent: "Node.js/22" });
+    const htmlNodeSsrLinuxRunner = renderChat({ snapshot: { showTaskSidebar: false } });
+    expect(htmlNodeSsrLinuxRunner).toContain("pl-[78px]");
+    expect(htmlNodeSsrLinuxRunner).toContain("@[840px]:pl-[66px]");
   });
 
   it("keeps composer toolbar wrapping cleanly with nowrap action buttons", () => {

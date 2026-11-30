@@ -4,15 +4,22 @@
 
 export function getDesktopPlatform(): string {
   const g = globalThis as unknown as {
-    window?: { conductor?: { platform?: string } };
+    window?: {
+      conductor?: { platform?: string };
+      navigator?: { platform?: string; userAgent?: string };
+    };
     navigator?: { platform?: string; userAgent?: string };
   };
   const conductorPlatform = g.window?.conductor?.platform;
   if (typeof conductorPlatform === "string" && conductorPlatform.trim()) {
     return conductorPlatform.trim();
   }
-  if (g.navigator) {
-    const hint = `${g.navigator.platform ?? ""} ${g.navigator.userAgent ?? ""}`;
+  // Only consult navigator in browser-like environments (window present & non-Node.js UA).
+  // Node.js 21+ exposes a built-in globalThis.navigator whose platform reflects the CI host OS
+  // (e.g. "Linux x86_64" on ubuntu-latest), which must not leak into headless SSR renders/tests.
+  const nav = g.window ? (g.window.navigator ?? g.navigator) : undefined;
+  if (nav && !/^Node\.js\//i.test(nav.userAgent ?? "")) {
+    const hint = `${nav.platform ?? ""} ${nav.userAgent ?? ""}`;
     if (/win/i.test(hint)) return "win32";
     if (/mac/i.test(hint)) return "darwin";
     if (/linux/i.test(hint)) return "linux";
