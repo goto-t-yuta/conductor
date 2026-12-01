@@ -20,7 +20,7 @@ import { AppUpdater } from "./app-updater.js";
 import { loadAppIcon } from "./app-icon.js";
 import { BrowserManager } from "./browser-manager.js";
 import { ConductorController } from "./conductor-controller.js";
-import { readLocalImageFile } from "./image-viewer.js";
+import { readLocalImageFileAsync } from "./image-viewer.js";
 import {
   CONDUCTOR_MEDIA_PROTOCOL,
   handleConductorMediaRequest,
@@ -28,8 +28,8 @@ import {
 } from "./media-viewer.js";
 import {
   MarkdownFileWatcher,
-  readLocalMarkdownFile,
-  writeLocalMarkdownFile,
+  readLocalMarkdownFileAsync,
+  writeLocalMarkdownFileAsync,
 } from "./markdown-viewer.js";
 import { installMainWindowNavigationGuard } from "./main-window-guard.js";
 import {
@@ -305,9 +305,10 @@ function registerIpcHandlers(): void {
       buttonLabel: "追加",
     });
     if (res.canceled) return [];
-    return res.filePaths
-      .map((p) => controller!.registerProject(p))
-      .filter((p): p is NonNullable<typeof p> => Boolean(p));
+    const registered = await Promise.all(
+      res.filePaths.map((p) => controller!.registerProjectAsync(p)),
+    );
+    return registered.filter((p): p is NonNullable<typeof p> => Boolean(p));
   });
 
   ipcMain.handle("conductor:scanDirectoryDialog", async () => {
@@ -318,7 +319,11 @@ function registerIpcHandlers(): void {
       buttonLabel: "配下を一括追加",
     });
     if (res.canceled) return [];
-    return res.filePaths.flatMap((dir) => controller!.scanDirectoryAndRegisterProjects(dir));
+    const added = [];
+    for (const dir of res.filePaths) {
+      added.push(...(await controller!.scanDirectoryAndRegisterProjectsAsync(dir)));
+    }
+    return added;
   });
 
   ipcMain.handle("conductor:rescanProjects", () => controller?.rescanAllProjects());
@@ -408,7 +413,7 @@ function registerIpcHandlers(): void {
     controller?.regenerateRemoteAccessToken(),
   );
   ipcMain.handle("conductor:refreshRemoteAccessStatus", () =>
-    controller?.refreshRemoteAccessStatus(),
+    controller?.refreshRemoteAccessStatusAsync(),
   );
   ipcMain.handle("conductor:clearUsageRecords", () => controller?.clearUsageRecords());
   ipcMain.handle("conductor:setUsageBudgets", (_e, budgets: UsageBudgetSettings) =>
@@ -478,7 +483,7 @@ function registerIpcHandlers(): void {
       },
   );
   ipcMain.handle("conductor:syncTaskLandStatus", (_e, taskId: string) =>
-    controller?.syncTaskLandStatus(taskId) ?? {
+    controller?.syncTaskLandStatusAsync(taskId) ?? {
       ok: false,
       updated: false,
       reason: "error",
@@ -545,13 +550,13 @@ function registerIpcHandlers(): void {
   ipcMain.handle(
     "markdown:readFile",
     (_e, filePathOrUrl: string, baseFilePath?: string) =>
-      readLocalMarkdownFile(filePathOrUrl, baseFilePath),
+      readLocalMarkdownFileAsync(filePathOrUrl, baseFilePath),
   );
 
   ipcMain.handle(
     "markdown:write-file",
-    (_e, filePathOrUrl: string, content: string) => {
-      const result = writeLocalMarkdownFile(filePathOrUrl, content);
+    async (_e, filePathOrUrl: string, content: string) => {
+      const result = await writeLocalMarkdownFileAsync(filePathOrUrl, content);
       if (result.ok && result.document) {
         markdownWatcher?.recordKnownDocument(result.document);
       }
@@ -574,7 +579,7 @@ function registerIpcHandlers(): void {
 
   // Local Image & Video Viewer IPC
   ipcMain.handle("image:readFile", (_e, filePathOrUrl: string, baseFilePath?: string) =>
-    readLocalImageFile(filePathOrUrl, baseFilePath),
+    readLocalImageFileAsync(filePathOrUrl, baseFilePath),
   );
   ipcMain.handle("media:readVideo", (_e, filePathOrUrl: string, baseFilePath?: string) =>
     readLocalVideoFile(filePathOrUrl, baseFilePath),
@@ -680,6 +685,7 @@ async function createWindow(): Promise<void> {
     const nextController = new ConductorController({
       store: stateStore,
       browser: nextBrowserManager,
+      asyncPersist: true,
       onSnapshot: (snapshot) => {
         if (controller !== nextController) return;
         sendToRenderer("conductor:snapshot", snapshot);

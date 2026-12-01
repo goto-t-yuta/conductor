@@ -1669,7 +1669,9 @@ export const VoiceSettingsSection: React.FC<VoiceSettingsSectionProps> = ({
   </section>
 );
 
-export const SettingsModal: React.FC<SettingsModalProps> = ({
+const EMPTY_USAGE_RECORDS: UsageRecord[] = [];
+
+export const SettingsModal: React.FC<SettingsModalProps> = React.memo(({
   defaultIntegrationMode,
   autoLandOnComplete = true,
   preferredLanguage = DEFAULT_PREFERRED_LANGUAGE,
@@ -1679,7 +1681,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   locale,
   projects,
   initialTab = "general",
-  usageRecords = [],
+  usageRecords = EMPTY_USAGE_RECORDS,
   usageBudgets,
   providerQuotas,
   subagentGuardrails,
@@ -2087,7 +2089,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       </div>
     </div>
   );
-};
+});
 
 const DEFAULT_UI_SUBAGENT_GUARDRAILS: SubagentGuardrailConfig = {
   enabled: true,

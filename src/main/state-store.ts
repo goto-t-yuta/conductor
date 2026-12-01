@@ -73,6 +73,20 @@ function readFileStatSig(filePath: string): string | null {
   }
 }
 
+async function readFileStatSigAsync(filePath: string): Promise<string | null> {
+  try {
+    const stat = await fs.promises.stat(filePath);
+    return `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`;
+  } catch {
+    return null;
+  }
+}
+
+function sleepAsync(ms: number): Promise<void> {
+  if (ms <= 0) return Promise.resolve();
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
 function sleepSync(ms: number): void {
   if (ms <= 0) return;
   try {
@@ -558,6 +572,7 @@ export class StateStore {
   private lastKnownStatSig: string | null = null;
   private lastKnownContentHash: string | null = null;
   private hasSyncedWithDisk = false;
+  private saveQueue: Promise<unknown> = Promise.resolve();
 
   constructor(baseDir: string, options?: { writerId?: string }) {
     this.baseDir = baseDir;
@@ -660,6 +675,21 @@ export class StateStore {
     };
   }
 
+  private async parseStateFileAsync(filePath: string): Promise<{
+    state: PersistedState;
+    needsSave: boolean;
+    contentHash: string;
+    statSig: string | null;
+  }> {
+    const raw = await fs.promises.readFile(filePath, "utf8");
+    const statSig = await readFileStatSigAsync(filePath);
+    const parsed = this.parseRawState(raw);
+    return {
+      ...parsed,
+      statSig,
+    };
+  }
+
   private recordKnownDiskState(
     revision: number,
     statSig: string | null,
@@ -744,6 +774,87 @@ export class StateStore {
           const raw = fs.readFileSync(this.lockFile, "utf8");
           if (raw.includes(token)) {
             fs.unlinkSync(this.lockFile);
+          }
+        } catch {
+          // ignore cleanup error
+        }
+      }
+    }
+  }
+
+  private async withStateFileLockAsync<T>(fn: () => Promise<T>): Promise<T> {
+    const token = `${this.writerId}:${crypto.randomUUID().slice(0, 8)}`;
+    const payload = JSON.stringify({
+      pid: process.pid,
+      token,
+      createdAt: Date.now(),
+    });
+    const deadline = Date.now() + STATE_LOCK_MAX_WAIT_MS;
+    let locked = false;
+
+    while (Date.now() <= deadline) {
+      try {
+        const fh = await fs.promises.open(this.lockFile, "wx", 0o600);
+        try {
+          await fh.writeFile(payload, "utf8");
+        } finally {
+          await fh.close();
+        }
+        locked = true;
+        break;
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException | null)?.code;
+        if (code !== "EEXIST") {
+          break;
+        }
+        // Check whether existing lock is stale (dead PID or expired)
+        let shouldRemoveStale = false;
+        try {
+          const raw = await fs.promises.readFile(this.lockFile, "utf8");
+          const parsed = JSON.parse(raw) as { pid?: number; createdAt?: number };
+          const pidDead =
+            typeof parsed.pid === "number" &&
+            parsed.pid !== process.pid &&
+            !defaultIsProcessAlive(parsed.pid);
+          const expired =
+            typeof parsed.createdAt === "number" &&
+            Date.now() - parsed.createdAt > STATE_LOCK_STALE_MS;
+          if (pidDead || expired) {
+            shouldRemoveStale = true;
+          }
+        } catch {
+          try {
+            const stat = await fs.promises.stat(this.lockFile);
+            if (Date.now() - stat.mtimeMs > STATE_LOCK_STALE_MS) {
+              shouldRemoveStale = true;
+            }
+          } catch {
+            // Lock already disappeared
+            continue;
+          }
+        }
+
+        if (shouldRemoveStale) {
+          try {
+            await fs.promises.unlink(this.lockFile);
+          } catch {
+            // ignore race
+          }
+          continue;
+        }
+
+        await sleepAsync(STATE_LOCK_POLL_MS);
+      }
+    }
+
+    try {
+      return await fn();
+    } finally {
+      if (locked) {
+        try {
+          const raw = await fs.promises.readFile(this.lockFile, "utf8");
+          if (raw.includes(token)) {
+            await fs.promises.unlink(this.lockFile);
           }
         } catch {
           // ignore cleanup error
@@ -949,6 +1060,154 @@ export class StateStore {
           if (fs.existsSync(tmp)) {
             fs.unlinkSync(tmp);
           }
+        } catch {
+          // ignore cleanup errors
+        }
+        return {
+          ok: false,
+          state: finalState,
+          revision: this.lastKnownRevision,
+          mergedExternalChanges,
+          error: err instanceof Error ? err.message : String(err),
+        };
+      }
+    });
+  }
+
+  public async saveAsync(state: PersistedState): Promise<SaveStateResult> {
+    const run = this.saveQueue.then(
+      () => this.performSaveAsync(state),
+      () => this.performSaveAsync(state),
+    );
+    this.saveQueue = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  }
+
+  private async performSaveAsync(state: PersistedState): Promise<SaveStateResult> {
+    return this.withStateFileLockAsync(async () => {
+      let stateToWrite: PersistedState = state;
+      let mergedExternalChanges = false;
+      let baseRevision = this.lastKnownRevision;
+      let diskHasValidPrimary = false;
+
+      const currentDiskSig = await readFileStatSigAsync(this.stateFile);
+      if (currentDiskSig !== null) {
+        const statDiffers = !this.hasSyncedWithDisk || currentDiskSig !== this.lastKnownStatSig;
+        if (statDiffers) {
+          try {
+            const diskParsed = await this.parseStateFileAsync(this.stateFile);
+            diskHasValidPrimary = true;
+            const diskRev = diskParsed.state.stateRevision ?? 0;
+            const diskWriterId = diskParsed.state.stateWriterId;
+            const contentChanged = diskParsed.contentHash !== this.lastKnownContentHash;
+            const isExternal =
+              contentChanged &&
+              (!this.hasSyncedWithDisk ||
+                diskWriterId !== this.writerId ||
+                diskRev > this.lastKnownRevision);
+
+            if (isExternal) {
+              const diskUpdatedMs = parseIsoMs(diskParsed.state.stateUpdatedAt);
+              const incomingUpdatedMs = parseIsoMs(state.stateUpdatedAt);
+              const preferDiskScalars =
+                diskRev > this.lastKnownRevision ||
+                (diskWriterId !== undefined &&
+                  diskWriterId !== this.writerId &&
+                  diskUpdatedMs > incomingUpdatedMs);
+
+              stateToWrite = mergePersistedStates(diskParsed.state, state, {
+                preferDiskScalars,
+              });
+              mergedExternalChanges = true;
+              baseRevision = Math.max(this.lastKnownRevision, diskRev);
+            } else {
+              baseRevision = Math.max(this.lastKnownRevision, diskRev);
+            }
+          } catch {
+            // Existing state.json on disk is corrupted; do not overwrite state.json.bak with corrupted data
+            diskHasValidPrimary = false;
+          }
+        } else {
+          diskHasValidPrimary = true;
+        }
+      }
+
+      const nextRevision =
+        Math.max(
+          baseRevision,
+          typeof stateToWrite.stateRevision === "number" ? stateToWrite.stateRevision : 0,
+        ) + 1;
+
+      const finalState: PersistedState = {
+        ...stateToWrite,
+        stateRevision: nextRevision,
+        stateUpdatedAt: new Date().toISOString(),
+        stateWriterId: this.writerId,
+      };
+
+      const tmp = `${this.stateFile}.${process.pid}.${crypto.randomUUID()}.tmp`;
+      const serialized = JSON.stringify(finalState, null, 2);
+      const contentHash = sha256(serialized);
+
+      try {
+        const fh = await fs.promises.open(tmp, "w", 0o600);
+        try {
+          await fh.writeFile(serialized, "utf8");
+          try {
+            await fh.sync();
+          } catch {
+            // best-effort fsync
+          }
+        } finally {
+          await fh.close();
+        }
+
+        if (diskHasValidPrimary) {
+          try {
+            await fs.promises.copyFile(this.stateFile, this.backupStateFile);
+          } catch {
+            // best-effort backup of previous valid state
+          }
+        }
+
+        let renameErr: unknown = null;
+        for (let attempt = 0; attempt < 4; attempt += 1) {
+          try {
+            await fs.promises.rename(tmp, this.stateFile);
+            renameErr = null;
+            break;
+          } catch (err) {
+            const code = (err as NodeJS.ErrnoException | null)?.code;
+            renameErr = err;
+            if (
+              process.platform === "win32" &&
+              (code === "EPERM" || code === "EACCES" || code === "EBUSY") &&
+              attempt < 3
+            ) {
+              await sleepAsync(20 * (attempt + 1));
+              continue;
+            }
+            break;
+          }
+        }
+        if (renameErr) {
+          throw renameErr;
+        }
+
+        const nextStatSig = await readFileStatSigAsync(this.stateFile);
+        this.recordKnownDiskState(nextRevision, nextStatSig, contentHash);
+        return {
+          ok: true,
+          state: finalState,
+          revision: nextRevision,
+          mergedExternalChanges,
+        };
+      } catch (err) {
+        try {
+          await fs.promises.unlink(tmp);
         } catch {
           // ignore cleanup errors
         }

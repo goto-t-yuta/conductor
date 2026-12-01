@@ -65,7 +65,7 @@ function collectCallChannels(
 }
 
 describe("IPC handler registration & preload channel parity", () => {
-  it("registers fs:list-dir and fs:read-text-file via registerProjectFileTreeIpcHandlers and executes end-to-end", () => {
+  it("registers fs:list-dir and fs:read-text-file via registerProjectFileTreeIpcHandlers and executes end-to-end", async () => {
     const handlers = new Map<string, (event: unknown, ...args: unknown[]) => unknown>();
 
     registerProjectFileTreeIpcHandlers({
@@ -84,12 +84,16 @@ describe("IPC handler registration & preload channel parity", () => {
       fs.writeFileSync(filePath, "export const answer = 42;\n", "utf8");
 
       const listHandler = handlers.get("fs:list-dir")!;
-      const listResult = listHandler({}, tmpRoot, { rootPath: tmpRoot }) as ListDirectoryResult;
+      const listResult = (await listHandler({}, tmpRoot, {
+        rootPath: tmpRoot,
+      })) as ListDirectoryResult;
       expect(listResult.ok).toBe(true);
       expect(listResult.entries?.map((e) => e.name)).toEqual(["src"]);
 
       const readHandler = handlers.get("fs:read-text-file")!;
-      const readResult = readHandler({}, filePath, { rootPath: tmpRoot }) as TextFileReadResult;
+      const readResult = (await readHandler({}, filePath, {
+        rootPath: tmpRoot,
+      })) as TextFileReadResult;
       expect(readResult.ok).toBe(true);
       expect(readResult.document?.fileName).toBe("hello.ts");
       expect(readResult.document?.content).toBe("export const answer = 42;\n");

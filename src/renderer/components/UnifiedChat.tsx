@@ -104,6 +104,93 @@ const EMPTY_MENTIONS: ExplicitMentionTarget[] = [];
 const EMPTY_USAGE_RECORDS: UsageRecord[] = [];
 const ALL_PROVIDERS: AgentProvider[] = ["codex", "agy", "claude"];
 
+/**
+ * Throttles streaming text updates for expensive Markdown/KaTeX rendering while
+ * always returning the latest text synchronously whenever `isStreaming` is false.
+ */
+export function useThrottledStreamingText(
+  text: string,
+  isStreaming: boolean,
+  intervalMs = 120,
+): string {
+  const [throttledText, setThrottledText] = useState(text);
+  const throttledTextRef = useRef(throttledText);
+  throttledTextRef.current = throttledText;
+  const lastCommittedAtRef = useRef(0);
+  const latestTextRef = useRef(text);
+  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  latestTextRef.current = text;
+
+  useEffect(() => {
+    if (!isStreaming) {
+      if (timerRef.current !== null) {
+        clearTimeout(timerRef.current);
+        timerRef.current = null;
+      }
+      lastCommittedAtRef.current = 0;
+      if (throttledTextRef.current !== text) {
+        throttledTextRef.current = text;
+        setThrottledText(text);
+      }
+      return;
+    }
+
+    if (throttledTextRef.current === text) {
+      return;
+    }
+
+    if (intervalMs <= 0) {
+      if (timerRef.current !== null) {
+        clearTimeout(timerRef.current);
+        timerRef.current = null;
+      }
+      lastCommittedAtRef.current = Date.now();
+      throttledTextRef.current = text;
+      setThrottledText(text);
+      return;
+    }
+
+    const now = Date.now();
+    const elapsed = now - lastCommittedAtRef.current;
+
+    if (elapsed >= intervalMs) {
+      if (timerRef.current !== null) {
+        clearTimeout(timerRef.current);
+        timerRef.current = null;
+      }
+      lastCommittedAtRef.current = now;
+      throttledTextRef.current = text;
+      setThrottledText(text);
+      return;
+    }
+
+    if (timerRef.current === null) {
+      const remaining = Math.max(0, intervalMs - elapsed);
+      timerRef.current = setTimeout(() => {
+        timerRef.current = null;
+        lastCommittedAtRef.current = Date.now();
+        const latest = latestTextRef.current;
+        if (throttledTextRef.current !== latest) {
+          throttledTextRef.current = latest;
+          setThrottledText(latest);
+        }
+      }, remaining);
+    }
+  }, [text, isStreaming, intervalMs]);
+
+  useEffect(() => {
+    return () => {
+      if (timerRef.current !== null) {
+        clearTimeout(timerRef.current);
+        timerRef.current = null;
+      }
+    };
+  }, []);
+
+  return isStreaming ? throttledText : text;
+}
+
 function readScrollMetrics(el: HTMLElement): ScrollMetrics {
   return {
     scrollTop: el.scrollTop,
@@ -2126,6 +2213,10 @@ const MessageRow: React.FC<{
   onStop,
 }) => {
   const [showReasoning, setShowReasoning] = useState(false);
+  const throttledAssistantText = useThrottledStreamingText(
+    message.text,
+    message.role === "assistant" && Boolean(message.isStreaming),
+  );
   const mentionBadges = useMemo(
     () =>
       message.role === "user" &&
@@ -2314,13 +2405,13 @@ const MessageRow: React.FC<{
       )}
 
       <div className="pl-7">
-        {message.text ? (
+        {throttledAssistantText ? (
           <MessageRenderErrorBoundary
-            resetKey={`${message.id}:${message.text.length}`}
-            fallbackText={message.text}
+            resetKey={`${message.id}:${throttledAssistantText.length}`}
+            fallbackText={throttledAssistantText}
           >
             <MarkdownView
-              content={message.text}
+              content={throttledAssistantText}
               locale={locale}
               onOpenUrl={onOpenUrl}
               onOpenMarkdownFile={onOpenMarkdownFile}

@@ -1,4 +1,4 @@
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -87,6 +87,100 @@ export function getGitDiffStat(dir: string): string | null {
   }
 
   const untracked = execGitReadOnly(dir, ["ls-files", "--others", "--exclude-standard"], 2000);
+  if (untracked.ok && untracked.stdout.trim()) {
+    const files = untracked.stdout
+      .split("\n")
+      .map((line) => line.trim())
+      .filter(Boolean);
+    if (files.length > 0) {
+      const shown = files.slice(0, MAX_UNTRACKED_PREVIEW);
+      const overflow = files.length - shown.length;
+      const lines = shown.map((f) => `  ?? ${f}`);
+      if (overflow > 0) {
+        lines.push(`  ... (+${overflow} more untracked)`);
+      }
+      sections.push(`Untracked (${files.length}):\n${lines.join("\n")}`);
+    }
+  }
+
+  if (sections.length === 0) {
+    return "(no diff)";
+  }
+
+  const combined = sections.join("\n\n");
+  if (combined.length <= DEFAULT_DIFF_STAT_MAX_CHARS) {
+    return combined;
+  }
+  return `${combined.slice(0, DEFAULT_DIFF_STAT_MAX_CHARS)}\n... [truncated]`;
+}
+
+function execGitReadOnlyAsync(
+  dir: string,
+  args: string[],
+  timeoutMs = 2500,
+): Promise<{ ok: boolean; stdout: string }> {
+  return new Promise((resolve) => {
+    try {
+      execFile(
+        resolveGitExecutable(),
+        ["-C", dir, ...args],
+        {
+          encoding: "utf8",
+          timeout: timeoutMs,
+          env: enrichedEnvironment({ GIT_TERMINAL_PROMPT: "0" }),
+          windowsHide: true,
+          maxBuffer: 4 * 1024 * 1024,
+        },
+        (err, stdout) => {
+          if (err) {
+            resolve({ ok: false, stdout: "" });
+            return;
+          }
+          resolve({ ok: true, stdout: (stdout ?? "").trimEnd() });
+        },
+      );
+    } catch {
+      resolve({ ok: false, stdout: "" });
+    }
+  });
+}
+
+/**
+ * Async, non-blocking counterpart to `getGitDiffStat(dir)` with identical
+ * formatting and truncation semantics.
+ */
+export async function getGitDiffStatAsync(dir: string): Promise<string | null> {
+  const inside = await execGitReadOnlyAsync(dir, ["rev-parse", "--is-inside-work-tree"], 2000);
+  if (!inside.ok || inside.stdout.trim() !== "true") {
+    return null;
+  }
+
+  const sections: string[] = [];
+
+  // Run `diff HEAD --stat` and untracked file enumeration in parallel.
+  const [headDiff, untracked] = await Promise.all([
+    execGitReadOnlyAsync(dir, ["diff", "HEAD", "--stat"]),
+    execGitReadOnlyAsync(dir, ["ls-files", "--others", "--exclude-standard"], 2000),
+  ]);
+
+  if (headDiff.ok) {
+    if (headDiff.stdout.trim()) {
+      sections.push(headDiff.stdout.trim());
+    }
+  } else {
+    // Fallback for repositories with an unborn HEAD (no commits yet).
+    const [staged, unstaged] = await Promise.all([
+      execGitReadOnlyAsync(dir, ["diff", "--cached", "--stat"]),
+      execGitReadOnlyAsync(dir, ["diff", "--stat"]),
+    ]);
+    if (staged.ok && staged.stdout.trim()) {
+      sections.push(`Staged:\n${staged.stdout.trim()}`);
+    }
+    if (unstaged.ok && unstaged.stdout.trim()) {
+      sections.push(`Unstaged:\n${unstaged.stdout.trim()}`);
+    }
+  }
+
   if (untracked.ok && untracked.stdout.trim()) {
     const files = untracked.stdout
       .split("\n")

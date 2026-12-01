@@ -1,4 +1,4 @@
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
@@ -129,9 +129,13 @@ export interface RemoteBridgeController {
   ): TaskStatusUpdateResult;
   stopTaskWorker(taskId: string): Promise<void>;
   landTask(taskId: string, options?: { createPr?: boolean }): Promise<LandTaskResult>;
-  syncTaskLandStatus?(taskId: string): SyncTaskLandStatusResult;
-  getTaskGitStatus(taskId: string): string | null;
-  getTaskWorktreeStatus(taskId: string): TaskWorktreeStatus | null;
+  syncTaskLandStatus?(
+    taskId: string,
+  ): SyncTaskLandStatusResult | Promise<SyncTaskLandStatusResult>;
+  getTaskGitStatus(taskId: string): string | null | Promise<string | null>;
+  getTaskWorktreeStatus(
+    taskId: string,
+  ): TaskWorktreeStatus | null | Promise<TaskWorktreeStatus | null>;
   getSubagentDetail?(taskId: string, subagentId: string): unknown | null;
 }
 
@@ -240,29 +244,31 @@ export function detectLanIpv4FromInterfaces(
   return candidates[0]?.address ?? null;
 }
 
-function defaultRunTailscaleCli(args: string[]): string | null {
-  const candidates: string[] = [];
+function getTailscaleCliCandidates(): string[] {
   if (process.platform === "win32") {
     const programFiles = process.env.ProgramFiles?.trim() || "C:\\Program Files";
     const programFilesX86 = process.env["ProgramFiles(x86)"]?.trim() || "C:\\Program Files (x86)";
     const localAppData =
       process.env.LOCALAPPDATA?.trim() ||
       path.win32.join(process.env.USERPROFILE?.trim() || os.homedir(), "AppData", "Local");
-    candidates.push(
+    return [
       "tailscale.exe",
       "tailscale",
       path.win32.join(programFiles, "Tailscale", "tailscale.exe"),
       path.win32.join(programFilesX86, "Tailscale", "tailscale.exe"),
       path.win32.join(localAppData, "Tailscale", "tailscale.exe"),
-    );
-  } else {
-    candidates.push(
-      "tailscale",
-      "/usr/local/bin/tailscale",
-      "/opt/homebrew/bin/tailscale",
-      "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
-    );
+    ];
   }
+  return [
+    "tailscale",
+    "/usr/local/bin/tailscale",
+    "/opt/homebrew/bin/tailscale",
+    "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
+  ];
+}
+
+function defaultRunTailscaleCli(args: string[]): string | null {
+  const candidates = getTailscaleCliCandidates();
   for (const bin of candidates) {
     try {
       const out = execFileSync(bin, args, {
@@ -281,27 +287,50 @@ function defaultRunTailscaleCli(args: string[]): string | null {
   return null;
 }
 
-export function detectTailscaleNetwork(options?: {
-  interfaces?: NodeJS.Dict<os.NetworkInterfaceInfo[]>;
-  runTailscale?: (args: string[]) => string | null;
-}): TailscaleNetworkInfo {
-  const interfaces = options?.interfaces ?? os.networkInterfaces();
-  const rawRunTailscale = options?.runTailscale ?? defaultRunTailscaleCli;
-  const safeRunTailscale = (args: string[]): string | null => {
-    try {
-      const out = rawRunTailscale(args);
-      return typeof out === "string" && out.trim() ? out.trim() : null;
-    } catch {
-      return null;
+async function defaultRunTailscaleCliAsync(args: string[]): Promise<string | null> {
+  const candidates = getTailscaleCliCandidates();
+  for (const bin of candidates) {
+    const out = await new Promise<string | null>((resolve) => {
+      try {
+        execFile(
+          bin,
+          args,
+          {
+            encoding: "utf8",
+            timeout: 1500,
+            windowsHide: true,
+          },
+          (err, stdout) => {
+            if (err) {
+              resolve(null);
+              return;
+            }
+            resolve(typeof stdout === "string" && stdout.trim() ? stdout.trim() : null);
+          },
+        );
+      } catch {
+        resolve(null);
+      }
+    });
+    if (out) {
+      return out;
     }
-  };
+  }
+  return null;
+}
 
-  let tailscaleIp = detectTailscaleIpv4FromInterfaces(interfaces);
+function applyTailscaleStatusJson(
+  statusRaw: string | null,
+  currentTailscaleIp: string | null,
+): {
+  tailscaleIp: string | null;
+  magicDnsName: string | null;
+  tailscaleExplicitlyDisconnected: boolean;
+} {
+  let tailscaleIp = currentTailscaleIp;
   let magicDnsName: string | null = null;
-  const lanIp = detectLanIpv4FromInterfaces(interfaces);
   let tailscaleExplicitlyDisconnected = false;
 
-  const statusRaw = safeRunTailscale(["status", "--json"]);
   if (statusRaw) {
     try {
       const parsed = JSON.parse(statusRaw) as {
@@ -340,17 +369,77 @@ export function detectTailscaleNetwork(options?: {
     }
   }
 
-  if (!tailscaleIp && !tailscaleExplicitlyDisconnected) {
-    const ipOut = safeRunTailscale(["ip", "-4"]);
-    if (ipOut) {
-      for (const line of ipOut.split(/\r?\n/)) {
-        const trimmed = line.trim();
-        if (isTailscaleIpv4(trimmed)) {
-          tailscaleIp = trimmed;
-          break;
-        }
-      }
+  return { tailscaleIp, magicDnsName, tailscaleExplicitlyDisconnected };
+}
+
+function parseTailscaleIpv4Output(ipOut: string | null): string | null {
+  if (!ipOut) return null;
+  for (const line of ipOut.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (isTailscaleIpv4(trimmed)) {
+      return trimmed;
     }
+  }
+  return null;
+}
+
+export function detectTailscaleNetwork(options?: {
+  interfaces?: NodeJS.Dict<os.NetworkInterfaceInfo[]>;
+  runTailscale?: (args: string[]) => string | null;
+}): TailscaleNetworkInfo {
+  const interfaces = options?.interfaces ?? os.networkInterfaces();
+  const rawRunTailscale = options?.runTailscale ?? defaultRunTailscaleCli;
+  const safeRunTailscale = (args: string[]): string | null => {
+    try {
+      const out = rawRunTailscale(args);
+      return typeof out === "string" && out.trim() ? out.trim() : null;
+    } catch {
+      return null;
+    }
+  };
+
+  const ifaceTailscaleIp = detectTailscaleIpv4FromInterfaces(interfaces);
+  const lanIp = detectLanIpv4FromInterfaces(interfaces);
+
+  const statusRaw = safeRunTailscale(["status", "--json"]);
+  let { tailscaleIp, magicDnsName, tailscaleExplicitlyDisconnected } = applyTailscaleStatusJson(
+    statusRaw,
+    ifaceTailscaleIp,
+  );
+
+  if (!tailscaleIp && !tailscaleExplicitlyDisconnected) {
+    tailscaleIp = parseTailscaleIpv4Output(safeRunTailscale(["ip", "-4"]));
+  }
+
+  return { tailscaleIp, magicDnsName, lanIp };
+}
+
+export async function detectTailscaleNetworkAsync(options?: {
+  interfaces?: NodeJS.Dict<os.NetworkInterfaceInfo[]>;
+  runTailscaleAsync?: (args: string[]) => Promise<string | null>;
+}): Promise<TailscaleNetworkInfo> {
+  const interfaces = options?.interfaces ?? os.networkInterfaces();
+  const rawRunTailscaleAsync = options?.runTailscaleAsync ?? defaultRunTailscaleCliAsync;
+  const safeRunTailscaleAsync = async (args: string[]): Promise<string | null> => {
+    try {
+      const out = await rawRunTailscaleAsync(args);
+      return typeof out === "string" && out.trim() ? out.trim() : null;
+    } catch {
+      return null;
+    }
+  };
+
+  const ifaceTailscaleIp = detectTailscaleIpv4FromInterfaces(interfaces);
+  const lanIp = detectLanIpv4FromInterfaces(interfaces);
+
+  const statusRaw = await safeRunTailscaleAsync(["status", "--json"]);
+  let { tailscaleIp, magicDnsName, tailscaleExplicitlyDisconnected } = applyTailscaleStatusJson(
+    statusRaw,
+    ifaceTailscaleIp,
+  );
+
+  if (!tailscaleIp && !tailscaleExplicitlyDisconnected) {
+    tailscaleIp = parseTailscaleIpv4Output(await safeRunTailscaleAsync(["ip", "-4"]));
   }
 
   return { tailscaleIp, magicDnsName, lanIp };
@@ -771,6 +860,7 @@ interface TerminalWsClientState {
  */
 export class RemoteBridgeServer {
   private readonly controller: RemoteBridgeController;
+  private readonly hasCustomDetectNetwork: boolean;
   private readonly detectNetworkFn: () => TailscaleNetworkInfo;
   private readonly onClientsChanged?: (count: number) => void;
   private readonly sseThrottleMs: number;
@@ -802,6 +892,7 @@ export class RemoteBridgeServer {
       options.token && options.token.trim().length > 0
         ? options.token.trim()
         : generateRemoteAccessToken();
+    this.hasCustomDetectNetwork = typeof options.detectNetwork === "function";
     this.detectNetworkFn = options.detectNetwork ?? (() => detectTailscaleNetwork());
     this.onClientsChanged = options.onClientsChanged;
     this.sseThrottleMs = Math.max(0, options.sseThrottleMs ?? DEFAULT_SSE_THROTTLE_MS);
@@ -857,6 +948,19 @@ export class RemoteBridgeServer {
     return this.networkInfo;
   }
 
+  public async refreshNetworkAsync(): Promise<TailscaleNetworkInfo> {
+    if (this.hasCustomDetectNetwork) {
+      this.networkInfo = this.safeDetectNetwork();
+      return this.networkInfo;
+    }
+    try {
+      this.networkInfo = await detectTailscaleNetworkAsync();
+    } catch {
+      this.networkInfo = { tailscaleIp: null, magicDnsName: null, lanIp: null };
+    }
+    return this.networkInfo;
+  }
+
   public getStatus(enabled?: boolean): RemoteAccessStatus {
     const running = this.isRunning();
     const port = this.actualPort ?? this.configuredPort;
@@ -906,7 +1010,7 @@ export class RemoteBridgeServer {
     const nextHost = config?.host ?? this.host;
 
     if (this.server && this.configuredPort === nextPort && this.host === nextHost) {
-      this.refreshNetwork();
+      await this.refreshNetworkAsync();
       return this.getStatus(true);
     }
 
@@ -917,7 +1021,7 @@ export class RemoteBridgeServer {
     this.configuredPort = nextPort;
     this.host = nextHost;
     this.lastError = null;
-    this.refreshNetwork();
+    await this.refreshNetworkAsync();
 
     const server = http.createServer((req, res) => {
       void this.handleRequest(req, res);
@@ -1871,8 +1975,12 @@ export class RemoteBridgeServer {
           skipGitParam === "true" ||
           includeGitParam === "0" ||
           includeGitParam === "false";
-        const worktreeStatus = skipGit ? null : this.controller.getTaskWorktreeStatus(task.id);
-        const gitStatus = skipGit ? null : this.controller.getTaskGitStatus(task.id);
+        const [worktreeStatus, gitStatus] = skipGit
+          ? [null, null]
+          : await Promise.all([
+              Promise.resolve(this.controller.getTaskWorktreeStatus(task.id)),
+              Promise.resolve(this.controller.getTaskGitStatus(task.id)),
+            ]);
         this.sendJson(
           res,
           200,
@@ -1939,7 +2047,7 @@ export class RemoteBridgeServer {
 
       if (method === "POST" && action === "sync-land") {
         const syncResult = this.controller.syncTaskLandStatus
-          ? this.controller.syncTaskLandStatus(task.id)
+          ? await Promise.resolve(this.controller.syncTaskLandStatus(task.id))
           : {
               ok: false,
               updated: false,

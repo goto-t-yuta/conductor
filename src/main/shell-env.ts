@@ -1,4 +1,4 @@
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -350,6 +350,15 @@ export function resolveGitExecutable(options: ResolveExecutableOptions = {}): st
   return found ?? "git";
 }
 
+const ENRICHED_ENV_CACHE_TTL_MS = 60_000;
+let cachedEnrichedPath:
+  | { key: string; mergedPath: string; expiresAt: number }
+  | null = null;
+
+export function clearEnrichedEnvironmentCacheForTests(): void {
+  cachedEnrichedPath = null;
+}
+
 export function enrichedEnvironment(
   extra: Record<string, string> = {},
   options?: {
@@ -369,6 +378,24 @@ export function enrichedEnvironment(
 
   const pathKey = findPathEnvKey(baseEnv);
   const rawExistingPath = getPathEnvValue(baseEnv);
+
+  const useCache = options === undefined;
+  const cacheKey = useCache ? `${platform}\0${home}\0${rawExistingPath}` : null;
+  const now = useCache ? Date.now() : 0;
+
+  if (
+    useCache &&
+    cachedEnrichedPath !== null &&
+    cachedEnrichedPath.key === cacheKey &&
+    now < cachedEnrichedPath.expiresAt
+  ) {
+    return {
+      ...baseEnv,
+      [pathKey]: cachedEnrichedPath.mergedPath,
+      ...extra,
+    };
+  }
+
   const defaultPath = platform === "win32" ? "" : "/usr/bin:/bin:/usr/sbin:/sbin";
   const existing = (rawExistingPath || defaultPath).split(delimiter);
 
@@ -432,9 +459,18 @@ export function enrichedEnvironment(
     }
   }
 
+  const mergedPath = merged.join(delimiter);
+  if (useCache && cacheKey !== null) {
+    cachedEnrichedPath = {
+      key: cacheKey,
+      mergedPath,
+      expiresAt: now + ENRICHED_ENV_CACHE_TTL_MS,
+    };
+  }
+
   return {
     ...baseEnv,
-    [pathKey]: merged.join(delimiter),
+    [pathKey]: mergedPath,
     ...extra,
   };
 }
@@ -445,6 +481,17 @@ export function canonicalDirectory(inputPath: string): string | null {
     const stat = fs.statSync(expanded);
     if (!stat.isDirectory()) return null;
     return fs.realpathSync(expanded);
+  } catch {
+    return null;
+  }
+}
+
+export async function canonicalDirectoryAsync(inputPath: string): Promise<string | null> {
+  const expanded = expandHomePath(inputPath);
+  try {
+    const stat = await fs.promises.stat(expanded);
+    if (!stat.isDirectory()) return null;
+    return await fs.promises.realpath(expanded);
   } catch {
     return null;
   }
@@ -465,6 +512,34 @@ export function getGitBranch(dir: string): string | null {
   }
 }
 
+export function getGitBranchAsync(dir: string): Promise<string | null> {
+  return new Promise((resolve) => {
+    try {
+      execFile(
+        resolveGitExecutable(),
+        ["-C", dir, "rev-parse", "--abbrev-ref", "HEAD"],
+        {
+          encoding: "utf8",
+          timeout: 3000,
+          env: enrichedEnvironment({ GIT_TERMINAL_PROMPT: "0" }),
+          windowsHide: true,
+          maxBuffer: 2 * 1024 * 1024,
+        },
+        (err, stdout) => {
+          if (err) {
+            resolve(null);
+            return;
+          }
+          const out = (stdout ?? "").trim();
+          resolve(out || null);
+        },
+      );
+    } catch {
+      resolve(null);
+    }
+  });
+}
+
 export function getGitStatusSummary(dir: string): string | null {
   try {
     const out = execFileSync(resolveGitExecutable(), ["-C", dir, "status", "--short"], {
@@ -478,6 +553,34 @@ export function getGitStatusSummary(dir: string): string | null {
   } catch {
     return null;
   }
+}
+
+export function getGitStatusSummaryAsync(dir: string): Promise<string | null> {
+  return new Promise((resolve) => {
+    try {
+      execFile(
+        resolveGitExecutable(),
+        ["-C", dir, "status", "--short"],
+        {
+          encoding: "utf8",
+          timeout: 3000,
+          env: enrichedEnvironment({ GIT_TERMINAL_PROMPT: "0" }),
+          windowsHide: true,
+          maxBuffer: 2 * 1024 * 1024,
+        },
+        (err, stdout) => {
+          if (err) {
+            resolve(null);
+            return;
+          }
+          const out = (stdout ?? "").trim();
+          resolve(out || "(clean working tree)");
+        },
+      );
+    } catch {
+      resolve(null);
+    }
+  });
 }
 
 export function normalizeUrl(raw: string): string {

@@ -43,6 +43,9 @@ import {
   type WorkspaceSnapshotter,
 } from "./subagent-types.js";
 
+const SUBAGENT_OUTPUT_DELTA_BATCH_MS = 50;
+const SUBAGENT_OUTPUT_DELTA_MAX_CHARS = 8_192;
+
 interface InternalSubagentState {
   run: TaskSubagentRun;
   prompt: string;
@@ -56,6 +59,8 @@ interface InternalSubagentState {
   handle: SubagentExecutionHandle | null;
   overallTimer: ReturnType<typeof setTimeout> | null;
   inactivityTimer: ReturnType<typeof setTimeout> | null;
+  outputDeltaBuffer: string;
+  outputDeltaTimer: ReturnType<typeof setTimeout> | null;
   settled: boolean;
 }
 
@@ -358,6 +363,8 @@ export class SubagentManager {
           handle: null,
           overallTimer: null,
           inactivityTimer: null,
+          outputDeltaBuffer: "",
+          outputDeltaTimer: null,
           settled: isSubagentTerminalStatus(cloned.status),
         };
         list.push(state);
@@ -640,6 +647,8 @@ export class SubagentManager {
         handle: null,
         overallTimer: null,
         inactivityTimer: null,
+        outputDeltaBuffer: "",
+        outputDeltaTimer: null,
         settled: false,
       };
       taskList.push(state);
@@ -848,6 +857,27 @@ export class SubagentManager {
       clearTimeout(state.inactivityTimer);
       state.inactivityTimer = null;
     }
+    if (state.outputDeltaTimer) {
+      clearTimeout(state.outputDeltaTimer);
+      state.outputDeltaTimer = null;
+    }
+  }
+
+  private flushPendingOutputDelta(
+    state: InternalSubagentState,
+    options?: { notifyTaskChanged?: boolean },
+  ): void {
+    if (state.outputDeltaTimer) {
+      clearTimeout(state.outputDeltaTimer);
+      state.outputDeltaTimer = null;
+    }
+    if (!state.outputDeltaBuffer) return;
+    const outputDelta = state.outputDeltaBuffer;
+    state.outputDeltaBuffer = "";
+    this.emitRealtimeEvent(state, "output_delta", { outputDelta });
+    if (options?.notifyTaskChanged) {
+      this.notifyTaskSubagentsChanged(state.run.parentTaskId, { persist: false });
+    }
   }
 
   private async handleTimeout(state: InternalSubagentState, reason: string): Promise<void> {
@@ -878,13 +908,28 @@ export class SubagentManager {
     state.fullOutput = (state.fullOutput + delta).slice(-MAX_SUBAGENT_FULL_OUTPUT_CHARS);
     state.run.outputPreview = buildOutputPreview(state.fullOutput);
     state.run.updatedAt = new Date(this.now()).toISOString();
-    this.emitRealtimeEvent(state, "output_delta", { outputDelta: delta });
-    this.notifyTaskSubagentsChanged(state.run.parentTaskId, { persist: false });
+    state.outputDeltaBuffer += delta;
+    if (state.outputDeltaBuffer.length >= SUBAGENT_OUTPUT_DELTA_MAX_CHARS) {
+      this.flushPendingOutputDelta(state, { notifyTaskChanged: true });
+      return;
+    }
+    if (!state.outputDeltaTimer) {
+      state.outputDeltaTimer = setTimeout(() => {
+        state.outputDeltaTimer = null;
+        if (state.settled) {
+          state.outputDeltaBuffer = "";
+          return;
+        }
+        this.flushPendingOutputDelta(state, { notifyTaskChanged: true });
+      }, SUBAGENT_OUTPUT_DELTA_BATCH_MS);
+      state.outputDeltaTimer.unref?.();
+    }
   }
 
   private handleStepUpdate(state: InternalSubagentState, step: string): void {
     if (state.settled) return;
     this.resetInactivityTimer(state);
+    this.flushPendingOutputDelta(state);
     state.run.currentStep = step;
     state.run.updatedAt = new Date(this.now()).toISOString();
     this.emitRealtimeEvent(state, "status");
@@ -897,6 +942,7 @@ export class SubagentManager {
   ): void {
     if (state.settled) return;
     this.resetInactivityTimer(state);
+    this.flushPendingOutputDelta(state);
     const nowIso = new Date(this.now()).toISOString();
     const entry: WorkerActivityEntry = {
       id: crypto.randomUUID(),
@@ -927,6 +973,7 @@ export class SubagentManager {
   ): Promise<void> {
     if (state.settled) return;
     state.settled = true;
+    this.flushPendingOutputDelta(state);
     this.clearTimers(state);
     state.handle = null;
 
@@ -1314,6 +1361,7 @@ export class SubagentManager {
     if (list) {
       for (const st of list) {
         this.clearTimers(st);
+        st.outputDeltaBuffer = "";
         this.removeFromPendingQueue(st.run.id);
         this.runsById.delete(st.run.id);
       }
@@ -1329,6 +1377,9 @@ export class SubagentManager {
     kind: SubagentRealtimeEvent["kind"],
     extra?: { activity?: WorkerActivityEntry; outputDelta?: string },
   ): void {
+    if (kind !== "output_delta" && state.outputDeltaBuffer) {
+      this.flushPendingOutputDelta(state);
+    }
     this.host.onSubagentEvent?.({
       taskId: state.run.parentTaskId,
       subagentId: state.run.id,

@@ -128,7 +128,8 @@ export function areMentionTaskMetadataEqual(
       a.status !== b.status ||
       a.projectId !== b.projectId ||
       a.projectName !== b.projectName ||
-      a.projectPath !== b.projectPath
+      a.projectPath !== b.projectPath ||
+      a.worktreePath !== b.worktreePath
     ) {
       return false;
     }

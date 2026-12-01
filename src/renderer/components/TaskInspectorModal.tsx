@@ -271,7 +271,7 @@ export interface TaskInspectorModalProps {
   videoCache?: MarkdownVideoCache;
 }
 
-export const TaskInspectorModal: React.FC<TaskInspectorModalProps> = ({
+export const TaskInspectorModal: React.FC<TaskInspectorModalProps> = React.memo(({
   task,
   project = null,
   projectColorHex,
@@ -305,6 +305,11 @@ export const TaskInspectorModal: React.FC<TaskInspectorModalProps> = ({
   const [statusUpdateError, setStatusUpdateError] = useState<string | null>(null);
   const isUpdatingStatusRef = useRef(false);
   const mountedRef = useRef(true);
+  const refreshingGitRef = useRef(false);
+  const pendingRefreshRef = useRef(false);
+  const activeTaskIdRef = useRef(task.id);
+  activeTaskIdRef.current = task.id;
+  const gitRefreshSeqRef = useRef(0);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -424,18 +429,45 @@ export const TaskInspectorModal: React.FC<TaskInspectorModalProps> = ({
     Boolean(task.worktreePath) &&
     task.status !== "running";
 
-  const refreshGitInfo = useCallback(async () => {
+  const refreshGitInfo = useCallback(async (options?: { passive?: boolean }) => {
     if (typeof window === "undefined" || !window.conductor) return;
-    setIsRefreshingGit(true);
+    if (refreshingGitRef.current) {
+      if (!options?.passive) {
+        pendingRefreshRef.current = true;
+      }
+      return;
+    }
+    refreshingGitRef.current = true;
+    if (mountedRef.current) {
+      setIsRefreshingGit(true);
+    }
     try {
-      const [status, wt] = await Promise.all([
-        window.conductor.getTaskGitStatus(task.id),
-        window.conductor.getTaskWorktreeStatus(task.id),
-      ]);
-      setGitStatus(status);
-      setWorktreeStatus(wt);
+      while (mountedRef.current) {
+        pendingRefreshRef.current = false;
+        const requestTaskId = activeTaskIdRef.current;
+        const seq = ++gitRefreshSeqRef.current;
+        const [status, wt] = await Promise.all([
+          window.conductor.getTaskGitStatus(requestTaskId),
+          window.conductor.getTaskWorktreeStatus(requestTaskId),
+        ]);
+        if (
+          mountedRef.current &&
+          activeTaskIdRef.current === requestTaskId &&
+          gitRefreshSeqRef.current === seq
+        ) {
+          setGitStatus(status);
+          setWorktreeStatus(wt);
+        }
+        if (!pendingRefreshRef.current && activeTaskIdRef.current === requestTaskId) {
+          break;
+        }
+      }
     } finally {
-      setIsRefreshingGit(false);
+      refreshingGitRef.current = false;
+      pendingRefreshRef.current = false;
+      if (mountedRef.current) {
+        setIsRefreshingGit(false);
+      }
     }
   }, [task.id]);
 
@@ -460,12 +492,46 @@ export const TaskInspectorModal: React.FC<TaskInspectorModalProps> = ({
     void refreshGitInfo();
   }, [
     refreshGitInfo,
-    task.updatedAt,
+    task.status,
     task.landStatus,
+    task.worktreePath,
+    task.worktreeBranch,
     project?.gitBranch,
     project?.integrationMode,
     defaultIntegrationMode,
   ]);
+
+  useEffect(() => {
+    if (task.status !== "running") return;
+    if (typeof window === "undefined" || !window.conductor) return;
+    const timer = window.setInterval(() => {
+      void refreshGitInfo({ passive: true });
+    }, 5000);
+    return () => {
+      window.clearInterval(timer);
+    };
+  }, [task.status, refreshGitInfo]);
+
+  const handleOpenMarkdownUrl = useCallback(
+    (url: string) => {
+      onOpenPreviewUrl(url);
+      onClose();
+    },
+    [onOpenPreviewUrl, onClose],
+  );
+
+  const handleOpenMarkdownFile = useMemo(
+    () =>
+      onOpenMarkdownFile
+        ? (target: string, base?: string) => {
+            onOpenMarkdownFile(target, base);
+            onClose();
+          }
+        : undefined,
+    [onOpenMarkdownFile, onClose],
+  );
+
+  const markdownBaseFilePath = useMemo(() => buildTaskMarkdownBasePath(task), [task]);
 
   const targetBranchDisplay =
     worktreeStatus?.suggestedTargetBranch ??
@@ -879,21 +945,11 @@ export const TaskInspectorModal: React.FC<TaskInspectorModalProps> = ({
                 <MarkdownView
                   content={task.latestOutput}
                   locale={locale}
-                  baseFilePath={buildTaskMarkdownBasePath(task)}
+                  baseFilePath={markdownBaseFilePath}
                   imageCache={imageCache}
                   videoCache={videoCache}
-                  onOpenUrl={(url) => {
-                    onOpenPreviewUrl(url);
-                    onClose();
-                  }}
-                  onOpenMarkdownFile={
-                    onOpenMarkdownFile
-                      ? (target, base) => {
-                          onOpenMarkdownFile(target, base);
-                          onClose();
-                        }
-                      : undefined
-                  }
+                  onOpenUrl={handleOpenMarkdownUrl}
+                  onOpenMarkdownFile={handleOpenMarkdownFile}
                   onOpenImage={onOpenImage}
                 />
               </div>
@@ -1078,7 +1134,7 @@ export const TaskInspectorModal: React.FC<TaskInspectorModalProps> = ({
       </div>
     </div>
   );
-};
+});
 
 const HighSignalActivityItem: React.FC<{ activity: WorkerActivityEntry }> = ({ activity }) => {
   const isError = activity.kind === "error";

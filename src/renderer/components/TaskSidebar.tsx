@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertCircle,
   AlertTriangle,
@@ -99,10 +99,6 @@ export interface TaskSidebarProps {
 
 function findTaskProject(projects: Project[], task: AgentTask): Project | undefined {
   return findProjectForTask(projects, task);
-}
-
-function projectColor(projects: Project[], task: AgentTask): string {
-  return findProjectForTask(projects, task)?.colorHex ?? "#6366F1";
 }
 
 function TaskStatusIcon({ status }: { status: AgentTask["status"] }) {
@@ -361,46 +357,69 @@ export const TaskSidebar: React.FC<TaskSidebarProps> = React.memo(({
     () => countTasksByProjectGroup(completedTasks, projects),
     [completedTasks, projects],
   );
-  const runningCount = tasks.filter((t) => t.status === "running").length;
+  const runningCount = useMemo(
+    () => tasks.reduce((count, task) => (task.status === "running" ? count + 1 : count), 0),
+    [tasks],
+  );
 
-  const handleToggleGroupByProject = () => {
+  const handleToggleGroupByProject = useCallback(() => {
     setGroupByProject((prev) => {
       const next = !prev;
       saveTaskGroupByProject(next);
       return next;
     });
-  };
+  }, []);
 
-  const handleToggleProjectGroupCollapse = (collapseKey: string) => {
+  const handleToggleProjectGroupCollapse = useCallback((collapseKey: string) => {
     setCollapsedProjectGroups((prev) => {
       const next = toggleCollapsedProjectGroup(prev, collapseKey);
       saveCollapsedProjectGroups(next);
       return next;
     });
-  };
+  }, []);
 
-  const renderTaskCard = (task: AgentTask, hideProjectBadge = false) => {
-    const proj = findTaskProject(projects, task);
-    return (
-      <TaskCard
-        key={task.id}
-        task={task}
-        colorHex={projectColor(projects, task)}
-        effectiveMode={getEffectiveProjectMode(proj, defaultIntegrationMode)}
-        parentBranch={proj?.gitBranch ?? null}
-        locale={locale}
-        hideProjectBadge={hideProjectBadge}
-        isSelected={selectedTaskId === task.id}
-        onSelect={() => onSelectTask(task.id)}
-        onOpenPreview={(url) => onOpenPreviewUrl(url, task)}
-        onMention={() => onMentionTask(task)}
-        onUpdateStatus={(status) => onUpdateTaskStatus(task.id, status)}
-        onStop={() => onStopWorker(task.id)}
-        onDelete={() => onDeleteTask(task.id)}
-        onLand={onLandTask ? (opts) => onLandTask(task.id, opts) : undefined}
-      />
-    );
-  };
+  const renderTaskCard = useCallback(
+    (task: AgentTask, hideProjectBadge = false) => {
+      const proj = findTaskProject(projects, task);
+      return (
+        <MemoTaskCard
+          key={task.id}
+          task={task}
+          colorHex={proj?.colorHex ?? "#6366F1"}
+          effectiveMode={getEffectiveProjectMode(proj, defaultIntegrationMode)}
+          parentBranch={proj?.gitBranch ?? null}
+          locale={locale}
+          hideProjectBadge={hideProjectBadge}
+          isSelected={selectedTaskId === task.id}
+          onSelectTask={onSelectTask}
+          onOpenPreviewUrl={onOpenPreviewUrl}
+          onMentionTask={onMentionTask}
+          onUpdateTaskStatus={onUpdateTaskStatus}
+          onStopWorker={onStopWorker}
+          onDeleteTask={onDeleteTask}
+          onLandTask={onLandTask}
+        />
+      );
+    },
+    [
+      projects,
+      defaultIntegrationMode,
+      locale,
+      selectedTaskId,
+      onSelectTask,
+      onOpenPreviewUrl,
+      onMentionTask,
+      onUpdateTaskStatus,
+      onStopWorker,
+      onDeleteTask,
+      onLandTask,
+    ],
+  );
+
+  const renderGroupedTaskCard = useCallback(
+    (task: AgentTask) => renderTaskCard(task, true),
+    [renderTaskCard],
+  );
 
   return (
     <aside
@@ -651,7 +670,7 @@ export const TaskSidebar: React.FC<TaskSidebarProps> = React.memo(({
                 {groupByProject ? (
                   <div className="space-y-2" data-testid="active-project-groups">
                     {activeProjectGroups.map((group) => (
-                      <ProjectTaskGroupSection
+                      <MemoProjectTaskGroupSection
                         key={makeProjectGroupCollapseKey("active", group.groupKey)}
                         group={group}
                         section="active"
@@ -660,7 +679,7 @@ export const TaskSidebar: React.FC<TaskSidebarProps> = React.memo(({
                           makeProjectGroupCollapseKey("active", group.groupKey),
                         )}
                         onToggleCollapse={handleToggleProjectGroupCollapse}
-                        renderTaskCard={(task) => renderTaskCard(task, true)}
+                        renderTaskCard={renderGroupedTaskCard}
                       />
                     ))}
                   </div>
@@ -749,7 +768,7 @@ export const TaskSidebar: React.FC<TaskSidebarProps> = React.memo(({
                     ) : groupByProject ? (
                       <div className="space-y-2" data-testid="completed-project-groups">
                         {completedProjectGroups.map((group) => (
-                          <ProjectTaskGroupSection
+                          <MemoProjectTaskGroupSection
                             key={makeProjectGroupCollapseKey("completed", group.groupKey)}
                             group={group}
                             section="completed"
@@ -760,7 +779,7 @@ export const TaskSidebar: React.FC<TaskSidebarProps> = React.memo(({
                             forceExpanded={hasCompletedQuery}
                             totalCountInGroup={completedTotalByGroup.get(group.groupKey)}
                             onToggleCollapse={handleToggleProjectGroupCollapse}
-                            renderTaskCard={(task) => renderTaskCard(task, true)}
+                            renderTaskCard={renderGroupedTaskCard}
                           />
                         ))}
                       </div>
@@ -955,7 +974,7 @@ export const TaskSidebar: React.FC<TaskSidebarProps> = React.memo(({
                   key={item.id}
                   item={item}
                   locale={locale}
-                  onSelect={() => onSelectQuestion?.(item)}
+                  onSelectQuestion={onSelectQuestion}
                 />
               ))
             )}
@@ -1102,6 +1121,8 @@ export const ProjectTaskGroupSection: React.FC<ProjectTaskGroupSectionProps> = (
   );
 };
 
+const MemoProjectTaskGroupSection = React.memo(ProjectTaskGroupSection);
+
 export interface TaskCardProps {
   task: AgentTask;
   colorHex: string;
@@ -1110,13 +1131,20 @@ export interface TaskCardProps {
   locale?: UiLocale;
   hideProjectBadge?: boolean;
   isSelected: boolean;
-  onSelect: () => void;
-  onOpenPreview: (url: string) => void;
-  onMention: () => void;
-  onUpdateStatus: (status: AgentTaskStatus) => void;
-  onStop: () => void;
-  onDelete: () => void;
+  onSelect?: () => void;
+  onOpenPreview?: (url: string) => void;
+  onMention?: () => void;
+  onUpdateStatus?: (status: AgentTaskStatus) => void;
+  onStop?: () => void;
+  onDelete?: () => void;
   onLand?: (options?: { createPr?: boolean }) => void;
+  onSelectTask?: (taskId: string) => void;
+  onOpenPreviewUrl?: (url: string, task?: AgentTask) => void;
+  onMentionTask?: (task: AgentTask) => void;
+  onUpdateTaskStatus?: (taskId: string, status: AgentTaskStatus) => void;
+  onStopWorker?: (taskId: string) => void;
+  onDeleteTask?: (taskId: string) => void;
+  onLandTask?: (taskId: string, options?: { createPr?: boolean }) => void;
 }
 
 export const TaskCard: React.FC<TaskCardProps> = ({
@@ -1134,6 +1162,13 @@ export const TaskCard: React.FC<TaskCardProps> = ({
   onStop,
   onDelete,
   onLand,
+  onSelectTask,
+  onOpenPreviewUrl,
+  onMentionTask,
+  onUpdateTaskStatus,
+  onStopWorker,
+  onDeleteTask,
+  onLandTask,
 }) => {
   const quickTransition = getQuickStatusTransition(task.status, locale);
   const subagents = task.subagents ?? [];
@@ -1188,7 +1223,7 @@ export const TaskCard: React.FC<TaskCardProps> = ({
       : null;
   const isQuickDoneBlocked = Boolean(doneBlockedReason);
   const canQuickLand =
-    Boolean(onLand) &&
+    Boolean(onLand || onLandTask) &&
     (hasActiveWorktree || needsLand) &&
     task.status !== "running" &&
     task.landStatus !== "landed";
@@ -1196,7 +1231,13 @@ export const TaskCard: React.FC<TaskCardProps> = ({
 
   return (
     <div
-      onClick={onSelect}
+      onClick={() => {
+        if (onSelect) {
+          onSelect();
+        } else {
+          onSelectTask?.(task.id);
+        }
+      }}
       className={`group rounded-xl p-2.5 border transition-colors cursor-pointer ${
         isSelected
           ? "bg-indigo-500/10 border-indigo-500/50"
@@ -1233,7 +1274,11 @@ export const TaskCard: React.FC<TaskCardProps> = ({
               type="button"
               onClick={(e) => {
                 e.stopPropagation();
-                onOpenPreview(task.previewURL!);
+                if (onOpenPreview) {
+                  onOpenPreview(task.previewURL!);
+                } else {
+                  onOpenPreviewUrl?.(task.previewURL!, task);
+                }
               }}
               title={t(locale, "sidebar.openInBrowserTitle")}
               className="p-1 rounded hover:bg-zinc-200/70 dark:hover:bg-zinc-700 text-zinc-500 cursor-pointer"
@@ -1247,7 +1292,11 @@ export const TaskCard: React.FC<TaskCardProps> = ({
               data-testid="task-stop-worker"
               onClick={(e) => {
                 e.stopPropagation();
-                onStop();
+                if (onStop) {
+                  onStop();
+                } else {
+                  onStopWorker?.(task.id);
+                }
               }}
               title={t(locale, "sidebar.stopWorker")}
               aria-label={`${task.title}: ${t(locale, "sidebar.stopWorker")}`}
@@ -1260,7 +1309,11 @@ export const TaskCard: React.FC<TaskCardProps> = ({
               type="button"
               onClick={(e) => {
                 e.stopPropagation();
-                onMention();
+                if (onMention) {
+                  onMention();
+                } else {
+                  onMentionTask?.(task);
+                }
               }}
               title={t(locale, "sidebar.mentionInChat")}
               className="p-1 rounded hover:bg-zinc-200/70 dark:hover:bg-zinc-700 text-zinc-500 cursor-pointer"
@@ -1272,7 +1325,11 @@ export const TaskCard: React.FC<TaskCardProps> = ({
             type="button"
             onClick={(e) => {
               e.stopPropagation();
-              onDelete();
+              if (onDelete) {
+                onDelete();
+              } else {
+                onDeleteTask?.(task.id);
+              }
             }}
             title={t(locale, "common.delete")}
             className="p-1 rounded hover:bg-rose-500/15 text-zinc-400 hover:text-rose-500 cursor-pointer"
@@ -1446,7 +1503,12 @@ export const TaskCard: React.FC<TaskCardProps> = ({
               data-testid="task-quick-land"
               onClick={(e) => {
                 e.stopPropagation();
-                onLand?.(isPrMode ? { createPr: true } : undefined);
+                const landOptions = isPrMode ? { createPr: true } : undefined;
+                if (onLand) {
+                  onLand(landOptions);
+                } else {
+                  onLandTask?.(task.id, landOptions);
+                }
               }}
               title={
                 isPrMode
@@ -1496,7 +1558,11 @@ export const TaskCard: React.FC<TaskCardProps> = ({
                 ) {
                   return;
                 }
-                onUpdateStatus(quickTransition.nextStatus);
+                if (onUpdateStatus) {
+                  onUpdateStatus(quickTransition.nextStatus);
+                } else {
+                  onUpdateTaskStatus?.(task.id, quickTransition.nextStatus);
+                }
               }}
               title={doneBlockedReason ?? quickTransition.title}
               aria-label={`${task.title}: ${quickTransition.label}`}
@@ -1517,6 +1583,8 @@ export const TaskCard: React.FC<TaskCardProps> = ({
     </div>
   );
 };
+
+export const MemoTaskCard = React.memo(TaskCard);
 
 function QuestionStatusIcon({ item, locale }: { item: QuestionItem; locale: UiLocale }) {
   if (item.status === "streaming") {
@@ -1549,8 +1617,8 @@ function QuestionStatusIcon({ item, locale }: { item: QuestionItem; locale: UiLo
 const QuestionCard: React.FC<{
   item: QuestionItem;
   locale: UiLocale;
-  onSelect: () => void;
-}> = React.memo(({ item, locale, onSelect }) => {
+  onSelectQuestion?: (question: QuestionItem) => void;
+}> = React.memo(({ item, locale, onSelectQuestion }) => {
   const timeLabel = formatQuestionTime(item.updatedAt);
   const providerLabel =
     item.provider === "agy" ? "AGY" : item.provider === "claude" ? "Claude" : item.provider === "codex" ? "Codex" : null;
@@ -1566,7 +1634,7 @@ const QuestionCard: React.FC<{
   return (
     <button
       type="button"
-      onClick={onSelect}
+      onClick={() => onSelectQuestion?.(item)}
       className={`w-full text-left group rounded-xl p-2 border transition-colors cursor-pointer ${cardSurface}`}
     >
       <div className="flex items-center gap-1.5 mb-1">

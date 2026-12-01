@@ -70,6 +70,9 @@ export interface TerminalSpawnRequest {
   env: Record<string, string>;
 }
 
+export const DEFAULT_TERMINAL_OUTPUT_BATCH_MS = 16;
+export const DEFAULT_TERMINAL_OUTPUT_BATCH_MAX_CHARS = 32_768;
+
 export interface TerminalManagerOptions {
   onData: (event: TerminalDataEvent) => void;
   onExit: (event: TerminalExitEvent) => void;
@@ -79,6 +82,8 @@ export interface TerminalManagerOptions {
   loadNodePty?: () => NodePtyModuleLike | null;
   spawnPythonPty?: (req: TerminalSpawnRequest) => PtyHandle | null;
   spawnPipeShell?: (req: TerminalSpawnRequest) => PtyHandle;
+  outputBatchWindowMs?: number;
+  outputBatchMaxChars?: number;
 }
 
 const PYTHON_PTY_BRIDGE_SCRIPT = `
@@ -678,6 +683,9 @@ interface ManagedTerminalSession {
   info: TerminalSessionInfo;
   handle: PtyHandle;
   closed: boolean;
+  pendingOutputChunks: string[];
+  pendingOutputChars: number;
+  outputFlushTimer: ReturnType<typeof setTimeout> | null;
 }
 
 export class TerminalManager {
@@ -690,6 +698,8 @@ export class TerminalManager {
   private readonly loadNodePty: () => NodePtyModuleLike | null;
   private readonly spawnPythonPty: (req: TerminalSpawnRequest) => PtyHandle | null;
   private readonly spawnPipeShell: (req: TerminalSpawnRequest) => PtyHandle;
+  private readonly outputBatchWindowMs: number;
+  private readonly outputBatchMaxChars: number;
 
   constructor(options: TerminalManagerOptions) {
     this.onDataCallback = options.onData;
@@ -700,6 +710,65 @@ export class TerminalManager {
     this.loadNodePty = options.loadNodePty ?? defaultLoadNodePty;
     this.spawnPythonPty = options.spawnPythonPty ?? defaultSpawnPythonPty;
     this.spawnPipeShell = options.spawnPipeShell ?? defaultSpawnPipeShell;
+    const hasCustomBackend =
+      options.loadNodePty !== undefined ||
+      options.spawnPythonPty !== undefined ||
+      options.spawnPipeShell !== undefined;
+    this.outputBatchWindowMs =
+      options.outputBatchWindowMs !== undefined
+        ? Math.max(0, options.outputBatchWindowMs)
+        : hasCustomBackend
+          ? 0
+          : DEFAULT_TERMINAL_OUTPUT_BATCH_MS;
+    this.outputBatchMaxChars = Math.max(
+      1,
+      options.outputBatchMaxChars ?? DEFAULT_TERMINAL_OUTPUT_BATCH_MAX_CHARS,
+    );
+  }
+
+  private clearOutputFlushTimer(managed: ManagedTerminalSession): void {
+    if (managed.outputFlushTimer) {
+      clearTimeout(managed.outputFlushTimer);
+      managed.outputFlushTimer = null;
+    }
+  }
+
+  private flushSessionOutput(managed: ManagedTerminalSession): void {
+    this.clearOutputFlushTimer(managed);
+    if (managed.pendingOutputChunks.length === 0) return;
+    const data =
+      managed.pendingOutputChunks.length === 1
+        ? managed.pendingOutputChunks[0]!
+        : managed.pendingOutputChunks.join("");
+    managed.pendingOutputChunks = [];
+    managed.pendingOutputChars = 0;
+    this.onDataCallback({ sessionId: managed.info.id, data });
+  }
+
+  private enqueueSessionOutput(managed: ManagedTerminalSession, data: string): void {
+    if (managed.closed || !data) return;
+    if (this.outputBatchWindowMs <= 0) {
+      this.onDataCallback({ sessionId: managed.info.id, data });
+      return;
+    }
+    managed.pendingOutputChunks.push(data);
+    managed.pendingOutputChars += data.length;
+    if (managed.pendingOutputChars >= this.outputBatchMaxChars) {
+      this.flushSessionOutput(managed);
+      return;
+    }
+    if (!managed.outputFlushTimer) {
+      managed.outputFlushTimer = setTimeout(() => {
+        managed.outputFlushTimer = null;
+        if (managed.closed) {
+          managed.pendingOutputChunks = [];
+          managed.pendingOutputChars = 0;
+          return;
+        }
+        this.flushSessionOutput(managed);
+      }, this.outputBatchWindowMs);
+      managed.outputFlushTimer.unref?.();
+    }
   }
 
   create(options: TerminalCreateOptions = {}): TerminalCreateResult {
@@ -769,17 +838,21 @@ export class TerminalManager {
       info,
       handle,
       closed: false,
+      pendingOutputChunks: [],
+      pendingOutputChars: 0,
+      outputFlushTimer: null,
     };
     this.sessions.set(id, managed);
 
     handle.onData((data) => {
-      if (managed.closed) return;
-      this.onDataCallback({ sessionId: id, data });
+      this.enqueueSessionOutput(managed, data);
     });
 
     handle.onExit((exitCode, signal) => {
       if (managed.closed) return;
+      this.flushSessionOutput(managed);
       managed.closed = true;
+      this.clearOutputFlushTimer(managed);
       this.sessions.delete(id);
       this.onExitCallback({ sessionId: id, exitCode, signal: signal ?? null });
     });
@@ -821,7 +894,9 @@ export class TerminalManager {
     if (!managed) {
       return { ok: false };
     }
+    this.flushSessionOutput(managed);
     managed.closed = true;
+    this.clearOutputFlushTimer(managed);
     this.sessions.delete(sessionId);
     try {
       managed.handle.kill();

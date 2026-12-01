@@ -117,12 +117,17 @@ import {
 } from "./codex-client.js";
 import {
   createTaskWorktree,
+  createTaskWorktreeAsync,
   evaluateWorktreeLandState,
+  evaluateWorktreeLandStateAsync,
   getGitHeadCommit,
   inspectTaskWorktree,
+  inspectTaskWorktreeAsync,
   isValidIntegrationMode,
   landTaskWorktree,
+  landTaskWorktreeAsync,
   removeTaskWorktree,
+  removeTaskWorktreeAsync,
   resolveEffectiveIntegrationMode,
   type WorktreeLandEvaluation,
 } from "./git-worktree.js";
@@ -144,7 +149,12 @@ import {
   type WorkerSessionTokenInfo,
 } from "./subagents/subagent-types.js";
 import { getMimeTypeForImagePath, MAX_IMAGE_FILE_BYTES } from "./image-viewer.js";
-import { mergeDiscoveredProjects, scanLocalProjectSeeds } from "./project-discovery.js";
+import {
+  mergeDiscoveredProjects,
+  mergeDiscoveredProjectsAsync,
+  scanLocalProjectSeeds,
+  scanLocalProjectSeedsAsync,
+} from "./project-discovery.js";
 import {
   DEFAULT_REMOTE_ACCESS_PORT,
   RemoteBridgeServer,
@@ -155,8 +165,11 @@ import {
 } from "./remote-server.js";
 import {
   canonicalDirectory,
+  canonicalDirectoryAsync,
   getGitBranch,
+  getGitBranchAsync,
   getGitStatusSummary,
+  getGitStatusSummaryAsync,
   resolveClaudeExecutable,
   resolveCodexExecutable,
 } from "./shell-env.js";
@@ -171,6 +184,7 @@ import {
   buildCliFallbackFollowUpPrompt,
   buildCliSteerPrompt,
   getGitDiffStat,
+  getGitDiffStatAsync,
   readRecentAgyTranscriptExcerpt,
   resolveAgyTranscriptPath,
   resolveTaskWorkingDir,
@@ -864,6 +878,24 @@ export class ConductorController {
   private readonly maxIdleLanes = 2;
   private snapshotTimer: NodeJS.Timeout | null = null;
   private lastPersistedBrowserKey: string | null = null;
+  private readonly asyncPersist: boolean;
+  private readonly persistDebounceMs: number;
+  private persistTimer: NodeJS.Timeout | null = null;
+  private persistDirty = false;
+  private persistInFlight: Promise<void> | null = null;
+  private readonly taskGitStatusCache = new Map<
+    string,
+    { value: string | null; expiresAt: number }
+  >();
+  private readonly taskGitStatusInFlight = new Map<string, Promise<string | null>>();
+  private readonly taskWorktreeStatusCache = new Map<
+    string,
+    { value: TaskWorktreeStatus | null; expiresAt: number }
+  >();
+  private readonly taskWorktreeStatusInFlight = new Map<
+    string,
+    Promise<TaskWorktreeStatus | null>
+  >();
 
   constructor(options: {
     store: StateStore;
@@ -886,11 +918,15 @@ export class ConductorController {
     metricsLogMaxBytes?: number;
     agyBrainBaseDir?: string;
     detectRemoteNetwork?: () => TailscaleNetworkInfo;
+    asyncPersist?: boolean;
+    persistDebounceMs?: number;
   }) {
     this.store = options.store;
     this.browser = options.browser;
     this.emitSnapshot = options.onSnapshot;
     this.emitSubagentEvent = options.onSubagentEvent;
+    this.asyncPersist = Boolean(options.asyncPersist);
+    this.persistDebounceMs = Math.max(0, options.persistDebounceMs ?? 150);
     this.orchestratorClient = options.orchestratorClient ?? new CodexAppServerClient("orchestrator");
     this.agyOrchestratorClient = options.agyOrchestratorClient ?? new AgyAcpClient("orchestrator");
     this.workerClient = options.workerClient ?? new CodexAppServerClient("worker");
@@ -1080,8 +1116,9 @@ export class ConductorController {
     this.isShuttingDown = false;
     this.connectionStatus = "ローカルMCP & エージェント接続中...";
     this.lastErrorBanner = null;
-    this.discoverLocalWorkspaceProjects();
-    this.reconcileAllUnlandedTasks({ allowNoChanges: false });
+    this.broadcastSnapshot();
+    await this.discoverLocalWorkspaceProjectsAsync();
+    await this.reconcileAllUnlandedTasksAsync({ allowNoChanges: false });
     this.broadcastSnapshot();
 
     try {
@@ -1362,11 +1399,10 @@ export class ConductorController {
     }
   }
 
-  private discoverLocalWorkspaceProjects(): void {
+  private async discoverLocalWorkspaceProjectsAsync(): Promise<void> {
     const home = os.homedir();
-    const defaultDocs = canonicalDirectory(path.join(home, "Documents"));
-    const customRoots = this.scanRoots
-      .map((dir) => ({ dir, requireGitOnly: false }));
+    const defaultDocs = await canonicalDirectoryAsync(path.join(home, "Documents"));
+    const customRoots = this.scanRoots.map((dir) => ({ dir, requireGitOnly: false }));
     const roots: Array<{ dir: string; requireGitOnly: boolean }> = [
       ...customRoots,
       ...(defaultDocs && !this.scanRoots.includes(defaultDocs)
@@ -1374,8 +1410,8 @@ export class ConductorController {
         : []),
       { dir: home, requireGitOnly: true },
     ];
-    const seeds = scanLocalProjectSeeds({ roots, excludePaths: [this.store.baseDir] });
-    this.projects = mergeDiscoveredProjects({
+    const seeds = await scanLocalProjectSeedsAsync({ roots, excludePaths: [this.store.baseDir] });
+    this.projects = await mergeDiscoveredProjectsAsync({
       existing: this.projects,
       seeds,
       excludePaths: [this.store.baseDir],
@@ -1406,9 +1442,31 @@ export class ConductorController {
     return this.projects.filter((p) => !beforePaths.has(p.path));
   }
 
+  public async scanDirectoryAndRegisterProjectsAsync(dirPath: string): Promise<Project[]> {
+    const canonical = await canonicalDirectoryAsync(dirPath);
+    if (!canonical) return [];
+    if (!this.scanRoots.includes(canonical)) {
+      this.scanRoots = [...this.scanRoots, canonical];
+    }
+    const beforePaths = new Set(this.projects.map((p) => p.path));
+    const seeds = await scanLocalProjectSeedsAsync({
+      roots: [{ dir: canonical, requireGitOnly: false }],
+      excludePaths: [this.store.baseDir],
+    });
+    this.projects = await mergeDiscoveredProjectsAsync({
+      existing: this.projects,
+      seeds,
+      excludePaths: [this.store.baseDir],
+      resolveGitBranchForTopN: 30,
+    });
+    this.persist();
+    this.broadcastSnapshot();
+    return this.projects.filter((p) => !beforePaths.has(p.path));
+  }
+
   public async rescanAllProjects(): Promise<void> {
-    this.discoverLocalWorkspaceProjects();
-    this.reconcileAllUnlandedTasks({ allowNoChanges: false });
+    await this.discoverLocalWorkspaceProjectsAsync();
+    await this.reconcileAllUnlandedTasksAsync({ allowNoChanges: false });
     this.broadcastSnapshot();
     if (this.isConnected) {
       await this.discoverCodexHistoryProjects();
@@ -1424,7 +1482,7 @@ export class ConductorController {
         source: "codex_history" as const,
         lastActiveAt: item.updatedAtMs,
       }));
-      this.projects = mergeDiscoveredProjects({
+      this.projects = await mergeDiscoveredProjectsAsync({
         existing: this.projects,
         seeds,
         excludePaths: [this.store.baseDir],
@@ -1445,8 +1503,8 @@ export class ConductorController {
     }
     this.pendingAutoResumeTaskIds = [];
     this.activeConflictResolveTaskIds.clear();
-    // Persist auto-resume flags BEFORE terminating any child worker processes
-    this.persist();
+    // Persist auto-resume flags synchronously BEFORE terminating any child worker processes
+    this.flushPersistSync();
     await this.subagentManager.cancelAll("Conductor の終了により中断されました");
     for (const [taskId] of [...this.workerClaudeMcpConfigPaths.entries()]) {
       this.cleanupWorkerClaudeMcpConfig(taskId);
@@ -1771,6 +1829,12 @@ export class ConductorController {
     return this.getRemoteAccessStatus();
   }
 
+  public async refreshRemoteAccessStatusAsync(): Promise<RemoteAccessStatus> {
+    await this.remoteServer?.refreshNetworkAsync();
+    this.broadcastSnapshot();
+    return this.getRemoteAccessStatus();
+  }
+
   public saveRemoteImageAttachment(args: {
     buffer: Buffer;
     mimeType: string;
@@ -2011,6 +2075,37 @@ export class ConductorController {
       path: canonical,
       colorHex: PROJECT_PALETTE[this.projects.length % PROJECT_PALETTE.length],
       gitBranch: getGitBranch(canonical),
+      addedAt: now,
+      lastActiveAt: now,
+      source: "manual",
+    };
+    this.projects = [project, ...this.projects];
+    this.persist();
+    this.broadcastSnapshot();
+    return project;
+  }
+
+  public async registerProjectAsync(inputPath: string, customName?: string): Promise<Project | null> {
+    const canonical = await canonicalDirectoryAsync(inputPath);
+    if (!canonical) return null;
+    const now = new Date().toISOString();
+    const existing = this.projects.find((p) => p.path === canonical);
+    if (existing) {
+      existing.source = "manual";
+      existing.lastActiveAt = now;
+      this.persist();
+      this.broadcastSnapshot();
+      return existing;
+    }
+
+    const name = customName?.trim() || path.basename(canonical) || canonical;
+    const gitBranch = await getGitBranchAsync(canonical);
+    const project: Project = {
+      id: crypto.randomUUID(),
+      name,
+      path: canonical,
+      colorHex: PROJECT_PALETTE[this.projects.length % PROJECT_PALETTE.length],
+      gitBranch,
       addedAt: now,
       lastActiveAt: now,
       source: "manual",
@@ -4463,6 +4558,165 @@ export class ConductorController {
     };
   }
 
+  private async reconcileTaskLandStatusInternalAsync(
+    taskId: string,
+    options?: {
+      allowNoChanges?: boolean;
+      allowMissingWorktree?: boolean;
+      persistAndBroadcast?: boolean;
+    },
+  ): Promise<{
+    updated: boolean;
+    alreadyLanded: boolean;
+    eval: WorktreeLandEvaluation | null;
+    message: string;
+  }> {
+    const task = this.tasks.find((t) => t.id === taskId);
+    if (!task) {
+      return {
+        updated: false,
+        alreadyLanded: false,
+        eval: null,
+        message: "タスクが見つかりませんでした。",
+      };
+    }
+    if (task.status === "running" || this.hasActiveWorkerForTask(task)) {
+      return {
+        updated: false,
+        alreadyLanded: false,
+        eval: null,
+        message: "ワーカーが実行中のため Land 状態を再確認できません。",
+      };
+    }
+    if (!requiresLandBeforeDone(task)) {
+      return {
+        updated: false,
+        alreadyLanded: true,
+        eval: null,
+        message: "すでに Land 済みまたは Worktree がありません。",
+      };
+    }
+    if (!task.projectPath) {
+      return {
+        updated: false,
+        alreadyLanded: false,
+        eval: null,
+        message: "プロジェクトパスが未設定のため Git 状態を確認できません。",
+      };
+    }
+
+    const landEval = await evaluateWorktreeLandStateAsync({
+      parentPath: task.projectPath,
+      worktreePath: task.worktreePath,
+      worktreeBranch: task.worktreeBranch,
+      baseBranch: task.baseBranch,
+      baseCommit: task.baseCommit,
+    });
+    if (!landEval.repoRoot) {
+      return {
+        updated: false,
+        alreadyLanded: false,
+        eval: landEval,
+        message: "親ディレクトリが Git リポジトリではないため確認できませんでした。",
+      };
+    }
+
+    const allowNoChanges = Boolean(options?.allowNoChanges);
+    const allowMissingWorktree = options?.allowMissingWorktree !== false;
+    const shouldMarkLanded =
+      landEval.alreadyMerged ||
+      (allowNoChanges && landEval.noChanges) ||
+      (allowMissingWorktree && landEval.worktreeMissingAndBranchGone);
+
+    if (!shouldMarkLanded) {
+      const reasonMsg = landEval.inProgressOperation
+        ? `Worktree が ${landEval.inProgressOperation} の途中状態です。`
+        : landEval.worktreeDirty
+          ? "Worktree に未コミットの変更が残っています。Land を実行してください。"
+          : !landEval.worktreeExists && landEval.branchExists
+            ? `Worktree ディレクトリは存在しませんが、ブランチ ${task.worktreeBranch ?? ""} に未マージのコミットが残っています。`
+            : "まだ親ブランチにマージされていない変更があります。Land を実行してください。";
+      return {
+        updated: false,
+        alreadyLanded: false,
+        eval: landEval,
+        message: reasonMsg,
+      };
+    }
+
+    await removeTaskWorktreeAsync({
+      parentPath: landEval.repoRoot,
+      worktreePath: task.worktreePath,
+      worktreeBranch: task.worktreeBranch,
+      deleteBranch: landEval.branchExists,
+    });
+
+    const targetBranch = landEval.targetBranch ?? task.landedBranch ?? task.baseBranch ?? null;
+    const commitHash = landEval.commitHash ?? task.landedCommit ?? null;
+    const now = new Date().toISOString();
+    const activityTitle =
+      landEval.alreadyMerged
+        ? `Auto-synced as landed (${targetBranch ?? "merged"})`
+        : landEval.noChanges
+          ? "Auto-synced as landed (no changes)"
+          : "Auto-synced as landed (worktree removed)";
+    const message = landEval.alreadyMerged
+      ? targetBranch
+        ? `${task.worktreeBranch ?? "Worktree"} は既に ${targetBranch} にマージ済みのため Land 済みに更新し、Worktree をクリーンアップしました。`
+        : "既に親ブランチへマージ済みのため Land 済みに更新し、Worktree をクリーンアップしました。"
+      : landEval.noChanges
+        ? "Worktree に差分がないため Land 済みに更新し、Worktree をクリーンアップしました。"
+        : "Worktree と一時ブランチは既に存在しないため Land 済みに同期しました。";
+
+    this.updateTask(taskId, (t) => {
+      t.landStatus = "landed";
+      t.landedBranch = targetBranch;
+      t.landedCommit = commitHash;
+      t.worktreePath = null;
+      t.worktreeBranch = null;
+      t.landError = null;
+      t.conflictFiles = undefined;
+      t.conflictParentHead = null;
+      t.conflictTargetBranch = null;
+      t.autoResolveConflictAttempts = undefined;
+      t.currentStep = landEval.alreadyMerged
+        ? targetBranch
+          ? `Landed → ${targetBranch}`
+          : "Landed"
+        : "変更なし (Worktree 削除済み)";
+      t.activities.push({
+        id: crypto.randomUUID(),
+        kind: "system",
+        title: activityTitle,
+        detail: message,
+        timestamp: now,
+      });
+      t.updatedAt = now;
+    });
+    this.invalidateTaskGitCache(taskId);
+
+    if (task.projectPath) {
+      const refreshedBranch = await getGitBranchAsync(task.projectPath);
+      this.projects = this.projects.map((p) =>
+        p.path === task.projectPath || (task.projectId && p.id === task.projectId)
+          ? { ...p, gitBranch: refreshedBranch }
+          : p,
+      );
+    }
+
+    if (options?.persistAndBroadcast) {
+      this.persist();
+      this.broadcastSnapshot();
+    }
+
+    return {
+      updated: true,
+      alreadyLanded: true,
+      eval: landEval,
+      message,
+    };
+  }
+
   public syncTaskLandStatus(taskId: string): SyncTaskLandStatusResult {
     const task = this.tasks.find((t) => t.id === taskId);
     if (!task) {
@@ -4501,6 +4755,44 @@ export class ConductorController {
     };
   }
 
+  public async syncTaskLandStatusAsync(taskId: string): Promise<SyncTaskLandStatusResult> {
+    const task = this.tasks.find((t) => t.id === taskId);
+    if (!task) {
+      return {
+        ok: false,
+        updated: false,
+        reason: "error",
+        message: "タスクが見つかりませんでした。",
+      };
+    }
+    if (task.status === "running" || this.hasActiveWorkerForTask(task)) {
+      return {
+        ok: false,
+        updated: false,
+        landStatus: task.landStatus,
+        reason: "error",
+        message: "ワーカーが実行中のため Land 状態を再確認できません。",
+      };
+    }
+    const outcome = await this.reconcileTaskLandStatusInternalAsync(taskId, {
+      allowNoChanges: true,
+      allowMissingWorktree: true,
+      persistAndBroadcast: true,
+    });
+    const latest = this.tasks.find((t) => t.id === taskId) ?? task;
+    return {
+      ok: true,
+      updated: outcome.updated,
+      landStatus: latest.landStatus,
+      reason: outcome.updated
+        ? (outcome.eval?.reason ?? "no_changes")
+        : outcome.alreadyLanded
+          ? "already_landed"
+          : "unlanded",
+      message: outcome.message,
+    };
+  }
+
   public reconcileAllUnlandedTasks(options?: { allowNoChanges?: boolean }): number {
     let updatedCount = 0;
     for (const task of [...this.tasks]) {
@@ -4513,6 +4805,33 @@ export class ConductorController {
         continue;
       }
       const outcome = this.reconcileTaskLandStatusInternal(task.id, {
+        allowNoChanges: Boolean(options?.allowNoChanges),
+        allowMissingWorktree: true,
+        persistAndBroadcast: false,
+      });
+      if (outcome.updated) {
+        updatedCount += 1;
+      }
+    }
+    if (updatedCount > 0) {
+      this.persist();
+      this.broadcastSnapshot();
+    }
+    return updatedCount;
+  }
+
+  public async reconcileAllUnlandedTasksAsync(options?: { allowNoChanges?: boolean }): Promise<number> {
+    let updatedCount = 0;
+    for (const task of [...this.tasks]) {
+      if (
+        task.status === "running" ||
+        task.status === "queued" ||
+        this.hasActiveWorkerForTask(task) ||
+        !requiresLandBeforeDone(task)
+      ) {
+        continue;
+      }
+      const outcome = await this.reconcileTaskLandStatusInternalAsync(task.id, {
         allowNoChanges: Boolean(options?.allowNoChanges),
         allowMissingWorktree: true,
         persistAndBroadcast: false,
@@ -4635,47 +4954,189 @@ export class ConductorController {
     this.broadcastSnapshot();
   }
 
+  private invalidateTaskGitCache(taskId?: string): void {
+    if (taskId) {
+      this.taskGitStatusCache.delete(taskId);
+      this.taskWorktreeStatusCache.delete(taskId);
+      return;
+    }
+    this.taskGitStatusCache.clear();
+    this.taskWorktreeStatusCache.clear();
+  }
+
   public async deleteTask(taskId: string): Promise<void> {
     this.pendingAutoResumeTaskIds = this.pendingAutoResumeTaskIds.filter((id) => id !== taskId);
     await this.stopTaskWorker(taskId);
     this.subagentManager.clearTask(taskId);
     const task = this.tasks.find((t) => t.id === taskId);
     if (task && (task.worktreePath || task.worktreeBranch)) {
-      removeTaskWorktree({
+      await removeTaskWorktreeAsync({
         parentPath: task.projectPath,
         worktreePath: task.worktreePath,
         worktreeBranch: task.worktreeBranch,
         deleteBranch: task.landStatus !== "pushed" && task.landStatus !== "pr_created",
       });
     }
+    this.invalidateTaskGitCache(taskId);
     this.tasks = this.tasks.filter((t) => t.id !== taskId);
     this.persist();
     this.broadcastSnapshot();
   }
 
-  public getTaskGitStatus(taskId: string): string | null {
+  public async getTaskGitStatus(taskId: string): Promise<string | null> {
     const task = this.tasks.find((t) => t.id === taskId);
     if (!task) return null;
-    const targetDir =
-      task.worktreePath && fs.existsSync(task.worktreePath) ? task.worktreePath : task.projectPath;
-    if (!targetDir) return null;
-    return getGitStatusSummary(targetDir);
+
+    const nowMs = this.now();
+    const cached = this.taskGitStatusCache.get(taskId);
+    if (cached && nowMs < cached.expiresAt) {
+      return cached.value;
+    }
+
+    const inFlight = this.taskGitStatusInFlight.get(taskId);
+    if (inFlight) {
+      return inFlight;
+    }
+
+    const run = (async (): Promise<string | null> => {
+      let targetDir = task.projectPath;
+      if (task.worktreePath) {
+        try {
+          await fs.promises.access(task.worktreePath);
+          targetDir = task.worktreePath;
+        } catch {
+          targetDir = task.projectPath;
+        }
+      }
+      if (!targetDir) return null;
+      const status = await getGitStatusSummaryAsync(targetDir);
+      this.taskGitStatusCache.set(taskId, {
+        value: status,
+        expiresAt: this.now() + 1_500,
+      });
+      return status;
+    })();
+
+    this.taskGitStatusInFlight.set(taskId, run);
+    try {
+      return await run;
+    } finally {
+      if (this.taskGitStatusInFlight.get(taskId) === run) {
+        this.taskGitStatusInFlight.delete(taskId);
+      }
+    }
   }
 
-  public getTaskWorktreeStatus(taskId: string): TaskWorktreeStatus | null {
+  public async getTaskWorktreeStatus(taskId: string): Promise<TaskWorktreeStatus | null> {
     const task = this.tasks.find((t) => t.id === taskId);
     if (!task) return null;
+
+    const nowMs = this.now();
+    const cached = this.taskWorktreeStatusCache.get(taskId);
+    if (cached && nowMs < cached.expiresAt) {
+      return cached.value;
+    }
+
+    const inFlight = this.taskWorktreeStatusInFlight.get(taskId);
+    if (inFlight) {
+      return inFlight;
+    }
+
     const effectiveMode = this.getEffectiveIntegrationModeForProject(task.projectId, task.projectPath);
-    return inspectTaskWorktree({
-      parentPath: task.projectPath,
-      worktreePath: task.worktreePath,
-      worktreeBranch: task.worktreeBranch,
-      baseCommit: task.baseCommit,
-      taskTitle: task.title,
-      taskNumber: task.taskNumber,
-      taskId: task.id,
-      effectiveMode,
+    const run = (async (): Promise<TaskWorktreeStatus | null> => {
+      const status = await inspectTaskWorktreeAsync({
+        parentPath: task.projectPath,
+        worktreePath: task.worktreePath,
+        worktreeBranch: task.worktreeBranch,
+        baseCommit: task.baseCommit,
+        taskTitle: task.title,
+        taskNumber: task.taskNumber,
+        taskId: task.id,
+        effectiveMode,
+      });
+      this.taskWorktreeStatusCache.set(taskId, {
+        value: status,
+        expiresAt: this.now() + 1_500,
+      });
+      return status;
+    })();
+
+    this.taskWorktreeStatusInFlight.set(taskId, run);
+    try {
+      return await run;
+    } finally {
+      if (this.taskWorktreeStatusInFlight.get(taskId) === run) {
+        this.taskWorktreeStatusInFlight.delete(taskId);
+      }
+    }
+  }
+
+  public async provisionWorktreeForTaskAsync(
+    taskId: string,
+    project: Project,
+  ): Promise<{
+    cwd: string;
+    created: boolean;
+    worktreePath: string | null;
+    worktreeBranch: string | null;
+  }> {
+    const existing = this.tasks.find((t) => t.id === taskId);
+    if (existing?.worktreePath) {
+      try {
+        await fs.promises.access(existing.worktreePath);
+        return {
+          cwd: existing.worktreePath,
+          created: false,
+          worktreePath: existing.worktreePath,
+          worktreeBranch: existing.worktreeBranch ?? null,
+        };
+      } catch {
+        // fall through to recreate
+      }
+    }
+
+    const res = await createTaskWorktreeAsync({
+      projectPath: project.path,
+      projectName: project.name,
+      worktreesBaseDir: this.store.worktreesDir,
+      taskId,
+      taskNumber: existing?.taskNumber,
     });
+
+    if (res.created && res.worktreePath && res.worktreeBranch) {
+      this.updateTask(taskId, (t) => {
+        t.worktreePath = res.worktreePath;
+        t.worktreeBranch = res.worktreeBranch;
+        t.baseBranch = res.baseBranch ?? null;
+        t.baseCommit = res.baseCommit ?? null;
+        t.landStatus = "unlanded";
+        t.landedBranch = null;
+        t.landedCommit = null;
+        t.prUrl = null;
+        t.landError = null;
+        t.conflictFiles = undefined;
+        t.conflictParentHead = null;
+        t.conflictTargetBranch = null;
+        t.autoResolveConflictAttempts = undefined;
+        t.updatedAt = new Date().toISOString();
+      });
+      this.invalidateTaskGitCache(taskId);
+      this.persist();
+      this.broadcastSnapshot();
+      return {
+        cwd: res.cwd,
+        created: true,
+        worktreePath: res.worktreePath,
+        worktreeBranch: res.worktreeBranch,
+      };
+    }
+
+    return {
+      cwd: project.path,
+      created: false,
+      worktreePath: null,
+      worktreeBranch: null,
+    };
   }
 
   public provisionWorktreeForTask(
@@ -4753,13 +5214,14 @@ export class ConductorController {
       task.landStatus === "landed" ||
       task.landStatus === "pushed" ||
       task.landStatus === "pr_created";
-    const res = removeTaskWorktree({
+    const res = await removeTaskWorktreeAsync({
       parentPath: task.projectPath,
       worktreePath: task.worktreePath,
       worktreeBranch: task.worktreeBranch,
       deleteBranch: task.landStatus !== "pushed" && task.landStatus !== "pr_created",
     });
     if (res.ok) {
+      this.invalidateTaskGitCache(taskId);
       this.updateTask(taskId, (t) => {
         t.worktreePath = null;
         if (!preserveLandedState) {
@@ -4837,7 +5299,7 @@ export class ConductorController {
 
     if (!initialTask.worktreePath && !initialTask.worktreeBranch) {
       if (requiresLandBeforeDone(initialTask)) {
-        const reconciled = this.reconcileTaskLandStatusInternal(taskId, {
+        const reconciled = await this.reconcileTaskLandStatusInternalAsync(taskId, {
           allowNoChanges: true,
           allowMissingWorktree: true,
           persistAndBroadcast: false,
@@ -4892,7 +5354,7 @@ export class ConductorController {
       });
       this.broadcastSnapshot();
 
-      const result = landTaskWorktree({
+      const result = await landTaskWorktreeAsync({
         parentPath: task.projectPath,
         worktreePath: task.worktreePath ?? "",
         worktreeBranch: task.worktreeBranch ?? "",
@@ -4905,6 +5367,7 @@ export class ConductorController {
         mode: effectiveMode,
         createPr: options?.createPr ?? false,
       });
+      this.invalidateTaskGitCache(taskId);
 
       const now = new Date().toISOString();
       this.updateTask(taskId, (t) => {
@@ -4988,7 +5451,7 @@ export class ConductorController {
 
       // Refresh parent project's active gitBranch so sidebar & settings immediately reflect branch changes
       if (task.projectPath) {
-        const refreshedBranch = getGitBranch(task.projectPath);
+        const refreshedBranch = await getGitBranchAsync(task.projectPath);
         this.projects = this.projects.map((p) =>
           p.path === task.projectPath || (task.projectId && p.id === task.projectId)
             ? { ...p, gitBranch: refreshedBranch }
@@ -5133,7 +5596,7 @@ export class ConductorController {
         name: task.projectName,
         path: task.projectPath,
         colorHex: "#6366F1",
-        gitBranch: getGitBranch(task.projectPath),
+        gitBranch: await getGitBranchAsync(task.projectPath),
         addedAt: task.createdAt,
       };
 
@@ -5345,7 +5808,7 @@ export class ConductorController {
       });
       this.broadcastSnapshot();
 
-      const result = landTaskWorktree({
+      const result = await landTaskWorktreeAsync({
         parentPath: task.projectPath,
         worktreePath: task.worktreePath ?? "",
         worktreeBranch: task.worktreeBranch ?? "",
@@ -5358,9 +5821,10 @@ export class ConductorController {
         mode: effectiveMode,
         createPr: false,
       });
+      this.invalidateTaskGitCache(taskId);
 
       if (task.projectPath) {
-        const refreshedBranch = getGitBranch(task.projectPath);
+        const refreshedBranch = await getGitBranchAsync(task.projectPath);
         this.projects = this.projects.map((p) =>
           p.path === task.projectPath || (task.projectId && p.id === task.projectId)
             ? { ...p, gitBranch: refreshedBranch }
@@ -5554,7 +6018,7 @@ export class ConductorController {
     }
 
     const targetBranch =
-      task.conflictTargetBranch ?? getGitBranch(task.projectPath) ?? task.baseBranch ?? "HEAD";
+      task.conflictTargetBranch ?? (await getGitBranchAsync(task.projectPath)) ?? task.baseBranch ?? "HEAD";
     const conflictFiles = task.conflictFiles ?? [];
 
     // Reset attempt counter so manual trigger gets a fresh full retry budget (1/2, then up to 2/2)
@@ -5867,7 +6331,7 @@ export class ConductorController {
       case "register_project": {
         const p = asString(args.path);
         if (!p) return { text: "Missing path", isError: true };
-        const proj = this.registerProject(p, asString(args.name) ?? undefined);
+        const proj = await this.registerProjectAsync(p, asString(args.name) ?? undefined);
         if (!proj) return { text: `Directory does not exist: ${p}`, isError: true };
         this.recordMcpMentionAssociation(
           "register_project",
@@ -5881,9 +6345,9 @@ export class ConductorController {
       case "scan_directory_projects": {
         const dir = asString(args.directory);
         if (!dir) return { text: "Missing directory", isError: true };
-        const canonical = canonicalDirectory(dir);
+        const canonical = await canonicalDirectoryAsync(dir);
         if (!canonical) return { text: `Directory does not exist: ${dir}`, isError: true };
-        const added = this.scanDirectoryAndRegisterProjects(canonical);
+        const added = await this.scanDirectoryAndRegisterProjectsAsync(canonical);
         return {
           text: JSON.stringify(
             {
@@ -6124,7 +6588,7 @@ export class ConductorController {
           context,
         );
 
-        const wt = this.provisionWorktreeForTask(task.id, project);
+        const wt = await this.provisionWorktreeForTaskAsync(task.id, project);
         const workerCwd = wt.cwd;
         const canUseSubagents =
           this.subagentGuardrails.enabled && Boolean(this.mcpServer?.getWorkerUrl());
@@ -6272,6 +6736,9 @@ export class ConductorController {
         const recentTranscriptExcerpt = transcriptPath
           ? readRecentAgyTranscriptExcerpt(transcriptPath)
           : null;
+        const [gitStatus, gitDiffStat] = gitDir
+          ? await Promise.all([getGitStatusSummaryAsync(gitDir), getGitDiffStatAsync(gitDir)])
+          : [null, null];
         return {
           text: JSON.stringify(
             {
@@ -6281,8 +6748,8 @@ export class ConductorController {
               last_worker_prompt: truncateTaskText(task.lastWorkerPrompt, 2000),
               worktree_path: gitDir,
               latest_output: task.latestOutput.slice(-4000),
-              git_status: gitDir ? getGitStatusSummary(gitDir) : null,
-              git_diff_stat: gitDir ? getGitDiffStat(gitDir) : null,
+              git_status: gitStatus,
+              git_diff_stat: gitDiffStat,
               transcript_path: transcriptPath,
               recent_transcript_excerpt: recentTranscriptExcerpt,
               recent_activities: task.activities.slice(-20),
@@ -6843,7 +7310,7 @@ export class ConductorController {
         name: task.projectName,
         path: existingProjectPath,
         colorHex: "#6366F1",
-        gitBranch: getGitBranch(existingProjectPath),
+        gitBranch: await getGitBranchAsync(existingProjectPath),
         addedAt: task.createdAt,
       };
 
@@ -8248,6 +8715,69 @@ export class ConductorController {
   }
 
   private persist(): void {
+    this.syncActiveChatSession(false);
+    this.lastPersistedBrowserKey = this.computePersistedBrowserKey();
+    if (!this.asyncPersist) {
+      const result = this.store.save(this.buildPersistedState());
+      if (result.ok && result.mergedExternalChanges) {
+        this.applyMergedExternalState(result.state);
+        this.scheduleBroadcast();
+      }
+      return;
+    }
+
+    this.persistDirty = true;
+    if (this.persistTimer) return;
+    this.persistTimer = setTimeout(() => {
+      this.persistTimer = null;
+      void this.flushPersistAsync();
+    }, this.persistDebounceMs);
+    this.persistTimer.unref?.();
+  }
+
+  public async flushPersistAsync(): Promise<void> {
+    if (this.persistTimer) {
+      clearTimeout(this.persistTimer);
+      this.persistTimer = null;
+    }
+    if (this.persistInFlight) {
+      await this.persistInFlight;
+      if (this.persistDirty) {
+        await this.flushPersistAsync();
+      }
+      return;
+    }
+    if (!this.persistDirty) return;
+
+    const run = (async () => {
+      while (this.persistDirty && !this.isShuttingDown) {
+        this.persistDirty = false;
+        this.syncActiveChatSession(false);
+        this.lastPersistedBrowserKey = this.computePersistedBrowserKey();
+        const result = await this.store.saveAsync(this.buildPersistedState());
+        if (result.ok && result.mergedExternalChanges) {
+          this.applyMergedExternalState(result.state);
+          this.scheduleBroadcast();
+        }
+      }
+    })();
+
+    this.persistInFlight = run;
+    try {
+      await run;
+    } finally {
+      if (this.persistInFlight === run) {
+        this.persistInFlight = null;
+      }
+    }
+  }
+
+  public flushPersistSync(): void {
+    if (this.persistTimer) {
+      clearTimeout(this.persistTimer);
+      this.persistTimer = null;
+    }
+    this.persistDirty = false;
     this.syncActiveChatSession(false);
     this.lastPersistedBrowserKey = this.computePersistedBrowserKey();
     const result = this.store.save(this.buildPersistedState());

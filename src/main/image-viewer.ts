@@ -378,3 +378,133 @@ export function readLocalImageFile(
     };
   }
 }
+
+export async function inspectLocalImageFileAsync(
+  input: string,
+  baseFilePath?: string,
+): Promise<InspectedLocalImage> {
+  const resolved = resolveLocalImagePath(input, baseFilePath);
+  if (!resolved.ok) {
+    return { ok: false, filePath: input, error: resolved.error, errorCode: "invalid" };
+  }
+
+  let targetPath = resolved.filePath;
+
+  let realPath: string;
+  try {
+    realPath = await fs.promises.realpath(targetPath);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === "ENOENT") {
+      const repoFallback = resolveRepoRootFallback(input, baseFilePath);
+      if (repoFallback) {
+        targetPath = repoFallback;
+        try {
+          realPath = await fs.promises.realpath(targetPath);
+        } catch (fallbackErr) {
+          const fallbackCode = (fallbackErr as NodeJS.ErrnoException)?.code;
+          return {
+            ok: false,
+            filePath: targetPath,
+            error: `画像ファイルにアクセスできません: ${(fallbackErr as Error).message}`,
+            errorCode: fallbackCode === "EACCES" || fallbackCode === "EPERM" ? "forbidden" : "io_error",
+          };
+        }
+      } else {
+        return {
+          ok: false,
+          filePath: targetPath,
+          error: "画像ファイルが見つかりません。",
+          errorCode: "not_found",
+        };
+      }
+    } else {
+      return {
+        ok: false,
+        filePath: targetPath,
+        error: `画像ファイルにアクセスできません: ${(err as Error).message}`,
+        errorCode: code === "EACCES" || code === "EPERM" ? "forbidden" : "io_error",
+      };
+    }
+  }
+
+  const mimeType = getMimeTypeForImagePath(realPath);
+  if (!mimeType) {
+    return {
+      ok: false,
+      filePath: targetPath,
+      error: "リンク先が画像ファイルではないため読み込みを拒否しました。",
+      errorCode: "forbidden",
+    };
+  }
+
+  let stat: fs.Stats;
+  try {
+    stat = await fs.promises.stat(realPath);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    return {
+      ok: false,
+      filePath: targetPath,
+      error: `画像情報を取得できません: ${(err as Error).message}`,
+      errorCode: code === "EACCES" || code === "EPERM" ? "forbidden" : "io_error",
+    };
+  }
+
+  if (!stat.isFile()) {
+    return {
+      ok: false,
+      filePath: targetPath,
+      error: "指定されたパスは通常ファイルではありません。",
+      errorCode: "invalid",
+    };
+  }
+
+  if (stat.size > MAX_IMAGE_FILE_BYTES) {
+    return {
+      ok: false,
+      filePath: targetPath,
+      error: `画像サイズが大きすぎます (上限 ${(MAX_IMAGE_FILE_BYTES / (1024 * 1024)).toFixed(0)}MB)。`,
+      errorCode: "too_large",
+    };
+  }
+
+  return {
+    ok: true,
+    filePath: targetPath,
+    realPath,
+    fileName: path.basename(targetPath),
+    mimeType,
+    sizeBytes: stat.size,
+    mtimeMs: stat.mtimeMs,
+  };
+}
+
+export async function readLocalImageFileAsync(
+  input: string,
+  baseFilePath?: string,
+): Promise<ImageReadResult> {
+  const inspected = await inspectLocalImageFileAsync(input, baseFilePath);
+  if (!inspected.ok) {
+    return { ok: false, filePath: inspected.filePath, error: inspected.error };
+  }
+
+  try {
+    const buf = await fs.promises.readFile(inspected.realPath);
+    const dataUrl = `data:${inspected.mimeType};base64,${buf.toString("base64")}`;
+    return {
+      ok: true,
+      filePath: inspected.filePath,
+      fileName: inspected.fileName,
+      dataUrl,
+      mimeType: inspected.mimeType,
+      sizeBytes: inspected.sizeBytes,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      filePath: inspected.filePath,
+      error: `画像を読み込めませんでした: ${(err as Error).message}`,
+    };
+  }
+}

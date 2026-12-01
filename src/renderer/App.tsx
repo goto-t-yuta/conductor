@@ -11,6 +11,7 @@ import type {
   Project,
   ProjectFileEntry,
   RightPaneMode,
+  UsageRecord,
 } from "../shared/types.js";
 import { classifyProjectFile, formatFileTreeIpcError } from "../shared/file-tree.js";
 import { resolveUiLocale, t } from "../shared/i18n.js";
@@ -153,6 +154,7 @@ function normalizeUrlForCompare(raw: string): string {
 
 const EMPTY_APP_TASKS: AgentTask[] = [];
 const EMPTY_APP_PROJECTS: Project[] = [];
+const EMPTY_APP_USAGE_RECORDS: UsageRecord[] = [];
 
 export const App: React.FC = () => {
   const [snapshot, setSnapshot] = useState<AppSnapshot | null>(null);
@@ -326,18 +328,20 @@ export const App: React.FC = () => {
   useEffect(() => {
     if (!snapshot) return;
     const readbackEnabled = Boolean(snapshot.voiceReadbackEnabled);
+    if (!readbackEnabled) {
+      if (voiceTrackerRef.current.initialized) {
+        voiceTrackerRef.current = createInitialVoiceReadbackTracker();
+      }
+      return;
+    }
     const { nextState, utterances } = collectVoiceReadbackUtterances(voiceTrackerRef.current, {
       sessionId: snapshot.activeChatSessionId,
       messages: snapshot.messages,
-      tasks: snapshot.tasks,
+      tasks: snapshotRef.current?.tasks ?? EMPTY_APP_TASKS,
       preferredLanguage: snapshot.preferredLanguage,
       readbackEnabled,
     });
     voiceTrackerRef.current = nextState;
-
-    if (!readbackEnabled) {
-      return;
-    }
 
     if (utterances.length > 0) {
       voiceQueueRef.current.push(...utterances);
@@ -346,7 +350,6 @@ export const App: React.FC = () => {
   }, [
     snapshot?.activeChatSessionId,
     snapshot?.messages,
-    snapshot?.tasks,
     snapshot?.preferredLanguage,
     snapshot?.voiceReadbackEnabled,
     drainVoiceQueue,
@@ -549,7 +552,7 @@ export const App: React.FC = () => {
         codeTabs,
         terminalTabs,
         projects: snapshot.projects,
-        tasks: snapshot.tasks,
+        tasks: stableMentionTasks,
         pendingMarkdownPaths: pendingRestoreMdPathsRef.current,
       });
 
@@ -572,7 +575,7 @@ export const App: React.FC = () => {
   }, [
     snapshot?.browserTabs,
     snapshot?.projects,
-    snapshot?.tasks,
+    stableMentionTasks,
     mdTabs,
     imageTabs,
     codeTabs,
@@ -635,15 +638,18 @@ export const App: React.FC = () => {
     [switcherData.all, activeProjectScope, activeProjectTabs.length],
   );
 
+  const activeProjectIdRef = useRef<string | null>(null);
+  activeProjectIdRef.current = activeProjectItem.project?.id ?? null;
+
   const projectRecentMdFiles = useMemo(
     () =>
       filterRecentFilesForProject(
         recentMdFiles,
         activeProjectScope,
-        snapshot?.projects ?? [],
-        snapshot?.tasks ?? [],
+        snapshot?.projects ?? EMPTY_APP_PROJECTS,
+        stableMentionTasks,
       ),
-    [recentMdFiles, activeProjectScope, snapshot?.projects, snapshot?.tasks],
+    [recentMdFiles, activeProjectScope, snapshot?.projects, stableMentionTasks],
   );
 
   const activeMdPath =
@@ -1264,13 +1270,13 @@ export const App: React.FC = () => {
       image: MarkdownOpenedImage,
       context?: { message?: ChatMessage; projectId?: string | null },
     ) => {
-      const fallbackProjectId = context?.projectId ?? activeProjectItem.project?.id ?? null;
+      const fallbackProjectId = context?.projectId ?? activeProjectIdRef.current ?? null;
       handleOpenImageAttachment(buildAttachmentFromMarkdownImage(image), {
         message: context?.message,
         projectId: fallbackProjectId,
       });
     },
-    [activeProjectItem.project?.id, handleOpenImageAttachment],
+    [handleOpenImageAttachment],
   );
 
   const handleImageLoadError = useCallback(
@@ -2363,6 +2369,178 @@ export const App: React.FC = () => {
     }
   }, [appUpdate?.latestRelease?.tagName]);
 
+  const selectedTask = useMemo(
+    () =>
+      snapshot && selectedTaskId
+        ? snapshot.tasks.find((t) => t.id === selectedTaskId) ?? null
+        : null,
+    [snapshot, selectedTaskId],
+  );
+
+  const selectedTaskProject = useMemo(
+    () =>
+      snapshot && selectedTask
+        ? snapshot.projects.find(
+            (p) =>
+              p.id === selectedTask.projectId ||
+              p.name.toLowerCase() === selectedTask.projectName.toLowerCase(),
+          ) ?? null
+        : null,
+    [snapshot, selectedTask],
+  );
+
+  const selectedTaskRef = useRef<AgentTask | null>(selectedTask);
+  selectedTaskRef.current = selectedTask;
+  const selectedTaskProjectRef = useRef<Project | null>(selectedTaskProject);
+  selectedTaskProjectRef.current = selectedTaskProject;
+
+  // Stable callbacks for TaskInspectorModal (prevents React.memo invalidation on chat ticks)
+  const handleCloseTaskInspector = useCallback(() => setSelectedTaskId(null), []);
+  const handleInspectorUpdateStatus = useCallback(
+    (st: AgentTaskStatus) => {
+      const task = selectedTaskRef.current;
+      if (!task) return;
+      return handleUpdateTaskStatus(task.id, st);
+    },
+    [handleUpdateTaskStatus],
+  );
+  const handleInspectorOpenPreviewUrl = useCallback(
+    (url: string) => {
+      const task = selectedTaskRef.current;
+      if (!task) return;
+      void handleOpenUrlInBrowser(url, { task });
+    },
+    [handleOpenUrlInBrowser],
+  );
+  const handleInspectorOpenMarkdownFile = useCallback(
+    (target: string, base?: string) => {
+      handleOpenMarkdownFile(target, base, {
+        fallbackProjectId: selectedTaskProjectRef.current?.id ?? null,
+      });
+    },
+    [handleOpenMarkdownFile],
+  );
+  const handleInspectorOpenImage = useCallback(
+    (image: MarkdownOpenedImage) => {
+      handleOpenMarkdownImage(image, {
+        projectId: selectedTaskProjectRef.current?.id ?? null,
+      });
+    },
+    [handleOpenMarkdownImage],
+  );
+  const handleInspectorMentionInChat = useCallback(() => {
+    const task = selectedTaskRef.current;
+    if (!task) return;
+    handleMentionTask(task);
+  }, [handleMentionTask]);
+  const handleInspectorStopWorker = useCallback(() => {
+    const task = selectedTaskRef.current;
+    if (!task) return;
+    void window.conductor.stopTaskWorker(task.id);
+  }, []);
+  const handleInspectorLandTask = useCallback((opts?: { createPr?: boolean }) => {
+    const task = selectedTaskRef.current;
+    if (!task) return Promise.resolve();
+    return window.conductor.landTask(task.id, opts);
+  }, []);
+  const handleInspectorSyncLandStatus = useCallback(() => {
+    const task = selectedTaskRef.current;
+    if (!task) return Promise.resolve();
+    return window.conductor.syncTaskLandStatus(task.id);
+  }, []);
+  const handleInspectorForceMarkDone = useCallback(() => {
+    const task = selectedTaskRef.current;
+    if (!task) return;
+    return handleUpdateTaskStatus(task.id, "done", { force: true });
+  }, [handleUpdateTaskStatus]);
+  const handleInspectorResolveConflict = useCallback(() => {
+    const task = selectedTaskRef.current;
+    if (!task) return Promise.resolve();
+    return window.conductor.resolveTaskConflictWithAI(task.id);
+  }, []);
+  const handleInspectorCleanupWorktree = useCallback(async () => {
+    const task = selectedTaskRef.current;
+    if (!task) return;
+    await window.conductor.cleanupTaskWorktree(task.id);
+  }, []);
+  const handleInspectorGetSubagentDetail = useCallback((subagentId: string) => {
+    const task = selectedTaskRef.current;
+    if (!task) return Promise.resolve(null);
+    return window.conductor.getSubagentDetail(task.id, subagentId);
+  }, []);
+  const handleInspectorCancelSubagent = useCallback((subagentId: string) => {
+    const task = selectedTaskRef.current;
+    if (!task) return Promise.resolve();
+    return window.conductor.cancelSubagent(task.id, subagentId);
+  }, []);
+
+  // Stable callbacks for SettingsModal (prevents React.memo invalidation during streaming)
+  const handleCloseSettingsModal = useCallback(() => setSettingsModalTab(null), []);
+  const handleClearUsage = useCallback(() => {
+    void window.conductor.clearUsageRecords();
+  }, []);
+  const handleUpdateUsageBudgets = useCallback(
+    (budgets: Parameters<typeof window.conductor.setUsageBudgets>[0]) => {
+      void window.conductor.setUsageBudgets(budgets);
+    },
+    [],
+  );
+  const handleUpdateSubagentGuardrails = useCallback(
+    (patch: Parameters<typeof window.conductor.setSubagentGuardrails>[0]) => {
+      void window.conductor.setSubagentGuardrails(patch);
+    },
+    [],
+  );
+  const handleRefreshProviderQuotas = useCallback(
+    () => window.conductor.refreshProviderQuotas(),
+    [],
+  );
+  const handleSetDefaultIntegrationMode = useCallback(
+    (mode: Parameters<typeof window.conductor.setDefaultIntegrationMode>[0]) => {
+      void window.conductor.setDefaultIntegrationMode(mode);
+    },
+    [],
+  );
+  const handleSetAutoLandOnComplete = useCallback((enabled: boolean) => {
+    void window.conductor.setAutoLandOnComplete(enabled);
+  }, []);
+  const handleSetProjectIntegrationMode = useCallback(
+    (
+      projectId: string,
+      mode: Parameters<typeof window.conductor.setProjectIntegrationMode>[1],
+    ) => {
+      void window.conductor.setProjectIntegrationMode(projectId, mode);
+    },
+    [],
+  );
+  const handleChangePreferredLanguage = useCallback(
+    (lang: Parameters<typeof window.conductor.setPreferredLanguage>[0]) => {
+      void window.conductor.setPreferredLanguage(lang);
+    },
+    [],
+  );
+  const handleSetVoiceReadbackEnabled = useCallback(
+    (enabled: boolean) => {
+      if (!enabled) {
+        handleStopSpeaking();
+      }
+      void window.conductor.setVoiceReadbackEnabled(enabled);
+    },
+    [handleStopSpeaking],
+  );
+  const handleSetRemoteAccessEnabled = useCallback((enabled: boolean) => {
+    void window.conductor.setRemoteAccessEnabled(enabled);
+  }, []);
+  const handleSetRemoteAccessPort = useCallback((port: number) => {
+    void window.conductor.setRemoteAccessPort(port);
+  }, []);
+  const handleRegenerateRemoteAccessToken = useCallback(() => {
+    void window.conductor.regenerateRemoteAccessToken();
+  }, []);
+  const handleRefreshRemoteAccessStatus = useCallback(() => {
+    void window.conductor.refreshRemoteAccessStatus();
+  }, []);
+
   if (!snapshot) {
     return (
       <div className="h-full w-full flex items-center justify-center text-[13px] text-zinc-400">
@@ -2370,18 +2548,6 @@ export const App: React.FC = () => {
       </div>
     );
   }
-
-  const selectedTask = selectedTaskId
-    ? snapshot.tasks.find((t) => t.id === selectedTaskId) ?? null
-    : null;
-
-  const selectedTaskProject = selectedTask
-    ? snapshot.projects.find(
-        (p) =>
-          p.id === selectedTask.projectId ||
-          p.name.toLowerCase() === selectedTask.projectName.toLowerCase(),
-      ) ?? null
-    : null;
 
   const selectedTaskColor = selectedTaskProject?.colorHex ?? "#6366F1";
 
@@ -2595,32 +2761,20 @@ export const App: React.FC = () => {
           projectColorHex={selectedTaskColor}
           defaultIntegrationMode={snapshot.defaultIntegrationMode}
           locale={uiLocale}
-          onClose={() => setSelectedTaskId(null)}
-          onUpdateStatus={(st) => handleUpdateTaskStatus(selectedTask.id, st)}
-          onOpenPreviewUrl={(url) => void handleOpenUrlInBrowser(url, { task: selectedTask })}
-          onOpenMarkdownFile={(target, base) =>
-            handleOpenMarkdownFile(target, base, {
-              fallbackProjectId: selectedTaskProject?.id ?? null,
-            })
-          }
-          onOpenImage={(image) =>
-            handleOpenMarkdownImage(image, { projectId: selectedTaskProject?.id ?? null })
-          }
-          onMentionInChat={() => handleMentionTask(selectedTask)}
-          onStopWorker={() => void window.conductor.stopTaskWorker(selectedTask.id)}
-          onLandTask={(opts) => window.conductor.landTask(selectedTask.id, opts)}
-          onSyncLandStatus={() => window.conductor.syncTaskLandStatus(selectedTask.id)}
-          onForceMarkDone={() => handleUpdateTaskStatus(selectedTask.id, "done", { force: true })}
-          onResolveConflictWithAI={() => window.conductor.resolveTaskConflictWithAI(selectedTask.id)}
-          onCleanupWorktree={async () => {
-            await window.conductor.cleanupTaskWorktree(selectedTask.id);
-          }}
-          onGetSubagentDetail={(subagentId) =>
-            window.conductor.getSubagentDetail(selectedTask.id, subagentId)
-          }
-          onCancelSubagent={(subagentId) =>
-            window.conductor.cancelSubagent(selectedTask.id, subagentId)
-          }
+          onClose={handleCloseTaskInspector}
+          onUpdateStatus={handleInspectorUpdateStatus}
+          onOpenPreviewUrl={handleInspectorOpenPreviewUrl}
+          onOpenMarkdownFile={handleInspectorOpenMarkdownFile}
+          onOpenImage={handleInspectorOpenImage}
+          onMentionInChat={handleInspectorMentionInChat}
+          onStopWorker={handleInspectorStopWorker}
+          onLandTask={handleInspectorLandTask}
+          onSyncLandStatus={handleInspectorSyncLandStatus}
+          onForceMarkDone={handleInspectorForceMarkDone}
+          onResolveConflictWithAI={handleInspectorResolveConflict}
+          onCleanupWorktree={handleInspectorCleanupWorktree}
+          onGetSubagentDetail={handleInspectorGetSubagentDetail}
+          onCancelSubagent={handleInspectorCancelSubagent}
         />
       )}
 
@@ -2636,48 +2790,25 @@ export const App: React.FC = () => {
           locale={uiLocale}
           projects={snapshot.projects}
           initialTab={settingsModalTab}
-          usageRecords={snapshot.usageRecords ?? []}
+          usageRecords={snapshot.usageRecords ?? EMPTY_APP_USAGE_RECORDS}
           usageBudgets={snapshot.usageBudgets}
           providerQuotas={snapshot.providerQuotas}
           subagentGuardrails={snapshot.subagentGuardrails}
-          onClearUsage={() => void window.conductor.clearUsageRecords()}
-          onUpdateUsageBudgets={(budgets) => void window.conductor.setUsageBudgets(budgets)}
-          onUpdateSubagentGuardrails={(patch) =>
-            void window.conductor.setSubagentGuardrails(patch)
-          }
-          onRefreshProviderQuotas={() => window.conductor.refreshProviderQuotas()}
-          onClose={() => setSettingsModalTab(null)}
-          onSetDefaultIntegrationMode={(mode) =>
-            void window.conductor.setDefaultIntegrationMode(mode)
-          }
-          onSetAutoLandOnComplete={(enabled) =>
-            void window.conductor.setAutoLandOnComplete(enabled)
-          }
-          onSetProjectIntegrationMode={(projectId, mode) =>
-            void window.conductor.setProjectIntegrationMode(projectId, mode)
-          }
-          onChangePreferredLanguage={(lang) =>
-            void window.conductor.setPreferredLanguage(lang)
-          }
-          onSetVoiceReadbackEnabled={(enabled) => {
-            if (!enabled) {
-              handleStopSpeaking();
-            }
-            void window.conductor.setVoiceReadbackEnabled(enabled);
-          }}
+          onClearUsage={handleClearUsage}
+          onUpdateUsageBudgets={handleUpdateUsageBudgets}
+          onUpdateSubagentGuardrails={handleUpdateSubagentGuardrails}
+          onRefreshProviderQuotas={handleRefreshProviderQuotas}
+          onClose={handleCloseSettingsModal}
+          onSetDefaultIntegrationMode={handleSetDefaultIntegrationMode}
+          onSetAutoLandOnComplete={handleSetAutoLandOnComplete}
+          onSetProjectIntegrationMode={handleSetProjectIntegrationMode}
+          onChangePreferredLanguage={handleChangePreferredLanguage}
+          onSetVoiceReadbackEnabled={handleSetVoiceReadbackEnabled}
           onSetVoiceAutoSend={updateVoiceAutoSend}
-          onSetRemoteAccessEnabled={(enabled) =>
-            void window.conductor.setRemoteAccessEnabled(enabled)
-          }
-          onSetRemoteAccessPort={(port) =>
-            void window.conductor.setRemoteAccessPort(port)
-          }
-          onRegenerateRemoteAccessToken={() =>
-            void window.conductor.regenerateRemoteAccessToken()
-          }
-          onRefreshRemoteAccessStatus={() =>
-            void window.conductor.refreshRemoteAccessStatus()
-          }
+          onSetRemoteAccessEnabled={handleSetRemoteAccessEnabled}
+          onSetRemoteAccessPort={handleSetRemoteAccessPort}
+          onRegenerateRemoteAccessToken={handleRegenerateRemoteAccessToken}
+          onRefreshRemoteAccessStatus={handleRefreshRemoteAccessStatus}
           appUpdate={appUpdate}
           onCheckForUpdates={handleCheckForUpdates}
           onDownloadAndOpenUpdate={handleDownloadAndOpenUpdate}

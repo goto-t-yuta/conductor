@@ -294,6 +294,210 @@ export function writeLocalMarkdownFile(
   }
 }
 
+export async function readLocalMarkdownFileAsync(
+  input: string,
+  baseFilePath?: string,
+): Promise<MarkdownReadResult> {
+  const resolved = resolveLocalMarkdownPath(input, baseFilePath);
+  if (!resolved.ok) {
+    return { ok: false, filePath: input, error: resolved.error };
+  }
+
+  const targetPath = resolved.filePath;
+
+  let realPath: string;
+  try {
+    realPath = await fs.promises.realpath(targetPath);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === "ENOENT") {
+      return { ok: false, filePath: targetPath, error: "ファイルが見つかりません。" };
+    }
+    return {
+      ok: false,
+      filePath: targetPath,
+      error: `ファイルにアクセスできません: ${(err as Error).message}`,
+    };
+  }
+
+  if (!isAllowedMarkdownExtension(realPath)) {
+    return {
+      ok: false,
+      filePath: targetPath,
+      error: "リンク先が Markdown ファイルではないため読み込みを拒否しました。",
+    };
+  }
+
+  let stat: fs.Stats;
+  try {
+    stat = await fs.promises.stat(realPath);
+  } catch (err) {
+    return {
+      ok: false,
+      filePath: targetPath,
+      error: `ファイル情報の取得に失敗しました: ${(err as Error).message}`,
+    };
+  }
+
+  if (!stat.isFile()) {
+    return { ok: false, filePath: targetPath, error: "指定されたパスは通常のファイルではありません。" };
+  }
+
+  if (stat.size > MAX_MARKDOWN_FILE_BYTES) {
+    const mb = (stat.size / (1024 * 1024)).toFixed(1);
+    return {
+      ok: false,
+      filePath: targetPath,
+      error: `ファイルサイズが大きすぎます (${mb} MB / 上限 5 MB)。`,
+    };
+  }
+
+  try {
+    const content = await fs.promises.readFile(realPath, "utf8");
+    const document: MarkdownDocument = {
+      filePath: targetPath,
+      fileName: path.basename(targetPath),
+      content,
+      mtimeMs: stat.mtimeMs,
+      sizeBytes: stat.size,
+    };
+    return { ok: true, filePath: targetPath, document };
+  } catch (err) {
+    return {
+      ok: false,
+      filePath: targetPath,
+      error: `ファイルの読み込みに失敗しました: ${(err as Error).message}`,
+    };
+  }
+}
+
+export async function writeLocalMarkdownFileAsync(
+  input: string,
+  content: string,
+  baseFilePath?: string,
+): Promise<MarkdownWriteResult> {
+  if (typeof content !== "string") {
+    return {
+      ok: false,
+      filePath: input,
+      error: "書き込み内容が不正です。",
+    };
+  }
+
+  const contentBytes = Buffer.byteLength(content, "utf8");
+  if (contentBytes > MAX_MARKDOWN_FILE_BYTES) {
+    const mb = (contentBytes / (1024 * 1024)).toFixed(1);
+    return {
+      ok: false,
+      filePath: input,
+      error: `ファイルサイズが大きすぎます (${mb} MB / 上限 5 MB)。`,
+    };
+  }
+
+  const resolved = resolveLocalMarkdownPath(input, baseFilePath);
+  if (!resolved.ok) {
+    return { ok: false, filePath: input, error: resolved.error };
+  }
+
+  const targetPath = resolved.filePath;
+  let writeTarget = targetPath;
+
+  try {
+    const lstat = await fs.promises.lstat(targetPath);
+    if (lstat.isSymbolicLink()) {
+      let realPath: string;
+      try {
+        realPath = await fs.promises.realpath(targetPath);
+      } catch {
+        return {
+          ok: false,
+          filePath: targetPath,
+          error: "リンク先が見つからないため書き込みを拒否しました。",
+        };
+      }
+      if (!isAllowedMarkdownExtension(realPath)) {
+        return {
+          ok: false,
+          filePath: targetPath,
+          error: "リンク先が Markdown ファイルではないため書き込みを拒否しました。",
+        };
+      }
+      const targetStat = await fs.promises.stat(realPath);
+      if (!targetStat.isFile()) {
+        return {
+          ok: false,
+          filePath: targetPath,
+          error: "指定されたパスは通常のファイルではありません。",
+        };
+      }
+      writeTarget = realPath;
+    } else if (!lstat.isFile()) {
+      return {
+        ok: false,
+        filePath: targetPath,
+        error: "指定されたパスは通常のファイルではありません。",
+      };
+    } else {
+      const realPath = await fs.promises.realpath(targetPath);
+      if (!isAllowedMarkdownExtension(realPath)) {
+        return {
+          ok: false,
+          filePath: targetPath,
+          error: "リンク先が Markdown ファイルではないため書き込みを拒否しました。",
+        };
+      }
+      writeTarget = realPath;
+    }
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === "ENOENT") {
+      const parentDir = path.dirname(targetPath);
+      try {
+        const parentStat = await fs.promises.stat(parentDir);
+        if (!parentStat.isDirectory()) {
+          return {
+            ok: false,
+            filePath: targetPath,
+            error: "親ディレクトリが見つかりません。",
+          };
+        }
+      } catch {
+        return {
+          ok: false,
+          filePath: targetPath,
+          error: "親ディレクトリが見つかりません。",
+        };
+      }
+      writeTarget = targetPath;
+    } else {
+      return {
+        ok: false,
+        filePath: targetPath,
+        error: `ファイルにアクセスできません: ${(err as Error).message}`,
+      };
+    }
+  }
+
+  try {
+    await fs.promises.writeFile(writeTarget, content, "utf8");
+    const stat = await fs.promises.stat(writeTarget);
+    const document: MarkdownDocument = {
+      filePath: targetPath,
+      fileName: path.basename(targetPath),
+      content,
+      mtimeMs: stat.mtimeMs,
+      sizeBytes: stat.size,
+    };
+    return { ok: true, filePath: targetPath, document };
+  } catch (err) {
+    return {
+      ok: false,
+      filePath: targetPath,
+      error: `ファイルの保存に失敗しました: ${(err as Error).message}`,
+    };
+  }
+}
+
 export class MarkdownFileWatcher {
   private readonly onEvent: (event: MarkdownWatchEvent) => void;
   private readonly debounceMs: number;
