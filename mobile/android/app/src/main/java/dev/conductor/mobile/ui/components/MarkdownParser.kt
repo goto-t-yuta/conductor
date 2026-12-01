@@ -23,6 +23,7 @@ sealed interface MarkdownBlock {
         val poster: String? = null,
     ) : MarkdownBlock
     data class CodeBlock(val language: String?, val code: String) : MarkdownBlock
+    data class MathBlock(val latex: String) : MarkdownBlock
     data class Quote(val text: String) : MarkdownBlock
     data class BulletList(val items: List<ListItem>) : MarkdownBlock
     data class OrderedList(val items: List<OrderedListItem>) : MarkdownBlock
@@ -49,6 +50,7 @@ sealed interface InlineNode {
     data class BoldItalic(val children: List<InlineNode>) : InlineNode
     data class Strike(val children: List<InlineNode>) : InlineNode
     data class Code(val code: String) : InlineNode
+    data class Math(val latex: String, val displayMode: Boolean = false) : InlineNode
     data class Link(val label: String, val url: String) : InlineNode
     data class Image(val alt: String, val src: String, val title: String? = null) : InlineNode
     data class Video(
@@ -75,6 +77,10 @@ object MarkdownParser {
     private val htmlSourceTagRegex = Regex("""<source\b([^>]*?)/?>""", RegexOption.IGNORE_CASE)
     private val htmlAttrRegex = Regex("""([a-zA-Z_:][\w:.-]*)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))""")
     private val optionalTitleSuffixRegex = Regex("""^(.*?\S)\s+(?:"([^"\r\n]*)"|'([^'\r\n]*)')$""")
+    private val currencyOnlyRegex = Regex("""^\d{1,3}(?:,\d{3})+(?:\.\d+)?$""")
+    private val currencyProsePrefixRegex = Regex("""^\d[\d,]*(?:\.\d+)?(?:[\s\u3000]+[A-Za-z\u3040-\u30FF\u4E00-\u9FFF]|[\u3040-\u30FF\u4E00-\u9FFF])""")
+    private val cjkSentencePunctuationRegex = Regex("""[。、！？「」『』（）]""")
+    private val mathOperatorOrCommandChars = "\\=+-*/^_<>|{}[]()"
 
     private data class ParsedImageToken(
         val alt: String,
@@ -126,7 +132,20 @@ object MarkdownParser {
                     codeLines.add(lines[i])
                     i++
                 }
-                blocks.add(MarkdownBlock.CodeBlock(language = lang, code = codeLines.joinToString("\n")))
+                val joinedCode = codeLines.joinToString("\n")
+                if (lang.equals("math", ignoreCase = true) && joinedCode.isNotBlank()) {
+                    blocks.add(MarkdownBlock.MathBlock(latex = joinedCode.trim()))
+                } else {
+                    blocks.add(MarkdownBlock.CodeBlock(language = lang, code = joinedCode))
+                }
+                continue
+            }
+
+            // Display math block: $$...$$ (single-line) or $$\n...\n$$ (multi-line)
+            val displayMath = parseDisplayMathBlock(lines, i)
+            if (displayMath != null) {
+                blocks.add(MarkdownBlock.MathBlock(latex = displayMath.first))
+                i = displayMath.second
                 continue
             }
 
@@ -263,6 +282,7 @@ object MarkdownParser {
                 if (curTrimmed.isEmpty()) break
                 if (paraLines.isNotEmpty() && (
                         fenceOpenRegex.matches(cur) ||
+                            parseDisplayMathBlock(lines, i) != null ||
                             headingRegex.matches(curTrimmed) ||
                             dividerRegex.matches(cur) ||
                             parseStandaloneImageLine(curTrimmed) != null ||
@@ -301,8 +321,8 @@ object MarkdownParser {
         }
 
         while (i < n) {
-            // Backslash escape for common Markdown punctuation
-            if (text[i] == '\\' && i + 1 < n && text[i + 1] in "\\`*_{}[]()#+-.!~|") {
+            // Backslash escape for common Markdown punctuation (including \$ for literal dollars)
+            if (text[i] == '\\' && i + 1 < n && text[i + 1] in "\\`*_{}[]()#+-.!~|$") {
                 plainBuf.append(text[i + 1])
                 i += 2
                 continue
@@ -316,6 +336,31 @@ object MarkdownParser {
                     result.add(InlineNode.Code(text.substring(i + 1, end)))
                     i = end + 1
                     continue
+                }
+            }
+
+            // Inline / embedded LaTeX math: $$...$$ or $...$
+            if (text[i] == '$') {
+                if (text.startsWith("$$", i)) {
+                    val parsedDouble = parseDoubleDollarInlineMathAt(text, i)
+                    if (parsedDouble != null) {
+                        flushPlain()
+                        result.add(parsedDouble.first)
+                        i = parsedDouble.second
+                        continue
+                    }
+                    // Unclosed or empty $$ — treat literally so the second $ is not misparsed as inline math
+                    plainBuf.append("$$")
+                    i += 2
+                    continue
+                } else {
+                    val parsedSingle = parseSingleDollarInlineMathAt(text, i)
+                    if (parsedSingle != null) {
+                        flushPlain()
+                        result.add(parsedSingle.first)
+                        i = parsedSingle.second
+                        continue
+                    }
                 }
             }
 
@@ -767,6 +812,146 @@ object MarkdownParser {
         return -1
     }
 
+    private fun parseDisplayMathBlock(lines: List<String>, startLine: Int): Pair<String, Int>? {
+        val firstTrimmed = lines[startLine].trim()
+        if (!firstTrimmed.startsWith("$$")) return null
+
+        // Single-line display math: $$...$$ occupying the whole line
+        val sameLineClose = findUnescapedDoubleDollar(firstTrimmed, 2)
+        if (sameLineClose >= 0) {
+            if (sameLineClose == firstTrimmed.length - 2) {
+                val inner = firstTrimmed.substring(2, sameLineClose).trim()
+                if (inner.isNotEmpty()) {
+                    return inner to (startLine + 1)
+                }
+            }
+            // Line has $$...$$ followed by more text (e.g. `$$a$$ and $$b$$`), let inline parser handle it
+            return null
+        }
+
+        // Multi-line display math: starts with $$ (optional formula tail) and ends on a later line with $$
+        val bodyLines = mutableListOf<String>()
+        val firstTail = firstTrimmed.substring(2).trim()
+        if (firstTail.isNotEmpty()) {
+            bodyLines.add(firstTail)
+        }
+
+        var j = startLine + 1
+        while (j < lines.size) {
+            val curTrimmed = lines[j].trim()
+            val closeIdx = findUnescapedDoubleDollar(curTrimmed, 0)
+            if (closeIdx >= 0 && closeIdx == curTrimmed.length - 2) {
+                val closingHead = curTrimmed.substring(0, closeIdx).trimEnd()
+                if (closingHead.isNotEmpty()) {
+                    bodyLines.add(closingHead)
+                }
+                val joined = bodyLines.joinToString("\n").trim()
+                return if (joined.isNotEmpty()) joined to (j + 1) else null
+            }
+            bodyLines.add(lines[j])
+            j++
+        }
+
+        // Unclosed $$ — do not swallow remaining document
+        return null
+    }
+
+    private fun parseDoubleDollarInlineMathAt(text: String, startIndex: Int): Pair<InlineNode.Math, Int>? {
+        if (!text.startsWith("$$", startIndex)) return null
+        val closeIdx = findUnescapedDoubleDollar(text, startIndex + 2)
+        if (closeIdx < 0) return null
+        val rawInner = text.substring(startIndex + 2, closeIdx)
+        val trimmed = rawInner.trim()
+        if (trimmed.isEmpty()) return null
+        val isDisplay = rawInner.contains('\n') || (startIndex == 0 && closeIdx + 2 == text.length)
+        return InlineNode.Math(latex = trimmed, displayMode = isDisplay) to (closeIdx + 2)
+    }
+
+    private fun parseSingleDollarInlineMathAt(text: String, startIndex: Int): Pair<InlineNode.Math, Int>? {
+        val n = text.length
+        if (startIndex >= n || text[startIndex] != '$') return null
+        if (startIndex + 1 >= n || text[startIndex + 1] == '$') return null
+
+        // Do not open inline math immediately after an ASCII word/digit (e.g., USD$100, foo$bar$)
+        if (startIndex > 0 && isAsciiAlphanumeric(text[startIndex - 1])) return null
+
+        // Pandoc/GitHub rule: opening $ cannot be immediately followed by whitespace
+        if (text[startIndex + 1].isWhitespace()) return null
+
+        // Scan forward on the same line to the VERY FIRST unescaped $
+        var idx = startIndex + 1
+        var closeIdx = -1
+        while (idx < n) {
+            val ch = text[idx]
+            if (ch == '\n' || ch == '\r') break
+            if (ch == '$' && !isEscapedAt(text, idx)) {
+                closeIdx = idx
+                break
+            }
+            idx++
+        }
+        if (closeIdx <= startIndex + 1) return null
+
+        // Do not match against a $$ opener
+        if (closeIdx + 1 < n && text[closeIdx + 1] == '$') return null
+
+        // Pandoc/GitHub rule: closing $ cannot be immediately preceded by whitespace
+        if (text[closeIdx - 1].isWhitespace()) return null
+
+        // Pandoc/GitHub rule: closing $ cannot be immediately followed by an ASCII digit
+        // Prevents currency ranges like `$10,000〜$20,000`, `$5-$10`, `$100/$200`
+        if (closeIdx + 1 < n && text[closeIdx + 1] in '0'..'9') return null
+
+        val rawLatex = text.substring(startIndex + 1, closeIdx)
+        if (looksLikeCurrencyFalsePositive(rawLatex)) return null
+
+        return InlineNode.Math(latex = rawLatex, displayMode = false) to (closeIdx + 1)
+    }
+
+    private fun looksLikeCurrencyFalsePositive(rawLatex: String): Boolean {
+        // Pure formatted currency like `$10,000$` or `$1,234.56$`
+        if (currencyOnlyRegex.matches(rawLatex)) return true
+
+        val hasLatexCommand = rawLatex.contains('\\')
+        if (!hasLatexCommand) {
+            // Bare CJK sentence punctuation without LaTeX commands (e.g., `予算は$10,000です。式は$x^2$`)
+            if (cjkSentencePunctuationRegex.containsMatchIn(rawLatex)) return true
+
+            // Currency number followed by prose/CJK words without any math operators
+            if (currencyProsePrefixRegex.containsMatchIn(rawLatex) &&
+                rawLatex.none { it in mathOperatorOrCommandChars }
+            ) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private fun findUnescapedDoubleDollar(text: String, startIndex: Int): Int {
+        var idx = startIndex
+        val limit = text.length - 1
+        while (idx < limit) {
+            if (text[idx] == '$' && text[idx + 1] == '$' && !isEscapedAt(text, idx)) {
+                return idx
+            }
+            idx++
+        }
+        return -1
+    }
+
+    private fun isEscapedAt(text: String, index: Int): Boolean {
+        var backslashes = 0
+        var i = index - 1
+        while (i >= 0 && text[i] == '\\') {
+            backslashes++
+            i--
+        }
+        return backslashes % 2 == 1
+    }
+
+    private fun isAsciiAlphanumeric(c: Char): Boolean =
+        c in '0'..'9' || c in 'a'..'z' || c in 'A'..'Z'
+
     private fun isTableRow(line: String): Boolean {
         val trimmed = line.trim()
         return trimmed.contains('|') && splitTableRow(trimmed).size >= 2
@@ -780,7 +965,54 @@ object MarkdownParser {
     private fun splitTableRow(line: String): List<String> {
         var trimmed = line.trim()
         if (trimmed.startsWith("|")) trimmed = trimmed.substring(1)
-        if (trimmed.endsWith("|")) trimmed = trimmed.dropLast(1)
-        return trimmed.split('|').map { it.trim() }
+        if (trimmed.endsWith("|") && !isEscapedAt(trimmed, trimmed.lastIndex)) {
+            trimmed = trimmed.dropLast(1)
+        }
+        val cells = mutableListOf<String>()
+        val buf = StringBuilder()
+        var inCode = false
+        var i = 0
+        while (i < trimmed.length) {
+            val c = trimmed[i]
+            if (c == '\\' && i + 1 < trimmed.length) {
+                // Unescape \| outside code/math
+                if (trimmed[i + 1] == '|' && !inCode) {
+                    buf.append('|')
+                    i += 2
+                    continue
+                }
+                buf.append(c).append(trimmed[i + 1])
+                i += 2
+                continue
+            }
+            if (c == '`') {
+                inCode = !inCode
+                buf.append(c)
+                i++
+                continue
+            }
+            if (!inCode && c == '$') {
+                val mathSpan = if (trimmed.startsWith("$$", i)) {
+                    parseDoubleDollarInlineMathAt(trimmed, i)
+                } else {
+                    parseSingleDollarInlineMathAt(trimmed, i)
+                }
+                if (mathSpan != null) {
+                    buf.append(trimmed.substring(i, mathSpan.second))
+                    i = mathSpan.second
+                    continue
+                }
+            }
+            if (!inCode && c == '|') {
+                cells.add(buf.toString().trim())
+                buf.clear()
+                i++
+                continue
+            }
+            buf.append(c)
+            i++
+        }
+        cells.add(buf.toString().trim())
+        return cells
     }
 }

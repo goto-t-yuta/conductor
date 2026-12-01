@@ -260,6 +260,9 @@ dependencies {
     implementation("androidx.media3:media3-ui:$media3Version")
     implementation("androidx.media3:media3-datasource-okhttp:$media3Version")
 
+    // Native LaTeX math rendering (Canvas + bundled KaTeX fonts, MIT licensed)
+    implementation("io.github.erweixin:ratex-android:0.1.16")
+
     testImplementation("junit:junit:4.13.2")
     debugImplementation("androidx.compose.ui:ui-tooling")
 }

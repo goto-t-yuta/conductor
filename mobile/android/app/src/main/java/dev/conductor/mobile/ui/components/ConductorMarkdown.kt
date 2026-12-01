@@ -17,6 +17,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.appendInlineContent
 import androidx.compose.foundation.text.selection.DisableSelection
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
@@ -27,12 +28,19 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.LinkAnnotation
@@ -45,6 +53,7 @@ import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.withLink
+import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.conductor.mobile.data.ClassifiedMarkdownLink
@@ -221,6 +230,16 @@ private fun ConductorMarkdownContent(
                         language = block.language,
                         code = block.code,
                         colors = colors,
+                    )
+                }
+
+                is MarkdownBlock.MathBlock -> {
+                    MarkdownMathBlock(
+                        latex = block.latex,
+                        colors = colors,
+                        variant = variant,
+                        textColor = textColor,
+                        baseFontSize = baseFontSize,
                     )
                 }
 
@@ -538,10 +557,18 @@ private sealed interface RichSegment {
     data class InlineNodes(val nodes: List<InlineNode>) : RichSegment
     data class ImageSegment(val node: InlineNode.Image) : RichSegment
     data class VideoSegment(val node: InlineNode.Video) : RichSegment
+    data class MathBlockSegment(val node: InlineNode.Math) : RichSegment
 }
 
 private fun splitInlineSegments(nodes: List<InlineNode>): List<RichSegment> {
-    if (nodes.none { it is InlineNode.Image || it is InlineNode.Video }) return emptyList()
+    if (nodes.none {
+            it is InlineNode.Image ||
+                it is InlineNode.Video ||
+                (it is InlineNode.Math && it.displayMode)
+        }
+    ) {
+        return emptyList()
+    }
     val segments = mutableListOf<RichSegment>()
     val buf = mutableListOf<InlineNode>()
     fun flush() {
@@ -554,15 +581,20 @@ private fun splitInlineSegments(nodes: List<InlineNode>): List<RichSegment> {
         }
     }
     for (node in nodes) {
-        when (node) {
-            is InlineNode.Image -> {
+        when {
+            node is InlineNode.Image -> {
                 flush()
                 segments.add(RichSegment.ImageSegment(node))
             }
 
-            is InlineNode.Video -> {
+            node is InlineNode.Video -> {
                 flush()
                 segments.add(RichSegment.VideoSegment(node))
+            }
+
+            node is InlineNode.Math && node.displayMode -> {
+                flush()
+                segments.add(RichSegment.MathBlockSegment(node))
             }
 
             else -> buf.add(node)
@@ -631,6 +663,18 @@ private fun MarkdownRichText(
                             )
                         }
                     }
+
+                    is RichSegment.MathBlockSegment -> {
+                        val resolvedColor = if (style.color != Color.Unspecified) style.color else colors.textPrimary
+                        val resolvedFontSize = if (style.fontSize != TextUnit.Unspecified) style.fontSize else 14.sp
+                        MarkdownMathBlock(
+                            latex = seg.node.latex,
+                            colors = colors,
+                            variant = variant,
+                            textColor = resolvedColor,
+                            baseFontSize = resolvedFontSize,
+                        )
+                    }
                 }
             }
         }
@@ -666,127 +710,211 @@ private fun MarkdownInlineNodesText(
     modifier: Modifier = Modifier,
     onOpenUrl: (String) -> Unit,
 ) {
-    val annotated = remember(nodes, colors, variant, onOpenUrl) {
-        buildMarkdownAnnotatedString(
+    val resolvedColor = if (style.color != Color.Unspecified) style.color else colors.textPrimary
+    val resolvedFontSize = if (style.fontSize != TextUnit.Unspecified) style.fontSize else 14.sp
+    val mathOutcomes = rememberInlineMathOutcomes(
+        nodes = nodes,
+        colorArgb = resolvedColor.toArgb(),
+    )
+
+    val density = LocalDensity.current
+    val screenWidthDp = LocalConfiguration.current.screenWidthDp
+    var containerWidthPx by remember { mutableIntStateOf(0) }
+    val fallbackWidthDp = when (variant) {
+        MarkdownVariant.USER_BUBBLE -> (screenWidthDp - 72).coerceIn(160, 288)
+        else -> (screenWidthDp - 48).coerceAtLeast(180)
+    }
+    val maxInlineWidthPx = if (containerWidthPx > 0) {
+        containerWidthPx.toFloat()
+    } else {
+        with(density) { fallbackWidthDp.dp.toPx() }
+    }
+
+    val built = remember(nodes, colors, variant, onOpenUrl, mathOutcomes) {
+        buildMarkdownAnnotatedStringWithMath(
             nodes = nodes,
             colors = colors,
             isUserBubble = variant == MarkdownVariant.USER_BUBBLE,
             onOpenUrl = onOpenUrl,
+            mathOutcomes = mathOutcomes,
         )
     }
 
+    val inlineContent = buildInlineMathContentMap(
+        bindings = built.mathBindings,
+        fontSize = resolvedFontSize,
+        maxInlineWidthPx = maxInlineWidthPx,
+    )
+
     Text(
-        text = annotated,
+        text = built.annotatedString,
+        inlineContent = inlineContent,
         style = style,
-        modifier = modifier,
+        modifier = modifier.onSizeChanged { size ->
+            if (size.width > 0 && size.width != containerWidthPx) {
+                containerWidthPx = size.width
+            }
+        },
     )
 }
 
 internal const val URL_TAG = "URL"
+
+internal data class BuiltMarkdownText(
+    val annotatedString: AnnotatedString,
+    val mathBindings: List<InlineMathBinding>,
+)
 
 internal fun buildMarkdownAnnotatedString(
     nodes: List<InlineNode>,
     colors: ConductorColors,
     isUserBubble: Boolean,
     onOpenUrl: (String) -> Unit = {},
-): AnnotatedString = buildAnnotatedString {
-    fun appendNodes(list: List<InlineNode>) {
-        for (node in list) {
-            when (node) {
-                is InlineNode.Plain -> append(node.text)
-                is InlineNode.Bold -> {
-                    val start = length
-                    appendNodes(node.children)
-                    addStyle(SpanStyle(fontWeight = FontWeight.SemiBold), start, length)
-                }
+): AnnotatedString = buildMarkdownAnnotatedStringWithMath(
+    nodes = nodes,
+    colors = colors,
+    isUserBubble = isUserBubble,
+    onOpenUrl = onOpenUrl,
+    mathOutcomes = emptyMap(),
+).annotatedString
 
-                is InlineNode.Italic -> {
-                    val start = length
-                    appendNodes(node.children)
-                    addStyle(SpanStyle(fontStyle = FontStyle.Italic), start, length)
-                }
-
-                is InlineNode.BoldItalic -> {
-                    val start = length
-                    appendNodes(node.children)
-                    addStyle(
-                        SpanStyle(
-                            fontWeight = FontWeight.SemiBold,
-                            fontStyle = FontStyle.Italic,
-                        ),
-                        start,
-                        length,
-                    )
-                }
-
-                is InlineNode.Strike -> {
-                    val start = length
-                    appendNodes(node.children)
-                    addStyle(SpanStyle(textDecoration = TextDecoration.LineThrough), start, length)
-                }
-
-                is InlineNode.Code -> {
-                    val start = length
-                    append("\u00A0${node.code}\u00A0")
-                    addStyle(
-                        SpanStyle(
-                            fontFamily = FontFamily.Monospace,
-                            fontSize = 12.5.sp,
-                            background = if (isUserBubble) colors.userInlineCodeBg else colors.inlineCodeBg,
-                            color = if (isUserBubble) colors.userInlineCodeText else colors.textPrimary,
-                        ),
-                        start,
-                        length,
-                    )
-                }
-
-                is InlineNode.Link -> {
-                    val trimmedLabel = node.label.trim()
-                    val isCodeWrapped = trimmedLabel.length >= 2 &&
-                        trimmedLabel.startsWith("`") &&
-                        trimmedLabel.endsWith("`") &&
-                        trimmedLabel.indexOf('`', 1) == trimmedLabel.lastIndex
-                    val displayLabel = if (isCodeWrapped) {
-                        trimmedLabel.substring(1, trimmedLabel.length - 1)
-                    } else {
-                        node.label
+internal fun buildMarkdownAnnotatedStringWithMath(
+    nodes: List<InlineNode>,
+    colors: ConductorColors,
+    isUserBubble: Boolean,
+    onOpenUrl: (String) -> Unit = {},
+    mathOutcomes: Map<String, MathLayoutOutcome> = emptyMap(),
+): BuiltMarkdownText {
+    val mathBindings = mutableListOf<InlineMathBinding>()
+    val annotated = buildAnnotatedString {
+        fun appendNodes(list: List<InlineNode>) {
+            for (node in list) {
+                when (node) {
+                    is InlineNode.Plain -> append(node.text)
+                    is InlineNode.Bold -> {
+                        val start = length
+                        appendNodes(node.children)
+                        addStyle(SpanStyle(fontWeight = FontWeight.SemiBold), start, length)
                     }
-                    val linkStyle = SpanStyle(
-                        color = colors.indigoText,
-                        textDecoration = TextDecoration.Underline,
-                        fontWeight = FontWeight.Medium,
-                        fontFamily = if (isCodeWrapped) FontFamily.Monospace else null,
-                    )
-                    val start = length
-                    withLink(
-                        LinkAnnotation.Clickable(
+
+                    is InlineNode.Italic -> {
+                        val start = length
+                        appendNodes(node.children)
+                        addStyle(SpanStyle(fontStyle = FontStyle.Italic), start, length)
+                    }
+
+                    is InlineNode.BoldItalic -> {
+                        val start = length
+                        appendNodes(node.children)
+                        addStyle(
+                            SpanStyle(
+                                fontWeight = FontWeight.SemiBold,
+                                fontStyle = FontStyle.Italic,
+                            ),
+                            start,
+                            length,
+                        )
+                    }
+
+                    is InlineNode.Strike -> {
+                        val start = length
+                        appendNodes(node.children)
+                        addStyle(SpanStyle(textDecoration = TextDecoration.LineThrough), start, length)
+                    }
+
+                    is InlineNode.Code -> {
+                        val start = length
+                        append("\u00A0${node.code}\u00A0")
+                        addStyle(
+                            SpanStyle(
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 12.5.sp,
+                                background = if (isUserBubble) colors.userInlineCodeBg else colors.inlineCodeBg,
+                                color = if (isUserBubble) colors.userInlineCodeText else colors.textPrimary,
+                            ),
+                            start,
+                            length,
+                        )
+                    }
+
+                    is InlineNode.Math -> {
+                        val outcome = mathOutcomes[node.latex]
+                        if (outcome is MathLayoutOutcome.Ready) {
+                            val id = "math_${mathBindings.size}"
+                            mathBindings.add(
+                                InlineMathBinding(
+                                    id = id,
+                                    latex = node.latex,
+                                    displayList = outcome.displayList,
+                                ),
+                            )
+                            val altText = if (node.displayMode) "$$${node.latex}$$" else "$${node.latex}$"
+                            appendInlineContent(id = id, alternateText = altText)
+                        } else {
+                            // Graceful fallback for invalid LaTeX, initial loading frame, or JVM tests
+                            val start = length
+                            append(node.latex)
+                            addStyle(
+                                SpanStyle(
+                                    fontFamily = FontFamily.Monospace,
+                                    fontSize = 12.5.sp,
+                                    fontStyle = FontStyle.Italic,
+                                ),
+                                start,
+                                length,
+                            )
+                        }
+                    }
+
+                    is InlineNode.Link -> {
+                        val trimmedLabel = node.label.trim()
+                        val isCodeWrapped = trimmedLabel.length >= 2 &&
+                            trimmedLabel.startsWith("`") &&
+                            trimmedLabel.endsWith("`") &&
+                            trimmedLabel.indexOf('`', 1) == trimmedLabel.lastIndex
+                        val displayLabel = if (isCodeWrapped) {
+                            trimmedLabel.substring(1, trimmedLabel.length - 1)
+                        } else {
+                            node.label
+                        }
+                        val linkStyle = SpanStyle(
+                            color = colors.indigoText,
+                            textDecoration = TextDecoration.Underline,
+                            fontWeight = FontWeight.Medium,
+                            fontFamily = if (isCodeWrapped) FontFamily.Monospace else null,
+                        )
+                        val start = length
+                        withLink(
+                            LinkAnnotation.Clickable(
+                                tag = URL_TAG,
+                                styles = TextLinkStyles(style = linkStyle),
+                                linkInteractionListener = { onOpenUrl(node.url) },
+                            ),
+                        ) {
+                            append(displayLabel)
+                        }
+                        addStringAnnotation(
                             tag = URL_TAG,
-                            styles = TextLinkStyles(style = linkStyle),
-                            linkInteractionListener = { onOpenUrl(node.url) },
-                        ),
-                    ) {
-                        append(displayLabel)
+                            annotation = node.url,
+                            start = start,
+                            end = length,
+                        )
                     }
-                    addStringAnnotation(
-                        tag = URL_TAG,
-                        annotation = node.url,
-                        start = start,
-                        end = length,
-                    )
-                }
 
-                is InlineNode.Image -> {
-                    val label = node.alt.ifBlank { node.src }
-                    append("[$label]")
-                }
+                    is InlineNode.Image -> {
+                        val label = node.alt.ifBlank { node.src }
+                        append("[$label]")
+                    }
 
-                is InlineNode.Video -> {
-                    val label = node.alt.ifBlank { node.src }
-                    append("[$label]")
+                    is InlineNode.Video -> {
+                        val label = node.alt.ifBlank { node.src }
+                        append("[$label]")
+                    }
                 }
             }
         }
-    }
 
-    appendNodes(nodes)
+        appendNodes(nodes)
+    }
+    return BuiltMarkdownText(annotatedString = annotated, mathBindings = mathBindings)
 }
