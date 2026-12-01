@@ -37,10 +37,17 @@ import type {
   TaskWorktreeStatus,
   TokenUsage,
   UsageBudgetSettings,
+  TailnetHealthCheckResult,
+  TailnetNodeConfig,
+  TailnetNodeMutationResult,
+  TailnetNodeUpsertInput,
+  TailnetStateSnapshot,
+  TailnetSwitchResult,
   UsageRecord,
   UsageSource,
   WorkerActivityEntry,
 } from "../shared/types.js";
+import { normalizePersistedTailnetNodes } from "../shared/tailnet.js";
 import { PROJECT_PALETTE } from "../shared/types.js";
 import {
   appendUsageRecord,
@@ -155,8 +162,10 @@ import {
   generateRemoteAccessToken,
   normalizeRemoteAccessPort,
   parseImageDataUrl,
+  type DiscoveredTailnetPeerRaw,
   type TailscaleNetworkInfo,
 } from "./remote-server.js";
+import { TailnetConnectionManager } from "./tailnet-manager.js";
 import {
   canonicalDirectory,
   getGitBranch,
@@ -832,6 +841,7 @@ export class ConductorController {
   private remoteAccessEnabled = false;
   private remoteAccessPort = DEFAULT_REMOTE_ACCESS_PORT;
   private remoteAccessToken = generateRemoteAccessToken();
+  private tailnetNodes: TailnetNodeConfig[] = [];
   private usageRecords: UsageRecord[] = [];
   private usageBudgets: UsageBudgetSettings = normalizeUsageBudgetSettings(undefined);
   private subagentGuardrails: SubagentGuardrailConfig = { ...DEFAULT_SUBAGENT_GUARDRAIL_CONFIG };
@@ -845,6 +855,7 @@ export class ConductorController {
 
   private mcpServer: LocalMCPServer | null = null;
   private remoteServer: RemoteBridgeServer | null = null;
+  private readonly tailnetManager: TailnetConnectionManager;
   private readonly detectRemoteNetwork?: () => TailscaleNetworkInfo;
   private claudeMcpConfigPath: string | null = null;
   private agyMcpConfig: AgyAcpMcpServerConfig | null = null;
@@ -931,6 +942,7 @@ export class ConductorController {
     metricsLogMaxBytes?: number;
     agyBrainBaseDir?: string;
     detectRemoteNetwork?: () => TailscaleNetworkInfo;
+    discoverTailnetPeers?: () => DiscoveredTailnetPeerRaw[];
   }) {
     this.store = options.store;
     this.browser = options.browser;
@@ -1017,6 +1029,26 @@ export class ConductorController {
       onClientsChanged: () => this.scheduleBroadcast(),
     });
 
+    this.tailnetManager = new TailnetConnectionManager({
+      initialNodes: this.tailnetNodes,
+      getLocalNetworkInfo: () => {
+        const status = this.getRemoteAccessStatus();
+        return {
+          tailscaleIp: status.tailscaleIp,
+          magicDnsName: status.magicDnsName,
+          lanIp: status.lanIp,
+        };
+      },
+      discoverPeers: options.discoverTailnetPeers,
+      onNodesChanged: (nodes) => {
+        this.tailnetNodes = nodes;
+        this.persist();
+      },
+      onStateChanged: () => {
+        this.broadcastSnapshot();
+      },
+    });
+
     this.orchestratorClient.onNotification((n) => this.handleOrchestratorNotification(n));
     this.orchestratorClient.onDisconnect((reason) => {
       this.isConnected = false;
@@ -1089,6 +1121,7 @@ export class ConductorController {
       remoteAccessPort: this.remoteAccessPort,
       remoteAccessToken: this.remoteAccessToken,
       remoteAccess: this.getRemoteAccessStatus(),
+      tailnet: this.tailnetManager.getStateSnapshot(),
       usageRecords: this.usageRecords,
       usageBudgets: this.usageBudgets,
       providerQuotas: this.providerQuotas,
@@ -1525,6 +1558,7 @@ export class ConductorController {
     this.orchestratorClient.stop();
     this.workerClient.stop();
     this.subagentCodexClient.stop();
+    this.tailnetManager.dispose();
     if (this.remoteServer) {
       await this.remoteServer.stop();
     }
@@ -1814,6 +1848,46 @@ export class ConductorController {
     this.remoteServer?.refreshNetwork();
     this.broadcastSnapshot();
     return this.getRemoteAccessStatus();
+  }
+
+  public getTailnetManager(): TailnetConnectionManager {
+    return this.tailnetManager;
+  }
+
+  public isRemoteTailnetActive(): boolean {
+    return this.tailnetManager.isRemoteActive();
+  }
+
+  public getActiveDesktopSnapshot(): AppSnapshot {
+    return this.tailnetManager.composeSnapshot(this.getSnapshot());
+  }
+
+  public getTailnetState(): TailnetStateSnapshot {
+    return this.tailnetManager.getStateSnapshot();
+  }
+
+  public upsertTailnetNode(input: TailnetNodeUpsertInput): TailnetNodeMutationResult {
+    return this.tailnetManager.upsertNode(input);
+  }
+
+  public removeTailnetNode(nodeId: string): TailnetNodeMutationResult {
+    return this.tailnetManager.removeNode(nodeId);
+  }
+
+  public async selectTailnetNode(nodeId: string): Promise<TailnetSwitchResult> {
+    return this.tailnetManager.selectNode(nodeId);
+  }
+
+  public async checkTailnetNodeHealth(nodeId: string): Promise<TailnetHealthCheckResult> {
+    return this.tailnetManager.checkNodeHealth(nodeId);
+  }
+
+  public async checkAllTailnetNodesHealth(): Promise<TailnetStateSnapshot> {
+    return this.tailnetManager.checkAllNodesHealth();
+  }
+
+  public discoverTailnetPeers(): TailnetStateSnapshot {
+    return this.tailnetManager.discoverPeers();
   }
 
   public saveRemoteImageAttachment(args: {
@@ -8588,6 +8662,7 @@ export class ConductorController {
       typeof saved.remoteAccessToken === "string" && saved.remoteAccessToken.trim().length >= 16
         ? saved.remoteAccessToken.trim()
         : generateRemoteAccessToken();
+    this.tailnetNodes = normalizePersistedTailnetNodes(saved.tailnetNodes);
     this.usageRecords = normalizeUsageRecords(saved.usageRecords);
     this.usageBudgets = normalizeUsageBudgetSettings(saved.usageBudgets);
     this.subagentGuardrails = normalizeSubagentGuardrailConfig(saved.subagentGuardrails);
@@ -8628,6 +8703,7 @@ export class ConductorController {
       remoteAccessEnabled: this.remoteAccessEnabled,
       remoteAccessPort: this.remoteAccessPort,
       remoteAccessToken: this.remoteAccessToken,
+      tailnetNodes: this.tailnetNodes,
       usageRecords: this.usageRecords,
       usageBudgets: this.usageBudgets,
       subagentGuardrails: this.subagentGuardrails,
@@ -8650,6 +8726,8 @@ export class ConductorController {
     this.activeChatSessionId = normalizedChats.activeChatSessionId;
     const activeChat = this.chatSessions.find((s) => s.id === this.activeChatSessionId);
     this.messages = activeChat ? activeChat.messages : [];
+    this.tailnetNodes = normalizePersistedTailnetNodes(merged.tailnetNodes);
+    this.tailnetManager?.setNodes(this.tailnetNodes);
     this.usageRecords = normalizeUsageRecords(merged.usageRecords);
     this.subagentGuardrails = normalizeSubagentGuardrailConfig(merged.subagentGuardrails);
     this.subagentManager?.updateConfig(this.subagentGuardrails);
@@ -8698,8 +8776,9 @@ export class ConductorController {
       this.snapshotTimer = null;
     }
     this.snapshotVersion += 1;
-    const snapshot = this.getSnapshot();
-    this.emitSnapshot(snapshot);
-    this.remoteServer?.publishSnapshot(snapshot);
+    const localSnapshot = this.getSnapshot();
+    const desktopSnapshot = this.tailnetManager.composeSnapshot(localSnapshot);
+    this.emitSnapshot(desktopSnapshot);
+    this.remoteServer?.publishSnapshot(localSnapshot);
   }
 }

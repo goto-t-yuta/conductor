@@ -109,6 +109,18 @@ export interface TailscaleNetworkInfo {
   lanIp: string | null;
 }
 
+export interface DiscoveredTailnetPeerRaw {
+  id: string;
+  hostName: string;
+  dnsName: string | null;
+  tailscaleIp: string | null;
+  tailscaleIpv6: string | null;
+  os: string | null;
+  online: boolean;
+  active: boolean;
+  relay: string | null;
+}
+
 export interface RemoteBridgeController {
   getSnapshot(): AppSnapshot;
   syncExternalState?(): boolean;
@@ -117,6 +129,7 @@ export interface RemoteBridgeController {
   stopAllResponders(): Promise<void>;
   startFreshChat(): Promise<void>;
   selectChatSession?(sessionId: string): Promise<boolean | void>;
+  deleteChatSession?(sessionId: string): void;
   saveRemoteImageAttachment?(args: {
     buffer: Buffer;
     mimeType: string;
@@ -129,6 +142,7 @@ export interface RemoteBridgeController {
     options?: TaskStatusUpdateOptions,
   ): TaskStatusUpdateResult;
   stopTaskWorker(taskId: string): Promise<void>;
+  deleteTask?(taskId: string): void;
   landTask(taskId: string, options?: { createPr?: boolean }): Promise<LandTaskResult>;
   syncTaskLandStatus?(taskId: string): SyncTaskLandStatusResult;
   getTaskGitStatus(taskId: string): string | null;
@@ -355,6 +369,98 @@ export function detectTailscaleNetwork(options?: {
   }
 
   return { tailscaleIp, magicDnsName, lanIp };
+}
+
+/**
+ * Discovers peer devices on the same Tailnet using `tailscale status --json`.
+ * Returns an empty list if Tailscale is unavailable, stopped, or has no peers.
+ */
+export function discoverTailnetPeersFromCli(options?: {
+  runTailscale?: (args: string[]) => string | null;
+}): DiscoveredTailnetPeerRaw[] {
+  const rawRun = options?.runTailscale ?? defaultRunTailscaleCli;
+  let statusRaw: string | null = null;
+  try {
+    const out = rawRun(["status", "--json"]);
+    statusRaw = typeof out === "string" && out.trim() ? out.trim() : null;
+  } catch {
+    return [];
+  }
+  if (!statusRaw) return [];
+
+  try {
+    const parsed = JSON.parse(statusRaw) as {
+      BackendState?: unknown;
+      Self?: { ID?: unknown; PublicKey?: unknown; TailscaleIPs?: unknown };
+      Peer?: Record<string, Record<string, unknown>>;
+    };
+    const backendState =
+      typeof parsed.BackendState === "string" ? parsed.BackendState.trim() : "";
+    if (backendState && backendState.toLowerCase() !== "running") {
+      return [];
+    }
+    const peerMap = parsed.Peer;
+    if (!peerMap || typeof peerMap !== "object" || Array.isArray(peerMap)) {
+      return [];
+    }
+
+    const selfId = typeof parsed.Self?.ID === "string" ? parsed.Self.ID.trim() : "";
+    const selfIps = new Set(
+      (Array.isArray(parsed.Self?.TailscaleIPs) ? parsed.Self.TailscaleIPs : [])
+        .filter((v): v is string => typeof v === "string")
+        .map((v) => v.trim()),
+    );
+
+    const peers: DiscoveredTailnetPeerRaw[] = [];
+    for (const [peerKey, rec] of Object.entries(peerMap)) {
+      if (!rec || typeof rec !== "object") continue;
+      const peerId =
+        typeof rec.ID === "string" && rec.ID.trim() ? rec.ID.trim() : peerKey.trim();
+      if (!peerId || (selfId && peerId === selfId)) continue;
+
+      const ips = Array.isArray(rec.TailscaleIPs)
+        ? rec.TailscaleIPs.filter((v): v is string => typeof v === "string").map((v) => v.trim())
+        : [];
+      let tailscaleIp: string | null = null;
+      let tailscaleIpv6: string | null = null;
+      for (const ip of ips) {
+        if (!tailscaleIp && isTailscaleIpv4(ip)) {
+          tailscaleIp = ip;
+        } else if (!tailscaleIpv6 && ip.includes(":")) {
+          tailscaleIpv6 = ip;
+        }
+      }
+      if (tailscaleIp && selfIps.has(tailscaleIp)) continue;
+
+      const rawDns = typeof rec.DNSName === "string" ? rec.DNSName.trim().replace(/\.+$/, "") : "";
+      const dnsName = rawDns && rawDns.includes(".") ? rawDns : null;
+      const rawHostName = typeof rec.HostName === "string" ? rec.HostName.trim() : "";
+      const hostName =
+        rawHostName || (dnsName ? dnsName.split(".")[0] || dnsName : tailscaleIp || peerId);
+      if (!tailscaleIp && !dnsName && !tailscaleIpv6) continue;
+
+      peers.push({
+        id: peerId,
+        hostName,
+        dnsName,
+        tailscaleIp,
+        tailscaleIpv6,
+        os: typeof rec.OS === "string" && rec.OS.trim() ? rec.OS.trim() : null,
+        online: rec.Online === true,
+        active: rec.Active === true,
+        relay: typeof rec.Relay === "string" && rec.Relay.trim() ? rec.Relay.trim() : null,
+      });
+    }
+
+    peers.sort((a, b) => {
+      if (a.online !== b.online) return a.online ? -1 : 1;
+      if (a.active !== b.active) return a.active ? -1 : 1;
+      return a.hostName.localeCompare(b.hostName);
+    });
+    return peers;
+  } catch {
+    return [];
+  }
 }
 
 function timingSafeTokenEquals(expected: string, actual: string | null | undefined): boolean {
@@ -1825,6 +1931,29 @@ export class RemoteBridgeServer {
       return;
     }
 
+    if (method === "POST" && pathname === "/api/chat/session/delete") {
+      this.controller.syncExternalState?.();
+      const parsed = await this.readJsonBody(req);
+      if (!parsed.ok) {
+        this.sendJson(res, parsed.status, { ok: false, error: parsed.error }, req);
+        return;
+      }
+      const sessionId =
+        typeof parsed.data.sessionId === "string" ? parsed.data.sessionId.trim() : "";
+      if (!sessionId) {
+        this.sendJson(res, 400, { ok: false, error: "sessionId is required" }, req);
+        return;
+      }
+      this.controller.deleteChatSession?.(sessionId);
+      this.sendJson(
+        res,
+        200,
+        { ok: true, snapshot: buildRemoteSnapshot(this.controller.getSnapshot()) },
+        req,
+      );
+      return;
+    }
+
     // GET /api/tasks/:id/subagents/:subId
     const subagentDetailMatch = /^\/api\/tasks\/([^/]+)\/subagents\/([^/]+)$/.exec(pathname);
     if (subagentDetailMatch && method === "GET") {
@@ -1849,9 +1978,9 @@ export class RemoteBridgeServer {
       return;
     }
 
-    // /api/tasks/:id and /api/tasks/:id/(status|stop|land|sync-land)
+    // /api/tasks/:id and /api/tasks/:id/(status|stop|land|sync-land|delete)
     const taskActionMatch =
-      /^\/api\/tasks\/([^/]+)(?:\/(status|stop|land|sync-land))?$/.exec(pathname);
+      /^\/api\/tasks\/([^/]+)(?:\/(status|stop|land|sync-land|delete))?$/.exec(pathname);
     if (taskActionMatch) {
       this.controller.syncExternalState?.();
       const rawTaskId = decodeURIComponent(taskActionMatch[1]);
@@ -1953,6 +2082,17 @@ export class RemoteBridgeServer {
           ...syncResult,
           task: updatedTask,
         });
+        return;
+      }
+
+      if (method === "POST" && action === "delete") {
+        this.controller.deleteTask?.(task.id);
+        this.sendJson(
+          res,
+          200,
+          { ok: true, snapshot: buildRemoteSnapshot(this.controller.getSnapshot()) },
+          req,
+        );
         return;
       }
 

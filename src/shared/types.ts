@@ -48,6 +48,22 @@ import type {
   AppUpdateState,
   AppUpdateStatus,
 } from "./updater.js";
+import type {
+  TailnetConnectionState,
+  TailnetDiscoveredPeer,
+  TailnetEndpointScheme,
+  TailnetHealthCheckResult,
+  TailnetHostKind,
+  TailnetNodeCapabilities,
+  TailnetNodeConfig,
+  TailnetNodeHealthState,
+  TailnetNodeMutationResult,
+  TailnetNodeRuntimeHealth,
+  TailnetNodeUpsertInput,
+  TailnetNodeView,
+  TailnetStateSnapshot,
+  TailnetSwitchResult,
+} from "./tailnet.js";
 
 export type {
   AppUpdateDownloadProgress,
@@ -57,6 +73,22 @@ export type {
   AppUpdateState,
   AppUpdateStatus,
 } from "./updater.js";
+export type {
+  TailnetConnectionState,
+  TailnetDiscoveredPeer,
+  TailnetEndpointScheme,
+  TailnetHealthCheckResult,
+  TailnetHostKind,
+  TailnetNodeCapabilities,
+  TailnetNodeConfig,
+  TailnetNodeHealthState,
+  TailnetNodeMutationResult,
+  TailnetNodeRuntimeHealth,
+  TailnetNodeUpsertInput,
+  TailnetNodeView,
+  TailnetStateSnapshot,
+  TailnetSwitchResult,
+} from "./tailnet.js";
 
 export type {
   ListDirectoryResult,
@@ -628,6 +660,7 @@ export interface AppSnapshot {
   remoteAccessPort?: number;
   remoteAccessToken?: string;
   remoteAccess?: RemoteAccessStatus;
+  tailnet?: TailnetStateSnapshot;
   usageRecords?: UsageRecord[];
   usageBudgets?: UsageBudgetSettings;
   providerQuotas?: ProviderQuotasMap;
@@ -663,6 +696,7 @@ export interface PersistedState {
   remoteAccessEnabled?: boolean;
   remoteAccessPort?: number;
   remoteAccessToken?: string;
+  tailnetNodes?: TailnetNodeConfig[];
   usageRecords?: UsageRecord[];
   usageBudgets?: UsageBudgetSettings;
   subagentGuardrails?: SubagentGuardrailConfig;
@@ -744,6 +778,13 @@ export interface ConductorAPI {
   setRemoteAccessPort(port: number): Promise<RemoteAccessStatus>;
   regenerateRemoteAccessToken(): Promise<RemoteAccessStatus>;
   refreshRemoteAccessStatus(): Promise<RemoteAccessStatus>;
+  getTailnetState(): Promise<TailnetStateSnapshot>;
+  upsertTailnetNode(input: TailnetNodeUpsertInput): Promise<TailnetNodeMutationResult>;
+  removeTailnetNode(nodeId: string): Promise<TailnetNodeMutationResult>;
+  selectTailnetNode(nodeId: string): Promise<TailnetSwitchResult>;
+  checkTailnetNodeHealth(nodeId: string): Promise<TailnetHealthCheckResult>;
+  checkAllTailnetNodesHealth(): Promise<TailnetStateSnapshot>;
+  discoverTailnetPeers(): Promise<TailnetStateSnapshot>;
   clearUsageRecords(): Promise<void>;
   setUsageBudgets(budgets: UsageBudgetSettings): Promise<void>;
   refreshProviderQuotas(): Promise<ProviderQuotasMap>;

@@ -14,6 +14,9 @@ import type {
   ProviderStatus,
   RemoteAccessStatus,
   SubagentGuardrailConfig,
+  TailnetDiscoveredPeer,
+  TailnetNodeView,
+  TailnetStateSnapshot,
   TaskPendingUserAction,
   TaskSubagentRun,
   TaskSubagentSummaryCounts,
@@ -489,6 +492,90 @@ function areRemoteAccessEqual(
   );
 }
 
+function areTailnetNodeViewsEqual(a: TailnetNodeView, b: TailnetNodeView): boolean {
+  if (a === b) return true;
+  return (
+    a.id === b.id &&
+    a.label === b.label &&
+    a.host === b.host &&
+    a.port === b.port &&
+    a.scheme === b.scheme &&
+    a.baseUrl === b.baseUrl &&
+    a.hostKind === b.hostKind &&
+    a.isTailnetBoundary === b.isTailnetBoundary &&
+    a.allowNonTailnet === b.allowNonTailnet &&
+    a.hasToken === b.hasToken &&
+    a.tokenMasked === b.tokenMasked &&
+    a.tailscaleIp === b.tailscaleIp &&
+    a.magicDnsName === b.magicDnsName &&
+    a.hostname === b.hostname &&
+    a.os === b.os &&
+    a.addedAt === b.addedAt &&
+    a.updatedAt === b.updatedAt &&
+    a.lastConnectedAt === b.lastConnectedAt &&
+    a.health.state === b.health.state &&
+    a.health.checkedAt === b.health.checkedAt &&
+    a.health.latencyMs === b.health.latencyMs &&
+    a.health.service === b.health.service &&
+    a.health.version === b.health.version &&
+    a.health.hostname === b.health.hostname &&
+    a.health.tailscaleIp === b.health.tailscaleIp &&
+    a.health.magicDnsName === b.health.magicDnsName &&
+    a.health.authenticated === b.health.authenticated &&
+    a.health.error === b.health.error &&
+    a.health.capabilities?.terminalWs === b.health.capabilities?.terminalWs &&
+    a.health.capabilities?.browserProxy === b.health.capabilities?.browserProxy
+  );
+}
+
+function areTailnetPeersEqual(a: TailnetDiscoveredPeer, b: TailnetDiscoveredPeer): boolean {
+  if (a === b) return true;
+  return (
+    a.id === b.id &&
+    a.hostName === b.hostName &&
+    a.dnsName === b.dnsName &&
+    a.tailscaleIp === b.tailscaleIp &&
+    a.tailscaleIpv6 === b.tailscaleIpv6 &&
+    a.os === b.os &&
+    a.online === b.online &&
+    a.active === b.active &&
+    a.relay === b.relay &&
+    a.alreadyRegistered === b.alreadyRegistered &&
+    a.registeredNodeId === b.registeredNodeId
+  );
+}
+
+function areTailnetStateEqual(
+  a: TailnetStateSnapshot | undefined,
+  b: TailnetStateSnapshot | undefined,
+): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  if (
+    a.activeNodeId !== b.activeNodeId ||
+    a.activeNodeLabel !== b.activeNodeLabel ||
+    a.activeNodeUrl !== b.activeNodeUrl ||
+    a.isRemote !== b.isRemote ||
+    a.connectionState !== b.connectionState ||
+    a.connectionError !== b.connectionError ||
+    a.localHostname !== b.localHostname ||
+    a.localTailscaleIp !== b.localTailscaleIp ||
+    a.localMagicDnsName !== b.localMagicDnsName ||
+    a.lastDiscoveryAt !== b.lastDiscoveryAt ||
+    a.nodes.length !== b.nodes.length ||
+    a.discoveredPeers.length !== b.discoveredPeers.length
+  ) {
+    return false;
+  }
+  for (let i = 0; i < a.nodes.length; i += 1) {
+    if (!areTailnetNodeViewsEqual(a.nodes[i], b.nodes[i])) return false;
+  }
+  for (let i = 0; i < a.discoveredPeers.length; i += 1) {
+    if (!areTailnetPeersEqual(a.discoveredPeers[i], b.discoveredPeers[i])) return false;
+  }
+  return true;
+}
+
 function reconcileKeyedArray<T extends { id: string }>(
   prev: T[],
   next: T[],
@@ -618,6 +705,9 @@ export function reconcileAppSnapshot(
   const remoteAccess = areRemoteAccessEqual(prev.remoteAccess, next.remoteAccess)
     ? prev.remoteAccess
     : next.remoteAccess;
+  const tailnet = areTailnetStateEqual(prev.tailnet, next.tailnet)
+    ? prev.tailnet
+    : next.tailnet;
   const usageRecords =
     prev.usageRecords && next.usageRecords
       ? reconcileKeyedArray(prev.usageRecords, next.usageRecords, areUsageRecordsEqual)
@@ -669,6 +759,7 @@ export function reconcileAppSnapshot(
     prev.remoteAccessPort === next.remoteAccessPort &&
     prev.remoteAccessToken === next.remoteAccessToken &&
     remoteAccess === prev.remoteAccess &&
+    tailnet === prev.tailnet &&
     usageRecords === prev.usageRecords &&
     usageBudgets === prev.usageBudgets &&
     providerQuotas === prev.providerQuotas &&
@@ -690,6 +781,7 @@ export function reconcileAppSnapshot(
     providers,
     models,
     remoteAccess,
+    tailnet,
     usageRecords,
     usageBudgets,
     providerQuotas,

@@ -13,6 +13,7 @@ import {
 } from "../shared/chat-sessions.js";
 import { DEFAULT_PREFERRED_LANGUAGE, isValidPreferredLanguage } from "../shared/language.js";
 import { normalizeTaskNumbers } from "../shared/mentions.js";
+import { normalizePersistedTailnetNodes } from "../shared/tailnet.js";
 import type {
   AgentTask,
   ChatMessage,
@@ -109,6 +110,7 @@ const DEFAULT_STATE: PersistedState = {
   remoteAccessEnabled: false,
   remoteAccessPort: DEFAULT_REMOTE_ACCESS_PORT,
   remoteAccessToken: "",
+  tailnetNodes: [],
   usageRecords: [],
   usageBudgets: DEFAULT_USAGE_BUDGETS,
   subagentGuardrails: DEFAULT_SUBAGENT_GUARDRAIL_CONFIG,
@@ -531,6 +533,11 @@ export function mergePersistedStates(
     messages: activeSession.messages,
     browserTabs,
     activeBrowserTabId,
+    tailnetNodes: normalizePersistedTailnetNodes(
+      Array.isArray(scalarSource.tailnetNodes)
+        ? scalarSource.tailnetNodes
+        : scalarFallback.tailnetNodes,
+    ),
     usageRecords: mergedUsage,
     usageBudgets: normalizeUsageBudgetSettings(
       scalarSource.usageBudgets ?? scalarFallback.usageBudgets,
@@ -634,6 +641,7 @@ export class StateStore {
         typeof parsed.remoteAccessEnabled === "boolean" ? parsed.remoteAccessEnabled : false,
       remoteAccessPort: normalizeRemoteAccessPort(parsed.remoteAccessPort),
       remoteAccessToken,
+      tailnetNodes: normalizePersistedTailnetNodes(parsed.tailnetNodes),
       usageRecords: normalizeUsageRecords(parsed.usageRecords),
       usageBudgets: normalizeUsageBudgetSettings(parsed.usageBudgets),
       subagentGuardrails: normalizeSubagentGuardrailConfig(parsed.subagentGuardrails),

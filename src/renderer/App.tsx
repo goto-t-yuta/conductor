@@ -2225,6 +2225,43 @@ export const App: React.FC = () => {
     setSettingsModalTab("general");
   }, []);
 
+  const handleOpenTailnetSettings = useCallback(() => {
+    setSettingsModalTab("tailnet");
+    void window.conductor.discoverTailnetPeers?.();
+  }, []);
+
+  const handleSelectTailnetNode = useCallback(async (nodeId: string) => {
+    setSelectedTaskId(null);
+    setSelectedProjectId(null);
+    return window.conductor.selectTailnetNode?.(nodeId);
+  }, []);
+
+  const handleUpsertTailnetNode = useCallback(
+    async (input: Parameters<typeof window.conductor.upsertTailnetNode>[0]) =>
+      window.conductor.upsertTailnetNode?.(input),
+    [],
+  );
+
+  const handleRemoveTailnetNode = useCallback(
+    async (nodeId: string) => window.conductor.removeTailnetNode?.(nodeId),
+    [],
+  );
+
+  const handleCheckTailnetNodeHealth = useCallback(
+    async (nodeId: string) => window.conductor.checkTailnetNodeHealth?.(nodeId),
+    [],
+  );
+
+  const handleCheckAllTailnetNodesHealth = useCallback(
+    async () => window.conductor.checkAllTailnetNodesHealth?.(),
+    [],
+  );
+
+  const handleDiscoverTailnetPeers = useCallback(
+    async () => window.conductor.discoverTailnetPeers?.(),
+    [],
+  );
+
   const handleToggleVoiceReadback = useCallback(() => {
     const snap = snapshotRef.current;
     if (!snap) return;
@@ -2501,6 +2538,9 @@ export const App: React.FC = () => {
           onSetWorkerModel={handleSetWorkerModel}
           onOpenUsage={handleOpenUsage}
           onOpenSettings={handleOpenSettings}
+          onOpenTailnetSettings={handleOpenTailnetSettings}
+          onSelectTailnetNode={handleSelectTailnetNode}
+          onCheckAllTailnetNodesHealth={handleCheckAllTailnetNodesHealth}
           voiceReadbackEnabled={Boolean(snapshot.voiceReadbackEnabled)}
           isSpeaking={isSpeaking}
           voiceAutoSend={voiceAutoSend}
@@ -2634,6 +2674,7 @@ export const App: React.FC = () => {
           voiceReadbackEnabled={Boolean(snapshot.voiceReadbackEnabled)}
           voiceAutoSend={voiceAutoSend}
           remoteAccess={snapshot.remoteAccess}
+          tailnet={snapshot.tailnet}
           locale={uiLocale}
           projects={snapshot.projects}
           initialTab={settingsModalTab}
@@ -2679,6 +2720,12 @@ export const App: React.FC = () => {
           onRefreshRemoteAccessStatus={() =>
             void window.conductor.refreshRemoteAccessStatus()
           }
+          onSelectTailnetNode={handleSelectTailnetNode}
+          onUpsertTailnetNode={handleUpsertTailnetNode}
+          onRemoveTailnetNode={handleRemoveTailnetNode}
+          onCheckTailnetNodeHealth={handleCheckTailnetNodeHealth}
+          onCheckAllTailnetNodesHealth={handleCheckAllTailnetNodesHealth}
+          onDiscoverTailnetPeers={handleDiscoverTailnetPeers}
           appUpdate={appUpdate}
           onCheckForUpdates={handleCheckForUpdates}
           onDownloadAndOpenUpdate={handleDownloadAndOpenUpdate}

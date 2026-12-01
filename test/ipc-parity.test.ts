@@ -165,6 +165,13 @@ describe("IPC handler registration & preload channel parity", () => {
     expect(allMainHandles).toContain("updater:installAndRestart");
     expect(allMainHandles).toContain("updater:setApplyOnQuit");
     expect(allMainHandles).toContain("updater:openReleasePage");
+    expect(allMainHandles).toContain("conductor:getTailnetState");
+    expect(allMainHandles).toContain("conductor:upsertTailnetNode");
+    expect(allMainHandles).toContain("conductor:removeTailnetNode");
+    expect(allMainHandles).toContain("conductor:selectTailnetNode");
+    expect(allMainHandles).toContain("conductor:checkTailnetNodeHealth");
+    expect(allMainHandles).toContain("conductor:checkAllTailnetNodesHealth");
+    expect(allMainHandles).toContain("conductor:discoverTailnetPeers");
     expect(preloadInvokes).toContain("fs:list-dir");
     expect(preloadInvokes).toContain("fs:read-text-file");
     expect(preloadInvokes).toContain("markdown:write-file");

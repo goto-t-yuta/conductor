@@ -13,6 +13,7 @@ import type {
   SendMessagePayload,
   SubagentGuardrailConfig,
   SubagentRealtimeEvent,
+  TailnetNodeUpsertInput,
   TaskStatusUpdateOptions,
   TerminalCreateOptions,
   TerminalDataEvent,
@@ -84,6 +85,20 @@ const api: ConductorAPI = {
     ipcRenderer.invoke("conductor:regenerateRemoteAccessToken"),
   refreshRemoteAccessStatus: () =>
     ipcRenderer.invoke("conductor:refreshRemoteAccessStatus"),
+  getTailnetState: () =>
+    ipcRenderer.invoke("conductor:getTailnetState"),
+  upsertTailnetNode: (input: TailnetNodeUpsertInput) =>
+    ipcRenderer.invoke("conductor:upsertTailnetNode", input),
+  removeTailnetNode: (nodeId: string) =>
+    ipcRenderer.invoke("conductor:removeTailnetNode", nodeId),
+  selectTailnetNode: (nodeId: string) =>
+    ipcRenderer.invoke("conductor:selectTailnetNode", nodeId),
+  checkTailnetNodeHealth: (nodeId: string) =>
+    ipcRenderer.invoke("conductor:checkTailnetNodeHealth", nodeId),
+  checkAllTailnetNodesHealth: () =>
+    ipcRenderer.invoke("conductor:checkAllTailnetNodesHealth"),
+  discoverTailnetPeers: () =>
+    ipcRenderer.invoke("conductor:discoverTailnetPeers"),
   clearUsageRecords: () => ipcRenderer.invoke("conductor:clearUsageRecords"),
   setUsageBudgets: (budgets: UsageBudgetSettings) =>
     ipcRenderer.invoke("conductor:setUsageBudgets", budgets),
