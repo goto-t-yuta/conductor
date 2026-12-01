@@ -131,8 +131,7 @@ flowchart TB
          "workspace_mode": "shared",
          "owned_paths": ["src/scene/objects/Tree.tsx", "src/scene/objects/Tree.test.ts"],
          "read_only": false,
-         "model_tier": "balanced",
-         "timeout_sec": 600
+         "model_tier": "balanced"
        }
      ],
      "worker_token": "(Codex用・AGY/ClaudeはURL/Headerから自動付与)"
@@ -355,9 +354,7 @@ export interface SubagentGuardrailConfig {
   maxConcurrentGlobal: number;         // デフォルト: 6（アプリ全体での同時上限）
   maxTotalSpawnsPerTask: number;       // デフォルト: 12（1タスク内の累計起動上限）
   maxNestingDepth: 1;                  // 固定: 1（再帰禁止）
-  defaultTimeoutMs: number;            // デフォルト: 600_000 (10分)
-  maxTimeoutMs: number;                // デフォルト: 1_200_000 (20分)
-  inactivityTimeoutMs: number;         // デフォルト: 300_000 (5分間イベント無応答で停止)
+  inactivityTimeoutMs: number;         // デフォルト: 300_000 (5分間イベント無応答で停止。進捗があれば継続)
   taskBudgetSoftWarnUsd: number | null;// デフォルト: null（無制限・ユーザー指定時のみ警告）
   taskBudgetHardCapUsd: number | null; // デフォルト: null（無制限・ユーザー指定時のみ停止）
   taskTokenHardCap: number | null;     // デフォルト: null（無制限・ユーザー指定時のみ制限）
@@ -381,8 +378,8 @@ export interface SubagentGuardrailConfig {
    - **第 2 層（認証トークン検証）**: `/mcp/worker` は `SubagentManager` が親 Worker 起動時に発行した `(taskId, generation, depth=0)` 紐づきの短命トークンを必須とする。親 Worker が終了・ステア中断・世代更新されると即座に失効し、古いプロセスや誤った呼び出しは HTTP 403 / MCP Error で遮断される。
    - **第 3 層（プロンプト規範）**: サブエージェント用インストラクションに「単一担当の実行専用ワーカーであり、他エージェントの起動は禁止」と明記。
 
-3. **タイムアウト・ストール検知・連鎖停止**
-   - 各サブエージェント起動時に **全体タイマー（`timeoutMs`）** と **無通信ウォッチドッグ（`inactivityTimeoutMs`、ツール／テキストイベントごとにリセット）** の 2 本を張る。
+3. **無通信ストール検知・連鎖停止**
+   - 各サブエージェント起動時に **無通信ウォッチドッグ（`inactivityTimeoutMs`、`onTextDelta` / `onStep` / `onActivity` の進捗イベントごとにリセット）** を張り、固定の絶対実行時間上限は設けない（ハングしていない限り長時間タスクも継続実行可能）。
    - タイムアウト発火時は `terminateProcessTree`（`src/main/platform.ts`）または `AgyAcpClient.cancelSession` / `CodexAppServerClient.interruptTurn` で確実にプロセスツリーごと停止し、`status: "timed_out"` と途中までの変更ファイル一覧を親へ返す。
    - **親との運命共同体（Cascading Cancellation）**:
      - `stopTaskWorker(taskId)`（ユーザーによる停止）

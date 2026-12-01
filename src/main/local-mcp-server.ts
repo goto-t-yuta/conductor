@@ -715,7 +715,6 @@ export function workerSubagentMCPTools(): MCPToolDefinition[] {
                 },
                 read_only: b("Set true for research/inspection subagents that do not write files (default false)"),
                 model_tier: s("inherit | strong | balanced | fast (default: configured tier)"),
-                timeout_sec: n("Optional per-subagent timeout in seconds (default 600, max 1200)"),
               },
               required: ["role", "title", "prompt"],
             },
@@ -738,7 +737,9 @@ export function workerSubagentMCPTools(): MCPToolDefinition[] {
           description: "Optional list of subagent_ids to wait for (defaults to all subagents in this task)",
         },
         mode: s("all (default) | any"),
-        timeout_sec: n("Optional wait timeout in seconds (default 600)"),
+        timeout_sec: n(
+          "Optional wait timeout in seconds (default 600; returning on wait timeout does not cancel running subagents)",
+        ),
         worker_token: s("Per-task worker session token (required for Codex workers)"),
       }),
     },

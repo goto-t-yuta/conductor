@@ -40,14 +40,15 @@ export const DEFAULT_SUBAGENT_GUARDRAIL_CONFIG: SubagentGuardrailConfig = {
   maxConcurrentGlobal: null,
   maxTotalSpawnsPerTask: null,
   maxNestingDepth: 1,
-  defaultTimeoutMs: 600_000,
-  maxTimeoutMs: 1_200_000,
   inactivityTimeoutMs: 300_000,
   taskBudgetSoftWarnUsd: null,
   taskBudgetHardCapUsd: null,
   taskTokenHardCap: null,
   defaultModelTier: "balanced",
 };
+
+/** Default timeout for a single `wait_subagents` call when `timeout_sec` is omitted (does not cancel subagents). */
+export const DEFAULT_SUBAGENT_WAIT_TIMEOUT_MS = 600_000;
 
 export const MAX_SUBAGENT_OUTPUT_PREVIEW_CHARS = 1_000;
 export const MAX_SUBAGENT_RECENT_ACTIVITIES = 10;
@@ -103,15 +104,6 @@ export function normalizeSubagentGuardrailConfig(
       ? (raw as Record<string, unknown>)
       : {};
 
-  const defaultTimeoutMs = normalizePositiveMs(
-    rec.defaultTimeoutMs,
-    base.defaultTimeoutMs,
-    1_000,
-  );
-  const maxTimeoutMs = Math.max(
-    defaultTimeoutMs,
-    normalizePositiveMs(rec.maxTimeoutMs, base.maxTimeoutMs, 1_000),
-  );
   const inactivityTimeoutMs = normalizePositiveMs(
     rec.inactivityTimeoutMs,
     base.inactivityTimeoutMs,
@@ -133,8 +125,6 @@ export function normalizeSubagentGuardrailConfig(
         ? normalizeOptionalPositiveInt(rec.maxTotalSpawnsPerTask)
         : base.maxTotalSpawnsPerTask,
     maxNestingDepth: 1,
-    defaultTimeoutMs,
-    maxTimeoutMs,
     inactivityTimeoutMs,
     taskBudgetSoftWarnUsd:
       "taskBudgetSoftWarnUsd" in rec
@@ -209,6 +199,10 @@ export interface SpawnSubagentSpec {
   owned_paths?: string[];
   read_only?: boolean;
   model_tier?: SubagentModelTier;
+  /**
+   * @deprecated Ignored (no-op). Retained for backward compatibility; subagents have no fixed
+   * overall execution time limit and are monitored solely by `inactivityTimeoutMs`.
+   */
   timeout_sec?: number;
 }
 

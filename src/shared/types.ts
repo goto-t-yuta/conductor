@@ -266,11 +266,7 @@ export interface SubagentGuardrailConfig {
   maxTotalSpawnsPerTask: number | null;
   /** Strictly fixed to 1 (no recursive subagent spawning). */
   maxNestingDepth: 1;
-  /** Default execution timeout per subagent in ms (default: 600_000 = 10 min). */
-  defaultTimeoutMs: number;
-  /** Hard ceiling for per-subagent timeout in ms (default: 1_200_000 = 20 min). */
-  maxTimeoutMs: number;
-  /** Inactivity watchdog timeout in ms (default: 300_000 = 5 min). */
+  /** Inactivity watchdog timeout in ms (default: 300_000 = 5 min). Resets on every progress event (text/step/activity); no fixed overall execution timeout. */
   inactivityTimeoutMs: number;
   /** Soft budget warning threshold per task in USD. null = unlimited (default). */
   taskBudgetSoftWarnUsd: number | null;

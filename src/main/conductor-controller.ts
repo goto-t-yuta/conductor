@@ -8286,10 +8286,6 @@ export class ConductorController {
               rec.model_tier === "fast"
                 ? rec.model_tier
                 : undefined,
-            timeout_sec:
-              typeof rec.timeout_sec === "number" && Number.isFinite(rec.timeout_sec)
-                ? rec.timeout_sec
-                : undefined,
           }));
         const result = this.subagentManager.spawnSubagents(auth, specs);
         return {

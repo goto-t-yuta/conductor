@@ -248,8 +248,6 @@ function areSubagentGuardrailsEqual(
     a.maxConcurrentGlobal === b.maxConcurrentGlobal &&
     a.maxTotalSpawnsPerTask === b.maxTotalSpawnsPerTask &&
     a.maxNestingDepth === b.maxNestingDepth &&
-    a.defaultTimeoutMs === b.defaultTimeoutMs &&
-    a.maxTimeoutMs === b.maxTimeoutMs &&
     a.inactivityTimeoutMs === b.inactivityTimeoutMs &&
     a.taskBudgetSoftWarnUsd === b.taskBudgetSoftWarnUsd &&
     a.taskBudgetHardCapUsd === b.taskBudgetHardCapUsd &&

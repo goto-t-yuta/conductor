@@ -10,6 +10,7 @@ import { PathLeaseRegistry } from "./path-lease-registry.js";
 import {
   computeTaskSubagentSummary,
   DEFAULT_SUBAGENT_GUARDRAIL_CONFIG,
+  DEFAULT_SUBAGENT_WAIT_TIMEOUT_MS,
   isSubagentTerminalStatus,
   MAX_SUBAGENT_FULL_ACTIVITIES,
   MAX_SUBAGENT_FULL_OUTPUT_CHARS,
@@ -51,10 +52,8 @@ interface InternalSubagentState {
   cwd: string;
   projectName: string;
   effort: string | null;
-  timeoutMs: number;
   beforeSnapshot: WorkspaceFileSnapshot | null;
   handle: SubagentExecutionHandle | null;
-  overallTimer: ReturnType<typeof setTimeout> | null;
   inactivityTimer: ReturnType<typeof setTimeout> | null;
   settled: boolean;
 }
@@ -353,10 +352,8 @@ export class SubagentManager {
           cwd: "",
           projectName: "",
           effort: null,
-          timeoutMs: this.config.defaultTimeoutMs,
           beforeSnapshot: null,
           handle: null,
-          overallTimer: null,
           inactivityTimer: null,
           settled: isSubagentTerminalStatus(cloned.status),
         };
@@ -499,7 +496,6 @@ export class SubagentManager {
       modelTier: SubagentModelTier;
       model: string | null;
       effort: string | null;
-      timeoutMs: number;
     }> = [];
 
     const acquiredIds: string[] = [];
@@ -571,14 +567,6 @@ export class SubagentManager {
         availableModels,
       });
 
-      const requestedTimeoutMs =
-        typeof spec.timeout_sec === "number" &&
-        Number.isFinite(spec.timeout_sec) &&
-        spec.timeout_sec > 0
-          ? Math.floor(spec.timeout_sec * 1_000)
-          : this.config.defaultTimeoutMs;
-      const timeoutMs = Math.max(1_000, Math.min(requestedTimeoutMs, this.config.maxTimeoutMs));
-
       prepared.push({
         id: subagentId,
         role,
@@ -590,7 +578,6 @@ export class SubagentManager {
         modelTier,
         model: resolvedModel.model,
         effort: resolvedModel.effort,
-        timeoutMs,
       });
     }
 
@@ -635,10 +622,8 @@ export class SubagentManager {
         cwd: auth.cwd,
         projectName: auth.projectName,
         effort: item.effort,
-        timeoutMs: item.timeoutMs,
         beforeSnapshot: null,
         handle: null,
-        overallTimer: null,
         inactivityTimer: null,
         settled: false,
       };
@@ -750,7 +735,7 @@ export class SubagentManager {
     this.emitRealtimeEvent(state, "status");
     this.notifyTaskSubagentsChanged(state.run.parentTaskId, { persist: false });
 
-    // Start overall & inactivity timers immediately
+    // Start inactivity watchdog timer immediately (resets on progress events; no fixed overall time cap)
     this.armTimers(state);
 
     const systemInstructions = buildSubagentSystemInstructions({
@@ -815,13 +800,6 @@ export class SubagentManager {
 
   private armTimers(state: InternalSubagentState): void {
     this.clearTimers(state);
-    state.overallTimer = setTimeout(() => {
-      void this.handleTimeout(
-        state,
-        `Subagent exceeded execution timeout (${Math.round(state.timeoutMs / 1000)}s).`,
-      );
-    }, state.timeoutMs);
-
     this.resetInactivityTimer(state);
   }
 
@@ -840,10 +818,6 @@ export class SubagentManager {
   }
 
   private clearTimers(state: InternalSubagentState): void {
-    if (state.overallTimer) {
-      clearTimeout(state.overallTimer);
-      state.overallTimer = null;
-    }
     if (state.inactivityTimer) {
       clearTimeout(state.inactivityTimer);
       state.inactivityTimer = null;
@@ -1146,7 +1120,7 @@ export class SubagentManager {
         Number.isFinite(options.timeoutSec) &&
         options.timeoutSec > 0
           ? Math.max(50, Math.floor(options.timeoutSec * 1_000))
-          : this.config.defaultTimeoutMs;
+          : DEFAULT_SUBAGENT_WAIT_TIMEOUT_MS;
 
       timedOutWaiting = await new Promise<boolean>((resolve) => {
         const waiter: PendingWaiter = {

@@ -2095,8 +2095,6 @@ const DEFAULT_UI_SUBAGENT_GUARDRAILS: SubagentGuardrailConfig = {
   maxConcurrentGlobal: null,
   maxTotalSpawnsPerTask: null,
   maxNestingDepth: 1,
-  defaultTimeoutMs: 600_000,
-  maxTimeoutMs: 1_200_000,
   inactivityTimeoutMs: 300_000,
   taskBudgetSoftWarnUsd: null,
   taskBudgetHardCapUsd: null,
