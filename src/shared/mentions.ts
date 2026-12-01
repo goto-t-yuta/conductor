@@ -1281,8 +1281,9 @@ function taskBelongsToProject(task: AgentTask, project: Project, projectLowerNam
 
 function scoreIndexedTaskMatch(entry: IndexedTaskEntry, q: string): number {
   if (!q) {
-    // Active tasks surface first
+    // Active & attention-needed tasks surface first
     const status = entry.task.status;
+    if (status === "needs_input") return 55;
     if (status === "running") return 50;
     if (status === "needs_review") return 45;
     if (status === "queued") return 40;

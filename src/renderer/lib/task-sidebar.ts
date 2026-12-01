@@ -14,7 +14,7 @@ export function getQuickStatusTransition(
   status: AgentTaskStatus,
   locale: UiLocale = "ja",
 ): QuickStatusTransition | null {
-  if (status === "running") {
+  if (status === "running" || status === "needs_input") {
     return null;
   }
   if (status === "done") {
@@ -99,6 +99,9 @@ export function formatCompletedCountBadge(
 }
 
 export function getTaskCardSubtitle(task: AgentTask): string | null {
+  if (task.status === "needs_input") {
+    return task.pendingUserAction?.summary || task.currentStep || task.summary || null;
+  }
   if (task.status === "done") {
     return task.summary || task.currentStep || null;
   }
@@ -122,6 +125,7 @@ export interface TaskProjectGroup {
   projectId: string | null;
   colorHex: string;
   tasks: AgentTask[];
+  needsInputCount: number;
   runningCount: number;
   needsReviewCount: number;
   queuedCount: number;
@@ -180,6 +184,7 @@ function parseTaskTimestampMs(task: AgentTask): number {
 }
 
 function getProjectGroupPriorityTier(group: TaskProjectGroup): number {
+  if (group.needsInputCount > 0) return 4;
   if (group.runningCount > 0) return 3;
   if (group.needsReviewCount > 0) return 2;
   if (group.queuedCount > 0 || group.failedCount > 0) return 1;
@@ -192,6 +197,9 @@ export function compareTaskProjectGroups(a: TaskProjectGroup, b: TaskProjectGrou
 
   const updatedDiff = b.latestUpdatedAtMs - a.latestUpdatedAtMs;
   if (updatedDiff !== 0) return updatedDiff;
+
+  const needsInputDiff = b.needsInputCount - a.needsInputCount;
+  if (needsInputDiff !== 0) return needsInputDiff;
 
   const runningDiff = b.runningCount - a.runningCount;
   if (runningDiff !== 0) return runningDiff;
@@ -236,6 +244,7 @@ export function groupTasksByProject(
         projectId: matchedProject?.id ?? task.projectId ?? null,
         colorHex,
         tasks: [],
+        needsInputCount: 0,
         runningCount: 0,
         needsReviewCount: 0,
         queuedCount: 0,
@@ -258,6 +267,9 @@ export function groupTasksByProject(
 
     group.tasks.push(task);
     switch (task.status) {
+      case "needs_input":
+        group.needsInputCount += 1;
+        break;
       case "running":
         group.runningCount += 1;
         break;

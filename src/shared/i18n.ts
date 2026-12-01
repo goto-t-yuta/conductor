@@ -1,4 +1,9 @@
-import type { AgentTaskStatus, IntegrationMode, PreferredLanguage } from "./types.js";
+import type {
+  AgentTaskStatus,
+  IntegrationMode,
+  PreferredLanguage,
+  TaskUserActionKind,
+} from "./types.js";
 import { DEFAULT_PREFERRED_LANGUAGE } from "./language.js";
 
 export type UiLocale = "ja" | "en";
@@ -105,6 +110,7 @@ export const UI_STRINGS = {
     // Task status & actions
     "taskStatus.queued": "待機中",
     "taskStatus.running": "実行中",
+    "taskStatus.needs_input": "要対応",
     "taskStatus.needs_review": "確認待ち",
     "taskStatus.done": "完了",
     "taskStatus.failed": "失敗",
@@ -114,7 +120,18 @@ export const UI_STRINGS = {
     "task.reopenTitle": "再オープンする",
     "task.doneBadge": "完了",
     "task.runningBadge": "実行中",
+    "task.needsInputBadge": "要対応",
+    "task.workerMessageBadge": "ワーカー連絡",
     "task.unlandedBadge": "未Land",
+    "task.replyToResume": "返信して再開",
+    "task.replyShort": "返信",
+    "task.replyToResumeTitle": "このタスクをチャットにメンションして返信・再開する",
+    "taskUserActionKind.login": "ログイン必要",
+    "taskUserActionKind.mfa": "MFA / 認証確認",
+    "taskUserActionKind.approval": "承認確認",
+    "taskUserActionKind.decision": "判断待ち",
+    "taskUserActionKind.manual_step": "手動操作",
+    "taskUserActionKind.other": "ユーザー対応",
     "task.blockedRunning": "実行中のタスクは直接完了にできません。先にワーカーを停止してください。",
     "task.blockedUnlanded":
       "未Landの変更が残っているため完了にできません。先に Land を実行（または Worktree を破棄）してください。",
@@ -143,7 +160,12 @@ export const UI_STRINGS = {
     "sidebar.groupByProjectOffTitle": "プロジェクト別グループ表示: OFF（クリックでプロジェクト別にグループ表示）",
     "sidebar.groupByProjectAria": "プロジェクト別にグループ表示を切替",
     "sidebar.projectGroupRunningTitle": "実行中 {count}件",
+    "sidebar.projectGroupNeedsInputTitle": "要対応 {count}件",
     "sidebar.projectGroupReviewTitle": "確認待ち {count}件",
+    "sidebar.needsInputFilter": "要対応",
+    "sidebar.needsInputFilterTitle": "ユーザー対応待ちのタスクのみを表示",
+    "sidebar.needsInputBadgeTitle": "ユーザー対応待ち {count}件（クリックで絞り込み）",
+    "sidebar.noMatchingNeedsInput": "要対応のタスクはありません",
     "sidebar.projectGroupTotalTitle": "タスク {count}件",
     "sidebar.projectGroupMatchTitle": "{filtered} / {total} 件一致",
     "sidebar.projectGroupExpandTitle": "{name} のタスクを展開",
@@ -307,6 +329,10 @@ export const UI_STRINGS = {
     "inspector.toolLogExpandAria": "ツール実行ログを展開",
     "inspector.toolLogCollapseAria": "ツール実行ログを折りたたむ",
     "inspector.openInBrowser": "ブラウザで開く",
+    "inspector.userActionHeading": "ユーザー対応が必要です",
+    "inspector.userActionDefaultSummary": "ワーカーが作業を一時停止し、ユーザーからの操作・判断を待っています。",
+    "inspector.userActionResumeHint": "対応後の再開方法",
+    "inspector.replyInChat": "チャットで返信・再開",
 
     // SettingsModal
     "settings.title": "Conductor 設定",
@@ -516,6 +542,9 @@ export const UI_STRINGS = {
     // Main-process TaskEvent & currentStep labels
     "taskEvent.completedReview": "完了（確認待ち）",
     "taskEvent.completedReviewUnlanded": "完了（確認待ち・未Land）",
+    "taskEvent.needsInput": "要対応（ユーザー操作待ち）",
+    "taskEvent.workerMessage": "ワーカーからの連絡",
+    "taskEvent.resumeHintLabel": "再開方法",
     "taskEvent.failed": "失敗",
     "taskEvent.noOutput": "(出力なし)",
     "taskEvent.noChangesLabel": "(変更なし)",
@@ -532,6 +561,8 @@ export const UI_STRINGS = {
     "taskStep.completedNoChanges": "完了・確認待ち (変更なし)",
     "taskStep.completedLandedBranch": "完了・確認待ち (Landed → {branch})",
     "taskStep.completedLanded": "完了・確認待ち (Landed)",
+    "taskStep.needsInput": "要対応: {summary}",
+    "taskStep.needsInputGeneric": "要対応（ユーザー操作待ち）",
     "taskStep.autoLanding": "自動 Land を実行中...",
     "taskStep.autoLandError": "完了・自動 Land エラー",
     "taskStep.interrupted": "中断されました",
@@ -873,6 +904,7 @@ export const UI_STRINGS = {
     // Task status & actions
     "taskStatus.queued": "Queued",
     "taskStatus.running": "Running",
+    "taskStatus.needs_input": "Action Needed",
     "taskStatus.needs_review": "Needs Review",
     "taskStatus.done": "Completed",
     "taskStatus.failed": "Failed",
@@ -882,7 +914,18 @@ export const UI_STRINGS = {
     "task.reopenTitle": "Reopen task",
     "task.doneBadge": "Completed",
     "task.runningBadge": "Running",
+    "task.needsInputBadge": "Action Needed",
+    "task.workerMessageBadge": "Worker Update",
     "task.unlandedBadge": "Unlanded",
+    "task.replyToResume": "Reply to resume",
+    "task.replyShort": "Reply",
+    "task.replyToResumeTitle": "Mention this task in chat to reply and resume",
+    "taskUserActionKind.login": "Login Required",
+    "taskUserActionKind.mfa": "MFA / Verification",
+    "taskUserActionKind.approval": "Approval Needed",
+    "taskUserActionKind.decision": "Decision Needed",
+    "taskUserActionKind.manual_step": "Manual Step",
+    "taskUserActionKind.other": "User Action",
     "task.blockedRunning": "Cannot mark a running task as done. Stop the worker first.",
     "task.blockedUnlanded":
       "Cannot mark as done while unlanded changes remain. Land the changes (or remove the worktree) first.",
@@ -911,7 +954,12 @@ export const UI_STRINGS = {
     "sidebar.groupByProjectOffTitle": "Group by project: OFF (click to group by project)",
     "sidebar.groupByProjectAria": "Toggle grouping tasks by project",
     "sidebar.projectGroupRunningTitle": "{count} running",
+    "sidebar.projectGroupNeedsInputTitle": "{count} need action",
     "sidebar.projectGroupReviewTitle": "{count} needs review",
+    "sidebar.needsInputFilter": "Action Needed",
+    "sidebar.needsInputFilterTitle": "Show only tasks waiting for user action",
+    "sidebar.needsInputBadgeTitle": "{count} task(s) waiting for your action (click to filter)",
+    "sidebar.noMatchingNeedsInput": "No tasks waiting for user action",
     "sidebar.projectGroupTotalTitle": "{count} tasks",
     "sidebar.projectGroupMatchTitle": "{filtered} of {total} matched",
     "sidebar.projectGroupExpandTitle": "Expand tasks for {name}",
@@ -1075,6 +1123,10 @@ export const UI_STRINGS = {
     "inspector.toolLogExpandAria": "Expand tool execution log",
     "inspector.toolLogCollapseAria": "Collapse tool execution log",
     "inspector.openInBrowser": "Open in Browser",
+    "inspector.userActionHeading": "User Action Required",
+    "inspector.userActionDefaultSummary": "The worker paused and is waiting for your action or decision.",
+    "inspector.userActionResumeHint": "How to resume",
+    "inspector.replyInChat": "Reply & Resume in Chat",
 
     // SettingsModal
     "settings.title": "Conductor Settings",
@@ -1284,6 +1336,9 @@ export const UI_STRINGS = {
     // Main-process TaskEvent & currentStep labels
     "taskEvent.completedReview": "Completed (Needs Review)",
     "taskEvent.completedReviewUnlanded": "Completed (Needs Review · Unlanded)",
+    "taskEvent.needsInput": "Action Needed (Waiting for User)",
+    "taskEvent.workerMessage": "Message from Worker",
+    "taskEvent.resumeHintLabel": "How to resume",
     "taskEvent.failed": "Failed",
     "taskEvent.noOutput": "(no output)",
     "taskEvent.noChangesLabel": "(no changes)",
@@ -1300,6 +1355,8 @@ export const UI_STRINGS = {
     "taskStep.completedNoChanges": "Completed · Needs Review (no changes)",
     "taskStep.completedLandedBranch": "Completed · Needs Review (Landed → {branch})",
     "taskStep.completedLanded": "Completed · Needs Review (Landed)",
+    "taskStep.needsInput": "Action needed: {summary}",
+    "taskStep.needsInputGeneric": "Waiting for user action",
     "taskStep.autoLanding": "Auto-landing changes...",
     "taskStep.autoLandError": "Completed · Auto-land error",
     "taskStep.interrupted": "Interrupted",
@@ -1643,12 +1700,34 @@ export function formatTaskStatusLabel(status: AgentTaskStatus, locale: UiLocale 
       return t(locale, "taskStatus.queued");
     case "running":
       return t(locale, "taskStatus.running");
+    case "needs_input":
+      return t(locale, "taskStatus.needs_input");
     case "needs_review":
       return t(locale, "taskStatus.needs_review");
     case "done":
       return t(locale, "taskStatus.done");
     case "failed":
       return t(locale, "taskStatus.failed");
+  }
+}
+
+export function formatTaskUserActionKindLabel(
+  kind: TaskUserActionKind | undefined,
+  locale: UiLocale = "ja",
+): string {
+  switch (kind) {
+    case "login":
+      return t(locale, "taskUserActionKind.login");
+    case "mfa":
+      return t(locale, "taskUserActionKind.mfa");
+    case "approval":
+      return t(locale, "taskUserActionKind.approval");
+    case "decision":
+      return t(locale, "taskUserActionKind.decision");
+    case "manual_step":
+      return t(locale, "taskUserActionKind.manual_step");
+    default:
+      return t(locale, "taskUserActionKind.other");
   }
 }
 
@@ -1695,6 +1774,10 @@ export function getFriendlyToolLabel(name: string, locale: UiLocale = "ja"): str
         return "Capture screenshot";
       case "browser_console_errors":
         return "Check console/network errors";
+      case "request_user_action":
+        return "Request user action";
+      case "send_message_to_chat":
+        return "Send message to chat";
       default:
         return name;
     }
@@ -1741,6 +1824,10 @@ export function getFriendlyToolLabel(name: string, locale: UiLocale = "ja"): str
       return "ブラウザ画面を撮影";
     case "browser_console_errors":
       return "コンソール/通信エラー確認";
+    case "request_user_action":
+      return "ユーザー対応を依頼";
+    case "send_message_to_chat":
+      return "チャットへ連絡を送信";
     default:
       return name;
   }

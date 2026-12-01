@@ -97,6 +97,7 @@ const SERVER_HEADERS_TIMEOUT_MS = 70_000;
 const VALID_TASK_STATUSES: ReadonlySet<AgentTaskStatus> = new Set([
   "queued",
   "running",
+  "needs_input",
   "needs_review",
   "done",
   "failed",
@@ -1898,7 +1899,7 @@ export class RemoteBridgeServer {
         if (!VALID_TASK_STATUSES.has(status as AgentTaskStatus)) {
           this.sendJson(res, 400, {
             ok: false,
-            error: "Invalid status. Expected queued | running | needs_review | done | failed",
+            error: "Invalid status. Expected queued | running | needs_input | needs_review | done | failed",
           });
           return;
         }
@@ -3019,7 +3020,9 @@ export function renderMobileFallbackHtml(): string {
     .chip.code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; border-radius: 6px; border: 1px solid var(--accent-border); }
     .chip.neutral { background: rgba(148,163,184,0.14); color: var(--text-secondary); }
     .chip.running { background: var(--accent-soft); color: #a5b4fc; border: 1px solid var(--accent-border); }
+    .chip.needs_input { background: rgba(249,115,22,0.18); color: #fdba74; border: 1px solid rgba(249,115,22,0.45); }
     .chip.needs_review { background: var(--warn-soft); color: #fcd34d; border: 1px solid var(--warn-border); }
+    .card.task-card.needs_input { border-color: rgba(249,115,22,0.5); background: rgba(249,115,22,0.08); }
     .chip.done { background: var(--ok-soft); color: #6ee7b7; border: 1px solid var(--ok-border); }
     .chip.failed { background: var(--err-soft); color: #fca5a5; border: 1px solid var(--err-border); }
     .chip.queued { background: rgba(148,163,184,0.15); color: var(--muted); }
@@ -4321,6 +4324,7 @@ export function renderMobileFallbackHtml(): string {
 
     function statusLabel(status) {
       if (status === "running") return "実行中";
+      if (status === "needs_input") return "要対応";
       if (status === "needs_review") return "確認待ち";
       if (status === "done") return "完了";
       if (status === "failed") return "エラー";
@@ -5505,6 +5509,7 @@ export function renderMobileFallbackHtml(): string {
         return hay.includes(q);
       });
 
+      const needsInput = filtered.filter((t) => t.status === "needs_input");
       const running = filtered.filter((t) => t.status === "running");
       const review = filtered.filter((t) => t.status === "needs_review" || t.status === "queued" || t.status === "failed");
       const done = filtered.filter((t) => t.status === "done");
@@ -5513,7 +5518,9 @@ export function renderMobileFallbackHtml(): string {
         const proj = projectById.get(t.projectId);
         const projColor = (proj && proj.colorHex) || "#6366f1";
         const actCount = typeof t.activityCount === "number" ? t.activityCount : ((t.activities || []).length);
-        const stepText = t.currentStep || (t.latestActivity && t.latestActivity.title) || "";
+        const stepText = (t.status === "needs_input" && t.pendingUserAction && t.pendingUserAction.summary)
+          ? t.pendingUserAction.summary
+          : (t.currentStep || (t.latestActivity && t.latestActivity.title) || "");
         const outputSnippet = (t.latestOutput || "").replace(/\\s+/g, " ").trim().slice(0, 140);
         const landBadge = t.landStatus === "landed" && t.landedBranch
           ? '<span class="chip ok">Landed → ' + esc(t.landedBranch) + "</span>"
@@ -5545,7 +5552,7 @@ export function renderMobileFallbackHtml(): string {
         if (arr.length === 0) return "";
         return '<div class="group-title">' + esc(title) + ' <span class="chip neutral" style="padding:1px 6px;font-size:10px;">' + arr.length + "</span></div>" + arr.map(renderCard).join("");
       };
-      el.innerHTML = section("実行中", running) + section("確認待ち / その他", review) + section("完了", done) ||
+      el.innerHTML = section("要対応（ユーザー操作待ち）", needsInput) + section("実行中", running) + section("確認待ち / その他", review) + section("完了", done) ||
         '<div style="text-align:center;color:var(--muted);margin-top:40px;font-size:13px;">' + (tasks.length === 0 ? "タスクはありません" : "条件に一致するタスクがありません") + "</div>";
     }
 
@@ -5657,6 +5664,7 @@ export function renderMobileFallbackHtml(): string {
       const prevScrollTop = prevBodyEl ? prevBodyEl.scrollTop : 0;
 
       const isRunning = t.status === "running";
+      const isNeedsInput = t.status === "needs_input";
       const isDone = t.status === "done";
       const isFailed = t.status === "failed";
       const hasWorktree = Boolean(t.worktreePath || t.worktreeBranch);
@@ -5692,14 +5700,15 @@ export function renderMobileFallbackHtml(): string {
 
       const actionsHtml =
         '<div class="row-left">' +
+          (isNeedsInput ? '<button class="btn sm warn" onclick="mentionTaskFromSheet(\\'' + esc(t.id) + '\\')">返信して再開</button>' : "") +
           (isRunning ? '<button class="btn sm danger" onclick="taskStop(\\'' + esc(t.id) + '\\')">ワーカー停止</button>' : "") +
-          (!isRunning && (hasWorktree || isUnlanded) && t.landStatus !== "landed" ? '<button class="btn sm primary" onclick="taskLand(\\'' + esc(t.id) + '\\')">Land</button>' : "") +
-          (!isRunning && isUnlanded ? '<button class="btn sm" onclick="taskSyncLand(\\'' + esc(t.id) + '\\')">状態再確認</button>' : "") +
-          (!isDone ? (!isRunning && isUnlanded
+          (!isRunning && !isNeedsInput && (hasWorktree || isUnlanded) && t.landStatus !== "landed" ? '<button class="btn sm primary" onclick="taskLand(\\'' + esc(t.id) + '\\')">Land</button>' : "") +
+          (!isRunning && !isNeedsInput && isUnlanded ? '<button class="btn sm" onclick="taskSyncLand(\\'' + esc(t.id) + '\\')">状態再確認</button>' : "") +
+          (!isDone && !isNeedsInput ? (!isRunning && isUnlanded
             ? '<button class="btn sm warn" onclick="taskStatus(\\'' + esc(t.id) + '\\', \\'done\\', true)">強制完了</button>'
             : (!isRunning ? '<button class="btn sm ok" onclick="taskStatus(\\'' + esc(t.id) + '\\', \\'done\\', false)">完了にする</button>' : ""))
-            : '<button class="btn sm" onclick="taskStatus(\\'' + esc(t.id) + '\\', \\'needs_review\\', false)">再オープン</button>') +
-          '<button class="btn sm" onclick="mentionTaskFromSheet(\\'' + esc(t.id) + '\\')">@ チャットで参照</button>' +
+            : (isDone ? '<button class="btn sm" onclick="taskStatus(\\'' + esc(t.id) + '\\', \\'needs_review\\', false)">再オープン</button>' : "")) +
+          (!isNeedsInput ? '<button class="btn sm" onclick="mentionTaskFromSheet(\\'' + esc(t.id) + '\\')">@ チャットで参照</button>' : "") +
         "</div>";
 
       const outputSectionHtml = hasOutput

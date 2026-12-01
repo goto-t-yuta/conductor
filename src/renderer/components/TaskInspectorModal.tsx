@@ -11,6 +11,7 @@ import {
   GitMerge,
   GitPullRequest,
   Globe,
+  Hand,
   Info,
   Loader2,
   MessageSquare,
@@ -36,7 +37,12 @@ import type {
   TaskWorktreeStatus,
   WorkerActivityEntry,
 } from "../../shared/types.js";
-import { formatTaskStatusLabel, t, type UiLocale } from "../../shared/i18n.js";
+import {
+  formatTaskStatusLabel,
+  formatTaskUserActionKindLabel,
+  t,
+  type UiLocale,
+} from "../../shared/i18n.js";
 import { formatTaskCode } from "../../shared/mentions.js";
 import {
   getLocalizedMarkTaskDoneBlockedReason,
@@ -232,6 +238,7 @@ export const TaskStatusSelect: React.FC<TaskStatusSelectProps> = ({
     >
       <option value="queued">{formatTaskStatusLabel("queued", locale)}</option>
       <option value="running">{formatTaskStatusLabel("running", locale)}</option>
+      <option value="needs_input">{formatTaskStatusLabel("needs_input", locale)}</option>
       <option value="needs_review">{formatTaskStatusLabel("needs_review", locale)}</option>
       <option
         value="done"
@@ -542,6 +549,69 @@ export const TaskInspectorModal: React.FC<TaskInspectorModalProps> = ({
 
         {/* Body */}
         <div className="flex-1 overflow-y-auto p-5 space-y-4 select-text">
+          {task.status === "needs_input" && (
+            <div
+              data-testid="inspector-user-action-banner"
+              className="rounded-xl p-4 bg-orange-50/90 dark:bg-orange-500/[0.10] border border-orange-400/60 dark:border-orange-500/45 space-y-2.5"
+            >
+              <div className="flex items-start justify-between gap-2">
+                <div className="flex items-center gap-2 min-w-0">
+                  <div className="w-7 h-7 rounded-lg bg-orange-500/18 text-orange-600 dark:text-orange-300 flex items-center justify-center shrink-0">
+                    <Hand className="w-4 h-4" />
+                  </div>
+                  <div className="min-w-0">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="text-[12.5px] font-bold text-orange-800 dark:text-orange-200">
+                        {t(locale, "inspector.userActionHeading")}
+                      </span>
+                      {task.pendingUserAction?.kind && task.pendingUserAction.kind !== "other" && (
+                        <span className="px-1.5 py-0.5 rounded-full text-[10px] font-semibold bg-orange-500/20 text-orange-800 dark:text-orange-200 border border-orange-500/35">
+                          {formatTaskUserActionKindLabel(task.pendingUserAction.kind, locale)}
+                        </span>
+                      )}
+                    </div>
+                    <div className="text-[12.5px] font-semibold text-zinc-900 dark:text-zinc-100 mt-0.5">
+                      {task.pendingUserAction?.summary || t(locale, "inspector.userActionDefaultSummary")}
+                    </div>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  data-testid="inspector-reply-resume-btn"
+                  onClick={() => {
+                    onMentionInChat();
+                    onClose();
+                  }}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-[12px] font-semibold bg-orange-500 hover:bg-orange-600 text-white transition-colors shrink-0 cursor-pointer"
+                >
+                  <MessageSquare className="w-3.5 h-3.5 shrink-0" />
+                  <span>{t(locale, "inspector.replyInChat")}</span>
+                </button>
+              </div>
+              {task.pendingUserAction?.details &&
+                task.pendingUserAction.details !== task.pendingUserAction.summary && (
+                  <div className="rounded-lg p-3 bg-white/80 dark:bg-zinc-950/50 border border-orange-500/20 text-[12.5px]">
+                    <MarkdownView
+                      content={task.pendingUserAction.details}
+                      locale={locale}
+                      baseFilePath={buildTaskMarkdownBasePath(task)}
+                      onOpenUrl={onOpenPreviewUrl}
+                      onOpenMarkdownFile={onOpenMarkdownFile}
+                      onOpenImage={onOpenImage}
+                      imageCache={imageCache}
+                      videoCache={videoCache}
+                    />
+                  </div>
+                )}
+              {task.pendingUserAction?.resumeHint && (
+                <div className="text-[11.5px] text-orange-800 dark:text-orange-200 bg-orange-500/10 rounded-lg px-3 py-1.5 border border-orange-500/20">
+                  <span className="font-semibold">{t(locale, "inspector.userActionResumeHint")}: </span>
+                  <span>{task.pendingUserAction.resumeHint}</span>
+                </div>
+              )}
+            </div>
+          )}
+
           {task.projectPath && (
             <div className="flex items-center gap-2 text-[11.5px] font-mono text-zinc-500">
               <Folder className="w-3.5 h-3.5 shrink-0" />

@@ -14,6 +14,7 @@ import type {
   ProviderStatus,
   RemoteAccessStatus,
   SubagentGuardrailConfig,
+  TaskPendingUserAction,
   TaskSubagentRun,
   TaskSubagentSummaryCounts,
   ToolActivityChip,
@@ -124,6 +125,7 @@ export function areChatMessagesEqual(a: ChatMessage, b: ChatMessage): boolean {
     a.text === b.text &&
     a.reasoningSummary === b.reasoningSummary &&
     a.relatedTaskId === b.relatedTaskId &&
+    a.taskEventKind === b.taskEventKind &&
     a.replyToMessageId === b.replyToMessageId &&
     a.replyToSnippet === b.replyToSnippet &&
     a.responderThreadId === b.responderThreadId &&
@@ -256,6 +258,21 @@ function areSubagentGuardrailsEqual(
   );
 }
 
+function arePendingUserActionsEqual(
+  a: TaskPendingUserAction | null | undefined,
+  b: TaskPendingUserAction | null | undefined,
+): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return (
+    a.summary === b.summary &&
+    a.details === b.details &&
+    a.kind === b.kind &&
+    a.resumeHint === b.resumeHint &&
+    a.requestedAt === b.requestedAt
+  );
+}
+
 export function areAgentTasksEqual(a: AgentTask, b: AgentTask): boolean {
   if (a === b) return true;
   return (
@@ -295,7 +312,8 @@ export function areAgentTasksEqual(a: AgentTask, b: AgentTask): boolean {
     areStringArraysEqual(a.conflictFiles, b.conflictFiles) &&
     areActivitiesEqual(a.activities, b.activities) &&
     areSubagentsEqual(a.subagents, b.subagents) &&
-    areSubagentSummaryEqual(a.subagentSummary, b.subagentSummary)
+    areSubagentSummaryEqual(a.subagentSummary, b.subagentSummary) &&
+    arePendingUserActionsEqual(a.pendingUserAction, b.pendingUserAction)
   );
 }
 

@@ -13,6 +13,7 @@ import {
   GitMerge,
   GitPullRequest,
   Globe,
+  Hand,
   Layers,
   ListTodo,
   Loader2,
@@ -29,7 +30,7 @@ import {
   Zap,
 } from "lucide-react";
 import type { AgentTask, AgentTaskStatus, IntegrationMode, Project } from "../../shared/types.js";
-import { t, type UiLocale } from "../../shared/i18n.js";
+import { formatTaskUserActionKindLabel, t, type UiLocale } from "../../shared/i18n.js";
 import { findProjectForTask, formatTaskCode } from "../../shared/mentions.js";
 import {
   getLocalizedMarkTaskDoneBlockedReason,
@@ -77,6 +78,7 @@ export interface TaskSidebarProps {
   selectedTaskId: string | null;
   defaultCompletedExpanded?: boolean;
   defaultCompletedSearch?: string;
+  defaultNeedsInputOnly?: boolean;
   defaultGroupByProject?: boolean;
   defaultCollapsedProjectGroups?: readonly string[];
   defaultQuestionsExpanded?: boolean;
@@ -111,6 +113,8 @@ function TaskStatusIcon({ status }: { status: AgentTask["status"] }) {
       return <Loader2 className="w-3.5 h-3.5 text-indigo-500 animate-spin shrink-0" />;
     case "queued":
       return <Clock className="w-3.5 h-3.5 text-zinc-400 shrink-0" />;
+    case "needs_input":
+      return <Hand className="w-3.5 h-3.5 text-orange-500 shrink-0" />;
     case "needs_review":
       return <AlertCircle className="w-3.5 h-3.5 text-amber-500 shrink-0" />;
     case "done":
@@ -130,6 +134,7 @@ export const TaskSidebar: React.FC<TaskSidebarProps> = React.memo(({
   selectedTaskId,
   defaultCompletedExpanded = false,
   defaultCompletedSearch = "",
+  defaultNeedsInputOnly = false,
   defaultGroupByProject,
   defaultCollapsedProjectGroups,
   defaultQuestionsExpanded = true,
@@ -153,6 +158,7 @@ export const TaskSidebar: React.FC<TaskSidebarProps> = React.memo(({
   const [projectSearch, setProjectSearch] = useState("");
   const [completedExpanded, setCompletedExpanded] = useState(defaultCompletedExpanded);
   const [completedSearch, setCompletedSearch] = useState(defaultCompletedSearch);
+  const [needsInputOnly, setNeedsInputOnly] = useState(defaultNeedsInputOnly);
   const [groupByProject, setGroupByProject] = useState<boolean>(() =>
     defaultGroupByProject !== undefined ? defaultGroupByProject : loadTaskGroupByProject(),
   );
@@ -339,6 +345,22 @@ export const TaskSidebar: React.FC<TaskSidebarProps> = React.memo(({
     () => partitionSidebarTasks(tasks, selectedProjectId),
     [tasks, selectedProjectId],
   );
+  const needsInputCount = useMemo(
+    () => tasks.filter((t) => t.status === "needs_input").length,
+    [tasks],
+  );
+  const filteredNeedsInputCount = useMemo(
+    () => activeTasks.filter((t) => t.status === "needs_input").length,
+    [activeTasks],
+  );
+  const effectiveNeedsInputOnly = needsInputOnly && needsInputCount > 0;
+  const visibleActiveTasks = useMemo(
+    () =>
+      effectiveNeedsInputOnly
+        ? activeTasks.filter((t) => t.status === "needs_input")
+        : activeTasks,
+    [activeTasks, effectiveNeedsInputOnly],
+  );
   const hasCompletedQuery = completedSearch.trim().length > 0;
   const filteredCompletedTasks = useMemo(
     () => filterCompletedTasks(completedTasks, completedSearch),
@@ -350,8 +372,8 @@ export const TaskSidebar: React.FC<TaskSidebarProps> = React.memo(({
     hasCompletedQuery,
   );
   const activeProjectGroups = useMemo(
-    () => groupTasksByProject(activeTasks, projects, locale),
-    [activeTasks, projects, locale],
+    () => groupTasksByProject(visibleActiveTasks, projects, locale),
+    [visibleActiveTasks, projects, locale],
   );
   const completedProjectGroups = useMemo(
     () => groupTasksByProject(filteredCompletedTasks, projects, locale),
@@ -409,11 +431,11 @@ export const TaskSidebar: React.FC<TaskSidebarProps> = React.memo(({
     >
       {/* Header with space for macOS traffic lights when running on darwin */}
       <div
-        className={`drag-region h-11 flex items-center justify-between gap-2 ${
-          isMacDesktopPlatform() ? "pl-[78px]" : "pl-3"
-        } pr-3 border-b border-zinc-200/70 dark:border-zinc-800/80 shrink-0 min-w-0`}
+        className={`drag-region h-11 flex items-center justify-between gap-1 ${
+          isMacDesktopPlatform() ? "pl-[74px]" : "pl-3"
+        } pr-2 border-b border-zinc-200/70 dark:border-zinc-800/80 shrink-0 min-w-0`}
       >
-        <div className="flex items-center gap-1.5 min-w-0">
+        <div className="flex items-center gap-1 min-w-0">
           <ListTodo className="w-3.5 h-3.5 text-indigo-500 shrink-0" />
           <span className="text-[12.5px] font-semibold truncate whitespace-nowrap">
             {t(locale, "sidebar.tasks")}
@@ -422,6 +444,23 @@ export const TaskSidebar: React.FC<TaskSidebarProps> = React.memo(({
             <span className="px-1.5 py-0.5 text-[10px] font-semibold rounded-full bg-indigo-500/15 text-indigo-600 dark:text-indigo-400 shrink-0 whitespace-nowrap">
               {runningCount}
             </span>
+          )}
+          {needsInputCount > 0 && (
+            <button
+              type="button"
+              data-testid="sidebar-needs-input-badge"
+              aria-pressed={effectiveNeedsInputOnly}
+              onClick={() => setNeedsInputOnly((prev) => !prev)}
+              title={t(locale, "sidebar.needsInputBadgeTitle", { count: needsInputCount })}
+              className={`no-drag inline-flex items-center gap-0.5 px-1.5 py-0.5 text-[10px] font-semibold rounded-full border shrink-0 whitespace-nowrap transition-colors cursor-pointer ${
+                effectiveNeedsInputOnly
+                  ? "bg-orange-500 text-white border-orange-500"
+                  : "bg-orange-500/15 text-orange-700 dark:text-orange-300 border-orange-500/35 hover:bg-orange-500/25"
+              }`}
+            >
+              <Hand className="w-2.5 h-2.5 shrink-0" />
+              <span className="tabular-nums">{needsInputCount}</span>
+            </button>
           )}
         </div>
         <div className="no-drag flex items-center gap-0.5 shrink-0">
@@ -436,7 +475,7 @@ export const TaskSidebar: React.FC<TaskSidebarProps> = React.memo(({
                 ? t(locale, "sidebar.groupByProjectOnTitle")
                 : t(locale, "sidebar.groupByProjectOffTitle")
             }
-            className={`p-1.5 rounded-md transition-colors cursor-pointer ${
+            className={`p-1 rounded-md transition-colors cursor-pointer ${
               groupByProject
                 ? "bg-indigo-500/15 text-indigo-600 dark:text-indigo-400 hover:bg-indigo-500/25"
                 : "text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-100 hover:bg-zinc-200/60 dark:hover:bg-zinc-800"
@@ -448,7 +487,7 @@ export const TaskSidebar: React.FC<TaskSidebarProps> = React.memo(({
             type="button"
             onClick={onAddProject}
             title={t(locale, "sidebar.addProjectTitle")}
-            className="p-1.5 rounded-md text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-100 hover:bg-zinc-200/60 dark:hover:bg-zinc-800 transition-colors cursor-pointer"
+            className="p-1 rounded-md text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-100 hover:bg-zinc-200/60 dark:hover:bg-zinc-800 transition-colors cursor-pointer"
           >
             <FolderPlus className="w-3.5 h-3.5" />
           </button>
@@ -474,19 +513,42 @@ export const TaskSidebar: React.FC<TaskSidebarProps> = React.memo(({
         </button>
 
         {/* Quick filter pills only when tasks exist */}
-        {quickFilterProjects.length > 0 && (
+        {(quickFilterProjects.length > 0 || needsInputCount > 0) && (
           <div className="flex flex-wrap gap-1">
-            <button
-              type="button"
-              onClick={() => onSelectProjectFilter(null)}
-              className={`px-2 py-0.5 rounded-full text-[10.5px] font-medium transition-colors cursor-pointer ${
-                selectedProjectId === null
-                  ? "bg-zinc-900 text-white dark:bg-zinc-100 dark:text-zinc-900"
-                  : "bg-zinc-200/60 dark:bg-zinc-800 text-zinc-600 dark:text-zinc-300"
-              }`}
-            >
-              {t(locale, "common.all")}
-            </button>
+            {quickFilterProjects.length > 0 && (
+              <button
+                type="button"
+                onClick={() => {
+                  onSelectProjectFilter(null);
+                  setNeedsInputOnly(false);
+                }}
+                className={`px-2 py-0.5 rounded-full text-[10.5px] font-medium transition-colors cursor-pointer ${
+                  selectedProjectId === null && !effectiveNeedsInputOnly
+                    ? "bg-zinc-900 text-white dark:bg-zinc-100 dark:text-zinc-900"
+                    : "bg-zinc-200/60 dark:bg-zinc-800 text-zinc-600 dark:text-zinc-300"
+                }`}
+              >
+                {t(locale, "common.all")}
+              </button>
+            )}
+            {needsInputCount > 0 && (
+              <button
+                type="button"
+                data-testid="filter-needs-input-pill"
+                aria-pressed={effectiveNeedsInputOnly}
+                onClick={() => setNeedsInputOnly((prev) => !prev)}
+                title={t(locale, "sidebar.needsInputFilterTitle")}
+                className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10.5px] font-semibold border transition-colors cursor-pointer ${
+                  effectiveNeedsInputOnly
+                    ? "bg-orange-500 border-orange-500 text-white"
+                    : "bg-orange-500/12 border-orange-500/35 text-orange-700 dark:text-orange-300 hover:bg-orange-500/20"
+                }`}
+              >
+                <Hand className="w-2.5 h-2.5 shrink-0" />
+                <span>{t(locale, "sidebar.needsInputFilter")}</span>
+                <span className="tabular-nums opacity-90">{filteredNeedsInputCount}</span>
+              </button>
+            )}
             {quickFilterProjects.map((p) => {
               const active = selectedProjectId === p.id;
               return (
@@ -640,15 +702,32 @@ export const TaskSidebar: React.FC<TaskSidebarProps> = React.memo(({
           </div>
         ) : (
           <>
-            {activeTasks.length > 0 && (
+            {(visibleActiveTasks.length > 0 || effectiveNeedsInputOnly) && (
               <div className="space-y-1.5">
                 <div className="flex items-center justify-between px-1">
                   <span className="text-[10px] font-semibold tracking-wider text-zinc-400 uppercase">
-                    {t(locale, "sidebar.activeAndReview")}
+                    {effectiveNeedsInputOnly
+                      ? t(locale, "sidebar.needsInputFilter")
+                      : t(locale, "sidebar.activeAndReview")}
                   </span>
-                  <span className="text-[10px] text-zinc-400 tabular-nums">{activeTasks.length}</span>
+                  <span className="text-[10px] text-zinc-400 tabular-nums">
+                    {visibleActiveTasks.length}
+                  </span>
                 </div>
-                {groupByProject ? (
+                {visibleActiveTasks.length === 0 && effectiveNeedsInputOnly ? (
+                  <div className="rounded-lg border border-dashed border-zinc-200 dark:border-zinc-800 px-3 py-4 text-center space-y-1.5">
+                    <div className="text-[11px] text-zinc-400">
+                      {t(locale, "sidebar.noMatchingNeedsInput")}
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setNeedsInputOnly(false)}
+                      className="text-[11px] font-medium text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer"
+                    >
+                      {t(locale, "sidebar.clearFilterBtn")}
+                    </button>
+                  </div>
+                ) : groupByProject ? (
                   <div className="space-y-2" data-testid="active-project-groups">
                     {activeProjectGroups.map((group) => (
                       <ProjectTaskGroupSection
@@ -665,7 +744,7 @@ export const TaskSidebar: React.FC<TaskSidebarProps> = React.memo(({
                     ))}
                   </div>
                 ) : (
-                  activeTasks.map((task) => renderTaskCard(task, false))
+                  visibleActiveTasks.map((task) => renderTaskCard(task, false))
                 )}
               </div>
             )}
@@ -1045,6 +1124,18 @@ export const ProjectTaskGroupSection: React.FC<ProjectTaskGroupSectionProps> = (
           </span>
         </span>
         <span className="inline-flex items-center gap-1 shrink-0">
+          {group.needsInputCount > 0 && (
+            <span
+              data-testid="project-group-needs-input-badge"
+              title={t(locale, "sidebar.projectGroupNeedsInputTitle", {
+                count: group.needsInputCount,
+              })}
+              className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-full text-[9.5px] font-semibold bg-orange-500/18 text-orange-700 dark:text-orange-300 border border-orange-500/30 tabular-nums"
+            >
+              <Hand className="w-2.5 h-2.5 shrink-0" />
+              {group.needsInputCount}
+            </span>
+          )}
           {group.runningCount > 0 && (
             <span
               data-testid="project-group-running-badge"
@@ -1179,6 +1270,7 @@ export const TaskCard: React.FC<TaskCardProps> = ({
         })
       : rawSubtitle;
   const isDone = task.status === "done";
+  const isNeedsInput = task.status === "needs_input";
   const hasActiveWorktree = Boolean(task.worktreePath?.trim() || task.worktreeBranch?.trim());
   const isLanding = task.landStatus === "landing";
   const needsLand = requiresLandBeforeDone(task);
@@ -1191,18 +1283,24 @@ export const TaskCard: React.FC<TaskCardProps> = ({
     Boolean(onLand) &&
     (hasActiveWorktree || needsLand) &&
     task.status !== "running" &&
+    !isNeedsInput &&
     task.landStatus !== "landed";
   const isPrMode = effectiveMode === "per-task-pr";
 
   return (
     <div
       onClick={onSelect}
+      data-task-status={task.status}
       className={`group rounded-xl p-2.5 border transition-colors cursor-pointer ${
         isSelected
-          ? "bg-indigo-500/10 border-indigo-500/50"
-          : isDone
-            ? "bg-white/80 dark:bg-[#161a22] border-zinc-200/70 dark:border-zinc-800/80 hover:border-zinc-300 dark:hover:border-zinc-700"
-            : "bg-white dark:bg-[#191d26] border-zinc-200/80 dark:border-zinc-800/90 hover:border-zinc-300 dark:hover:border-zinc-700"
+          ? isNeedsInput
+            ? "bg-orange-500/12 border-orange-500/70"
+            : "bg-indigo-500/10 border-indigo-500/50"
+          : isNeedsInput
+            ? "bg-orange-50/85 dark:bg-orange-500/[0.09] border-orange-400/60 dark:border-orange-500/45 hover:border-orange-500/80"
+            : isDone
+              ? "bg-white/80 dark:bg-[#161a22] border-zinc-200/70 dark:border-zinc-800/80 hover:border-zinc-300 dark:hover:border-zinc-700"
+              : "bg-white dark:bg-[#191d26] border-zinc-200/80 dark:border-zinc-800/90 hover:border-zinc-300 dark:hover:border-zinc-700"
       }`}
     >
       <div className="flex items-center gap-1.5 mb-1.5">
@@ -1213,6 +1311,14 @@ export const TaskCard: React.FC<TaskCardProps> = ({
         >
           {formatTaskCode(task.taskNumber)}
         </span>
+        {isNeedsInput && (
+          <span
+            data-testid="task-needs-input-badge"
+            className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-full text-[9.5px] font-semibold bg-orange-500/18 text-orange-700 dark:text-orange-300 border border-orange-500/35 shrink-0 whitespace-nowrap"
+          >
+            {t(locale, "task.needsInputBadge")}
+          </span>
+        )}
         {!hideProjectBadge && (
           <span
             className="px-1.5 py-0.5 rounded text-[10px] font-semibold truncate max-w-[96px]"
@@ -1290,6 +1396,24 @@ export const TaskCard: React.FC<TaskCardProps> = ({
         {task.title}
       </div>
 
+      {isNeedsInput && task.pendingUserAction?.summary && (
+        <div
+          data-testid="task-user-action-callout"
+          className="mt-1.5 px-2 py-1 rounded-lg bg-orange-500/12 dark:bg-orange-500/15 border border-orange-500/30 text-[10.5px] leading-snug text-orange-800 dark:text-orange-200 flex items-start gap-1.5"
+          title={task.pendingUserAction.summary}
+        >
+          <Hand className="w-3 h-3 text-orange-600 dark:text-orange-300 shrink-0 mt-0.5" />
+          <span className="line-clamp-2 min-w-0">
+            {task.pendingUserAction.kind && task.pendingUserAction.kind !== "other" && (
+              <span className="font-semibold mr-1">
+                [{formatTaskUserActionKindLabel(task.pendingUserAction.kind, locale)}]
+              </span>
+            )}
+            {task.pendingUserAction.summary}
+          </span>
+        </div>
+      )}
+
       {/* Git Worktree / Land Status Badges */}
       {(task.worktreeBranch || task.landedBranch) && (
         <div className="mt-1 flex flex-wrap items-center gap-1 min-w-0">
@@ -1342,7 +1466,7 @@ export const TaskCard: React.FC<TaskCardProps> = ({
                   <GitBranch className="w-2.5 h-2.5 shrink-0" />
                   <span className="truncate">{task.worktreeBranch}</span>
                 </span>
-                {needsLand && task.status !== "running" && (
+                {needsLand && task.status !== "running" && !isNeedsInput && (
                   <span
                     data-testid="task-unlanded-badge"
                     className="inline-flex items-center px-1.5 py-0.5 rounded text-[9.5px] font-semibold bg-amber-500/15 text-amber-700 dark:text-amber-300 shrink-0"
@@ -1431,7 +1555,7 @@ export const TaskCard: React.FC<TaskCardProps> = ({
       )}
 
       <div className="mt-1.5 flex items-center justify-between gap-1.5 min-w-0">
-        {subtitle ? (
+        {subtitle && !(isNeedsInput && task.pendingUserAction?.summary) ? (
           <div className="text-[11px] text-zinc-500 dark:text-zinc-400 truncate flex-1 min-w-0">
             {subtitle}
           </div>
@@ -1439,6 +1563,22 @@ export const TaskCard: React.FC<TaskCardProps> = ({
           <div className="flex-1" />
         )}
         <div className="flex items-center gap-1 shrink-0">
+          {isNeedsInput && (
+            <button
+              type="button"
+              data-testid="task-quick-reply"
+              onClick={(e) => {
+                e.stopPropagation();
+                onMention();
+              }}
+              title={t(locale, "task.replyToResumeTitle")}
+              aria-label={`${task.title}: ${t(locale, "task.replyToResume")}`}
+              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10.5px] font-semibold border bg-orange-500/15 border-orange-500/40 text-orange-700 dark:text-orange-200 hover:bg-orange-500/25 hover:border-orange-500/60 transition-colors shrink-0 cursor-pointer"
+            >
+              <MessageSquare className="w-2.5 h-2.5 shrink-0" />
+              <span>{t(locale, "task.replyShort")}</span>
+            </button>
+          )}
           {canQuickLand && (
             <button
               type="button"

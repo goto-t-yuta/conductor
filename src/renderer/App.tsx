@@ -2484,6 +2484,7 @@ export const App: React.FC = () => {
           onOpenImageAttachment={handleOpenImageAttachment}
           onOpenMarkdownImage={handleOpenMarkdownImage}
           onOpenTask={setSelectedTaskId}
+          onMentionTask={handleMentionTask}
           onUpdateTaskStatus={handleUpdateTaskStatus}
           onLandTask={handleLandTask}
           onToggleElementPicker={handleToggleElementPicker}

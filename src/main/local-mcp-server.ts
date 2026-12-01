@@ -466,7 +466,7 @@ export function conductorMCPTools(): MCPToolDefinition[] {
           title: s("Short task title (written in Conductor's configured output language)"),
           project_name: s("Project name or General"),
           summary: s("Brief task summary (written in Conductor's configured output language)"),
-          status: s("queued | running | needs_review | done | failed (default: queued)"),
+          status: s("queued | running | needs_input | needs_review | done | failed (default: queued)"),
           current_step: s("Current progress label (written in Conductor's configured output language)"),
           preview_url: s("Optional preview URL"),
         },
@@ -481,7 +481,7 @@ export function conductorMCPTools(): MCPToolDefinition[] {
           task_id: s("Task ID"),
           title: s("Updated title (written in Conductor's configured output language)"),
           summary: s("Updated summary (written in Conductor's configured output language)"),
-          status: s("queued | running | needs_review | done | failed"),
+          status: s("queued | running | needs_input | needs_review | done | failed"),
           force: {
             type: "boolean",
             description: "Optional: bypass unlanded worktree guard when marking done (running tasks remain blocked)",
@@ -610,6 +610,68 @@ export function conductorMCPTools(): MCPToolDefinition[] {
       inputSchema: schema({}),
     },
   ];
+}
+
+/**
+ * Worker-to-Main-Chat communication tools exposed on `/mcp/worker` to depth=0 parent workers.
+ * Enables workers to proactively notify Main Chat or pause cleanly in `needs_input` when user action is required.
+ */
+export function workerChatMCPTools(): MCPToolDefinition[] {
+  const s = (description: string) => ({ type: "string", description });
+  const schema = (properties: Record<string, unknown>, required: string[] = []) => ({
+    type: "object",
+    properties,
+    required,
+  });
+
+  return [
+    {
+      name: "request_user_action",
+      description:
+        "Pause this task in `needs_input` (waiting for user action) and immediately send an attention-grabbing message to Conductor's Main Chat. Use this INSTEAD of finishing with a normal completion report whenever you are blocked on user action or input (e.g., login/session expiry, MFA/2FA/CAPTCHA/anti-bot challenge, missing credentials/permissions, destructive-action approval, or a product/architecture decision). Auto-land will be skipped so unfinished work is never treated as completed. After calling this tool, end your turn promptly and wait for the user to resume you via `send_to_worker`.",
+      inputSchema: schema(
+        {
+          summary: s(
+            "Short 1-line summary of what user action is needed (e.g. 'AWS SSO ログインが必要です', 'デプロイ先環境の確認が必要です')",
+          ),
+          message: s(
+            "Clear Markdown message to post to Main Chat explaining what blocked progress, exact steps or choices for the user, and any relevant URLs/paths",
+          ),
+          kind: s("Optional category: login | mfa | approval | decision | manual_step | other (default: other)"),
+          resume_hint: s(
+            "Optional guidance on how the user should resume this task after completing the action (e.g. 'ログイン完了後、チャットで「再開して」と送ってください')",
+          ),
+          worker_token: s(
+            "Per-task worker session token provided in your instructions (required for Codex workers; auto-attached via URL/header for AGY and Claude)",
+          ),
+        },
+        ["summary", "message"],
+      ),
+    },
+    {
+      name: "send_message_to_chat",
+      description:
+        "Proactively post a message from this worker to Conductor's Main Chat while continuing execution (e.g., milestone progress, important findings, early warnings, or preview URLs) WITHOUT pausing or completing the task. If you are blocked and require user action/input before continuing, call `request_user_action` instead.",
+      inputSchema: schema(
+        {
+          message: s("Concise Markdown message to post to Main Chat"),
+          title: s("Optional short heading/label for the message (e.g. '進捗共有', '確認依頼')"),
+          worker_token: s(
+            "Per-task worker session token provided in your instructions (required for Codex workers; auto-attached via URL/header for AGY and Claude)",
+          ),
+        },
+        ["message"],
+      ),
+    },
+  ];
+}
+
+/**
+ * Full set of Worker MCP tools exposed on `/mcp/worker` to depth=0 parent workers:
+ * Main Chat communication / user-action escalation + autonomous in-task subagent orchestration.
+ */
+export function workerMCPTools(): MCPToolDefinition[] {
+  return [...workerChatMCPTools(), ...workerSubagentMCPTools()];
 }
 
 /**

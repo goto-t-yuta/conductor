@@ -147,7 +147,41 @@ export const PROJECT_PALETTE = [
   "#84CC16", // Lime
 ] as const;
 
-export type AgentTaskStatus = "queued" | "running" | "needs_review" | "done" | "failed";
+export type AgentTaskStatus =
+  | "queued"
+  | "running"
+  | "needs_input"
+  | "needs_review"
+  | "done"
+  | "failed";
+
+export type TaskUserActionKind =
+  | "login"
+  | "mfa"
+  | "approval"
+  | "decision"
+  | "manual_step"
+  | "other";
+
+export interface TaskPendingUserAction {
+  /** Concise one-line summary of the action/decision needed from the user. */
+  summary: string;
+  /** Optional detailed instructions, choices, or context. */
+  details?: string | null;
+  /** Category hint for UI badges/icons. */
+  kind?: TaskUserActionKind;
+  /** Optional guidance on how to resume after completing the action. */
+  resumeHint?: string | null;
+  /** ISO-8601 timestamp when the worker requested user action. */
+  requestedAt: string;
+}
+
+export type ChatTaskEventKind =
+  | "completed"
+  | "failed"
+  | "needs_input"
+  | "worker_message"
+  | "info";
 
 export type TaskSubagentStatus =
   | "queued"
@@ -284,6 +318,8 @@ export interface AgentTask {
   workerModel?: string | null;
   workerEffort?: string | null;
   currentStep: string | null;
+  /** Populated when a worker explicitly requested user action/input (status === "needs_input"). */
+  pendingUserAction?: TaskPendingUserAction | null;
   workerThreadId: string | null;
   activeTurnId: string | null;
   previewURL: string | null;
@@ -409,6 +445,7 @@ export interface ChatMessage {
   inferredMentions?: ChatMessageMentionRef[];
   toolChips: ToolActivityChip[];
   relatedTaskId?: string;
+  taskEventKind?: ChatTaskEventKind;
   replyToMessageId?: string;
   replyToSnippet?: string;
   responderThreadId?: string;

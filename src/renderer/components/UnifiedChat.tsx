@@ -14,8 +14,10 @@ import {
   FolderOpen,
   GitMerge,
   GitPullRequest,
+  Hand,
   Image as ImageIcon,
   Loader2,
+  MessageSquare,
   PanelLeft,
   PanelRight,
   RefreshCw,
@@ -161,6 +163,7 @@ interface UnifiedChatProps {
   ) => void;
   onOpenMarkdownImage?: (image: MarkdownOpenedImage, context?: { message?: ChatMessage }) => void;
   onOpenTask: (taskId: string) => void;
+  onMentionTask?: (task: AgentTask) => void;
   onUpdateTaskStatus?: (taskId: string, status: AgentTaskStatus) => void;
   onLandTask?: (taskId: string, options?: { createPr?: boolean }) => void;
   onToggleElementPicker: () => void;
@@ -225,6 +228,7 @@ export const UnifiedChat: React.FC<UnifiedChatProps> = React.memo(({
   onOpenImageAttachment,
   onOpenMarkdownImage,
   onOpenTask,
+  onMentionTask,
   onUpdateTaskStatus,
   onLandTask,
   onToggleElementPicker,
@@ -853,6 +857,7 @@ export const UnifiedChat: React.FC<UnifiedChatProps> = React.memo(({
                 onOpenImageAttachment={onOpenImageAttachment}
                 onOpenMarkdownImage={onOpenMarkdownImage}
                 onOpenTask={onOpenTask}
+                onMentionTask={onMentionTask}
                 onUpdateTaskStatus={onUpdateTaskStatus}
                 onLandTask={onLandTask}
                 onStopMessage={onStopMessage}
@@ -1506,6 +1511,7 @@ const ChatMessageItem: React.FC<{
   ) => void;
   onOpenMarkdownImage?: (image: MarkdownOpenedImage, context?: { message?: ChatMessage }) => void;
   onOpenTask: (taskId: string) => void;
+  onMentionTask?: (task: AgentTask) => void;
   onUpdateTaskStatus?: (taskId: string, status: AgentTaskStatus) => void;
   onLandTask?: (taskId: string, options?: { createPr?: boolean }) => void;
   onStopMessage: (id: string) => void;
@@ -1524,6 +1530,7 @@ const ChatMessageItem: React.FC<{
   onOpenImageAttachment,
   onOpenMarkdownImage,
   onOpenTask,
+  onMentionTask,
   onUpdateTaskStatus,
   onLandTask,
   onStopMessage,
@@ -1583,6 +1590,7 @@ const ChatMessageItem: React.FC<{
         onOpenImageAttachment={onOpenImageAttachment ? handleOpenImage : undefined}
         onOpenMarkdownImage={onOpenMarkdownImage ? handleOpenMarkdownImg : undefined}
         onOpenTask={onOpenTask}
+        onMentionTask={onMentionTask}
         onUpdateTaskStatus={onUpdateTaskStatus}
         onLandTask={onLandTask}
         onStop={handleStop}
@@ -1616,6 +1624,7 @@ const ChatMessageList: React.FC<{
   ) => void;
   onOpenMarkdownImage?: (image: MarkdownOpenedImage, context?: { message?: ChatMessage }) => void;
   onOpenTask: (taskId: string) => void;
+  onMentionTask?: (task: AgentTask) => void;
   onUpdateTaskStatus?: (taskId: string, status: AgentTaskStatus) => void;
   onLandTask?: (taskId: string, options?: { createPr?: boolean }) => void;
   onStopMessage: (id: string) => void;
@@ -1633,6 +1642,7 @@ const ChatMessageList: React.FC<{
   onOpenImageAttachment,
   onOpenMarkdownImage,
   onOpenTask,
+  onMentionTask,
   onUpdateTaskStatus,
   onLandTask,
   onStopMessage,
@@ -1662,6 +1672,7 @@ const ChatMessageList: React.FC<{
               onOpenImageAttachment={onOpenImageAttachment}
               onOpenMarkdownImage={onOpenMarkdownImage}
               onOpenTask={onOpenTask}
+              onMentionTask={onMentionTask}
               onUpdateTaskStatus={onUpdateTaskStatus}
               onLandTask={onLandTask}
               onStopMessage={onStopMessage}
@@ -1690,6 +1701,7 @@ const ChatMessageList: React.FC<{
             onOpenImageAttachment={onOpenImageAttachment}
             onOpenMarkdownImage={onOpenMarkdownImage}
             onOpenTask={onOpenTask}
+            onMentionTask={onMentionTask}
             onUpdateTaskStatus={onUpdateTaskStatus}
             onLandTask={onLandTask}
             onStopMessage={onStopMessage}
@@ -1829,6 +1841,7 @@ export interface TaskEventCardProps {
   onOpenMarkdownFile: (target: string, baseFilePath?: string) => void;
   onOpenImage?: (image: MarkdownOpenedImage) => void;
   onOpenTask: (taskId: string) => void;
+  onMentionTask?: (task: AgentTask) => void;
   onUpdateTaskStatus?: (taskId: string, status: AgentTaskStatus) => void;
   onLandTask?: (taskId: string, options?: { createPr?: boolean }) => void;
   imageCache?: MarkdownImageCache;
@@ -1847,6 +1860,7 @@ export const TaskEventCard: React.FC<TaskEventCardProps> = ({
   onOpenMarkdownFile,
   onOpenImage,
   onOpenTask,
+  onMentionTask,
   onUpdateTaskStatus,
   onLandTask,
   imageCache,
@@ -1861,6 +1875,11 @@ export const TaskEventCard: React.FC<TaskEventCardProps> = ({
   const quickTransition = resolvedTask ? getQuickStatusTransition(resolvedTask.status, locale) : null;
   const isDone = resolvedTask?.status === "done";
   const isRunning = resolvedTask?.status === "running";
+  const isNeedsInputTask = resolvedTask?.status === "needs_input";
+  const isNeedsInputEvent = message.taskEventKind === "needs_input";
+  const isWorkerMessageEvent = message.taskEventKind === "worker_message";
+  const isNeedsInputHighlight = isNeedsInputTask || (isNeedsInputEvent && !isDone && !isRunning);
+  const isWorkerMessageHighlight = isWorkerMessageEvent && !isNeedsInputHighlight && !isDone;
   const needsLand = resolvedTask ? requiresLandBeforeDone(resolvedTask) : false;
   const doneBlockedReason =
     resolvedTask && quickTransition?.action === "done"
@@ -1876,6 +1895,7 @@ export const TaskEventCard: React.FC<TaskEventCardProps> = ({
       onLandTask &&
       (hasActiveWorktree || needsLand) &&
       !isRunning &&
+      !isNeedsInputTask &&
       resolvedTask.landStatus !== "landed",
   );
   const resolvedProject =
@@ -1890,10 +1910,15 @@ export const TaskEventCard: React.FC<TaskEventCardProps> = ({
   return (
     <div
       data-testid="task-event-card"
+      data-task-event-kind={message.taskEventKind ?? undefined}
       className={`rounded-xl p-3.5 border transition-colors ${
-        isDone
-          ? "border-emerald-500/25 bg-emerald-500/[0.04]"
-          : "border-indigo-500/25 bg-indigo-500/[0.06]"
+        isNeedsInputHighlight
+          ? "border-orange-500/45 bg-orange-500/[0.08]"
+          : isWorkerMessageHighlight
+            ? "border-sky-500/35 bg-sky-500/[0.06]"
+            : isDone
+              ? "border-emerald-500/25 bg-emerald-500/[0.04]"
+              : "border-indigo-500/25 bg-indigo-500/[0.06]"
       }`}
     >
       {resolvedTask ? (
@@ -1901,23 +1926,50 @@ export const TaskEventCard: React.FC<TaskEventCardProps> = ({
           <div
             data-testid="task-event-header"
             className={`flex flex-wrap items-center justify-between gap-x-2 gap-y-1.5 pb-2 border-b ${
-              isDone
-                ? "border-emerald-500/15 dark:border-emerald-400/15"
-                : "border-indigo-500/15 dark:border-indigo-400/15"
+              isNeedsInputHighlight
+                ? "border-orange-500/25 dark:border-orange-400/25"
+                : isWorkerMessageHighlight
+                  ? "border-sky-500/20 dark:border-sky-400/20"
+                  : isDone
+                    ? "border-emerald-500/15 dark:border-emerald-400/15"
+                    : "border-indigo-500/15 dark:border-indigo-400/15"
             }`}
           >
             <div className="flex items-center gap-1.5 min-w-0 flex-1">
-              <Bell
-                className={`w-3.5 h-3.5 shrink-0 ${
-                  isDone ? "text-emerald-500" : "text-indigo-500"
-                }`}
-              />
+              {isNeedsInputHighlight ? (
+                <Hand className="w-3.5 h-3.5 shrink-0 text-orange-500" />
+              ) : isWorkerMessageHighlight ? (
+                <MessageSquare className="w-3.5 h-3.5 shrink-0 text-sky-500" />
+              ) : (
+                <Bell
+                  className={`w-3.5 h-3.5 shrink-0 ${
+                    isDone ? "text-emerald-500" : "text-indigo-500"
+                  }`}
+                />
+              )}
               <span className="px-1.5 py-0.5 rounded font-mono text-[10px] font-semibold bg-indigo-500/12 text-indigo-600 dark:text-indigo-300 border border-indigo-500/20 shrink-0 whitespace-nowrap">
                 {formatTaskCode(resolvedTask.taskNumber)}
               </span>
               <span className="text-[11.5px] font-medium text-zinc-700 dark:text-zinc-200 truncate">
                 {resolvedTask.title}
               </span>
+              {isNeedsInputHighlight && (
+                <span
+                  data-testid="task-event-needs-input-badge"
+                  className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full text-[10px] font-semibold bg-orange-500/18 text-orange-700 dark:text-orange-200 border border-orange-500/35 shrink-0 whitespace-nowrap"
+                >
+                  <Hand className="w-2.5 h-2.5 shrink-0" />
+                  <span>{t(locale, "task.needsInputBadge")}</span>
+                </span>
+              )}
+              {isWorkerMessageHighlight && (
+                <span
+                  data-testid="task-event-worker-message-badge"
+                  className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full text-[10px] font-semibold bg-sky-500/15 text-sky-700 dark:text-sky-300 border border-sky-500/30 shrink-0 whitespace-nowrap"
+                >
+                  <span>{t(locale, "task.workerMessageBadge")}</span>
+                </span>
+              )}
               {isDone && (
                 <span
                   data-testid="task-event-done-badge"
@@ -1936,7 +1988,7 @@ export const TaskEventCard: React.FC<TaskEventCardProps> = ({
                   <span>{t(locale, "task.runningBadge")}</span>
                 </span>
               )}
-              {needsLand && !isRunning && (
+              {needsLand && !isRunning && !isNeedsInputTask && (
                 <span
                   data-testid="task-event-unlanded-badge"
                   title={doneBlockedReason ?? undefined}
@@ -1948,6 +2000,22 @@ export const TaskEventCard: React.FC<TaskEventCardProps> = ({
             </div>
 
             <div className="flex items-center gap-1.5 shrink-0 ml-auto">
+              {isNeedsInputTask && onMentionTask && (
+                <button
+                  type="button"
+                  data-testid="task-event-quick-reply"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onMentionTask(resolvedTask);
+                  }}
+                  title={t(locale, "task.replyToResumeTitle")}
+                  aria-label={`${resolvedTask.title}: ${t(locale, "task.replyToResume")}`}
+                  className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-md text-[11px] font-semibold border bg-orange-500 hover:bg-orange-600 border-orange-500 text-white transition-colors shrink-0 whitespace-nowrap cursor-pointer"
+                >
+                  <MessageSquare className="w-3 h-3 shrink-0" />
+                  <span>{t(locale, "task.replyToResume")}</span>
+                </button>
+              )}
               {canQuickLand && (
                 <button
                   type="button"
@@ -2105,6 +2173,7 @@ const MessageRow: React.FC<{
   onOpenImageAttachment?: (attachment: ChatAttachment) => void;
   onOpenMarkdownImage?: (image: MarkdownOpenedImage) => void;
   onOpenTask: (taskId: string) => void;
+  onMentionTask?: (task: AgentTask) => void;
   onUpdateTaskStatus?: (taskId: string, status: AgentTaskStatus) => void;
   onLandTask?: (taskId: string, options?: { createPr?: boolean }) => void;
   onStop: () => void;
@@ -2121,6 +2190,7 @@ const MessageRow: React.FC<{
   onOpenImageAttachment,
   onOpenMarkdownImage,
   onOpenTask,
+  onMentionTask,
   onUpdateTaskStatus,
   onLandTask,
   onStop,
@@ -2246,6 +2316,7 @@ const MessageRow: React.FC<{
         onOpenMarkdownFile={onOpenMarkdownFile}
         onOpenImage={onOpenMarkdownImage}
         onOpenTask={onOpenTask}
+        onMentionTask={onMentionTask}
         onUpdateTaskStatus={onUpdateTaskStatus}
         onLandTask={onLandTask}
       />

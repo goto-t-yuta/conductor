@@ -11,6 +11,7 @@ import type {
   ChatMessage,
   ChatMessageMentionRef,
   ChatSession,
+  ChatTaskEventKind,
   ExplicitMentionTarget,
   IntegrationMode,
   LandTaskResult,
@@ -27,10 +28,12 @@ import type {
   SubagentGuardrailConfig,
   SubagentRealtimeEvent,
   SyncTaskLandStatusResult,
+  TaskPendingUserAction,
   TaskStatusUpdateOptions,
   TaskStatusUpdateResult,
   TaskSubagentDetail,
   TaskSubagentRun,
+  TaskUserActionKind,
   TaskWorktreeStatus,
   TokenUsage,
   UsageBudgetSettings,
@@ -58,6 +61,7 @@ import {
 } from "../shared/language.js";
 import { DEFAULT_VOICE_READBACK_ENABLED } from "../shared/voice.js";
 import {
+  formatTaskUserActionKindLabel,
   getFriendlyToolLabel,
   resolveUiLocale,
   t,
@@ -129,7 +133,7 @@ import {
 import {
   LocalMCPServer,
   conductorMCPTools,
-  workerSubagentMCPTools,
+  workerMCPTools,
   type MCPToolCallContext,
   type MCPToolResult,
 } from "./local-mcp-server.js";
@@ -348,7 +352,7 @@ export function buildOrchestratorDeveloperInstructions(
     "3. **Non-blocking read-only task Q&A vs. `send_to_worker` steering (STRICT)**:",
     "   - When the user asks a **question, status/progress check, design/code inquiry, or error-cause investigation about a task** (e.g., 「今どうなってる？」「どこまで進んだ？」「どんな実装？」「なんでエラー？」), ONLY call `get_task_detail` (and read-only inspection of files/logs/worktree if needed) and answer **immediately**.",
     "   - NEVER call `send_to_worker` just to ask a question about a task, and NEVER wait or poll for a running task to finish before answering.",
-    "   - Call `send_to_worker` **ONLY** when the user explicitly wants to give additional instructions, change direction / steer a running worker, fix something, or resume work on that task.",
+    "   - Call `send_to_worker` **ONLY** when the user explicitly wants to give additional instructions, change direction / steer a running worker, fix something, or resume work on a paused/`needs_input` task (for example, when a task is in `needs_input` waiting for login, MFA, approval, or a decision and the user replies that they completed the action or answers the question, call `send_to_worker` with the user's response so the worker resumes seamlessly).",
     "4. **No LLM-Memory-Only Answers — Mandatory Fact Verification (STRICT)**:",
     "   - **NEVER answer from LLM internal knowledge/memory alone**: For any question about facts, specifications, latest developments/versions, numbers/metrics, protocol or API design, laws/regulations, or repository/codebase contents, DO NOT give an assertive answer from memory without verifying via tools first.",
     "   - **Pattern 1 — Fast-verifiable questions (verify before answering)**: When the question can be checked quickly, ALWAYS verify primary/authoritative and up-to-date sources first using available tools (`search_web`, `read_file`, `get_task_detail`, `run_command`, `search_chat_history`, browser inspection, etc.), then answer with explicit sources/evidence (file paths, URLs, command/tool outputs, or citations).",
@@ -430,9 +434,33 @@ export function buildWorkerVisualVerificationInstruction(): string {
   ].join("\n");
 }
 
+export function buildWorkerUserActionProtocolInstruction(options?: {
+  workerToken?: string | null;
+  provider?: AgentProvider;
+}): string {
+  const lines = [
+    "User Action Escalation & Proactive Main Chat Messaging (Conductor Worker MCP — REQUIRED):",
+    "- Whenever you CANNOT proceed without user intervention or input — such as expired login/session, MFA/2FA, CAPTCHA/anti-bot verification, missing credentials/permissions, approval for a destructive/external action, or an ambiguous product/architecture decision — DO NOT finish with a normal completion report (doing so marks the task as `needs_review` / completed and may trigger Auto-Land on unfinished work).",
+    "- Instead, immediately call the Worker MCP tool `request_user_action` with:",
+    "  - `summary`: a concise 1-line description of what user action is needed,",
+    "  - `message`: a clear Markdown explanation of what blocked you, exact steps or choices for the user, and any relevant URLs/paths,",
+    "  - `kind`: one of `login` | `mfa` | `approval` | `decision` | `manual_step` | `other`,",
+    "  - `resume_hint`: short guidance on how to resume after completing the action (e.g. 「ログイン完了後、チャットで「再開して」と送ってください」).",
+    "  Then STOP your current turn promptly and wait for the user to resume you via `send_to_worker`.",
+    "- Whenever you want to proactively share an important milestone, early warning, question, or preview URL with the Main Chat while continuing execution (without pausing or blocking), call `send_message_to_chat`.",
+  ];
+  if (options?.workerToken) {
+    lines.push(
+      `- Worker MCP session token (pass as \`worker_token\` if required by your MCP client, e.g. Codex): ${options.workerToken}`,
+    );
+  }
+  return lines.join("\n");
+}
+
 function buildWorkerSubagentProtocolInstruction(options: {
   workerToken?: string | null;
   provider?: AgentProvider;
+  includeTokenLine?: boolean;
 }): string {
   const lines = [
     "Autonomous In-Task Parallel Subagents (Conductor Worker MCP — depth=0 parent worker):",
@@ -442,7 +470,7 @@ function buildWorkerSubagentProtocolInstruction(options: {
     "- Contract-First & Path Ownership: Before spawning writable subagents in `shared` mode, establish shared types/interfaces first and keep shared files (`package.json`, root `index.ts`, router configs, shared types) owned exclusively by you (the parent worker). Assign non-overlapping `owned_paths` to each writable subagent, or set `read_only: true` for research/review subagents.",
     "- Partial failures do not abort sibling subagents: inspect `wait_subagents` results, recover/complete any failed piece, wire everything together, and ALWAYS run final typecheck/tests/build (and UI visual verification if frontend changed) yourself before completing the task.",
   ];
-  if (options.workerToken) {
+  if (options.includeTokenLine !== false && options.workerToken) {
     lines.push(
       `- Worker MCP session token (pass as \`worker_token\` if required by your MCP client, e.g. Codex): ${options.workerToken}`,
     );
@@ -456,6 +484,11 @@ export function buildWorkerDeveloperInstructions(options: {
   projectPath?: string | null;
   worktreeBranch?: string | null;
   preferredLanguage?: PreferredLanguage;
+  workerChatProtocol?: {
+    enabled: boolean;
+    workerToken?: string | null;
+    provider?: AgentProvider;
+  };
   subagentProtocol?: {
     enabled: boolean;
     workerToken?: string | null;
@@ -471,10 +504,20 @@ export function buildWorkerDeveloperInstructions(options: {
   );
   const factVerificationInstruction = buildWorkerFactVerificationInstruction();
   const visualInstruction = buildWorkerVisualVerificationInstruction();
+  const resolvedWorkerToken =
+    options.workerChatProtocol?.workerToken ?? options.subagentProtocol?.workerToken ?? null;
+  const userActionInstruction =
+    options.workerChatProtocol?.enabled === false
+      ? null
+      : buildWorkerUserActionProtocolInstruction({
+          workerToken: resolvedWorkerToken,
+          provider: options.workerChatProtocol?.provider ?? options.subagentProtocol?.provider,
+        });
   const subagentInstruction = options.subagentProtocol?.enabled
     ? buildWorkerSubagentProtocolInstruction({
-        workerToken: options.subagentProtocol.workerToken,
+        workerToken: resolvedWorkerToken,
         provider: options.subagentProtocol.provider,
+        includeTokenLine: !userActionInstruction,
       })
     : null;
   const langInstruction = buildWorkerLanguageInstruction(
@@ -485,6 +528,7 @@ export function buildWorkerDeveloperInstructions(options: {
     repoGuidelinesInstruction,
     factVerificationInstruction,
     visualInstruction,
+    userActionInstruction,
     subagentInstruction,
     langInstruction,
   ]
@@ -797,6 +841,7 @@ export class ConductorController {
   private lastErrorBanner: string | null = null;
   private readonly repoLandLocks = new Map<string, Promise<unknown>>();
   private readonly activeConflictResolveTaskIds = new Set<string>();
+  private readonly pendingUserActionTaskIds = new Set<string>();
 
   private mcpServer: LocalMCPServer | null = null;
   private remoteServer: RemoteBridgeServer | null = null;
@@ -1091,7 +1136,7 @@ export class ConductorController {
           (name, args, context) => this.handleMCPToolCall(name, args, context),
           {
             workerEndpoint: {
-              tools: workerSubagentMCPTools(),
+              tools: workerMCPTools(),
               handler: (name, args, auth) => this.handleWorkerMCPToolCall(name, args, auth),
               validateToken: (token, expected) =>
                 this.subagentManager.validateWorkerToken(token, expected),
@@ -3888,6 +3933,9 @@ export class ConductorController {
         .map(
           (t) =>
             `- [${t.status}] ${formatTaskCode(t.taskNumber)} id=${t.id} project=${t.projectName} title="${t.title}"` +
+            (t.status === "needs_input" && t.pendingUserAction?.summary
+              ? ` action_needed="${t.pendingUserAction.summary}"`
+              : "") +
             (t.currentStep ? ` step="${t.currentStep}"` : "") +
             (t.previewURL ? ` url=${t.previewURL}` : ""),
         )
@@ -4575,9 +4623,15 @@ export class ConductorController {
     const now = new Date().toISOString();
 
     this.pendingAutoResumeTaskIds = this.pendingAutoResumeTaskIds.filter((id) => id !== taskId);
+    if (status !== "needs_input") {
+      this.pendingUserActionTaskIds.delete(taskId);
+    }
     this.updateTask(taskId, (t) => {
       t.status = status;
       t.autoResumeOnStartup = false;
+      if (status !== "needs_input") {
+        t.pendingUserAction = null;
+      }
       if (forcedWithUnlanded) {
         t.activities.push({
           id: crypto.randomUUID(),
@@ -4598,6 +4652,7 @@ export class ConductorController {
   public async stopTaskWorker(taskId: string): Promise<void> {
     this.pendingAutoResumeTaskIds = this.pendingAutoResumeTaskIds.filter((id) => id !== taskId);
     this.activeConflictResolveTaskIds.delete(taskId);
+    this.pendingUserActionTaskIds.delete(taskId);
     await this.subagentManager.cancelAllForTask(taskId, "親タスクがユーザーにより停止されました");
     this.cleanupWorkerClaudeMcpConfig(taskId);
     const cliWorker = this.activeCliWorkers.get(taskId);
@@ -4607,6 +4662,7 @@ export class ConductorController {
       cliWorker.cancel();
       this.updateTask(taskId, (t) => {
         t.status = "needs_review";
+        t.pendingUserAction = null;
         t.autoResumeOnStartup = false;
         t.currentStep = "ユーザーにより停止";
         t.activeTurnId = null;
@@ -4626,6 +4682,7 @@ export class ConductorController {
     }
     this.updateTask(taskId, (t) => {
       t.status = "needs_review";
+      t.pendingUserAction = null;
       t.autoResumeOnStartup = false;
       t.currentStep = "ユーザーにより停止";
       t.activeTurnId = null;
@@ -5012,7 +5069,12 @@ export class ConductorController {
     return `**[${formatTaskCode(task.taskNumber)} · ${task.projectName}${providerLabel}] ${task.title}**`;
   }
 
-  private appendTaskEventMessage(task: AgentTask, statusLabel: string, body: string): void {
+  private appendTaskEventMessage(
+    task: AgentTask,
+    statusLabel: string,
+    body: string,
+    taskEventKind?: ChatTaskEventKind,
+  ): void {
     const now = new Date().toISOString();
     const banner: ChatMessage = {
       id: crypto.randomUUID(),
@@ -5022,10 +5084,147 @@ export class ConductorController {
       attachments: [],
       toolChips: [],
       relatedTaskId: task.id,
+      ...(taskEventKind ? { taskEventKind } : {}),
       isStreaming: false,
       createdAt: now,
     };
     this.appendMessagesToActiveChat([banner]);
+  }
+
+  public requestTaskUserAction(
+    taskId: string,
+    input: {
+      summary: string;
+      message: string;
+      kind?: TaskUserActionKind;
+      resumeHint?: string | null;
+    },
+  ): { ok: boolean; task?: AgentTask; error?: string } {
+    const task = this.tasks.find((t) => t.id === taskId);
+    if (!task) {
+      return { ok: false, error: "Task not found" };
+    }
+    const trimmedSummary = input.summary.trim();
+    const trimmedMessage = input.message.trim();
+    if (!trimmedSummary || !trimmedMessage) {
+      return { ok: false, error: "Both summary and message are required" };
+    }
+    const validKinds: ReadonlySet<TaskUserActionKind> = new Set([
+      "login",
+      "mfa",
+      "approval",
+      "decision",
+      "manual_step",
+      "other",
+    ]);
+    const kind: TaskUserActionKind =
+      input.kind && validKinds.has(input.kind) ? input.kind : "other";
+    const trimmedResumeHint = input.resumeHint?.trim() || null;
+    const now = new Date().toISOString();
+    const locale = this.getUiLocale();
+
+    const pendingUserAction: TaskPendingUserAction = {
+      summary: trimmedSummary,
+      details: trimmedMessage,
+      kind,
+      resumeHint: trimmedResumeHint,
+      requestedAt: now,
+    };
+
+    this.pendingUserActionTaskIds.add(taskId);
+    this.activeConflictResolveTaskIds.delete(taskId);
+
+    let updatedTask: AgentTask | undefined;
+    this.updateTask(taskId, (tTask) => {
+      tTask.status = "needs_input";
+      tTask.pendingUserAction = pendingUserAction;
+      tTask.autoResumeOnStartup = false;
+      tTask.currentStep = t(locale, "taskStep.needsInput", {
+        summary: trimmedSummary.slice(0, 60),
+      });
+      if (!tTask.previewURL) {
+        const localUrl = extractFirstLocalUrl(trimmedMessage);
+        if (localUrl) tTask.previewURL = localUrl;
+      }
+      tTask.activities.push({
+        id: crypto.randomUUID(),
+        kind: "system",
+        title: `${t(locale, "task.needsInputBadge")}: ${trimmedSummary}`,
+        detail: trimmedMessage.slice(0, 1200),
+        timestamp: now,
+      });
+      tTask.updatedAt = now;
+      updatedTask = tTask;
+    });
+
+    if (updatedTask) {
+      const kindPrefix =
+        kind !== "other" ? `[${formatTaskUserActionKindLabel(kind, locale)}] ` : "";
+      const resumeBlock = trimmedResumeHint
+        ? `\n\n> **${t(locale, "taskEvent.resumeHintLabel")}**: ${trimmedResumeHint}`
+        : "";
+      const body = `\n**${kindPrefix}${trimmedSummary}**\n\n${trimmedMessage}${resumeBlock}`;
+      this.appendTaskEventMessage(
+        updatedTask,
+        t(locale, "taskEvent.needsInput"),
+        body,
+        "needs_input",
+      );
+    }
+
+    this.persist();
+    this.broadcastSnapshot();
+    return { ok: true, task: updatedTask ?? task };
+  }
+
+  public postWorkerMessageToChat(
+    taskId: string,
+    input: {
+      message: string;
+      title?: string | null;
+    },
+  ): { ok: boolean; task?: AgentTask; error?: string } {
+    const task = this.tasks.find((t) => t.id === taskId);
+    if (!task) {
+      return { ok: false, error: "Task not found" };
+    }
+    const trimmedMessage = input.message.trim();
+    if (!trimmedMessage) {
+      return { ok: false, error: "Message is required" };
+    }
+    const trimmedTitle = input.title?.trim() || null;
+    const now = new Date().toISOString();
+    const locale = this.getUiLocale();
+
+    let updatedTask: AgentTask | undefined;
+    this.updateTask(taskId, (tTask) => {
+      if (!tTask.previewURL) {
+        const localUrl = extractFirstLocalUrl(trimmedMessage);
+        if (localUrl) tTask.previewURL = localUrl;
+      }
+      tTask.activities.push({
+        id: crypto.randomUUID(),
+        kind: "message",
+        title: trimmedTitle
+          ? `${t(locale, "taskEvent.workerMessage")}: ${trimmedTitle}`
+          : t(locale, "taskEvent.workerMessage"),
+        detail: trimmedMessage.slice(0, 1200),
+        timestamp: now,
+      });
+      tTask.updatedAt = now;
+      updatedTask = tTask;
+    });
+
+    if (updatedTask) {
+      const statusLabel = trimmedTitle
+        ? `${t(locale, "taskEvent.workerMessage")} · ${trimmedTitle}`
+        : t(locale, "taskEvent.workerMessage");
+      this.appendTaskEventMessage(updatedTask, statusLabel, `\n${trimmedMessage}`, "worker_message");
+    }
+
+    this.persist();
+    this.broadcastSnapshot();
+    return { ok: true, task: updatedTask ?? task };
   }
 
   private isTaskEligibleForAutoLand(task: AgentTask): boolean {
@@ -5391,6 +5590,7 @@ export class ConductorController {
           finishedTask,
           t(locale, "taskEvent.completedReview"),
           options.completionExcerpt || t(locale, "taskEvent.noOutput"),
+          "completed",
         );
       }
       this.persist();
@@ -5451,7 +5651,12 @@ export class ConductorController {
               ? t(locale, "taskEvent.autoLandResolved", { target: targetLabel })
               : t(locale, "taskEvent.autoLandSuccess", { target: targetLabel });
         const body = `${landSummaryLine}\n${options.completionExcerpt || t(locale, "taskEvent.noOutput")}`;
-        this.appendTaskEventMessage(updatedTask, t(locale, "taskEvent.completedReview"), body);
+        this.appendTaskEventMessage(
+          updatedTask,
+          t(locale, "taskEvent.completedReview"),
+          body,
+          "completed",
+        );
       }
       this.persist();
       this.broadcastSnapshot();
@@ -5522,6 +5727,7 @@ export class ConductorController {
         updatedTask,
         t(locale, "taskEvent.completedReviewUnlanded"),
         body,
+        "completed",
       );
     }
     this.persist();
@@ -5587,8 +5793,10 @@ export class ConductorController {
     switch (notification.method) {
       case "turn/started":
         this.codexWorkerPendingUsage.delete(taskId);
+        this.pendingUserActionTaskIds.delete(taskId);
         this.updateTask(taskId, (t) => {
           t.status = "running";
+          t.pendingUserAction = null;
           t.activeTurnId = notification.turnId;
           t.currentStep = this.activeConflictResolveTaskIds.has(taskId)
             ? `コンフリクトを自力解消中... (${t.autoResolveConflictAttempts ?? 1}/${MAX_AUTO_CONFLICT_RESOLVE_ATTEMPTS})`
@@ -5601,9 +5809,12 @@ export class ConductorController {
       case "item/agentMessage/delta": {
         const delta = asString(notification.params.delta);
         if (!delta) return;
+        const awaitingUserAction = this.pendingUserActionTaskIds.has(taskId);
         this.updateTask(taskId, (t) => {
           t.latestOutput += delta;
-          t.currentStep = "報告を生成中...";
+          if (!awaitingUserAction) {
+            t.currentStep = "報告を生成中...";
+          }
           t.updatedAt = new Date().toISOString();
         });
         this.scheduleBroadcast();
@@ -5616,12 +5827,15 @@ export class ConductorController {
         const item = asRecord(notification.params.item);
         const type = asString(item?.type);
         if (!item || !type) return;
+        const awaitingUserAction = this.pendingUserActionTaskIds.has(taskId);
 
         this.updateTask(taskId, (t) => {
           const now = new Date().toISOString();
           if (type === "commandExecution") {
             const cmd = asString(item.command) ?? "command";
-            t.currentStep = completed ? `コマンド完了: ${cmd.slice(0, 40)}` : `実行中: ${cmd.slice(0, 40)}`;
+            if (!awaitingUserAction) {
+              t.currentStep = completed ? `コマンド完了: ${cmd.slice(0, 40)}` : `実行中: ${cmd.slice(0, 40)}`;
+            }
             if (completed) {
               const out = asString(item.aggregatedOutput);
               t.activities.push({
@@ -5639,7 +5853,9 @@ export class ConductorController {
               .filter((p): p is string => Boolean(p))
               .slice(0, 5)
               .join(", ");
-            t.currentStep = `ファイル変更: ${paths}`;
+            if (!awaitingUserAction) {
+              t.currentStep = `ファイル変更: ${paths}`;
+            }
             if (completed) {
               t.activities.push({
                 id: crypto.randomUUID(),
@@ -5711,13 +5927,35 @@ export class ConductorController {
         }
         const turnStatus = asString(asRecord(notification.params.turn)?.status) ?? "completed";
         const wasConflictResolveTurn = this.activeConflictResolveTaskIds.has(taskId);
+        const requestedUserAction = this.pendingUserActionTaskIds.has(taskId);
         this.activeConflictResolveTaskIds.delete(taskId);
+        this.pendingUserActionTaskIds.delete(taskId);
         void this.subagentManager.cancelAllForTask(
           taskId,
           turnStatus === "completed"
             ? "親ワーカーのターンが完了しました"
             : "親ワーカーのターンが終了しました",
         );
+
+        if (requestedUserAction && turnStatus !== "failed") {
+          const locale = this.getUiLocale();
+          this.updateTask(taskId, (tTask) => {
+            tTask.activeTurnId = null;
+            tTask.autoResumeOnStartup = false;
+            tTask.status = "needs_input";
+            if (!tTask.currentStep) {
+              tTask.currentStep = tTask.pendingUserAction?.summary
+                ? t(locale, "taskStep.needsInput", {
+                    summary: tTask.pendingUserAction.summary.slice(0, 60),
+                  })
+                : t(locale, "taskStep.needsInputGeneric");
+            }
+            tTask.updatedAt = new Date().toISOString();
+          });
+          this.persist();
+          this.broadcastSnapshot();
+          break;
+        }
 
         if (turnStatus === "failed" || turnStatus === "interrupted") {
           if (wasConflictResolveTurn) {
@@ -5752,6 +5990,7 @@ export class ConductorController {
                 ? t(locale, "taskEvent.failed")
                 : t(locale, "taskEvent.completedReview"),
               excerpt || t(locale, "taskEvent.noOutput"),
+              updatedTask.status === "failed" ? "failed" : "completed",
             );
           }
           this.persist();
@@ -5808,6 +6047,7 @@ export class ConductorController {
             updatedTask,
             t(locale, "taskEvent.completedReview"),
             excerpt || t(locale, "taskEvent.noOutput"),
+            "completed",
           );
         }
         this.persist();
@@ -5929,7 +6169,14 @@ export class ConductorController {
         const projQuery = asString(args.project_name) ?? "General";
         const matched = this.findProject(projQuery);
         const rawStatus = asString(args.status) as AgentTaskStatus | null;
-        const validStatuses: AgentTaskStatus[] = ["queued", "running", "needs_review", "done", "failed"];
+        const validStatuses: AgentTaskStatus[] = [
+          "queued",
+          "running",
+          "needs_input",
+          "needs_review",
+          "done",
+          "failed",
+        ];
         const status: AgentTaskStatus = rawStatus && validStatuses.includes(rawStatus) ? rawStatus : "queued";
         const now = new Date().toISOString();
         const task: AgentTask = {
@@ -5969,7 +6216,14 @@ export class ConductorController {
           return { text: "Task not found", isError: true };
         }
         const taskId = targetTask.id;
-        const validStatuses: AgentTaskStatus[] = ["queued", "running", "needs_review", "done", "failed"];
+        const validStatuses: AgentTaskStatus[] = [
+          "queued",
+          "running",
+          "needs_input",
+          "needs_review",
+          "done",
+          "failed",
+        ];
         const requestedStatus =
           typeof args.status === "string" && validStatuses.includes(args.status as AgentTaskStatus)
             ? (args.status as AgentTaskStatus)
@@ -6014,6 +6268,10 @@ export class ConductorController {
           if (requestedStatus) {
             t.status = requestedStatus;
             t.autoResumeOnStartup = false;
+            if (requestedStatus !== "needs_input") {
+              t.pendingUserAction = null;
+              this.pendingUserActionTaskIds.delete(taskId);
+            }
           }
           t.updatedAt = new Date().toISOString();
         });
@@ -6100,12 +6358,14 @@ export class ConductorController {
           this.pendingAutoResumeTaskIds = this.pendingAutoResumeTaskIds.filter(
             (id) => id !== task!.id,
           );
+          this.pendingUserActionTaskIds.delete(task.id);
           this.updateTask(task.id, (t) => {
             t.projectId = project!.id;
             t.projectName = project!.name;
             t.projectPath = project!.path;
             t.provider = chosenProvider;
             t.status = "running";
+            t.pendingUserAction = null;
             t.autoResumeOnStartup = false;
             t.workerPrompt = prompt;
             t.lastWorkerPrompt = prompt;
@@ -6126,10 +6386,10 @@ export class ConductorController {
 
         const wt = this.provisionWorktreeForTask(task.id, project);
         const workerCwd = wt.cwd;
-        const canUseSubagents =
-          this.subagentGuardrails.enabled && Boolean(this.mcpServer?.getWorkerUrl());
+        const hasWorkerMcp = Boolean(this.mcpServer?.getWorkerUrl());
+        const canUseSubagents = this.subagentGuardrails.enabled && hasWorkerMcp;
         const codexWorkerToken =
-          chosenProvider === "codex" && canUseSubagents
+          chosenProvider === "codex" && hasWorkerMcp
             ? this.subagentManager.issueWorkerToken({
                 taskId: task.id,
                 generation: this.bumpCliWorkerGeneration(task.id),
@@ -6146,6 +6406,11 @@ export class ConductorController {
           projectPath: project.path,
           worktreeBranch: wt.worktreeBranch,
           preferredLanguage: this.preferredLanguage,
+          workerChatProtocol: {
+            enabled: true,
+            workerToken: codexWorkerToken,
+            provider: chosenProvider,
+          },
           ...(canUseSubagents
             ? {
                 subagentProtocol: {
@@ -6692,6 +6957,7 @@ export class ConductorController {
       project_path: t.projectPath,
       status: t.status,
       current_step: t.currentStep,
+      pending_user_action: t.pendingUserAction ?? null,
       preview_url: t.previewURL,
       has_worker: Boolean(t.workerThreadId),
       worktree_path: t.worktreePath ?? null,
@@ -6866,12 +7132,40 @@ export class ConductorController {
       const effectiveEffort =
         task.workerEffort ?? (chosenProvider === this.workerProvider ? this.workerEffort : null);
 
+      const hasWorkerMcp = Boolean(this.mcpServer?.getWorkerUrl());
+      const canUseSubagents = this.subagentGuardrails.enabled && hasWorkerMcp;
+      const codexResumeWorkerToken =
+        chosenProvider === "codex" && hasWorkerMcp
+          ? this.subagentManager.issueWorkerToken({
+              taskId: task.id,
+              generation: this.bumpCliWorkerGeneration(task.id),
+              cwd: workerCwd,
+              projectName: project.name,
+              provider: "codex",
+              model: effectiveModel,
+              effort: effectiveEffort,
+            }).token
+          : null;
       const workerInstructions = buildWorkerDeveloperInstructions({
         projectName: project.name,
         cwd: workerCwd,
         projectPath: project.path,
         worktreeBranch: task.worktreeBranch,
         preferredLanguage: this.preferredLanguage,
+        workerChatProtocol: {
+          enabled: true,
+          workerToken: codexResumeWorkerToken,
+          provider: chosenProvider,
+        },
+        ...(canUseSubagents
+          ? {
+              subagentProtocol: {
+                enabled: true,
+                workerToken: codexResumeWorkerToken,
+                provider: chosenProvider,
+              },
+            }
+          : {}),
       });
 
       const sessionResumePrompt = buildSessionResumePrompt(task);
@@ -7149,9 +7443,11 @@ export class ConductorController {
             })
         : undefined;
 
+      this.pendingUserActionTaskIds.delete(latestTask.id);
       this.updateTask(latestTask.id, (t) => {
         if (!t.workerPrompt) t.workerPrompt = trimmedPrompt;
         t.lastWorkerPrompt = trimmedPrompt;
+        t.pendingUserAction = null;
         t.autoResumeOnStartup = false;
       });
 
@@ -7189,18 +7485,20 @@ export class ConductorController {
 
     const model = task.workerModel ?? this.workerModel;
     const effort = task.workerEffort ?? this.workerEffort;
-    const codexFollowUpText = `${trimmedPrompt}\n\n${buildWorkerLanguageInstruction(this.preferredLanguage)}`;
+    const codexFollowUpBaseText = `${trimmedPrompt}\n\n${buildWorkerLanguageInstruction(this.preferredLanguage)}`;
 
     if (task.status === "running" && task.activeTurnId) {
       try {
         const steeredTurnId = await this.workerClient.steerTurn({
           threadId: task.workerThreadId,
           expectedTurnId: task.activeTurnId,
-          text: codexFollowUpText,
+          text: codexFollowUpBaseText,
         });
         const now = new Date().toISOString();
+        this.pendingUserActionTaskIds.delete(task.id);
         this.updateTask(task.id, (t) => {
           t.status = "running";
+          t.pendingUserAction = null;
           t.autoResumeOnStartup = false;
           if (!t.workerPrompt) t.workerPrompt = trimmedPrompt;
           t.lastWorkerPrompt = trimmedPrompt;
@@ -7236,6 +7534,21 @@ export class ConductorController {
       }
     }
 
+    const codexFollowUpToken = this.mcpServer?.getWorkerUrl()
+      ? this.subagentManager.issueWorkerToken({
+          taskId: task.id,
+          generation: this.bumpCliWorkerGeneration(task.id),
+          cwd: resolveTaskWorkingDir(task) ?? task.projectPath ?? process.cwd(),
+          projectName: task.projectName,
+          provider: "codex",
+          model,
+          effort,
+        }).token
+      : null;
+    const codexFollowUpText = codexFollowUpToken
+      ? `${codexFollowUpBaseText}\n\n[Worker MCP Session Token]: ${codexFollowUpToken} (pass as \`worker_token\` when calling Conductor Worker MCP tools such as \`request_user_action\`, \`send_message_to_chat\`, or subagent tools)`
+      : codexFollowUpBaseText;
+
     const turnId = await this.workerClient.startTurn({
       threadId: task.workerThreadId,
       text: codexFollowUpText,
@@ -7243,8 +7556,10 @@ export class ConductorController {
       effort,
     });
     const now = new Date().toISOString();
+    this.pendingUserActionTaskIds.delete(task.id);
     this.updateTask(task.id, (t) => {
       t.status = "running";
+      t.pendingUserAction = null;
       t.autoResumeOnStartup = false;
       if (!t.workerPrompt) t.workerPrompt = trimmedPrompt;
       t.lastWorkerPrompt = trimmedPrompt;
@@ -7294,9 +7609,11 @@ export class ConductorController {
     const generation = this.bumpCliWorkerGeneration(args.taskId);
     let sawOutput = false;
     let finishedSync = false;
+    this.pendingUserActionTaskIds.delete(args.taskId);
     this.updateTask(args.taskId, (t) => {
       t.provider = args.provider;
       t.status = "running";
+      t.pendingUserAction = null;
       t.autoResumeOnStartup = false;
       t.latestOutput = "";
       t.currentStep = args.initialStep ?? `${label} で作業中...`;
@@ -7337,9 +7654,12 @@ export class ConductorController {
           return;
         }
         sawOutput = true;
+        const awaitingUserAction = this.pendingUserActionTaskIds.has(args.taskId);
         this.updateTask(args.taskId, (t) => {
           t.latestOutput += delta;
-          t.currentStep = `${label} が報告を生成中...`;
+          if (!awaitingUserAction) {
+            t.currentStep = `${label} が報告を生成中...`;
+          }
           t.updatedAt = new Date().toISOString();
         });
         this.scheduleBroadcast();
@@ -7355,8 +7675,11 @@ export class ConductorController {
           return;
         }
         sawOutput = true;
+        const awaitingUserAction = this.pendingUserActionTaskIds.has(args.taskId);
         this.updateTask(args.taskId, (t) => {
-          t.currentStep = ev.completed ? `完了: ${ev.name}` : `実行中: ${ev.name}`;
+          if (!awaitingUserAction) {
+            t.currentStep = ev.completed ? `完了: ${ev.name}` : `実行中: ${ev.name}`;
+          }
           if (ev.completed) {
             t.activities.push({
               id: crypto.randomUUID(),
@@ -7442,7 +7765,9 @@ export class ConductorController {
         }
 
         const wasConflictResolveTurn = this.activeConflictResolveTaskIds.has(args.taskId);
+        const requestedUserAction = this.pendingUserActionTaskIds.has(args.taskId);
         this.activeConflictResolveTaskIds.delete(args.taskId);
+        this.pendingUserActionTaskIds.delete(args.taskId);
 
         let preparedTask: AgentTask | undefined;
         this.updateTask(args.taskId, (t) => {
@@ -7458,6 +7783,24 @@ export class ConductorController {
           t.updatedAt = new Date().toISOString();
           preparedTask = t;
         });
+
+        if (requestedUserAction && (outcome.ok || outcome.interrupted)) {
+          const locale = this.getUiLocale();
+          this.updateTask(args.taskId, (tTask) => {
+            tTask.status = "needs_input";
+            if (!tTask.currentStep) {
+              tTask.currentStep = tTask.pendingUserAction?.summary
+                ? t(locale, "taskStep.needsInput", {
+                    summary: tTask.pendingUserAction.summary.slice(0, 60),
+                  })
+                : t(locale, "taskStep.needsInputGeneric");
+            }
+            tTask.updatedAt = new Date().toISOString();
+          });
+          this.persist();
+          this.broadcastSnapshot();
+          return;
+        }
 
         if (outcome.interrupted || !outcome.ok) {
           if (wasConflictResolveTurn) {
@@ -7503,6 +7846,7 @@ export class ConductorController {
                 ? t(locale, "taskEvent.failed")
                 : t(locale, "taskEvent.completedReview"),
               excerpt || t(locale, "taskEvent.noOutput"),
+              finishedTask.status === "failed" ? "failed" : "completed",
             );
           }
           this.persist();
@@ -7559,6 +7903,7 @@ export class ConductorController {
             finishedTask,
             t(locale, "taskEvent.completedReview"),
             excerpt || t(locale, "taskEvent.noOutput"),
+            "completed",
           );
         }
         this.persist();
@@ -7566,11 +7911,11 @@ export class ConductorController {
       },
     };
 
-    // Issue a per-task depth=0 Worker MCP token & wire per-provider MCP config when enabled
+    // Issue a per-task depth=0 Worker MCP token & wire per-provider MCP config whenever Worker MCP is available
     let workerClaudeMcpPath: string | null = null;
     let workerTokenInfo: WorkerSessionTokenInfo | null = null;
     let workerMcpUrlForTask: string | null = null;
-    if (this.subagentGuardrails.enabled && this.mcpServer?.getWorkerUrl()) {
+    if (this.mcpServer?.getWorkerUrl()) {
       workerTokenInfo = this.subagentManager.issueWorkerToken({
         taskId: args.taskId,
         generation,
@@ -7834,6 +8179,91 @@ export class ConductorController {
     auth: WorkerSessionTokenInfo,
   ): Promise<MCPToolResult> {
     switch (name) {
+      case "request_user_action": {
+        const summary = asString(args.summary) ?? "";
+        const message = asString(args.message) ?? "";
+        if (!summary || !message) {
+          return {
+            text: JSON.stringify({
+              ok: false,
+              error: "Both `summary` and `message` are required for request_user_action.",
+            }),
+            isError: true,
+          };
+        }
+        const rawKind = asString(args.kind);
+        const kind: TaskUserActionKind =
+          rawKind === "login" ||
+          rawKind === "mfa" ||
+          rawKind === "approval" ||
+          rawKind === "decision" ||
+          rawKind === "manual_step" ||
+          rawKind === "other"
+            ? rawKind
+            : "other";
+        const resumeHint = asString(args.resume_hint) ?? null;
+        const result = this.requestTaskUserAction(auth.taskId, {
+          summary,
+          message,
+          kind,
+          resumeHint,
+        });
+        if (!result.ok) {
+          return {
+            text: JSON.stringify({ ok: false, error: result.error ?? "Failed to request user action" }),
+            isError: true,
+          };
+        }
+        return {
+          text: JSON.stringify(
+            {
+              ok: true,
+              status: "needs_input",
+              task_id: auth.taskId,
+              instruction:
+                "Main Chat has been notified and this task is now marked `needs_input` (Auto-Land skipped). End your current turn promptly and wait for the user to resume you via `send_to_worker`.",
+            },
+            null,
+            2,
+          ),
+        };
+      }
+
+      case "send_message_to_chat": {
+        const message = asString(args.message) ?? "";
+        if (!message) {
+          return {
+            text: JSON.stringify({
+              ok: false,
+              error: "`message` is required for send_message_to_chat.",
+            }),
+            isError: true,
+          };
+        }
+        const title = asString(args.title) ?? null;
+        const result = this.postWorkerMessageToChat(auth.taskId, {
+          message,
+          title,
+        });
+        if (!result.ok) {
+          return {
+            text: JSON.stringify({ ok: false, error: result.error ?? "Failed to post message to chat" }),
+            isError: true,
+          };
+        }
+        return {
+          text: JSON.stringify(
+            {
+              ok: true,
+              task_id: auth.taskId,
+              delivered: true,
+            },
+            null,
+            2,
+          ),
+        };
+      }
+
       case "spawn_subagents": {
         const rawList = Array.isArray(args.subagents) ? args.subagents : [];
         const specs: SpawnSubagentSpec[] = rawList

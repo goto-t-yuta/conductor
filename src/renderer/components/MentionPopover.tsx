@@ -5,6 +5,7 @@ import {
   Clock,
   Folder,
   GitBranch,
+  Hand,
   Loader2,
   XCircle,
 } from "lucide-react";
@@ -39,6 +40,8 @@ function MentionTaskStatusIcon({ status }: { status: AgentTask["status"] }) {
       return <Loader2 className="w-3.5 h-3.5 text-indigo-500 animate-spin shrink-0" />;
     case "queued":
       return <Clock className="w-3.5 h-3.5 text-zinc-400 shrink-0" />;
+    case "needs_input":
+      return <Hand className="w-3.5 h-3.5 text-orange-500 shrink-0" />;
     case "needs_review":
       return <AlertCircle className="w-3.5 h-3.5 text-amber-500 shrink-0" />;
     case "done":

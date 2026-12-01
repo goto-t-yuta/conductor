@@ -139,6 +139,7 @@ export function computeProjectsHash(
 }
 
 const ACTIVE_TASK_STATUSES = new Set<AgentTask["status"]>([
+  "needs_input",
   "running",
   "needs_review",
   "queued",
@@ -146,7 +147,7 @@ const ACTIVE_TASK_STATUSES = new Set<AgentTask["status"]>([
 
 /**
  * Selects a compact task list for Orchestrator live context:
- * - All active tasks (`running`, `needs_review`, `queued`)
+ * - All active tasks (`needs_input`, `running`, `needs_review`, `queued`)
  * - Up to `maxFinished` (default 5) most recent `done` / `failed` tasks (by `updatedAt` desc)
  */
 export function selectCompactTasksForPrompt(
