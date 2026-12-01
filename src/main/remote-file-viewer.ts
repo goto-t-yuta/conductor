@@ -1,7 +1,6 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 import {
   detectCodeLanguageLabel,
   isBufferLikelyBinary,
@@ -10,7 +9,12 @@ import {
 import { getMimeTypeForImagePath } from "./image-viewer.js";
 import { isAllowedMarkdownExtension } from "./markdown-viewer.js";
 import { getMimeTypeForVideoPath } from "./media-viewer.js";
-import { isWithinDirectoryCrossPlatform } from "./platform.js";
+import {
+  isLeadingSlashWindowsDrivePath,
+  isWithinDirectoryCrossPlatform,
+  parseFileUrlToLocalPath,
+  stripLeadingSlashBeforeWindowsDrive,
+} from "./platform.js";
 
 export const MAX_REMOTE_TEXT_FILE_SCAN_BYTES = 5 * 1024 * 1024; // 5 MB max file read for preview (truncated to MAX_TEXT_FILE_BYTES)
 export const MAX_REMOTE_TEXT_PREVIEW_BYTES = MAX_TEXT_FILE_BYTES; // 512 KB
@@ -114,18 +118,11 @@ function resolveBaseDirectory(baseFilePath: string | undefined, homeDir: string)
   if (!trimmed || trimmed.includes("\0")) return null;
   let candidate: string;
   if (/^file:\/\//i.test(trimmed)) {
-    try {
-      const parsed = new URL(trimmed);
-      parsed.hash = "";
-      parsed.search = "";
-      const filePath = fileURLToPath(parsed);
-      if (filePath.includes("\0")) return null;
-      candidate = path.resolve(filePath);
-    } catch {
-      return null;
-    }
+    const parsed = parseFileUrlToLocalPath(trimmed);
+    if (!parsed) return null;
+    candidate = path.resolve(parsed.filePath);
   } else {
-    const expanded = expandHomePath(trimmed, homeDir);
+    const expanded = expandHomePath(stripLeadingSlashBeforeWindowsDrive(trimmed), homeDir);
     if (!path.isAbsolute(expanded)) return null;
     candidate = path.resolve(expanded);
   }
@@ -176,34 +173,28 @@ function extractPathAndFragment(
   }
 
   if (/^file:\/\//i.test(trimmed)) {
-    try {
-      const parsed = new URL(trimmed);
-      const lineRange = parseLineRangeHash(parsed.hash);
-      parsed.hash = "";
-      parsed.search = "";
-      const filePath = fileURLToPath(parsed);
-      if (filePath.includes("\0")) {
-        return { ok: false, error: "不正なファイルパスです。" };
-      }
-      return { ok: true, pathPart: filePath, isFileUrl: true, lineRange };
-    } catch {
+    const parsed = parseFileUrlToLocalPath(trimmed);
+    if (!parsed) {
       return { ok: false, error: `file:// URL を解析できません: ${trimmed}` };
     }
+    const lineRange = parseLineRangeHash(parsed.hash);
+    return { ok: true, pathPart: parsed.filePath, isFileUrl: true, lineRange };
   }
 
-  const isWinDrive = /^[a-zA-Z]:[\\/]/.test(trimmed);
-  if (!isWinDrive && /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed)) {
+  const normalizedInput = stripLeadingSlashBeforeWindowsDrive(trimmed);
+  const isWinDrive = /^[a-zA-Z]:[\\/]/.test(normalizedInput);
+  if (!isWinDrive && /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(normalizedInput)) {
     return { ok: false, error: "未対応の URI スキームです。" };
   }
 
   // Strip ?query / #fragment unless a literal file with that exact name exists on disk
-  let pathPart = trimmed;
+  let pathPart = normalizedInput;
   let lineRange: RemoteFileLineRange = { startLine: null, endLine: null, hash: null };
 
-  const hashIdx = trimmed.indexOf("#");
-  const queryIdx = trimmed.indexOf("?");
+  const hashIdx = normalizedInput.indexOf("#");
+  const queryIdx = normalizedInput.indexOf("?");
   if (hashIdx > 0 || queryIdx > 0) {
-    const expandedLiteral = expandHomePath(trimmed, homeDir);
+    const expandedLiteral = expandHomePath(normalizedInput, homeDir);
     const literalCandidate = path.isAbsolute(expandedLiteral)
       ? path.resolve(expandedLiteral)
       : baseDir
@@ -211,8 +202,8 @@ function extractPathAndFragment(
         : null;
     if (!literalCandidate || !fs.existsSync(literalCandidate)) {
       if (hashIdx > 0) {
-        lineRange = parseLineRangeHash(trimmed.slice(hashIdx + 1));
-        pathPart = trimmed.slice(0, hashIdx);
+        lineRange = parseLineRangeHash(normalizedInput.slice(hashIdx + 1));
+        pathPart = normalizedInput.slice(0, hashIdx);
       }
       const qIdx = pathPart.indexOf("?");
       if (qIdx > 0) {
@@ -313,7 +304,8 @@ export function inspectAndReadRemoteFile(
   if (isAbsoluteInput) {
     let candidate = path.resolve(expanded);
     if (!isFileUrl && !fs.existsSync(candidate)) {
-      const decoded = tryDecodePercentPath(expanded);
+      const decodedRaw = tryDecodePercentPath(expanded);
+      const decoded = decodedRaw ? stripLeadingSlashBeforeWindowsDrive(decodedRaw) : null;
       if (decoded && path.isAbsolute(decoded)) {
         const decodedCandidate = path.resolve(decoded);
         if (fs.existsSync(decodedCandidate)) {
@@ -322,7 +314,14 @@ export function inspectAndReadRemoteFile(
       }
     }
     // Repo-root fallback for root-relative markdown links like `/src/App.tsx` when baseDir exists
-    if (!isFileUrl && !fs.existsSync(candidate) && pathPart.startsWith("/") && !pathPart.startsWith("//") && baseDir) {
+    if (
+      !isFileUrl &&
+      !fs.existsSync(candidate) &&
+      pathPart.startsWith("/") &&
+      !pathPart.startsWith("//") &&
+      !isLeadingSlashWindowsDrivePath(pathPart) &&
+      baseDir
+    ) {
       const relSegment = pathPart.replace(/^\/+/, "");
       const candidateRoots: string[] = [];
       const gitRoot = findGitRoot(baseDir);
