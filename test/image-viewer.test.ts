@@ -106,6 +106,74 @@ describe("Local Image Viewer (main service)", () => {
     }
   });
 
+  it("resolves and reads Windows drive path variants without duplicating drive letters", () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "conductor-img-win-"));
+    try {
+      const pngPath = path.join(tmpDir, "Observatory-ScannerTaken.png");
+      const spacedPath = path.join(tmpDir, "screen shot.png");
+      fs.writeFileSync(pngPath, TINY_PNG_BYTES);
+      fs.writeFileSync(spacedPath, TINY_PNG_BYTES);
+
+      if (process.platform === "win32") {
+        const forward = pngPath.replace(/\\/g, "/");
+        const driveLetter = forward[0]!;
+        const lowerForward = `${driveLetter.toLowerCase()}${forward.slice(1)}`;
+        const encodedColon = `file:///${driveLetter}%3A${forward.slice(2)}`;
+        const spacedForward = spacedPath.replace(/\\/g, "/");
+
+        const variants = [
+          pngPath,
+          forward,
+          `/${forward}`,
+          `/${lowerForward}`,
+          `\\${pngPath}`,
+          `//${forward}`,
+          `file:///${forward}`,
+          `file://${forward}`,
+          `file://localhost/${forward}`,
+          `file:////${forward}`,
+          encodedColon,
+          `/${forward}?v=1#preview`,
+        ];
+
+        for (const variant of variants) {
+          const resolved = resolveLocalImagePath(variant);
+          expect(resolved.ok, `failed to resolve: ${variant}`).toBe(true);
+          if (resolved.ok) {
+            expect(resolved.filePath.toLowerCase()).toBe(pngPath.toLowerCase());
+            expect(resolved.filePath).not.toMatch(/^[a-zA-Z]:\\[a-zA-Z]:\\/);
+          }
+
+          const loaded = readLocalImageFile(variant);
+          expect(loaded.ok, `failed to read: ${variant}`).toBe(true);
+          expect(loaded.dataUrl).toBe(`data:image/png;base64,${TINY_PNG_BYTES.toString("base64")}`);
+        }
+
+        // Percent-encoded leading-slash Windows drive path with spaces
+        const encodedSpaced = `/${spacedForward.replace(/ /g, "%20")}`;
+        const spacedRes = readLocalImageFile(encodedSpaced);
+        expect(spacedRes.ok).toBe(true);
+        expect(spacedRes.filePath.toLowerCase()).toBe(spacedPath.toLowerCase());
+
+        // Relative path resolved against leading-slash Windows baseFilePath
+        const relWithLeadingSlashBase = readLocalImageFile(
+          "./Observatory-ScannerTaken.png",
+          `/${tmpDir.replace(/\\/g, "/")}/__task_report__.md`,
+        );
+        expect(relWithLeadingSlashBase.ok).toBe(true);
+        expect(relWithLeadingSlashBase.filePath.toLowerCase()).toBe(pngPath.toLowerCase());
+      } else {
+        // POSIX path continues resolving normally
+        const resolved = resolveLocalImagePath(pngPath);
+        expect(resolved).toEqual({ ok: true, filePath: pngPath });
+        const fromUrl = resolveLocalImagePath(pathToFileURL(pngPath).toString());
+        expect(fromUrl).toEqual({ ok: true, filePath: pngPath });
+      }
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
   it("resolves and reads relative, percent-encoded, Japanese, query/hash, and repo-root image paths against baseFilePath", () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "conductor-img-rel-"));
     try {

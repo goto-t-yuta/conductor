@@ -18,11 +18,13 @@ import {
   isWithinDirectoryCrossPlatform,
   normalizePathForCompare,
   normalizePathForOsShell,
+  parseFileUrlToLocalPath,
   prepareSpawnCommand,
   resolveDefaultAppDataDir,
   resolveExecutableInPath,
   resolveExecutableViaSystem,
   resolveNpmCmdShimScript,
+  stripLeadingSlashBeforeWindowsDrive,
   terminateProcessTree,
   terminateProcessTreeSync,
 } from "../src/main/platform.js";
@@ -140,9 +142,63 @@ describe("Cross-platform paths & data directories", () => {
     expect(normalizePathForOsShell("C:/Users/alice/docs/readme.md", "win32", "C:\\Users\\alice")).toBe(
       "C:\\Users\\alice\\docs\\readme.md",
     );
+    expect(normalizePathForOsShell("/C:/Users/alice/docs/readme.md", "win32", "C:\\Users\\alice")).toBe(
+      "C:\\Users\\alice\\docs\\readme.md",
+    );
+    expect(normalizePathForOsShell("file:///C:/Users/alice/docs/readme.md", "win32", "C:\\Users\\alice")).toBe(
+      "C:\\Users\\alice\\docs\\readme.md",
+    );
     expect(normalizePathForOsShell("~/docs/readme.md", "win32", "C:\\Users\\alice")).toBe(
       "C:\\Users\\alice\\docs\\readme.md",
     );
+
+    // Leading-slash Windows drive normalization & cross-platform file:// URL parsing
+    expect(stripLeadingSlashBeforeWindowsDrive("/C:/Users/punip/shot.png", "win32")).toBe(
+      "C:/Users/punip/shot.png",
+    );
+    expect(stripLeadingSlashBeforeWindowsDrive("\\C:\\Users\\punip\\shot.png", "win32")).toBe(
+      "C:\\Users\\punip\\shot.png",
+    );
+    expect(stripLeadingSlashBeforeWindowsDrive("//C:/Users/punip/shot.png", "win32")).toBe(
+      "C:/Users/punip/shot.png",
+    );
+    expect(stripLeadingSlashBeforeWindowsDrive("\\\\server\\share\\shot.png", "win32")).toBe(
+      "\\\\server\\share\\shot.png",
+    );
+    expect(stripLeadingSlashBeforeWindowsDrive("/Users/alice/shot.png", "win32")).toBe(
+      "/Users/alice/shot.png",
+    );
+    // No-op on POSIX platforms so POSIX paths are never altered
+    expect(stripLeadingSlashBeforeWindowsDrive("/C:/Users/punip/shot.png", "darwin")).toBe(
+      "/C:/Users/punip/shot.png",
+    );
+    expect(stripLeadingSlashBeforeWindowsDrive("/Users/alice/shot.png", "linux")).toBe(
+      "/Users/alice/shot.png",
+    );
+
+    expect(parseFileUrlToLocalPath("file:///C:/Users/punip/shot.png", "win32")).toEqual({
+      filePath: "C:\\Users\\punip\\shot.png",
+      hash: null,
+    });
+    expect(parseFileUrlToLocalPath("file://C:/Users/punip/shot.png#L10", "win32")).toEqual({
+      filePath: "C:\\Users\\punip\\shot.png",
+      hash: "L10",
+    });
+    expect(parseFileUrlToLocalPath("file:////C:/Users/punip/shot.png", "win32")).toEqual({
+      filePath: "C:\\Users\\punip\\shot.png",
+      hash: null,
+    });
+    expect(parseFileUrlToLocalPath("file://C%3A/Users/punip/shot.png", "win32")).toEqual({
+      filePath: "C:\\Users\\punip\\shot.png",
+      hash: null,
+    });
+    expect(parseFileUrlToLocalPath("file:///Users/alice/shot.png#top", "darwin")).toEqual({
+      filePath: "/Users/alice/shot.png",
+      hash: "top",
+    });
+    expect(
+      isWithinDirectoryCrossPlatform("/C:/Work/Repo/src/a.ts", "C:\\Work\\Repo", "win32"),
+    ).toBe(true);
   });
 
   it("prefers build/icon.ico on Windows with build/icon.png fallback", () => {

@@ -3913,21 +3913,23 @@ export function renderMobileFallbackHtml(): string {
       const trimmed = String(rawSrc || "").trim();
       if (!trimmed) return { ok: false, error: "メディアパスが空です" };
       if (/^https?:\\/\\//i.test(trimmed)) return { ok: true, url: trimmed };
-      if (/^\\/\\/[^/]/.test(trimmed)) return { ok: true, url: "https:" + trimmed };
+      const isLeadingSlashWinDrive = /^[\\\\/]+[a-zA-Z]:[\\\\/]/.test(trimmed);
+      if (/^\\/\\/[^/]/.test(trimmed) && !isLeadingSlashWinDrive) return { ok: true, url: "https:" + trimmed };
       if (isVideo ? /^data:video\\/[a-z0-9.+-]+/i.test(trimmed) : /^data:image\\/[a-z0-9.+-]+/i.test(trimmed)) {
         return { ok: true, url: trimmed };
       }
-      const isWinDrive = /^[a-zA-Z]:[\\\\/]/.test(trimmed);
+      const isWinDrive = /^[\\\\/]*[a-zA-Z]:[\\\\/]/.test(trimmed);
       if (!isWinDrive && !/^file:\\/\\//i.test(trimmed) && /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed)) {
         return { ok: false, error: "未対応の URL スキームです" };
       }
+      const normalizedTarget = isLeadingSlashWinDrive ? trimmed.replace(/^[\\\\/]+/, "") : trimmed;
       const isLocalAbs = /^file:\\/\\//i.test(trimmed) || trimmed.startsWith("/") || trimmed.startsWith("~/") || trimmed.startsWith("~\\\\") || isWinDrive;
       const cleanBase = typeof basePath === "string" && basePath.trim() ? basePath.trim() : "";
       if (!isLocalAbs && !cleanBase) {
         return { ok: false, error: "相対パスのメディアを解決できません" };
       }
       const endpoint = isVideo ? "/api/media/video" : "/api/media/image";
-      const params = new URLSearchParams({ path: trimmed });
+      const params = new URLSearchParams({ path: normalizedTarget });
       if (cleanBase) params.set("base", cleanBase);
       if (isVideo && isWebmPath(trimmed) && ((opts && opts.forceMp4) || shouldRequestCompatMp4ForWebm())) {
         params.set("format", "mp4");
@@ -4468,8 +4470,8 @@ export function renderMobileFallbackHtml(): string {
       if (!t || t.startsWith("#")) return false;
       if (/^file:\\/\\//i.test(t)) return true;
       if (/^(?:https?|mailto|tel|javascript|data|blob):/i.test(t)) return false;
+      if (/^[\\\\/]*[a-zA-Z]:[\\\\/]/.test(t)) return true;
       if (/^\\/\\/[^/]/.test(t)) return false;
-      if (/^[a-zA-Z]:[\\\\/]/.test(t)) return true;
       if (t.startsWith("/") || t.startsWith("~/") || t.startsWith("~\\\\") || t.startsWith("./") || t.startsWith("../") || t.startsWith(".\\\\") || t.startsWith("..\\\\")) return true;
       // Relative file path (e.g. src/App.tsx, README.md, app/main.kt#L12)
       const cleaned = t.split("#")[0].split("?")[0];

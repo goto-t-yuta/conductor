@@ -1,4 +1,5 @@
 import type { ImageReadResult } from "../../shared/types.js";
+import { stripLeadingSlashBeforeWindowsDrivePath } from "./markdown-utils.js";
 
 export interface CachedMarkdownImage {
   dataUrl: string;
@@ -14,6 +15,20 @@ export type LocalMarkdownImageLoader = (
 ) => Promise<ImageReadResult>;
 
 export const MAX_MARKDOWN_IMAGE_CACHE_ENTRIES = 120;
+
+const WINDOWS_DRIVE_CACHE_KEY_RE = /^[\\/]*[a-zA-Z]:[\\/]/;
+
+function normalizeImageCacheKey(rawKey: string): string {
+  const trimmed = rawKey.trim();
+  if (!trimmed) return "";
+  if (/^(?:https?|data|blob|conductor-media):/i.test(trimmed)) {
+    return trimmed;
+  }
+  if (WINDOWS_DRIVE_CACHE_KEY_RE.test(trimmed)) {
+    return stripLeadingSlashBeforeWindowsDrivePath(trimmed).replace(/\\/g, "/");
+  }
+  return trimmed;
+}
 
 function getDefaultLocalImageLoader(): LocalMarkdownImageLoader | undefined {
   const g = globalThis as {
@@ -32,17 +47,19 @@ export class MarkdownImageCache {
   }
 
   public get(cacheKey: string): CachedMarkdownImage | null {
-    const existing = this.cache.get(cacheKey);
+    const key = normalizeImageCacheKey(cacheKey);
+    const existing = this.cache.get(key);
     if (!existing) return null;
     // Refresh LRU recency
-    this.cache.delete(cacheKey);
-    this.cache.set(cacheKey, existing);
+    this.cache.delete(key);
+    this.cache.set(key, existing);
     return existing;
   }
 
   public set(cacheKey: string, entry: CachedMarkdownImage): void {
-    this.cache.delete(cacheKey);
-    this.cache.set(cacheKey, entry);
+    const key = normalizeImageCacheKey(cacheKey);
+    this.cache.delete(key);
+    this.cache.set(key, entry);
     while (this.cache.size > this.maxEntries) {
       const oldestKey = this.cache.keys().next().value;
       if (oldestKey === undefined) break;
@@ -56,8 +73,9 @@ export class MarkdownImageCache {
       this.inFlight.clear();
       return;
     }
-    this.cache.delete(cacheKey);
-    this.inFlight.delete(cacheKey);
+    const key = normalizeImageCacheKey(cacheKey);
+    this.cache.delete(key);
+    this.inFlight.delete(key);
   }
 
   public size(): number {
@@ -71,7 +89,8 @@ export class MarkdownImageCache {
     forceReload?: boolean;
     loader?: LocalMarkdownImageLoader;
   }): Promise<ImageReadResult> {
-    const { target, baseFilePath, cacheKey, forceReload = false } = params;
+    const { target, baseFilePath, forceReload = false } = params;
+    const cacheKey = normalizeImageCacheKey(params.cacheKey);
 
     if (forceReload) {
       this.cache.delete(cacheKey);

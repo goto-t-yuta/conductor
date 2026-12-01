@@ -187,6 +187,14 @@ describe("Local video resolver & conductor-media protocol handler", () => {
       expect(readRelative.ok).toBe(true);
       expect(readRelative.filePath).toBe(webmPath);
 
+      if (process.platform === "win32") {
+        const leadingSlashMp4 = `/${mp4Path.replace(/\\/g, "/")}`;
+        const readLeadingSlash = readLocalVideoFile(leadingSlashMp4);
+        expect(readLeadingSlash.ok).toBe(true);
+        expect(readLeadingSlash.filePath.toLowerCase()).toBe(mp4Path.toLowerCase());
+        expect(readLeadingSlash.filePath).not.toMatch(/^[a-zA-Z]:\\[a-zA-Z]:\\/);
+      }
+
       // Symlink to non-video file is rejected
       const secretTxt = path.join(tmpDir, "secret.txt");
       fs.writeFileSync(secretTxt, "top secret");

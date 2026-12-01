@@ -128,4 +128,59 @@ describe("MarkdownView embedded image rendering", () => {
     expect(unsafeHtml).toContain('data-testid="markdown-image-error"');
     expect(unsafeHtml).not.toContain("javascript:");
   });
+
+  it("renders Windows drive image paths (/C:/..., C:\\..., C:/..., \\C:\\..., file:///C:/..., HTML <img>) cleanly while keeping XSS sanitization intact", () => {
+    const cache = new MarkdownImageCache();
+    const canonicalPath =
+      "C:/Users/punip/AppData/Roaming/Conductor/conductor-data/worktrees/mapwar/task-3cc4f59b/Saved/Tests/Observatory-ScannerTaken.png";
+
+    // Seed cache using native Windows backslash path to verify slash/backslash cache key normalization
+    cache.set(canonicalPath.replace(/\//g, "\\"), {
+      dataUrl: "data:image/png;base64,WIN_SHOT_OK",
+      filePath: canonicalPath.replace(/\//g, "\\"),
+    });
+    cache.set("/Users/dev/project/posix-shot.png", {
+      dataUrl: "data:image/png;base64,POSIX_SHOT_OK",
+      filePath: "/Users/dev/project/posix-shot.png",
+    });
+
+    const md = [
+      `![SlashWin](/${canonicalPath})`,
+      "",
+      `![WinBackslash](${canonicalPath.replace(/\//g, "\\")})`,
+      "",
+      `![WinForward](${canonicalPath})`,
+      "",
+      `![LeadingBackslash](\\${canonicalPath.replace(/\//g, "\\")})`,
+      "",
+      `![FileUrlWin](file:///${canonicalPath})`,
+      "",
+      `<img src="${canonicalPath.replace(/\//g, "\\")}" alt="HtmlWin" onerror="alert(1)" />`,
+      "",
+      `<img src="/${canonicalPath}" alt="HtmlSlashWin" />`,
+      "",
+      "![Posix](/Users/dev/project/posix-shot.png)",
+      "",
+      '<img src="c:alert(1)" alt="BlockedDriveLikeScheme" />',
+    ].join("\n");
+
+    const html = renderToStaticMarkup(
+      <MarkdownView
+        content={md}
+        imageCache={cache}
+        onOpenUrl={vi.fn()}
+        onOpenImage={vi.fn()}
+      />,
+    );
+
+    const winMatches = html.match(/src="data:image\/png;base64,WIN_SHOT_OK"/g) ?? [];
+    expect(winMatches).toHaveLength(7);
+    expect(html).toContain('src="data:image/png;base64,POSIX_SHOT_OK"');
+    expect(html).not.toContain("C:\\C:\\");
+    expect(html).not.toContain("C:/C:/");
+    expect(html).not.toContain("onerror=");
+    // Non-path `c:alert(1)` must remain stripped by rehype-sanitize
+    expect(html).not.toContain("c:alert(1)");
+    expect(html).toContain("BlockedDriveLikeScheme");
+  });
 });

@@ -1,13 +1,13 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 import type {
   MarkdownDocument,
   MarkdownReadResult,
   MarkdownWatchEvent,
   MarkdownWriteResult,
 } from "../shared/types.js";
+import { parseFileUrlToLocalPath, stripLeadingSlashBeforeWindowsDrive } from "./platform.js";
 
 export const ALLOWED_MARKDOWN_EXTENSIONS = new Set([
   ".md",
@@ -44,21 +44,20 @@ export function resolveLocalMarkdownPath(
   let hash: string | null = null;
 
   if (/^file:\/\//i.test(trimmed)) {
-    try {
-      const parsed = new URL(trimmed);
-      hash = parsed.hash ? parsed.hash.slice(1) : null;
-      parsed.hash = "";
-      parsed.search = "";
-      rawPath = fileURLToPath(parsed);
-    } catch {
+    const parsed = parseFileUrlToLocalPath(trimmed);
+    if (!parsed) {
       return { ok: false, error: `file:// URL を解析できません: ${trimmed}` };
     }
+    rawPath = parsed.filePath;
+    hash = parsed.hash;
   } else {
+    const normalizedInput = stripLeadingSlashBeforeWindowsDrive(trimmed);
+    rawPath = normalizedInput;
     // Strip #fragment (e.g. /path/doc.md#L10-L20) unless the literal path with '#' exists on disk
-    const hashIdx = trimmed.indexOf("#");
-    if (hashIdx > 0 && !fs.existsSync(trimmed)) {
-      hash = trimmed.slice(hashIdx + 1) || null;
-      rawPath = trimmed.slice(0, hashIdx);
+    const hashIdx = normalizedInput.indexOf("#");
+    if (hashIdx > 0 && !fs.existsSync(normalizedInput)) {
+      hash = normalizedInput.slice(hashIdx + 1) || null;
+      rawPath = normalizedInput.slice(0, hashIdx);
     }
     if (rawPath === "~") {
       rawPath = os.homedir();
@@ -71,7 +70,11 @@ export function resolveLocalMarkdownPath(
   if (path.isAbsolute(rawPath)) {
     resolved = path.resolve(rawPath);
   } else if (baseFilePath) {
-    resolved = path.resolve(path.dirname(baseFilePath), rawPath);
+    const trimmedBase = baseFilePath.trim();
+    const normalizedBase = /^file:\/\//i.test(trimmedBase)
+      ? (parseFileUrlToLocalPath(trimmedBase)?.filePath ?? trimmedBase)
+      : stripLeadingSlashBeforeWindowsDrive(trimmedBase);
+    resolved = path.resolve(path.dirname(normalizedBase), rawPath);
   } else {
     return { ok: false, error: "絶対パスまたは file:// URL を指定してください。" };
   }

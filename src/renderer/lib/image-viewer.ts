@@ -65,7 +65,7 @@ export interface CursorAnchoredScrollParams {
   padding?: number;
 }
 
-const WINDOWS_DRIVE_PATH_RE = /^[a-zA-Z]:[\\/]/;
+const WINDOWS_DRIVE_PATH_RE = /^[\\/]*[a-zA-Z]:[\\/]/;
 const DIRECT_URL_SCHEME_RE = /^[a-z][a-z0-9+.-]*:/i;
 
 function isFileUrl(value: string): boolean {

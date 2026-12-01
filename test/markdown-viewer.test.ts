@@ -77,6 +77,17 @@ describe("Local Markdown Viewer (main service)", () => {
         expect(relResolved.hash).toBe("intro");
       }
 
+      if (process.platform === "win32") {
+        const leadingSlash = `/${spacedFile.replace(/\\/g, "/")}#sec`;
+        const fromLeadingSlash = resolveLocalMarkdownPath(leadingSlash);
+        expect(fromLeadingSlash.ok).toBe(true);
+        if (fromLeadingSlash.ok) {
+          expect(fromLeadingSlash.filePath.toLowerCase()).toBe(spacedFile.toLowerCase());
+          expect(fromLeadingSlash.filePath).not.toMatch(/^[a-zA-Z]:\\[a-zA-Z]:\\/);
+          expect(fromLeadingSlash.hash).toBe("sec");
+        }
+      }
+
       // Rejects relative paths without baseFilePath
       expect(resolveLocalMarkdownPath("README.md").ok).toBe(false);
       // Rejects non-markdown extensions

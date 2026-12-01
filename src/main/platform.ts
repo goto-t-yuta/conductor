@@ -7,9 +7,12 @@ import {
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 
 const SAFE_BINARY_NAME_RE = /^[a-zA-Z0-9._-]+$/;
 const WINDOWS_DRIVE_ROOT_RE = /^[a-zA-Z]:[\\/]?$/;
+const LEADING_SLASH_WINDOWS_DRIVE_RE = /^[\\/]+([a-zA-Z]:[\\/])/;
+const EXTRA_SLASH_WINDOWS_FILE_URL_RE = /^file:\/\/+([a-zA-Z](?::|%3A)[\\/].*)$/i;
 const DEFAULT_WINDOWS_PATHEXT = [".EXE", ".CMD", ".BAT", ".COM"];
 
 export interface KillableProcessLike {
@@ -24,6 +27,78 @@ export interface PreparedSpawnCommand {
   shell: boolean;
   windowsHide: boolean;
   envPatch?: Record<string, string>;
+}
+
+/**
+ * Returns true if `rawPath` is a Windows drive path prefixed with one or more leading
+ * slashes/backslashes (e.g. `/C:/Users/...`, `/c:/Users/...`, `\C:\Users\...`).
+ */
+export function isLeadingSlashWindowsDrivePath(rawPath: string): boolean {
+  return LEADING_SLASH_WINDOWS_DRIVE_RE.test(rawPath);
+}
+
+/**
+ * Strips erroneous leading `/` or `\` before a Windows drive letter (e.g. `/C:/Users/...`
+ * or `\C:\Users\...` -> `C:/Users/...` or `C:\Users\...`) on Windows so Node's `path.resolve`
+ * does not prepend the current drive letter and produce a duplicated `C:\C:\...` path.
+ * Leaves POSIX paths (`/Users/...`) and UNC paths (`\\server\share`) untouched, and is a
+ * no-op on non-Windows platforms.
+ */
+export function stripLeadingSlashBeforeWindowsDrive(
+  rawPath: string,
+  platform: NodeJS.Platform = process.platform,
+): string {
+  if (platform !== "win32" || !rawPath) {
+    return rawPath;
+  }
+  if (LEADING_SLASH_WINDOWS_DRIVE_RE.test(rawPath)) {
+    return rawPath.replace(/^[\\/]+/, "");
+  }
+  return rawPath;
+}
+
+/**
+ * Parses a `file://` URL into a local filesystem path and optional `#hash` fragment,
+ * supporting Windows drive variants (`file:///C:/...`, `file://C:/...`, `file://localhost/C:/...`,
+ * `file:///c%3A/...`, and over-slashed `file:////C:/...`) as well as POSIX `file:///Users/...`.
+ * Returns `null` if the URL cannot be parsed or contains a NUL byte.
+ */
+export function parseFileUrlToLocalPath(
+  rawUrl: string,
+  platform: NodeJS.Platform = process.platform,
+): { filePath: string; hash: string | null } | null {
+  const trimmed = rawUrl.trim();
+  if (!/^file:\/\//i.test(trimmed) || trimmed.includes("\0")) {
+    return null;
+  }
+
+  let normalizedUrl = trimmed;
+  if (platform === "win32") {
+    const extraSlashMatch = EXTRA_SLASH_WINDOWS_FILE_URL_RE.exec(trimmed);
+    if (extraSlashMatch?.[1]) {
+      normalizedUrl = `file:///${extraSlashMatch[1]}`;
+    }
+  }
+
+  try {
+    const parsed = new URL(normalizedUrl);
+    if (parsed.protocol.toLowerCase() !== "file:") {
+      return null;
+    }
+    const hash = parsed.hash ? parsed.hash.slice(1) : null;
+    parsed.hash = "";
+    parsed.search = "";
+    const filePath = stripLeadingSlashBeforeWindowsDrive(
+      fileURLToPath(parsed, { windows: platform === "win32" }),
+      platform,
+    );
+    if (!filePath || filePath.includes("\0")) {
+      return null;
+    }
+    return { filePath, hash };
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -100,7 +175,7 @@ export function normalizePathForCompare(
   rawPath: string,
   platform: NodeJS.Platform = process.platform,
 ): string {
-  const trimmed = rawPath.trim();
+  const trimmed = stripLeadingSlashBeforeWindowsDrive(rawPath.trim(), platform);
   if (!trimmed) return "";
   const isUnc = trimmed.startsWith("\\\\") || trimmed.startsWith("//");
   let normalized = trimmed.replace(/\\/g, "/");
@@ -128,8 +203,10 @@ export function isWithinDirectoryCrossPlatform(
   platform: NodeJS.Platform = process.platform,
 ): boolean {
   if (platform === "win32") {
-    const normTarget = normalizePathForCompare(path.win32.resolve(targetPath), "win32");
-    const normRoot = normalizePathForCompare(path.win32.resolve(rootDir), "win32");
+    const cleanTarget = stripLeadingSlashBeforeWindowsDrive(targetPath.trim(), "win32");
+    const cleanRoot = stripLeadingSlashBeforeWindowsDrive(rootDir.trim(), "win32");
+    const normTarget = normalizePathForCompare(path.win32.resolve(cleanTarget), "win32");
+    const normRoot = normalizePathForCompare(path.win32.resolve(cleanRoot), "win32");
     if (!normTarget || !normRoot) return false;
     if (normTarget === normRoot) return true;
     const prefix = normRoot.endsWith("/") ? normRoot : `${normRoot}/`;
@@ -643,7 +720,13 @@ export function normalizePathForOsShell(
   platform: NodeJS.Platform = process.platform,
   homeDir: string = os.homedir(),
 ): string {
-  const expanded = expandHomePath(targetPath.trim(), homeDir, platform);
+  const trimmed = targetPath.trim();
+  if (!trimmed) return "";
+  const fromFileUrl = /^file:\/\//i.test(trimmed)
+    ? (parseFileUrlToLocalPath(trimmed, platform)?.filePath ?? trimmed)
+    : trimmed;
+  const cleaned = stripLeadingSlashBeforeWindowsDrive(fromFileUrl, platform);
+  const expanded = expandHomePath(cleaned, homeDir, platform);
   if (!expanded) return "";
   return platform === "win32" ? path.win32.normalize(expanded) : path.posix.normalize(expanded);
 }
