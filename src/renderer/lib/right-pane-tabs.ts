@@ -258,8 +258,8 @@ export function normalizePathForMatch(pathOrFileUrl: string): string {
       // keep raw path if malformed escape sequence
     }
     // Windows file:///C:/... -> C:/...
-    if (/^\/[a-zA-Z]:\//.test(cleaned)) {
-      cleaned = cleaned.slice(1);
+    if (/^\/+[a-zA-Z]:\//.test(cleaned)) {
+      cleaned = cleaned.replace(/^\/+/, "");
     }
   } else {
     const hashIdx = cleaned.indexOf("#");
@@ -269,6 +269,9 @@ export function normalizePathForMatch(pathOrFileUrl: string): string {
   }
 
   cleaned = cleaned.replace(/\\/g, "/").replace(/\/+/g, "/");
+  if (/^\/+[a-zA-Z]:\//.test(cleaned)) {
+    cleaned = cleaned.replace(/^\/+/, "");
+  }
   if (cleaned.length > 1 && cleaned.endsWith("/")) {
     cleaned = cleaned.replace(/\/+$/, "");
   }

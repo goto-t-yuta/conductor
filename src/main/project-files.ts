@@ -14,7 +14,10 @@ import {
   type ProjectFileEntry,
   type TextFileReadResult,
 } from "../shared/file-tree.js";
-import { isWithinDirectoryCrossPlatform } from "./platform.js";
+import {
+  isWithinDirectoryCrossPlatform,
+  stripLeadingSlashBeforeWindowsDrive,
+} from "./platform.js";
 
 export interface IpcMainHandleLike {
   handle: (
@@ -48,7 +51,7 @@ function resolveSafeAbsolutePath(
     return { ok: false, error: "不正なパスです。" };
   }
 
-  const expanded = expandHome(trimmed);
+  const expanded = expandHome(stripLeadingSlashBeforeWindowsDrive(trimmed));
   if (!path.isAbsolute(expanded)) {
     return { ok: false, error: "絶対パスを指定してください。" };
   }
@@ -61,7 +64,7 @@ function resolveSafeAbsolutePath(
     if (trimmedRoot.includes("\0")) {
       return { ok: false, error: "不正なルートパスです。" };
     }
-    const expandedRoot = expandHome(trimmedRoot);
+    const expandedRoot = expandHome(stripLeadingSlashBeforeWindowsDrive(trimmedRoot));
     if (!path.isAbsolute(expandedRoot)) {
       return { ok: false, error: "ルートパスには絶対パスを指定してください。" };
     }

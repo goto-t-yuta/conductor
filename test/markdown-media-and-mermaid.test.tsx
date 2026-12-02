@@ -6,7 +6,12 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { readLocalImageFile } from "../src/main/image-viewer.js";
 import { conductorUrlTransform, MarkdownView } from "../src/renderer/components/MarkdownView.js";
 import { MarkdownImageCache } from "../src/renderer/lib/markdown-image-cache.js";
-import { classifyMarkdownImageSrc } from "../src/renderer/lib/markdown-utils.js";
+import {
+  classifyLinkHref,
+  classifyMarkdownImageSrc,
+  classifyMarkdownVideoSrc,
+  resolveMarkdownImagePath,
+} from "../src/renderer/lib/markdown-utils.js";
 import {
   clearMermaidRenderCache,
   extractMermaidErrorMessage,
@@ -48,6 +53,57 @@ describe("Markdown image URL transform & classification", () => {
       resolvedPath: "/docs/images/a.png",
       cacheKey: "/docs/images/a.png",
     });
+
+    // Windows drive paths in all forms normalize cleanly without duplicating or keeping leading slashes
+    for (const raw of [
+      "C:\\Users\\punip\\shot.png",
+      "C:/Users/punip/shot.png",
+      "/C:/Users/punip/shot.png",
+      "\\C:\\Users\\punip\\shot.png",
+      "//C:/Users/punip/shot.png",
+      "file:///C:/Users/punip/shot.png",
+      "file:////C:/Users/punip/shot.png",
+    ]) {
+      expect(resolveMarkdownImagePath(raw)).toBe("C:/Users/punip/shot.png");
+      const classified = classifyMarkdownImageSrc(raw);
+      expect(classified.kind).toBe("local");
+      if (classified.kind === "local") {
+        expect(classified.resolvedPath).toBe("C:/Users/punip/shot.png");
+        expect(classified.cacheKey).toBe("C:/Users/punip/shot.png");
+        expect(classified.target.startsWith("/C:")).toBe(false);
+        expect(classified.target.startsWith("\\C:")).toBe(false);
+      }
+    }
+
+    // Video and link href classifiers also normalize leading-slash Windows paths
+    const videoClassified = classifyMarkdownVideoSrc("/C:/Users/punip/demo.mp4");
+    expect(videoClassified).toEqual({
+      kind: "local",
+      target: "C:/Users/punip/demo.mp4",
+      resolvedPath: "C:/Users/punip/demo.mp4",
+      cacheKey: "C:/Users/punip/demo.mp4",
+    });
+
+    expect(classifyLinkHref("/C:/Users/punip/README.md")).toEqual({
+      kind: "markdown",
+      target: "C:/Users/punip/README.md",
+      hash: null,
+    });
+    expect(classifyLinkHref("C:\\Users\\punip\\report.html")).toEqual({
+      kind: "localHtml",
+      url: "file:///C:/Users/punip/report.html",
+      filePath: "C:/Users/punip/report.html",
+    });
+    expect(conductorUrlTransform("C:\\Users\\punip\\README.md", "href")).toBe(
+      "C:\\Users\\punip\\README.md",
+    );
+    expect(conductorUrlTransform("/C:/Users/punip/shot.png", "src")).toBe(
+      "/C:/Users/punip/shot.png",
+    );
+
+    // POSIX paths stay POSIX
+    expect(resolveMarkdownImagePath("/Users/dev/shot.png")).toBe("/Users/dev/shot.png");
+    expect(resolveMarkdownImagePath("file:///Users/dev/shot.png")).toBe("/Users/dev/shot.png");
   });
 });
 
@@ -169,10 +225,10 @@ describe("MarkdownView HTML <img>, <picture>, XSS sanitization, and Mermaid rend
       />,
     );
     expect(html).toContain(
-      `data-markdown-image-path="${path.join(repoRoot, "docs/images/conductor-overview.png")}"`,
+      `data-markdown-image-path="${path.join(repoRoot, "docs/images/conductor-overview.png").replace(/\\/g, "/")}"`,
     );
     expect(html).toContain(
-      `data-markdown-image-path="${path.join(repoRoot, "docs/images/conductor-markdown-viewer.png")}"`,
+      `data-markdown-image-path="${path.join(repoRoot, "docs/images/conductor-markdown-viewer.png").replace(/\\/g, "/")}"`,
     );
     expect(html).toContain('data-testid="mermaid-block"');
   });

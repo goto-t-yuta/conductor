@@ -1,8 +1,12 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
 import type { ImageReadResult } from "../shared/types.js";
+import {
+  isLeadingSlashWindowsDrivePath,
+  parseFileUrlToLocalPath,
+  stripLeadingSlashBeforeWindowsDrive,
+} from "./platform.js";
 
 export const IMAGE_MIME_BY_EXTENSION: Record<string, string> = {
   ".png": "image/png",
@@ -73,18 +77,11 @@ function resolveBaseDirectory(baseFilePath?: string): string | null {
   if (!trimmed || trimmed.includes("\0")) return null;
   let candidate: string;
   if (/^file:\/\//i.test(trimmed)) {
-    try {
-      const parsed = new URL(trimmed);
-      parsed.hash = "";
-      parsed.search = "";
-      const filePath = fileURLToPath(parsed);
-      if (filePath.includes("\0")) return null;
-      candidate = path.resolve(filePath);
-    } catch {
-      return null;
-    }
+    const parsed = parseFileUrlToLocalPath(trimmed);
+    if (!parsed) return null;
+    candidate = path.resolve(parsed.filePath);
   } else {
-    const expanded = expandHomePath(trimmed);
+    const expanded = expandHomePath(stripLeadingSlashBeforeWindowsDrive(trimmed));
     if (!path.isAbsolute(expanded)) return null;
     candidate = path.resolve(expanded);
   }
@@ -99,14 +96,15 @@ function resolveBaseDirectory(baseFilePath?: string): string | null {
 }
 
 function stripQueryAndHashIfNotLiteral(rawPath: string, baseDir: string | null): string {
-  const queryIdx = rawPath.indexOf("?");
-  const hashIdx = rawPath.indexOf("#");
+  const normalized = stripLeadingSlashBeforeWindowsDrive(rawPath);
+  const queryIdx = normalized.indexOf("?");
+  const hashIdx = normalized.indexOf("#");
   const cutIndices = [queryIdx, hashIdx].filter((idx) => idx > 0);
   if (cutIndices.length === 0) {
-    return rawPath;
+    return normalized;
   }
 
-  const expanded = expandHomePath(rawPath);
+  const expanded = expandHomePath(normalized);
   const literalCandidate = path.isAbsolute(expanded)
     ? path.resolve(expanded)
     : baseDir
@@ -114,14 +112,14 @@ function stripQueryAndHashIfNotLiteral(rawPath: string, baseDir: string | null):
       : null;
 
   if (literalCandidate && fs.existsSync(literalCandidate)) {
-    return rawPath;
+    return normalized;
   }
 
-  return rawPath.slice(0, Math.min(...cutIndices));
+  return normalized.slice(0, Math.min(...cutIndices));
 }
 
 function resolveCandidatePath(rawPath: string, baseDir: string | null): string | null {
-  const expanded = expandHomePath(rawPath);
+  const expanded = expandHomePath(stripLeadingSlashBeforeWindowsDrive(rawPath));
   if (path.isAbsolute(expanded)) {
     return path.resolve(expanded);
   }
@@ -147,7 +145,12 @@ function findGitRoot(startDir: string): string | null {
 
 function resolveRepoRootFallback(rawInput: string, baseFilePath?: string): string | null {
   const trimmed = rawInput.trim();
-  if (!trimmed.startsWith("/") || trimmed.startsWith("//") || /^file:\/\//i.test(trimmed)) {
+  if (
+    !trimmed.startsWith("/") ||
+    trimmed.startsWith("//") ||
+    /^file:\/\//i.test(trimmed) ||
+    isLeadingSlashWindowsDrivePath(trimmed)
+  ) {
     return null;
   }
   const baseDir = resolveBaseDirectory(baseFilePath);
@@ -202,18 +205,11 @@ export function resolveLocalImagePath(
   let resolved: string | null = null;
 
   if (/^file:\/\//i.test(trimmed)) {
-    try {
-      const parsed = new URL(trimmed);
-      parsed.hash = "";
-      parsed.search = "";
-      const filePath = fileURLToPath(parsed);
-      if (filePath.includes("\0")) {
-        return { ok: false, error: "不正なファイルパスです。" };
-      }
-      resolved = path.resolve(filePath);
-    } catch {
+    const parsed = parseFileUrlToLocalPath(trimmed);
+    if (!parsed) {
       return { ok: false, error: `file:// URL を解析できません: ${trimmed}` };
     }
+    resolved = path.resolve(parsed.filePath);
   } else {
     const cleaned = stripQueryAndHashIfNotLiteral(trimmed, baseDir);
     const literalResolved = resolveCandidatePath(cleaned, baseDir);

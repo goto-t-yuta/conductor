@@ -9,7 +9,7 @@ export const IMAGE_OR_VIDEO_EXT_REGEX =
   /\.(?:png|jpe?g|jfif|webp|gif|bmp|svg|ico|avif|mp4|webm|mov)(?:[?#][^\s)]*)?$/i;
 
 const UNWRAPPED_SPACED_MEDIA_RE =
-  /!\[([^\]\r\n]*)\]\(((?:\/|~\/|~\\|\.\.?[\\/]|file:\/\/|[a-zA-Z]:[\\/])[^)\r\n<>]*?[ \t][^)\r\n<>]*?)\)/g;
+  /!\[([^\]\r\n]*)\]\(((?:\/|\\|~\/|~\\|\.\.?[\\/]|file:\/\/|[a-zA-Z]:[\\/])[^)\r\n<>]*?[ \t][^)\r\n<>]*?)\)/g;
 
 /**
  * Wraps bare local image/video destinations containing spaces (such as macOS
@@ -112,10 +112,35 @@ export type ClassifiedMarkdownImageSrc =
   | { kind: "invalid"; raw: string; error: string };
 
 const WINDOWS_DRIVE_PATH_RE = /^[a-zA-Z]:[\\/]/;
+const LEADING_SLASH_WINDOWS_DRIVE_RE = /^[\\/]+([a-zA-Z]:[\\/])/;
+const ANY_WINDOWS_DRIVE_PATH_RE = /^[\\/]*([a-zA-Z]:[\\/])/;
 const URL_SCHEME_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:/;
 const DATA_IMAGE_URL_RE = /^data:image\/[a-z0-9.+-]+(?:;[^,]*)?,/i;
 const DATA_VIDEO_URL_RE = /^data:video\/[a-z0-9.+-]+(?:;[^,]*)?,/i;
 const CONDUCTOR_MEDIA_URL_RE = /^conductor-media:\/\//i;
+
+/**
+ * Normalizes encoded backslashes (`%5C`) when `raw` represents a Windows drive path
+ * (including remark-rehype output such as `C:%5CUsers%5C...` or `%5CC:%5CUsers%5C...`),
+ * and strips erroneous leading `/` or `\` before the drive letter while leaving POSIX paths
+ * (`/Users/...`) and UNC paths (`//server/share`) untouched.
+ */
+export function stripLeadingSlashBeforeWindowsDrivePath(raw: string): string {
+  const candidate = /%5c/i.test(raw) ? raw.replace(/%5c/gi, "\\") : raw;
+  if (LEADING_SLASH_WINDOWS_DRIVE_RE.test(candidate)) {
+    return candidate.replace(/^[\\/]+/, "");
+  }
+  if (WINDOWS_DRIVE_PATH_RE.test(candidate)) {
+    return candidate;
+  }
+  return raw;
+}
+
+export function isWindowsDrivePath(raw: string): boolean {
+  const trimmed = raw.trim();
+  const candidate = /%5c/i.test(trimmed) ? trimmed.replace(/%5c/gi, "\\") : trimmed;
+  return ANY_WINDOWS_DRIVE_PATH_RE.test(candidate);
+}
 
 export function isSafeDataImageUrl(url: string): boolean {
   return DATA_IMAGE_URL_RE.test(url.trim());
@@ -150,8 +175,11 @@ export function transformMarkdownUrl(
   fallbackTransform: (value: string) => string,
 ): string {
   const trimmed = url.trim();
-  // Allow local file:// URLs on anchor hrefs so local .md links remain clickable
-  if (key === "href" && /^file:\/\//i.test(trimmed)) {
+  // Allow local file:// URLs and Windows drive paths on anchor hrefs so local links remain clickable
+  if (
+    key === "href" &&
+    (/^file:\/\//i.test(trimmed) || isWindowsDrivePath(trimmed))
+  ) {
     return trimmed;
   }
   // Allow file://, inline data:image/*, data:video/*, blob:, conductor-media://, and Windows drive
@@ -164,7 +192,7 @@ export function transformMarkdownUrl(
       DATA_VIDEO_URL_RE.test(trimmed) ||
       /^blob:/i.test(trimmed) ||
       CONDUCTOR_MEDIA_URL_RE.test(trimmed) ||
-      WINDOWS_DRIVE_PATH_RE.test(trimmed)
+      isWindowsDrivePath(trimmed)
     ) {
       return trimmed;
     }
@@ -181,7 +209,7 @@ function safeDecodeURIComponent(value: string): string {
 }
 
 function normalizePathSegments(raw: string): string {
-  const forward = raw.replace(/\\/g, "/");
+  const forward = stripLeadingSlashBeforeWindowsDrivePath(raw).replace(/\\/g, "/");
 
   let prefix = "";
   let rest = forward;
@@ -229,8 +257,8 @@ function fileUrlToLocalPath(rawUrl: string): string | null {
     if (parsed.protocol.toLowerCase() !== "file:") return null;
     let pathname = safeDecodeURIComponent(parsed.pathname);
     if (!pathname) return null;
-    if (/^\/[a-zA-Z]:\//.test(pathname)) {
-      pathname = pathname.slice(1);
+    if (/^\/+[a-zA-Z]:\//.test(pathname)) {
+      pathname = pathname.replace(/^\/+/, "");
     }
     const host = parsed.hostname;
     if (host && host.toLowerCase() !== "localhost") {
@@ -245,7 +273,7 @@ function fileUrlToLocalPath(rawUrl: string): string | null {
 function dirnameOfPath(filePath: string): string {
   const normalized = /^file:\/\//i.test(filePath)
     ? (fileUrlToLocalPath(filePath) ?? filePath)
-    : filePath.replace(/\\/g, "/");
+    : stripLeadingSlashBeforeWindowsDrivePath(filePath).replace(/\\/g, "/");
   const trimmed = normalized.replace(/\/+$/, "");
   const lastSlash = trimmed.lastIndexOf("/");
   if (lastSlash < 0) return "";
@@ -270,7 +298,9 @@ export function resolveMarkdownImagePath(rawSrc: string, baseFilePath?: string):
   }
 
   const withoutQueryAndHash = stripQueryAndHash(trimmed);
-  const decoded = safeDecodeURIComponent(withoutQueryAndHash);
+  const decoded = stripLeadingSlashBeforeWindowsDrivePath(
+    safeDecodeURIComponent(withoutQueryAndHash),
+  );
   if (!decoded || decoded.includes("\0")) return null;
 
   if (
@@ -317,7 +347,7 @@ export function classifyMarkdownImageSrc(
     return { kind: "direct", src: trimmed };
   }
 
-  if (/^\/\/[^/]/.test(trimmed)) {
+  if (/^\/\/[^/]/.test(trimmed) && !LEADING_SLASH_WINDOWS_DRIVE_RE.test(trimmed)) {
     return { kind: "direct", src: `https:${trimmed}` };
   }
 
@@ -335,25 +365,27 @@ export function classifyMarkdownImageSrc(
     };
   }
 
-  const isWindowsDrive = WINDOWS_DRIVE_PATH_RE.test(trimmed);
+  const normalizedDrive = stripLeadingSlashBeforeWindowsDrivePath(trimmed);
+  const isWindowsDrive = WINDOWS_DRIVE_PATH_RE.test(normalizedDrive);
   if (!isWindowsDrive && URL_SCHEME_RE.test(trimmed)) {
     return { kind: "invalid", raw: trimmed, error: "対応していない画像 URL です。" };
   }
 
   if (
+    isWindowsDrive ||
     trimmed.startsWith("/") ||
     trimmed.startsWith("~/") ||
-    trimmed.startsWith("~\\") ||
-    isWindowsDrive
+    trimmed.startsWith("~\\")
   ) {
-    const resolvedPath = resolveMarkdownImagePath(trimmed);
-    const trimmedBase = baseFilePath?.trim();
+    const target = isWindowsDrive ? normalizedDrive : trimmed;
+    const resolvedPath = resolveMarkdownImagePath(target);
+    const trimmedBase = !isWindowsDrive ? baseFilePath?.trim() : undefined;
     return {
       kind: "local",
-      target: trimmed,
+      target,
       ...(trimmedBase ? { baseFilePath: trimmedBase } : {}),
       resolvedPath,
-      cacheKey: resolvedPath ?? trimmed,
+      cacheKey: resolvedPath ?? target,
     };
   }
 
@@ -397,7 +429,7 @@ export function classifyMarkdownVideoSrc(
     return { kind: "direct", src: trimmed };
   }
 
-  if (/^\/\/[^/]/.test(trimmed)) {
+  if (/^\/\/[^/]/.test(trimmed) && !LEADING_SLASH_WINDOWS_DRIVE_RE.test(trimmed)) {
     return { kind: "direct", src: `https:${trimmed}` };
   }
 
@@ -419,25 +451,27 @@ export function classifyMarkdownVideoSrc(
     };
   }
 
-  const isWindowsDrive = WINDOWS_DRIVE_PATH_RE.test(trimmed);
+  const normalizedDrive = stripLeadingSlashBeforeWindowsDrivePath(trimmed);
+  const isWindowsDrive = WINDOWS_DRIVE_PATH_RE.test(normalizedDrive);
   if (!isWindowsDrive && URL_SCHEME_RE.test(trimmed)) {
     return { kind: "invalid", raw: trimmed, error: "対応していない動画 URL です。" };
   }
 
   if (
+    isWindowsDrive ||
     trimmed.startsWith("/") ||
     trimmed.startsWith("~/") ||
-    trimmed.startsWith("~\\") ||
-    isWindowsDrive
+    trimmed.startsWith("~\\")
   ) {
-    const resolvedPath = resolveMarkdownImagePath(trimmed);
-    const trimmedBase = baseFilePath?.trim();
+    const target = isWindowsDrive ? normalizedDrive : trimmed;
+    const resolvedPath = resolveMarkdownImagePath(target);
+    const trimmedBase = !isWindowsDrive ? baseFilePath?.trim() : undefined;
     return {
       kind: "local",
-      target: trimmed,
+      target,
       ...(trimmedBase ? { baseFilePath: trimmedBase } : {}),
       resolvedPath,
-      cacheKey: resolvedPath ?? trimmed,
+      cacheKey: resolvedPath ?? target,
     };
   }
 
@@ -519,7 +553,7 @@ function normalizeFileHrefUrl(rawUrl: string): string {
 }
 
 function localPathToFileUrl(localPath: string, queryAndHash = ""): string | null {
-  const normalized = localPath.replace(/\\/g, "/");
+  const normalized = stripLeadingSlashBeforeWindowsDrivePath(localPath).replace(/\\/g, "/");
   if (!normalized || normalized.includes("\0")) return null;
   if (normalized.startsWith("/")) {
     const encoded = normalized
@@ -586,55 +620,57 @@ export function classifyLinkHref(href: string | undefined, baseFilePath?: string
   }
 
   // Relative or absolute filesystem path inside an open local Markdown document or chat output
-  const isWindowsDrive = WINDOWS_DRIVE_PATH_RE.test(trimmed);
+  const normalizedDrive = stripLeadingSlashBeforeWindowsDrivePath(trimmed);
+  const isWindowsDrive = WINDOWS_DRIVE_PATH_RE.test(normalizedDrive);
+  const effectiveTarget = isWindowsDrive ? normalizedDrive : trimmed;
   const hasScheme = !isWindowsDrive && URL_SCHEME_RE.test(trimmed);
   if (!hasScheme) {
     const isAbsoluteOrHome =
+      isWindowsDrive ||
       trimmed.startsWith("/") ||
       trimmed.startsWith("~/") ||
-      trimmed.startsWith("~\\") ||
-      isWindowsDrive;
+      trimmed.startsWith("~\\");
 
-    if (isMarkdownPathOrUrl(trimmed)) {
+    if (isMarkdownPathOrUrl(effectiveTarget)) {
       if (isAbsoluteOrHome) {
         return {
           kind: "markdown",
-          target: trimmed,
-          hash: extractHash(trimmed),
+          target: effectiveTarget,
+          hash: extractHash(effectiveTarget),
         };
       }
       if (baseFilePath) {
         return {
           kind: "markdown",
-          target: trimmed,
+          target: effectiveTarget,
           baseFilePath,
-          hash: extractHash(trimmed),
+          hash: extractHash(effectiveTarget),
         };
       }
     }
 
-    if (isImagePathOrUrl(trimmed)) {
+    if (isImagePathOrUrl(effectiveTarget)) {
       if (isAbsoluteOrHome) {
         return {
           kind: "image",
-          target: trimmed,
-          resolvedPath: resolveMarkdownImagePath(trimmed),
+          target: effectiveTarget,
+          resolvedPath: resolveMarkdownImagePath(effectiveTarget),
         };
       }
       if (baseFilePath) {
         return {
           kind: "image",
-          target: trimmed,
+          target: effectiveTarget,
           baseFilePath,
-          resolvedPath: resolveMarkdownImagePath(trimmed, baseFilePath),
+          resolvedPath: resolveMarkdownImagePath(effectiveTarget, baseFilePath),
         };
       }
     }
 
-    if (isHtmlPathOrUrl(trimmed) && (isAbsoluteOrHome || baseFilePath)) {
-      const resolvedPath = resolveMarkdownImagePath(trimmed, baseFilePath);
+    if (isHtmlPathOrUrl(effectiveTarget) && (isAbsoluteOrHome || baseFilePath)) {
+      const resolvedPath = resolveMarkdownImagePath(effectiveTarget, baseFilePath);
       if (resolvedPath) {
-        const fileUrl = localPathToFileUrl(resolvedPath, extractQueryAndHash(trimmed));
+        const fileUrl = localPathToFileUrl(resolvedPath, extractQueryAndHash(effectiveTarget));
         if (fileUrl) {
           return {
             kind: "localHtml",
@@ -798,6 +834,92 @@ export function remarkSingleLineBreaks() {
 
   return (tree: MarkdownAstNode) => {
     transformNode(tree);
+  };
+}
+
+const WINDOWS_DRIVE_URL_ATTR_BY_TAG: Record<string, readonly string[]> = {
+  img: ["src"],
+  video: ["src", "poster"],
+  source: ["src", "srcSet", "srcset"],
+  a: ["href"],
+};
+
+function toSanitizeSafeWindowsDriveUrl(value: string): string {
+  const trimmed = value.trim();
+  const decodedSlashes = /%5c/i.test(trimmed) ? trimmed.replace(/%5c/gi, "\\") : trimmed;
+  if (!ANY_WINDOWS_DRIVE_PATH_RE.test(decodedSlashes)) {
+    return value;
+  }
+  const normalized = decodedSlashes.replace(/^[\\/]+/, "").replace(/\\/g, "/");
+  return `/${normalized}`;
+}
+
+function transformSrcSetWindowsDriveUrls(value: unknown): unknown {
+  if (typeof value === "string") {
+    return value
+      .split(",")
+      .map((entry) => {
+        const trimmed = entry.trim();
+        if (!trimmed) return entry;
+        const firstSpace = trimmed.search(/\s/);
+        if (firstSpace < 0) {
+          return toSanitizeSafeWindowsDriveUrl(trimmed);
+        }
+        const urlPart = trimmed.slice(0, firstSpace);
+        const descriptor = trimmed.slice(firstSpace);
+        return `${toSanitizeSafeWindowsDriveUrl(urlPart)}${descriptor}`;
+      })
+      .join(", ");
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => {
+      if (typeof item !== "string") return item;
+      const trimmed = item.trim();
+      const firstSpace = trimmed.search(/\s/);
+      if (firstSpace < 0) {
+        return toSanitizeSafeWindowsDriveUrl(trimmed);
+      }
+      const urlPart = trimmed.slice(0, firstSpace);
+      const descriptor = trimmed.slice(firstSpace);
+      return `${toSanitizeSafeWindowsDriveUrl(urlPart)}${descriptor}`;
+    });
+  }
+  return value;
+}
+
+/**
+ * Rehype plugin that runs immediately before `rehype-sanitize` so Windows drive paths
+ * (`C:\Users\...`, `C:/Users/...`, `\C:\Users\...`) on `img`/`video`/`source`/`a` URL
+ * attributes are normalized to `/C:/Users/...` before `hast-util-sanitize` checks protocols.
+ * Without this, `hast-util-sanitize` treats `C:` as an unknown URL scheme and strips the
+ * attribute completely, while non-path values such as `javascript:` or `c:alert(1)` remain
+ * untouched and continue to be stripped by `rehype-sanitize`.
+ */
+export function rehypePreserveWindowsDriveUrls() {
+  const visit = (node: MarkdownAstNode): void => {
+    if (node.type === "element" && typeof node.tagName === "string" && node.properties) {
+      const attrs = WINDOWS_DRIVE_URL_ATTR_BY_TAG[node.tagName.toLowerCase()];
+      if (attrs) {
+        for (const attr of attrs) {
+          if (!(attr in node.properties)) continue;
+          const raw = node.properties[attr];
+          if (attr === "srcSet" || attr === "srcset") {
+            node.properties[attr] = transformSrcSetWindowsDriveUrls(raw);
+          } else if (typeof raw === "string") {
+            node.properties[attr] = toSanitizeSafeWindowsDriveUrl(raw);
+          }
+        }
+      }
+    }
+    if (Array.isArray(node.children)) {
+      for (const child of node.children) {
+        visit(child);
+      }
+    }
+  };
+
+  return (tree: MarkdownAstNode) => {
+    visit(tree);
   };
 }
 

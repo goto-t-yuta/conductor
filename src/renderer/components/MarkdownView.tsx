@@ -24,6 +24,7 @@ import {
   createRehypeHighlightMentions,
   isVideoPathOrUrl,
   normalizeMarkdownSpacedMediaDestinations,
+  rehypePreserveWindowsDriveUrls,
   remarkSingleLineBreaks,
   transformMarkdownUrl,
   uniqueSlug,
@@ -1395,7 +1396,13 @@ export const MarkdownView: React.FC<MarkdownViewProps> = React.memo(({
 
   const rehypePlugins = useMemo(() => {
     const plugins: NonNullable<React.ComponentProps<typeof ReactMarkdown>["rehypePlugins"]> =
-      isUserBubble ? [] : [rehypeRaw, [rehypeSanitize, CONDUCTOR_SANITIZE_SCHEMA]];
+      isUserBubble
+        ? []
+        : [
+            rehypeRaw,
+            rehypePreserveWindowsDriveUrls,
+            [rehypeSanitize, CONDUCTOR_SANITIZE_SCHEMA],
+          ];
     if (mentionContext) {
       plugins.push(createRehypeHighlightMentions(mentionContext.projects, mentionContext.tasks));
     }

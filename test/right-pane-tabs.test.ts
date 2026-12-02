@@ -178,6 +178,30 @@ describe("Right-pane project inference", () => {
 
     // Unrelated path returns null (caller falls back to active scope / General)
     expect(inferProjectFromFilePath("/tmp/scratch.md", PROJECTS, TASKS)).toBeNull();
+
+    // Leading-slash Windows path matches native Windows project path
+    const winProjects: Project[] = [
+      {
+        id: "proj-win",
+        name: "mapwar",
+        path: "C:\\Users\\punip\\work\\mapwar",
+        colorHex: "#6366f1",
+        gitBranch: "main",
+        addedAt: "2026-01-01T00:00:00.000Z",
+      },
+    ];
+    expect(
+      inferProjectFromFilePath(
+        "/C:/Users/punip/work/mapwar/Saved/Tests/shot.png",
+        winProjects,
+      )?.id,
+    ).toBe("proj-win");
+    expect(
+      inferProjectFromFilePath(
+        "file:///C:/Users/punip/work/mapwar/Saved/Tests/shot.png",
+        winProjects,
+      )?.id,
+    ).toBe("proj-win");
   });
 
   it("infers project from task (by projectId or case-insensitive projectName)", () => {
