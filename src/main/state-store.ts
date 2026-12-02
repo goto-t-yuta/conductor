@@ -11,8 +11,15 @@ import {
   normalizeChatSessions,
   sanitizeChatMessages,
 } from "../shared/chat-sessions.js";
+import {
+  mergeInboxItems,
+  mergeScheduledJobs,
+  normalizePersistedInboxItems,
+  normalizePersistedScheduledJobs,
+} from "../shared/inbox.js";
 import { DEFAULT_PREFERRED_LANGUAGE, isValidPreferredLanguage } from "../shared/language.js";
 import { normalizeTaskNumbers } from "../shared/mentions.js";
+import { normalizePersistedTailnetNodes } from "../shared/tailnet.js";
 import type {
   AgentTask,
   ChatMessage,
@@ -26,7 +33,10 @@ import {
   DEFAULT_USAGE_BUDGETS,
   normalizeUsageBudgetSettings,
   normalizeUsageRecords,
+  summarizeChatSessionUsage,
+  toCompactChatSessionUsage,
 } from "../shared/usage.js";
+import { sanitizeProgressMessages } from "../shared/worker-output.js";
 import { DEFAULT_VOICE_READBACK_ENABLED } from "../shared/voice.js";
 import { defaultIsProcessAlive } from "./instance-lock.js";
 import { normalizePathForCompare } from "./platform.js";
@@ -109,9 +119,12 @@ const DEFAULT_STATE: PersistedState = {
   remoteAccessEnabled: false,
   remoteAccessPort: DEFAULT_REMOTE_ACCESS_PORT,
   remoteAccessToken: "",
+  tailnetNodes: [],
   usageRecords: [],
   usageBudgets: DEFAULT_USAGE_BUDGETS,
   subagentGuardrails: DEFAULT_SUBAGENT_GUARDRAIL_CONFIG,
+  inboxItems: [],
+  scheduledJobs: [],
 };
 
 export interface SaveStateResult {
@@ -123,10 +136,15 @@ export interface SaveStateResult {
 }
 
 function sanitizeTaskSubagentsForPersistence(task: AgentTask): AgentTask {
-  if (!Array.isArray(task.subagents) || task.subagents.length === 0) {
-    return task;
+  let next: AgentTask = task;
+  if (Array.isArray(task.progressMessages)) {
+    const cleaned = sanitizeProgressMessages(task.progressMessages);
+    next = { ...next, progressMessages: cleaned };
   }
-  const trimmed = task.subagents.map((sub) => ({
+  if (!Array.isArray(next.subagents) || next.subagents.length === 0) {
+    return next;
+  }
+  const trimmed = next.subagents.map((sub) => ({
     ...sub,
     outputPreview:
       typeof sub.outputPreview === "string" &&
@@ -137,7 +155,7 @@ function sanitizeTaskSubagentsForPersistence(task: AgentTask): AgentTask {
       ? sub.recentActivities.slice(-MAX_SUBAGENT_RECENT_ACTIVITIES)
       : [],
   }));
-  return { ...task, subagents: trimmed };
+  return { ...next, subagents: trimmed };
 }
 
 function pickPreferredTask(
@@ -164,9 +182,21 @@ function pickPreferredTask(
       diskActivities > incomingActivities ? diskTask : incomingTask,
     );
   }
-  const diskOutputLen = typeof diskTask.latestOutput === "string" ? diskTask.latestOutput.length : 0;
+  const diskProgress = Array.isArray(diskTask.progressMessages) ? diskTask.progressMessages.length : 0;
+  const incomingProgress = Array.isArray(incomingTask.progressMessages)
+    ? incomingTask.progressMessages.length
+    : 0;
+  if (diskProgress !== incomingProgress) {
+    return sanitizeTaskSubagentsForPersistence(
+      diskProgress > incomingProgress ? diskTask : incomingTask,
+    );
+  }
+  const diskOutputLen =
+    (typeof diskTask.finalReport === "string" ? diskTask.finalReport.length : 0) ||
+    (typeof diskTask.latestOutput === "string" ? diskTask.latestOutput.length : 0);
   const incomingOutputLen =
-    typeof incomingTask.latestOutput === "string" ? incomingTask.latestOutput.length : 0;
+    (typeof incomingTask.finalReport === "string" ? incomingTask.finalReport.length : 0) ||
+    (typeof incomingTask.latestOutput === "string" ? incomingTask.latestOutput.length : 0);
   if (diskOutputLen !== incomingOutputLen) {
     return sanitizeTaskSubagentsForPersistence(
       diskOutputLen > incomingOutputLen ? diskTask : incomingTask,
@@ -291,6 +321,11 @@ function pickPreferredChatMessage(
   if (diskExtras !== incomingExtras) {
     return diskExtras > incomingExtras ? diskMsg : incomingMsg;
   }
+  const diskUsageTokens = diskMsg.usage?.totalTokens ?? 0;
+  const incomingUsageTokens = incomingMsg.usage?.totalTokens ?? 0;
+  if (diskUsageTokens !== incomingUsageTokens) {
+    return diskUsageTokens > incomingUsageTokens ? diskMsg : incomingMsg;
+  }
   return preferDiskOnTie ? diskMsg : incomingMsg;
 }
 
@@ -381,6 +416,10 @@ function mergeChatSessionPair(
     ),
   );
 
+  const compactUsage = toCompactChatSessionUsage(
+    summarizeChatSessionUsage(mergedMessages, { maxRecentTurns: 0 }),
+  );
+
   return {
     id: diskSession.id,
     title: deriveChatSessionTitle(mergedMessages),
@@ -392,6 +431,7 @@ function mergeChatSessionPair(
       ? diskSession.provider ?? incomingSession.provider
       : incomingSession.provider ?? diskSession.provider,
     backendSessionIds: mergedBackend,
+    ...(compactUsage.measuredTurnCount > 0 ? { usageSummary: compactUsage } : {}),
   };
 }
 
@@ -531,12 +571,27 @@ export function mergePersistedStates(
     messages: activeSession.messages,
     browserTabs,
     activeBrowserTabId,
+    tailnetNodes: normalizePersistedTailnetNodes(
+      Array.isArray(scalarSource.tailnetNodes)
+        ? scalarSource.tailnetNodes
+        : scalarFallback.tailnetNodes,
+    ),
     usageRecords: mergedUsage,
     usageBudgets: normalizeUsageBudgetSettings(
       scalarSource.usageBudgets ?? scalarFallback.usageBudgets,
     ),
     subagentGuardrails: normalizeSubagentGuardrailConfig(
       scalarSource.subagentGuardrails ?? scalarFallback.subagentGuardrails,
+    ),
+    inboxItems: mergeInboxItems(
+      normalizePersistedInboxItems(disk.inboxItems),
+      normalizePersistedInboxItems(incoming.inboxItems),
+      preferDisk,
+    ),
+    scheduledJobs: mergeScheduledJobs(
+      normalizePersistedScheduledJobs(disk.scheduledJobs),
+      normalizePersistedScheduledJobs(incoming.scheduledJobs),
+      preferDisk,
     ),
     stateRevision: Math.max(
       typeof disk.stateRevision === "number" ? disk.stateRevision : 0,
@@ -634,9 +689,12 @@ export class StateStore {
         typeof parsed.remoteAccessEnabled === "boolean" ? parsed.remoteAccessEnabled : false,
       remoteAccessPort: normalizeRemoteAccessPort(parsed.remoteAccessPort),
       remoteAccessToken,
+      tailnetNodes: normalizePersistedTailnetNodes(parsed.tailnetNodes),
       usageRecords: normalizeUsageRecords(parsed.usageRecords),
       usageBudgets: normalizeUsageBudgetSettings(parsed.usageBudgets),
       subagentGuardrails: normalizeSubagentGuardrailConfig(parsed.subagentGuardrails),
+      inboxItems: normalizePersistedInboxItems(parsed.inboxItems),
+      scheduledJobs: normalizePersistedScheduledJobs(parsed.scheduledJobs),
     };
     return {
       state,

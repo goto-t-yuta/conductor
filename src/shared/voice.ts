@@ -42,6 +42,7 @@ export interface VoiceMessageSummary {
   text: string;
   isStreaming: boolean;
   relatedTaskId?: string;
+  taskEventKind?: "completed" | "failed" | "needs_input" | "worker_message" | "info";
 }
 
 const JAPANESE_CHAR_RE = /[\u3040-\u30ff\u3400-\u9fff]/;
@@ -392,7 +393,7 @@ const TASK_EVENT_TITLE_RE = /\*\*\[[^\]]+\]\s*([^*]+?)\*\*/;
  * Returns `null` for non-terminal/informational task events such as startup auto-resume notices.
  */
 export function formatTaskEventForSpeech(
-  message: Pick<VoiceMessageSummary, "text" | "relatedTaskId">,
+  message: Pick<VoiceMessageSummary, "text" | "relatedTaskId" | "taskEventKind">,
   tasks: readonly VoiceTaskSummary[] = [],
   preferredLanguage: PreferredLanguage = "ja",
 ): string | null {
@@ -403,6 +404,10 @@ export function formatTaskEventForSpeech(
   const isAutoResumeStart = /再起動後に自動再開しました|auto-resumed after restart/i.test(firstLine);
   if (isAutoResumeStart) return null;
 
+  if (message.taskEventKind === "worker_message" || message.taskEventKind === "info") {
+    return null;
+  }
+
   const matchedTask = message.relatedTaskId
     ? tasks.find((t) => t.id === message.relatedTaskId)
     : undefined;
@@ -411,15 +416,24 @@ export function formatTaskEventForSpeech(
   const taskNumber = matchedTask?.taskNumber ?? (codeMatch ? Number.parseInt(codeMatch[1]!, 10) : null);
   const taskCode = taskNumber && Number.isInteger(taskNumber) ? `T${taskNumber}` : null;
 
+  const isNeedsInput =
+    message.taskEventKind === "needs_input" ||
+    /要対応|ユーザー操作待ち|ユーザー対応待ち|action needed|waiting for user/i.test(firstLine) ||
+    matchedTask?.status === "needs_input";
   const isFailed =
-    /失敗|failed|エラー|コンフリクト/i.test(firstLine) || matchedTask?.status === "failed";
+    !isNeedsInput &&
+    (message.taskEventKind === "failed" ||
+      /失敗|failed|エラー|コンフリクト/i.test(firstLine) ||
+      matchedTask?.status === "failed");
   const isCompleted =
+    !isNeedsInput &&
     !isFailed &&
-    (/完了|completed|done/i.test(firstLine) ||
+    (message.taskEventKind === "completed" ||
+      /完了|completed|done/i.test(firstLine) ||
       matchedTask?.status === "done" ||
       matchedTask?.status === "needs_review");
 
-  if (!isCompleted && !isFailed) {
+  if (!isNeedsInput && !isCompleted && !isFailed) {
     return null;
   }
 
@@ -436,12 +450,20 @@ export function formatTaskEventForSpeech(
 
   if (ttsLang === "en") {
     const subject = taskCode ?? "Task";
-    const statusPhrase = isFailed ? `${subject} failed.` : `${subject} completed.`;
+    const statusPhrase = isNeedsInput
+      ? `${subject} needs your action.`
+      : isFailed
+        ? `${subject} failed.`
+        : `${subject} completed.`;
     return cleanTitle ? `${statusPhrase} ${cleanTitle}.` : statusPhrase;
   }
 
   const subject = taskCode ?? "タスク";
-  const statusPhrase = isFailed ? `${subject} が失敗しました` : `${subject} が完了しました`;
+  const statusPhrase = isNeedsInput
+    ? `${subject} でユーザー対応が必要です`
+    : isFailed
+      ? `${subject} が失敗しました`
+      : `${subject} が完了しました`;
   return cleanTitle ? `${statusPhrase}。${cleanTitle}` : statusPhrase;
 }
 

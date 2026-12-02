@@ -798,6 +798,7 @@ describe("TaskCard & TaskSidebar rendering and click isolation", () => {
         projectId: "proj-beta",
         colorHex: "#10B981",
         tasks: [tasks[2]!],
+        needsInputCount: 0,
         runningCount: 1,
         needsReviewCount: 0,
         queuedCount: 0,
@@ -824,6 +825,7 @@ describe("TaskCard & TaskSidebar rendering and click isolation", () => {
         projectId: "proj-alpha",
         colorHex: "#3B82F6",
         tasks: [tasks[4]!],
+        needsInputCount: 0,
         runningCount: 0,
         needsReviewCount: 0,
         queuedCount: 0,
@@ -843,5 +845,158 @@ describe("TaskCard & TaskSidebar rendering and click isolation", () => {
     expect(forcedHeaderBtn).not.toBeNull();
     (forcedHeaderBtn!.props.onClick as () => void)();
     expect(onToggleCollapse).not.toHaveBeenCalled();
+  });
+
+  it("caps project filter pills to a compact strip for 75+ projects, pins active selection with one-click reset, and renders searchable overflow popover in JA/EN", () => {
+    const manyProjects: Project[] = Array.from({ length: 76 }, (_, idx) => {
+      const n = idx + 1;
+      const padded = String(n).padStart(2, "0");
+      return makeProject({
+        id: `proj-${padded}`,
+        name: n === 1 ? "work-admin" : n === 2 ? "omouke" : n === 3 ? "conductor" : `service-${padded}`,
+        path: `/workspace/service-${padded}`,
+        colorHex: idx % 2 === 0 ? "#3B82F6" : "#10B981",
+      });
+    });
+
+    // 75 projects with tasks, 1 without tasks (proj-76)
+    const manyTasks: AgentTask[] = manyProjects.slice(0, 75).map((project, idx) =>
+      makeTask({
+        id: `many-t-${idx + 1}`,
+        taskNumber: idx + 1,
+        title: `Task ${idx + 1} for ${project.name}`,
+        status:
+          project.id === "proj-01"
+            ? "running"
+            : project.id === "proj-02"
+              ? "running"
+              : project.id === "proj-03"
+                ? "needs_review"
+                : "done",
+        projectId: project.id,
+        projectName: project.name,
+        projectPath: project.path,
+        updatedAt:
+          project.id === "proj-01"
+            ? "2026-12-01T12:00:00.000Z"
+            : project.id === "proj-02"
+              ? "2026-12-01T11:30:00.000Z"
+              : project.id === "proj-03"
+                ? "2026-12-01T11:00:00.000Z"
+                : `2026-11-20T00:${String(idx % 60).padStart(2, "0")}:00.000Z`,
+      }),
+    );
+
+    // 1. Default state: only 3 quick project pills + "すべて" + "+72" overflow button
+    const defaultHtml = renderToStaticMarkup(
+      <TaskSidebar
+        {...makeSidebarProps({
+          projects: manyProjects,
+          tasks: manyTasks,
+          selectedProjectId: null,
+        })}
+      />,
+    );
+
+    const renderedProjectPills = defaultHtml.match(/data-testid="project-filter-pill-[^"]+"/g) ?? [];
+    expect(renderedProjectPills).toEqual([
+      'data-testid="project-filter-pill-proj-01"',
+      'data-testid="project-filter-pill-proj-02"',
+      'data-testid="project-filter-pill-proj-03"',
+    ]);
+    expect(defaultHtml).toContain('data-testid="project-filter-all-pill"');
+    expect(defaultHtml).toContain('data-testid="project-filter-overflow-trigger"');
+    expect(defaultHtml).toContain("+72");
+    expect(defaultHtml).not.toContain('data-testid="project-filter-pill-proj-65"');
+    expect(defaultHtml).not.toContain('data-testid="project-filter-popover"');
+
+    // 2. Selecting overflow project #65 pins it first as active while keeping pill count strictly at 3 + "すべて"
+    const selectedOverflowHtml = renderToStaticMarkup(
+      <TaskSidebar
+        {...makeSidebarProps({
+          projects: manyProjects,
+          tasks: manyTasks,
+          selectedProjectId: "proj-65",
+        })}
+      />,
+    );
+    const selectedPills = selectedOverflowHtml.match(/data-testid="project-filter-pill-[^"]+"/g) ?? [];
+    expect(selectedPills).toEqual([
+      'data-testid="project-filter-pill-proj-65"',
+      'data-testid="project-filter-pill-proj-01"',
+      'data-testid="project-filter-pill-proj-02"',
+    ]);
+    expect(selectedOverflowHtml).toMatch(
+      /data-testid="project-filter-pill-proj-65"[^>]*aria-pressed="true"/,
+    );
+    expect(selectedOverflowHtml).toMatch(
+      /data-testid="project-filter-all-pill"[^>]*aria-pressed="false"/,
+    );
+    expect(selectedOverflowHtml).toContain("+72");
+
+    // 3. Open searchable popover displays All, task-bearing projects, and non-task projects
+    const openPopoverHtml = renderToStaticMarkup(
+      <TaskSidebar
+        {...makeSidebarProps({
+          projects: manyProjects,
+          tasks: manyTasks,
+          selectedProjectId: "proj-65",
+          defaultProjectFilterPopoverOpen: true,
+        })}
+      />,
+    );
+    expect(openPopoverHtml).toContain('data-testid="project-filter-popover"');
+    expect(openPopoverHtml).toContain('data-testid="project-filter-search-input"');
+    expect(openPopoverHtml).toContain('data-testid="project-filter-option-all"');
+    expect(openPopoverHtml).toContain('data-testid="project-filter-option-proj-65"');
+    expect(openPopoverHtml).toContain('data-testid="project-filter-option-proj-76"');
+    expect(openPopoverHtml).toContain("タスクあり");
+    expect(openPopoverHtml).toContain("その他のプロジェクト");
+
+    // 4. Searching inside popover narrows to matching project and shows clear button
+    const filteredPopoverHtml = renderToStaticMarkup(
+      <TaskSidebar
+        {...makeSidebarProps({
+          projects: manyProjects,
+          tasks: manyTasks,
+          defaultProjectFilterPopoverOpen: true,
+          defaultProjectFilterSearch: "service-65",
+        })}
+      />,
+    );
+    expect(filteredPopoverHtml).toContain('data-testid="project-filter-search-clear"');
+    expect(filteredPopoverHtml).toContain('data-testid="project-filter-option-proj-65"');
+    expect(filteredPopoverHtml).not.toContain('data-testid="project-filter-option-proj-01"');
+    expect(filteredPopoverHtml).not.toContain('data-testid="project-filter-option-all"');
+
+    // 5. English locale popover has zero Japanese characters and proper EN empty state
+    const enPopoverEmptyHtml = renderToStaticMarkup(
+      <TaskSidebar
+        {...makeSidebarProps({
+          projects: manyProjects,
+          tasks: manyTasks,
+          locale: "en",
+          defaultProjectFilterPopoverOpen: true,
+          defaultProjectFilterSearch: "nonexistent-xyz",
+        })}
+      />,
+    );
+    expect(enPopoverEmptyHtml).toContain('data-testid="project-filter-empty"');
+    expect(enPopoverEmptyHtml).toContain("No matching projects");
+    expect(enPopoverEmptyHtml).not.toMatch(/[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff]/);
+
+    // 6. Selecting a project with 0 tasks shows one-click "Show all projects" reset button in empty state
+    const zeroTasksSelectedHtml = renderToStaticMarkup(
+      <TaskSidebar
+        {...makeSidebarProps({
+          projects: manyProjects,
+          tasks: manyTasks,
+          selectedProjectId: "proj-76",
+        })}
+      />,
+    );
+    expect(zeroTasksSelectedHtml).toContain('data-testid="project-filter-pill-proj-76"');
+    expect(zeroTasksSelectedHtml).toContain('data-testid="empty-tasks-clear-project-filter"');
+    expect(zeroTasksSelectedHtml).toContain("すべてのプロジェクトを表示");
   });
 });

@@ -31,14 +31,20 @@ interface ExecResult {
   exitCode: number;
 }
 
-function runGitRaw(cwd: string, args: string[], timeoutMs = 30_000): ExecResult {
+function runGitRaw(
+  cwd: string,
+  args: string[],
+  timeoutMs = 30_000,
+  input?: string,
+): ExecResult {
   try {
     const stdout = execFileSync(resolveGitExecutable(), ["-C", cwd, ...args], {
       encoding: "utf8",
       timeout: timeoutMs,
       env: enrichedEnvironment({ GIT_TERMINAL_PROMPT: "0" }),
       windowsHide: true,
-      stdio: ["ignore", "pipe", "pipe"],
+      ...(input !== undefined ? { input } : {}),
+      stdio: [input !== undefined ? "pipe" : "ignore", "pipe", "pipe"],
     });
     return { ok: true, stdout, stderr: "", exitCode: 0 };
   } catch (err: unknown) {
@@ -150,6 +156,10 @@ export function resolveEffectiveIntegrationMode(options: {
     return fileConfig;
   }
   return isValidIntegrationMode(options.globalDefault) ? options.globalDefault : "feature-branch";
+}
+
+export function getGitRepoRoot(dir: string): string | null {
+  return getRepoRoot(dir);
 }
 
 function getRepoRoot(dir: string): string | null {
@@ -706,6 +716,189 @@ function isCommitAncestor(dir: string, ancestorRef: string, descendantRef: strin
   return runGit(dir, ["merge-base", "--is-ancestor", ancestorRef, descendantRef]).ok;
 }
 
+const ZERO_PATCH_ID = "0000000000000000000000000000000000000000";
+
+function computeStablePatchIds(repoRoot: string, diffText: string): string[] {
+  if (!diffText.trim()) return [];
+  const res = runGitRaw(repoRoot, ["patch-id", "--stable"], 15_000, diffText);
+  if (!res.ok || !res.stdout.trim()) return [];
+  return res.stdout
+    .split("\n")
+    .map((line) => line.trim().split(/\s+/)[0] ?? "")
+    .filter((id) => id.length >= 16 && id !== ZERO_PATCH_ID);
+}
+
+/**
+ * Purely read-only check for whether a clean task branch commit (`worktreeHead`)
+ * is already incorporated into `targetHead` via:
+ * 1. Exact commit ancestry (fast-forward or merge commit)
+ * 2. Identical full tree (`git diff --quiet targetHead worktreeHead`)
+ * 3. Patch-equivalent commits (rebase / cherry-pick via `git cherry`)
+ * 4. Every changed file in `mergeBase..worktreeHead` matching `targetHead` identically,
+ *    OR the squashed `mergeBase..worktreeHead` patch-id matching a commit in `mergeBase..targetHead`
+ *    (GitHub Squash & Merge even after subsequent commits touched the same files).
+ */
+function isBranchIncorporatedIntoTarget(
+  repoRoot: string,
+  worktreeHead: string,
+  targetHead: string,
+  baseCommit?: string | null,
+  options?: { skipPatchIdCheck?: boolean },
+): boolean {
+  if (isCommitAncestor(repoRoot, worktreeHead, targetHead)) {
+    return true;
+  }
+
+  // Fast path: if targetHead is an ancestor of worktreeHead, targetHead has NO commits
+  // beyond the merge-base (so no squash-merge / cherry-pick / rebase could exist on targetHead).
+  // Only check exact tree equality (e.g. branch added then reverted its own change).
+  if (isCommitAncestor(repoRoot, targetHead, worktreeHead)) {
+    return runGit(repoRoot, ["diff", "--quiet", targetHead, worktreeHead]).ok;
+  }
+
+  const mergeBaseRes = runGit(repoRoot, ["merge-base", targetHead, worktreeHead]);
+  let mergeBase =
+    mergeBaseRes.ok && mergeBaseRes.stdout.trim() ? mergeBaseRes.stdout.trim() : null;
+  if (!mergeBase && baseCommit && isCommitAncestor(repoRoot, baseCommit, worktreeHead)) {
+    mergeBase = baseCommit;
+  }
+  if (!mergeBase || mergeBase === targetHead) {
+    return runGit(repoRoot, ["diff", "--quiet", targetHead, worktreeHead]).ok;
+  }
+
+  const changedRes = getChangedFilesBetween(repoRoot, mergeBase, worktreeHead);
+  if (!changedRes.ok) {
+    return false;
+  }
+  if (changedRes.files.length === 0) {
+    return true;
+  }
+
+  if (changedRes.files.length <= 200) {
+    // Fast disjoint short-circuit: if targetHead has NOT modified any of the files touched
+    // by worktreeHead since mergeBase, none of worktreeHead's changes can be in targetHead.
+    if (runGit(repoRoot, ["diff", "--quiet", mergeBase, targetHead, "--", ...changedRes.files]).ok) {
+      return false;
+    }
+
+    // Exact touched-files match: every file changed by worktreeHead already matches targetHead.
+    if (runGit(repoRoot, ["diff", "--quiet", targetHead, worktreeHead, "--", ...changedRes.files]).ok) {
+      return true;
+    }
+  } else if (runGit(repoRoot, ["diff", "--quiet", targetHead, worktreeHead]).ok) {
+    return true;
+  }
+
+  if (options?.skipPatchIdCheck) {
+    return false;
+  }
+
+  // Patch-equivalent commits (handles rebase & cherry-pick)
+  const cherryRes = runGit(repoRoot, ["cherry", targetHead, worktreeHead]);
+  if (cherryRes.ok) {
+    const cherryLines = cherryRes.stdout
+      .split("\n")
+      .map((l) => l.trim())
+      .filter(Boolean);
+    if (cherryLines.length > 0 && cherryLines.every((l) => l.startsWith("- "))) {
+      return true;
+    }
+  }
+
+  // Fallback: compare squashed patch-id against recent commits on targetHead
+  const squashedDiff = runGitRaw(repoRoot, ["diff", mergeBase, worktreeHead], 15_000);
+  if (!squashedDiff.ok || !squashedDiff.stdout.trim()) {
+    return false;
+  }
+  const branchPatchIds = computeStablePatchIds(repoRoot, squashedDiff.stdout);
+  if (branchPatchIds.length === 0) {
+    return false;
+  }
+  const targetLog = runGitRaw(
+    repoRoot,
+    ["log", "-n", "50", "-p", "--no-merges", `${mergeBase}..${targetHead}`],
+    15_000,
+  );
+  if (!targetLog.ok || !targetLog.stdout.trim()) {
+    return false;
+  }
+  const targetPatchIdSet = new Set(computeStablePatchIds(repoRoot, targetLog.stdout));
+  return branchPatchIds.some((id) => targetPatchIdSet.has(id));
+}
+
+function evaluateParentCanLandCleanly(params: {
+  repoRoot: string;
+  parentHead: string | null;
+  parentInProgressOperation: string | null;
+  parentDirtyRes: { ok: boolean; entries: ParentDirtyEntry[] };
+  worktreePath: string | null | undefined;
+  worktreeExists: boolean;
+  worktreeDirty: boolean;
+  inProgressOperation: string | null;
+  baseCommit?: string | null;
+}): boolean {
+  const {
+    repoRoot,
+    parentHead,
+    parentInProgressOperation,
+    parentDirtyRes,
+    worktreePath,
+    worktreeExists,
+    worktreeDirty,
+    inProgressOperation,
+    baseCommit,
+  } = params;
+
+  if (
+    parentInProgressOperation ||
+    !parentHead ||
+    !parentDirtyRes.ok ||
+    !worktreeExists ||
+    !worktreePath ||
+    inProgressOperation
+  ) {
+    return false;
+  }
+
+  if (parentDirtyRes.entries.length === 0) {
+    return true;
+  }
+
+  const incomingFiles = new Set<string>();
+  const committedIncoming = getIncomingChangedFilesBeforeRebase(
+    worktreePath,
+    parentHead,
+    baseCommit,
+  );
+  if (!committedIncoming.ok) {
+    return false;
+  }
+  for (const f of committedIncoming.files) {
+    incomingFiles.add(f);
+  }
+
+  if (worktreeDirty) {
+    const wtDirty = getParentDirtyEntries(worktreePath);
+    if (!wtDirty.ok) {
+      return false;
+    }
+    for (const entry of wtDirty.entries) {
+      incomingFiles.add(entry.path);
+      if (entry.originalPath) {
+        incomingFiles.add(entry.originalPath);
+      }
+    }
+  }
+
+  const caseInsensitive = isRepoCaseInsensitive(repoRoot);
+  const { overlappingPaths, unmergedPaths } = findOverlappingParentDirtyPaths(
+    parentDirtyRes.entries,
+    [...incomingFiles],
+    { caseInsensitive },
+  );
+  return unmergedPaths.length === 0 && overlappingPaths.length === 0;
+}
+
 export type WorktreeLandReconcileReason =
   | "merged_into_parent"
   | "merged_into_base"
@@ -718,6 +911,9 @@ export interface WorktreeLandEvaluation {
   branchExists: boolean;
   worktreeDirty: boolean;
   inProgressOperation: string | null;
+  parentDirty: boolean;
+  parentInProgressOperation: string | null;
+  parentCanLandCleanly: boolean;
   alreadyMerged: boolean;
   noChanges: boolean;
   worktreeMissingAndBranchGone: boolean;
@@ -728,10 +924,12 @@ export interface WorktreeLandEvaluation {
 
 /**
  * Inspects a task worktree/branch in a read-only manner to determine whether
- * its changes are already merged into `baseBranch` / the parent repo's current
- * branch (`git merge-base --is-ancestor`), whether the worktree has no commit
- * or uncommitted diff at all, or whether both worktree directory and branch
- * are already gone from a valid Git repository.
+ * its changes are already merged/incorporated into `baseBranch` or the parent
+ * repo's current branch (including fast-forward, merge commit, rebase,
+ * cherry-pick, identical tree/files, or squash-merge), whether the worktree
+ * has no commit or uncommitted diff at all, whether both worktree directory
+ * and branch are already gone, and whether the parent repository is currently
+ * clean/ready for a local Land retry.
  */
 export function evaluateWorktreeLandState(options: {
   parentPath: string | null | undefined;
@@ -739,6 +937,8 @@ export function evaluateWorktreeLandState(options: {
   worktreeBranch: string | null | undefined;
   baseBranch?: string | null;
   baseCommit?: string | null;
+  skipParentReadinessCheck?: boolean;
+  skipPatchIdCheck?: boolean;
 }): WorktreeLandEvaluation {
   const emptyResult: WorktreeLandEvaluation = {
     repoRoot: null,
@@ -746,6 +946,9 @@ export function evaluateWorktreeLandState(options: {
     branchExists: false,
     worktreeDirty: false,
     inProgressOperation: null,
+    parentDirty: false,
+    parentInProgressOperation: null,
+    parentCanLandCleanly: false,
     alreadyMerged: false,
     noChanges: false,
     worktreeMissingAndBranchGone: false,
@@ -767,6 +970,14 @@ export function evaluateWorktreeLandState(options: {
   const hasBranch = Boolean(options.worktreeBranch && branchExists(repoRoot, options.worktreeBranch));
   const parentBranch = getCurrentBranch(repoRoot);
   const parentHead = getHeadCommit(repoRoot);
+  const skipParentReadiness = Boolean(options.skipParentReadinessCheck);
+  const parentInProgressOperation = skipParentReadiness
+    ? null
+    : isRepoInProgressOperation(repoRoot);
+  const parentDirtyRes = skipParentReadiness
+    ? { ok: true, entries: [] as ParentDirtyEntry[] }
+    : getParentDirtyEntries(repoRoot);
+  const parentDirty = parentDirtyRes.ok && parentDirtyRes.entries.length > 0;
 
   let worktreeDirty = false;
   let inProgressOperation: string | null = null;
@@ -776,12 +987,28 @@ export function evaluateWorktreeLandState(options: {
     inProgressOperation = isRepoInProgressOperation(options.worktreePath);
     worktreeDirty = getPorcelainStatus(options.worktreePath).length > 0;
     if (inProgressOperation || worktreeDirty) {
+      const parentCanLandCleanly = skipParentReadiness
+        ? false
+        : evaluateParentCanLandCleanly({
+            repoRoot,
+            parentHead,
+            parentInProgressOperation,
+            parentDirtyRes,
+            worktreePath: options.worktreePath,
+            worktreeExists,
+            worktreeDirty,
+            inProgressOperation,
+            baseCommit: options.baseCommit,
+          });
       return {
         repoRoot,
         worktreeExists,
         branchExists: hasBranch,
         worktreeDirty,
         inProgressOperation,
+        parentDirty,
+        parentInProgressOperation,
+        parentCanLandCleanly,
         alreadyMerged: false,
         noChanges: false,
         worktreeMissingAndBranchGone: false,
@@ -804,6 +1031,9 @@ export function evaluateWorktreeLandState(options: {
       branchExists: false,
       worktreeDirty: false,
       inProgressOperation: null,
+      parentDirty,
+      parentInProgressOperation,
+      parentCanLandCleanly: true,
       alreadyMerged: false,
       noChanges: false,
       worktreeMissingAndBranchGone: true,
@@ -820,6 +1050,9 @@ export function evaluateWorktreeLandState(options: {
       branchExists: hasBranch,
       worktreeDirty: false,
       inProgressOperation: null,
+      parentDirty,
+      parentInProgressOperation,
+      parentCanLandCleanly: false,
       alreadyMerged: false,
       noChanges: false,
       worktreeMissingAndBranchGone: false,
@@ -847,6 +1080,9 @@ export function evaluateWorktreeLandState(options: {
       branchExists: hasBranch,
       worktreeDirty: false,
       inProgressOperation: null,
+      parentDirty,
+      parentInProgressOperation,
+      parentCanLandCleanly: true,
       alreadyMerged: false,
       noChanges: true,
       worktreeMissingAndBranchGone: false,
@@ -856,13 +1092,21 @@ export function evaluateWorktreeLandState(options: {
     };
   }
 
-  if (parentHead && isCommitAncestor(repoRoot, worktreeHead, parentHead)) {
+  if (
+    parentHead &&
+    isBranchIncorporatedIntoTarget(repoRoot, worktreeHead, parentHead, baseCommitResolved, {
+      skipPatchIdCheck: options.skipPatchIdCheck,
+    })
+  ) {
     return {
       repoRoot,
       worktreeExists,
       branchExists: hasBranch,
       worktreeDirty: false,
       inProgressOperation: null,
+      parentDirty,
+      parentInProgressOperation,
+      parentCanLandCleanly: true,
       alreadyMerged: true,
       noChanges: false,
       worktreeMissingAndBranchGone: false,
@@ -872,13 +1116,23 @@ export function evaluateWorktreeLandState(options: {
     };
   }
 
-  if (baseBranchHead && isCommitAncestor(repoRoot, worktreeHead, baseBranchHead)) {
+  if (
+    baseBranchHead &&
+    baseBranchHead !== parentHead &&
+    !(parentHead && isCommitAncestor(repoRoot, baseBranchHead, parentHead)) &&
+    isBranchIncorporatedIntoTarget(repoRoot, worktreeHead, baseBranchHead, baseCommitResolved, {
+      skipPatchIdCheck: options.skipPatchIdCheck,
+    })
+  ) {
     return {
       repoRoot,
       worktreeExists,
       branchExists: hasBranch,
       worktreeDirty: false,
       inProgressOperation: null,
+      parentDirty,
+      parentInProgressOperation,
+      parentCanLandCleanly: true,
       alreadyMerged: true,
       noChanges: false,
       worktreeMissingAndBranchGone: false,
@@ -888,12 +1142,29 @@ export function evaluateWorktreeLandState(options: {
     };
   }
 
+  const parentCanLandCleanly = skipParentReadiness
+    ? false
+    : evaluateParentCanLandCleanly({
+        repoRoot,
+        parentHead,
+        parentInProgressOperation,
+        parentDirtyRes,
+        worktreePath: options.worktreePath,
+        worktreeExists,
+        worktreeDirty: false,
+        inProgressOperation: null,
+        baseCommit: options.baseCommit,
+      });
+
   return {
     repoRoot,
     worktreeExists,
     branchExists: hasBranch,
     worktreeDirty: false,
     inProgressOperation: null,
+    parentDirty,
+    parentInProgressOperation,
+    parentCanLandCleanly,
     alreadyMerged: false,
     noChanges: false,
     worktreeMissingAndBranchGone: false,
@@ -1075,6 +1346,8 @@ export function landTaskWorktree(options: LandTaskWorktreeOptions): LandTaskResu
     worktreeBranch,
     baseBranch,
     baseCommit,
+    skipParentReadinessCheck: true,
+    skipPatchIdCheck: true,
   });
 
   if (landEval.alreadyMerged) {

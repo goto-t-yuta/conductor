@@ -11,7 +11,9 @@ import {
   GitMerge,
   GitPullRequest,
   Globe,
+  Hand,
   Info,
+  ListChecks,
   Loader2,
   MessageSquare,
   RefreshCw,
@@ -36,13 +38,24 @@ import type {
   TaskWorktreeStatus,
   WorkerActivityEntry,
 } from "../../shared/types.js";
-import { formatTaskStatusLabel, t, type UiLocale } from "../../shared/i18n.js";
+import {
+  formatTaskStatusLabel,
+  formatTaskUserActionKindLabel,
+  t,
+  type UiLocale,
+} from "../../shared/i18n.js";
 import { formatTaskCode } from "../../shared/mentions.js";
 import {
+  canRecheckAndMarkDoneFromUi,
   getLocalizedMarkTaskDoneBlockedReason,
   requiresLandBeforeDone,
   validateManualTaskStatusTransition,
 } from "../../shared/task-status.js";
+import {
+  getTaskProgressMessages,
+  resolveTaskFinalReport,
+  resolveTaskLiveProgressText,
+} from "../../shared/worker-output.js";
 import {
   filterTaskActivitiesBySource,
   formatToolLogSummary,
@@ -125,7 +138,9 @@ export const TaskInspectorQuickStatusButton: React.FC<TaskInspectorQuickStatusBu
     quickTransition.action === "done"
       ? getLocalizedMarkTaskDoneBlockedReason(task, locale)
       : null;
-  const isBlocked = Boolean(doneBlockedReason);
+  const canAutoRecheckOnDone =
+    quickTransition.action === "done" && canRecheckAndMarkDoneFromUi(task);
+  const isBlocked = Boolean(doneBlockedReason) && !canAutoRecheckOnDone;
   const isDisabled = isBlocked || disabled;
 
   return (
@@ -140,6 +155,7 @@ export const TaskInspectorQuickStatusButton: React.FC<TaskInspectorQuickStatusBu
           return;
         }
         if (
+          !canAutoRecheckOnDone &&
           !validateManualTaskStatusTransition({
             currentStatus: task.status,
             nextStatus: quickTransition.nextStatus,
@@ -152,7 +168,11 @@ export const TaskInspectorQuickStatusButton: React.FC<TaskInspectorQuickStatusBu
         }
         onUpdateStatus(quickTransition.nextStatus);
       }}
-      title={doneBlockedReason ?? quickTransition.title}
+      title={
+        canAutoRecheckOnDone
+          ? t(locale, "task.doneRecheckErrorTitle")
+          : (doneBlockedReason ?? quickTransition.title)
+      }
       aria-label={`${task.title}: ${quickTransition.label}`}
       className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[12px] font-medium border transition-colors shrink-0 ${
         isDisabled
@@ -202,20 +222,33 @@ export const TaskStatusSelect: React.FC<TaskStatusSelectProps> = ({
     },
     locale,
   );
-  const allowMarkDone = !doneBlockedReason;
+  const canAutoRecheckOnDone = canRecheckAndMarkDoneFromUi({
+    status,
+    worktreePath,
+    worktreeBranch,
+    landStatus,
+  });
+  const allowMarkDone = !doneBlockedReason || canAutoRecheckOnDone;
   return (
     <select
       data-testid="inspector-status-select"
       value={status}
       disabled={disabled}
       aria-label={t(locale, "inspector.statusAria")}
-      title={allowMarkDone ? t(locale, "inspector.statusTitle") : doneBlockedReason!}
+      title={
+        canAutoRecheckOnDone
+          ? t(locale, "task.doneRecheckErrorTitle")
+          : allowMarkDone
+            ? t(locale, "inspector.statusTitle")
+            : doneBlockedReason!
+      }
       onChange={(e) => {
         if (disabled) {
           return;
         }
         const nextStatus = e.target.value as AgentTaskStatus;
         if (
+          !(nextStatus === "done" && canAutoRecheckOnDone) &&
           !validateManualTaskStatusTransition({
             currentStatus: status,
             nextStatus,
@@ -232,6 +265,7 @@ export const TaskStatusSelect: React.FC<TaskStatusSelectProps> = ({
     >
       <option value="queued">{formatTaskStatusLabel("queued", locale)}</option>
       <option value="running">{formatTaskStatusLabel("running", locale)}</option>
+      <option value="needs_input">{formatTaskStatusLabel("needs_input", locale)}</option>
       <option value="needs_review">{formatTaskStatusLabel("needs_review", locale)}</option>
       <option
         value="done"
@@ -253,6 +287,7 @@ export interface TaskInspectorModalProps {
   defaultIntegrationMode?: IntegrationMode;
   locale?: UiLocale;
   defaultToolLogExpanded?: boolean;
+  defaultProgressLogExpanded?: boolean;
   onClose: () => void;
   onUpdateStatus: (status: AgentTaskStatus) => TaskInspectorStatusUpdateResult;
   onOpenPreviewUrl: (url: string) => void;
@@ -271,13 +306,14 @@ export interface TaskInspectorModalProps {
   videoCache?: MarkdownVideoCache;
 }
 
-export const TaskInspectorModal: React.FC<TaskInspectorModalProps> = ({
+export const TaskInspectorModal: React.FC<TaskInspectorModalProps> = React.memo(({
   task,
   project = null,
   projectColorHex,
   defaultIntegrationMode = "feature-branch",
   locale = "ja",
   defaultToolLogExpanded,
+  defaultProgressLogExpanded,
   onClose,
   onUpdateStatus,
   onOpenPreviewUrl,
@@ -304,6 +340,7 @@ export const TaskInspectorModal: React.FC<TaskInspectorModalProps> = ({
   const [isUpdatingStatus, setIsUpdatingStatus] = useState(false);
   const [statusUpdateError, setStatusUpdateError] = useState<string | null>(null);
   const isUpdatingStatusRef = useRef(false);
+  const autoSyncedErrorTaskIdRef = useRef<string | null>(null);
   const mountedRef = useRef(true);
 
   useEffect(() => {
@@ -401,6 +438,25 @@ export const TaskInspectorModal: React.FC<TaskInspectorModalProps> = ({
     );
   }, [task.id, defaultToolLogExpanded, partitionedActivities.defaultToolLogCollapsed]);
 
+  const isRunning = task.status === "running";
+  const finalReportText = useMemo(() => resolveTaskFinalReport(task), [task]);
+  const liveProgressText = useMemo(() => resolveTaskLiveProgressText(task), [task]);
+  const progressMessages = useMemo(
+    () => getTaskProgressMessages(task),
+    [task.progressMessages],
+  );
+  const hasFinalReport = finalReportText.trim().length > 0;
+  const hasLiveProgressText = liveProgressText.trim().length > 0;
+  const computedDefaultProgressExpanded =
+    defaultProgressLogExpanded ?? (!hasFinalReport && progressMessages.length > 0);
+  const [isProgressLogExpanded, setIsProgressLogExpanded] = useState(
+    computedDefaultProgressExpanded,
+  );
+
+  useEffect(() => {
+    setIsProgressLogExpanded(computedDefaultProgressExpanded);
+  }, [task.id, computedDefaultProgressExpanded]);
+
   const effectiveMode =
     worktreeStatus?.effectiveMode ?? getEffectiveProjectMode(project, defaultIntegrationMode);
   const modeOption = getIntegrationModeOption(effectiveMode, locale);
@@ -467,11 +523,62 @@ export const TaskInspectorModal: React.FC<TaskInspectorModalProps> = ({
     defaultIntegrationMode,
   ]);
 
+  useEffect(() => {
+    if (!onSyncLandStatus || !canRecheckAndMarkDoneFromUi(task)) {
+      return;
+    }
+    if (autoSyncedErrorTaskIdRef.current === task.id) {
+      return;
+    }
+    autoSyncedErrorTaskIdRef.current = task.id;
+    void Promise.resolve(onSyncLandStatus())
+      .then((res) => {
+        if (
+          mountedRef.current &&
+          res &&
+          typeof res === "object" &&
+          "updated" in res &&
+          res.updated &&
+          "message" in res &&
+          res.message
+        ) {
+          setSyncLandFeedback(res.message);
+        }
+      })
+      .catch(() => {
+        // Non-fatal; user can still manually click Re-check Land or Land
+      });
+  }, [onSyncLandStatus, task]);
+
   const targetBranchDisplay =
     worktreeStatus?.suggestedTargetBranch ??
     (effectiveMode === "per-task-pr"
       ? task.worktreeBranch ?? null
       : project?.gitBranch ?? task.baseBranch ?? null);
+
+  const taskMarkdownBasePath = useMemo(
+    () => buildTaskMarkdownBasePath(task),
+    [task.worktreePath, task.projectPath],
+  );
+
+  const handleOpenLatestOutputUrl = useCallback(
+    (url: string) => {
+      onOpenPreviewUrl(url);
+      onClose();
+    },
+    [onOpenPreviewUrl, onClose],
+  );
+
+  const handleOpenLatestOutputMarkdownFile = useMemo(
+    () =>
+      onOpenMarkdownFile
+        ? (target: string, base?: string) => {
+            onOpenMarkdownFile(target, base);
+            onClose();
+          }
+        : undefined,
+    [onOpenMarkdownFile, onClose],
+  );
 
   return (
     <div
@@ -542,6 +649,69 @@ export const TaskInspectorModal: React.FC<TaskInspectorModalProps> = ({
 
         {/* Body */}
         <div className="flex-1 overflow-y-auto p-5 space-y-4 select-text">
+          {task.status === "needs_input" && (
+            <div
+              data-testid="inspector-user-action-banner"
+              className="rounded-xl p-4 bg-orange-50/90 dark:bg-orange-500/[0.10] border border-orange-400/60 dark:border-orange-500/45 space-y-2.5"
+            >
+              <div className="flex items-start justify-between gap-2">
+                <div className="flex items-center gap-2 min-w-0">
+                  <div className="w-7 h-7 rounded-lg bg-orange-500/18 text-orange-600 dark:text-orange-300 flex items-center justify-center shrink-0">
+                    <Hand className="w-4 h-4" />
+                  </div>
+                  <div className="min-w-0">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="text-[12.5px] font-bold text-orange-800 dark:text-orange-200">
+                        {t(locale, "inspector.userActionHeading")}
+                      </span>
+                      {task.pendingUserAction?.kind && task.pendingUserAction.kind !== "other" && (
+                        <span className="px-1.5 py-0.5 rounded-full text-[10px] font-semibold bg-orange-500/20 text-orange-800 dark:text-orange-200 border border-orange-500/35">
+                          {formatTaskUserActionKindLabel(task.pendingUserAction.kind, locale)}
+                        </span>
+                      )}
+                    </div>
+                    <div className="text-[12.5px] font-semibold text-zinc-900 dark:text-zinc-100 mt-0.5">
+                      {task.pendingUserAction?.summary || t(locale, "inspector.userActionDefaultSummary")}
+                    </div>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  data-testid="inspector-reply-resume-btn"
+                  onClick={() => {
+                    onMentionInChat();
+                    onClose();
+                  }}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-[12px] font-semibold bg-orange-500 hover:bg-orange-600 text-white transition-colors shrink-0 cursor-pointer"
+                >
+                  <MessageSquare className="w-3.5 h-3.5 shrink-0" />
+                  <span>{t(locale, "inspector.replyInChat")}</span>
+                </button>
+              </div>
+              {task.pendingUserAction?.details &&
+                task.pendingUserAction.details !== task.pendingUserAction.summary && (
+                  <div className="rounded-lg p-3 bg-white/80 dark:bg-zinc-950/50 border border-orange-500/20 text-[12.5px]">
+                    <MarkdownView
+                      content={task.pendingUserAction.details}
+                      locale={locale}
+                      baseFilePath={taskMarkdownBasePath}
+                      onOpenUrl={onOpenPreviewUrl}
+                      onOpenMarkdownFile={onOpenMarkdownFile}
+                      onOpenImage={onOpenImage}
+                      imageCache={imageCache}
+                      videoCache={videoCache}
+                    />
+                  </div>
+                )}
+              {task.pendingUserAction?.resumeHint && (
+                <div className="text-[11.5px] text-orange-800 dark:text-orange-200 bg-orange-500/10 rounded-lg px-3 py-1.5 border border-orange-500/20">
+                  <span className="font-semibold">{t(locale, "inspector.userActionResumeHint")}: </span>
+                  <span>{task.pendingUserAction.resumeHint}</span>
+                </div>
+              )}
+            </div>
+          )}
+
           {task.projectPath && (
             <div className="flex items-center gap-2 text-[11.5px] font-mono text-zinc-500">
               <Folder className="w-3.5 h-3.5 shrink-0" />
@@ -870,33 +1040,159 @@ export const TaskInspectorModal: React.FC<TaskInspectorModalProps> = ({
             </div>
           )}
 
-          {task.latestOutput.trim() && (
+          {isRunning && (progressMessages.length > 0 || hasLiveProgressText || task.currentStep) && (
+            <div data-testid="inspector-live-progress" className="space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-indigo-500 dark:text-indigo-400">
+                  <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                  <span>{t(locale, "inspector.liveProgress")}</span>
+                </div>
+                {task.currentStep && (
+                  <span
+                    data-testid="inspector-live-current-step"
+                    className="px-2 py-0.5 rounded-full text-[11px] font-medium bg-indigo-500/10 text-indigo-600 dark:text-indigo-300 border border-indigo-500/20 truncate max-w-[65%]"
+                    title={task.currentStep}
+                  >
+                    {task.currentStep}
+                  </span>
+                )}
+              </div>
+
+              {progressMessages.length > 0 && (
+                <div
+                  data-testid="inspector-live-progress-history"
+                  className="rounded-xl border border-zinc-200/80 dark:border-zinc-800 bg-zinc-50/70 dark:bg-zinc-900/50 divide-y divide-zinc-200/60 dark:divide-zinc-800/70 max-h-60 overflow-y-auto"
+                >
+                  {progressMessages.map((entry, index) => (
+                    <div
+                      key={entry.id}
+                      data-testid="inspector-progress-log-item"
+                      className="px-3.5 py-2.5 text-[12.5px] text-zinc-700 dark:text-zinc-300 space-y-1"
+                    >
+                      <div className="flex items-center gap-2 text-[10.5px] font-mono text-zinc-400 tabular-nums">
+                        <span>#{index + 1}</span>
+                        {entry.timestamp && <span>{formatProgressTime(entry.timestamp)}</span>}
+                      </div>
+                      <MarkdownView
+                        content={entry.text}
+                        locale={locale}
+                        baseFilePath={taskMarkdownBasePath}
+                        imageCache={imageCache}
+                        videoCache={videoCache}
+                        onOpenUrl={handleOpenLatestOutputUrl}
+                        onOpenMarkdownFile={handleOpenLatestOutputMarkdownFile}
+                        onOpenImage={onOpenImage}
+                      />
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {hasLiveProgressText && (
+                <div
+                  data-testid="inspector-live-output"
+                  className="p-3.5 rounded-xl bg-indigo-500/[0.04] dark:bg-indigo-500/[0.07] border border-indigo-500/25 space-y-1.5"
+                >
+                  <div className="flex items-center gap-1.5 text-[10.5px] font-semibold text-indigo-600 dark:text-indigo-300">
+                    <span className="w-1.5 h-1.5 rounded-full bg-indigo-500 animate-pulse" />
+                    <span>{t(locale, "inspector.streamingNow")}</span>
+                  </div>
+                  <MarkdownView
+                    content={liveProgressText}
+                    locale={locale}
+                    baseFilePath={taskMarkdownBasePath}
+                    imageCache={imageCache}
+                    videoCache={videoCache}
+                    onOpenUrl={handleOpenLatestOutputUrl}
+                    onOpenMarkdownFile={handleOpenLatestOutputMarkdownFile}
+                    onOpenImage={onOpenImage}
+                  />
+                </div>
+              )}
+            </div>
+          )}
+
+          {!isRunning && hasFinalReport && (
             <div data-testid="inspector-latest-output">
               <div className="text-[11px] font-semibold uppercase tracking-wider text-zinc-400 mb-1.5">
-                {t(locale, "inspector.latestOutput")}
+                {t(locale, "inspector.finalReport")}
               </div>
               <div className="p-3.5 rounded-xl bg-zinc-50 dark:bg-zinc-900/80 border border-zinc-200/80 dark:border-zinc-800">
                 <MarkdownView
-                  content={task.latestOutput}
+                  content={finalReportText}
                   locale={locale}
-                  baseFilePath={buildTaskMarkdownBasePath(task)}
+                  baseFilePath={taskMarkdownBasePath}
                   imageCache={imageCache}
                   videoCache={videoCache}
-                  onOpenUrl={(url) => {
-                    onOpenPreviewUrl(url);
-                    onClose();
-                  }}
-                  onOpenMarkdownFile={
-                    onOpenMarkdownFile
-                      ? (target, base) => {
-                          onOpenMarkdownFile(target, base);
-                          onClose();
-                        }
-                      : undefined
-                  }
+                  onOpenUrl={handleOpenLatestOutputUrl}
+                  onOpenMarkdownFile={handleOpenLatestOutputMarkdownFile}
                   onOpenImage={onOpenImage}
                 />
               </div>
+            </div>
+          )}
+
+          {!isRunning && progressMessages.length > 0 && (
+            <div
+              data-testid="inspector-progress-log-section"
+              className="rounded-xl border border-zinc-200/70 dark:border-zinc-800/80 bg-zinc-50/70 dark:bg-zinc-900/50 overflow-hidden"
+            >
+              <button
+                type="button"
+                data-testid="inspector-progress-log-toggle"
+                aria-expanded={isProgressLogExpanded}
+                aria-label={
+                  isProgressLogExpanded
+                    ? t(locale, "inspector.progressLogCollapseAria")
+                    : t(locale, "inspector.progressLogExpandAria")
+                }
+                onClick={() => setIsProgressLogExpanded((prev) => !prev)}
+                className="w-full flex items-center justify-between gap-2 px-3 py-2 text-left text-[12px] font-medium text-zinc-600 dark:text-zinc-300 hover:bg-zinc-100/90 dark:hover:bg-zinc-800/60 transition-colors cursor-pointer"
+              >
+                <span className="flex items-center gap-1.5 min-w-0">
+                  <ListChecks className="w-3.5 h-3.5 text-zinc-400 shrink-0" />
+                  <span className="truncate">
+                    {t(locale, "inspector.progressLogSummary", {
+                      count: progressMessages.length,
+                    })}
+                  </span>
+                </span>
+                <ChevronRight
+                  className={`w-3.5 h-3.5 text-zinc-400 shrink-0 transition-transform duration-150 ${
+                    isProgressLogExpanded ? "rotate-90" : ""
+                  }`}
+                />
+              </button>
+
+              {isProgressLogExpanded && (
+                <div
+                  data-testid="inspector-progress-log-list"
+                  className="border-t border-zinc-200/70 dark:border-zinc-800/80 max-h-72 overflow-y-auto divide-y divide-zinc-200/60 dark:divide-zinc-800/70"
+                >
+                  {progressMessages.map((entry, index) => (
+                    <div
+                      key={entry.id}
+                      data-testid="inspector-progress-log-item"
+                      className="px-3.5 py-2.5 bg-white/60 dark:bg-zinc-950/30 space-y-1 text-[12.5px]"
+                    >
+                      <div className="flex items-center gap-2 text-[10.5px] font-mono text-zinc-400 tabular-nums">
+                        <span>#{index + 1}</span>
+                        {entry.timestamp && <span>{formatProgressTime(entry.timestamp)}</span>}
+                      </div>
+                      <MarkdownView
+                        content={entry.text}
+                        locale={locale}
+                        baseFilePath={taskMarkdownBasePath}
+                        imageCache={imageCache}
+                        videoCache={videoCache}
+                        onOpenUrl={handleOpenLatestOutputUrl}
+                        onOpenMarkdownFile={handleOpenLatestOutputMarkdownFile}
+                        onOpenImage={onOpenImage}
+                      />
+                    </div>
+                  ))}
+                </div>
+              )}
             </div>
           )}
 
@@ -1078,7 +1374,7 @@ export const TaskInspectorModal: React.FC<TaskInspectorModalProps> = ({
       </div>
     </div>
   );
-};
+});
 
 const HighSignalActivityItem: React.FC<{ activity: WorkerActivityEntry }> = ({ activity }) => {
   const isError = activity.kind === "error";
@@ -1121,3 +1417,13 @@ const HighSignalActivityItem: React.FC<{ activity: WorkerActivityEntry }> = ({ a
     </div>
   );
 };
+
+function formatProgressTime(iso: string): string {
+  const ms = Date.parse(iso);
+  if (!Number.isFinite(ms)) return "";
+  const d = new Date(ms);
+  const hh = String(d.getHours()).padStart(2, "0");
+  const mm = String(d.getMinutes()).padStart(2, "0");
+  const ss = String(d.getSeconds()).padStart(2, "0");
+  return `${hh}:${mm}:${ss}`;
+}

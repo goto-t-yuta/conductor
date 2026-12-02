@@ -18,6 +18,7 @@ export interface MCPToolCallContext {
   laneId?: string;
   assistantMessageId?: string;
   userMessageId?: string;
+  jobId?: string;
 }
 
 export type MCPToolHandler = (
@@ -366,12 +367,16 @@ export class LocalMCPServer {
         const userMessageId =
           parsedUrl.searchParams.get("userMessageId") ??
           readHeader("x-conductor-user-message-id");
+        const jobId =
+          parsedUrl.searchParams.get("jobId") ??
+          readHeader("x-conductor-job-id");
         const callContext: MCPToolCallContext | undefined =
-          laneId || assistantMessageId || userMessageId
+          laneId || assistantMessageId || userMessageId || jobId
             ? {
                 ...(laneId ? { laneId } : {}),
                 ...(assistantMessageId ? { assistantMessageId } : {}),
                 ...(userMessageId ? { userMessageId } : {}),
+                ...(jobId ? { jobId } : {}),
               }
             : undefined;
         try {
@@ -466,7 +471,7 @@ export function conductorMCPTools(): MCPToolDefinition[] {
           title: s("Short task title (written in Conductor's configured output language)"),
           project_name: s("Project name or General"),
           summary: s("Brief task summary (written in Conductor's configured output language)"),
-          status: s("queued | running | needs_review | done | failed (default: queued)"),
+          status: s("queued | running | needs_input | needs_review | done | failed (default: queued)"),
           current_step: s("Current progress label (written in Conductor's configured output language)"),
           preview_url: s("Optional preview URL"),
         },
@@ -475,19 +480,47 @@ export function conductorMCPTools(): MCPToolDefinition[] {
     },
     {
       name: "update_task",
-      description: "Update an existing task's status, title, summary, current step, or preview URL.",
+      description:
+        "Update an existing task's status, title, summary, current step, or preview URL. When transitioning a non-running task to `done`, Conductor automatically re-evaluates its worktree/parent Git state (reconciling already-merged/squash-merged/empty worktrees and retrying local Land for `land_status: error` tasks if the parent repo is now clean). For explicit Land retries or project-wide worktree synchronization, prefer `sync_task_land_status` or `land_task` before using `force: true`.",
       inputSchema: schema(
         {
-          task_id: s("Task ID"),
+          task_id: s("Task ID (UUID or T# code)"),
           title: s("Updated title (written in Conductor's configured output language)"),
           summary: s("Updated summary (written in Conductor's configured output language)"),
-          status: s("queued | running | needs_review | done | failed"),
+          status: s("queued | running | needs_input | needs_review | done | failed"),
           force: {
             type: "boolean",
             description: "Optional: bypass unlanded worktree guard when marking done (running tasks remain blocked)",
           },
           current_step: s("Updated progress label (written in Conductor's configured output language)"),
           preview_url: s("Preview URL"),
+        },
+        ["task_id"],
+      ),
+    },
+    {
+      name: "sync_task_land_status",
+      description:
+        "Safely re-evaluate and synchronize Git worktree / Land status for a specific task (`task_id`) or across all eligible non-running unlanded/errored tasks (optionally filtered by `project_name` or `project_path`). Detects already-merged (including fast-forward, merge commit, rebase, cherry-pick, and squash-merge), no-diff, or already-removed worktrees, cleans them up, and sets `land_status: landed`. When `retry_land` is enabled (default: true for `land_status: error` tasks), also safely retries local Land (`feature-branch` / `direct` mode only; never pushes in `per-task-pr` mode) once the parent repo is clean. Never touches running tasks.",
+      inputSchema: schema({
+        task_id: s(
+          "Optional Task ID (UUID or T# code). Omit to re-evaluate all non-running unlanded/errored tasks (optionally scoped by project_name/project_path).",
+        ),
+        project_name: s("Optional registered project name filter when `task_id` is omitted"),
+        project_path: s("Optional local project path filter when `task_id` is omitted"),
+        retry_land: b(
+          "Optional: retry local Land when parent repo is clean in feature-branch/direct mode (default: true for `land_status: error` tasks, false for `unlanded` tasks unless explicitly set to true)",
+        ),
+      }),
+    },
+    {
+      name: "land_task",
+      description:
+        "Explicitly Land (or retry Land for) a non-running task's isolated Git worktree into the parent repository (`feature-branch` / `direct` mode) or push / open a PR (`per-task-pr` mode). Automatically reconciles already-merged, squash-merged, no-diff, or removed worktrees, cleans up the worktree, and then re-evaluates sibling unlanded/errored tasks in the same project. Blocked while the task's worker is running.",
+      inputSchema: schema(
+        {
+          task_id: s("Task ID (UUID or T# code)"),
+          create_pr: b("Optional (per-task-pr mode only): also create a GitHub PR via gh CLI after pushing (default false)"),
         },
         ["task_id"],
       ),
@@ -609,6 +642,205 @@ export function conductorMCPTools(): MCPToolDefinition[] {
       description: "Return recent console errors/warnings and failed network requests (4xx/5xx) captured via CDP on the active tab.",
       inputSchema: schema({}),
     },
+    ...inboxMCPTools(),
+    ...scheduledJobMCPTools(),
+  ];
+}
+
+/**
+ * Generic, service-agnostic Inbox MCP tools exposed on both `/mcp` (Orchestrator & Scheduled Jobs)
+ * and `/mcp/worker` (depth=0 parent workers).
+ */
+export function inboxMCPTools(options?: { includeWorkerToken?: boolean }): MCPToolDefinition[] {
+  const s = (description: string) => ({ type: "string", description });
+  const b = (description: string) => ({ type: "boolean", description });
+  const n = (description: string) => ({ type: "number", description });
+  const workerTokenProp = options?.includeWorkerToken
+    ? {
+        worker_token: s(
+          "Per-task worker session token provided in your instructions (required for Codex workers; auto-attached via URL/header for AGY and Claude)",
+        ),
+      }
+    : {};
+  const schema = (properties: Record<string, unknown>, required: string[] = []) => ({
+    type: "object",
+    properties: {
+      ...properties,
+      ...workerTokenProp,
+    },
+    required,
+  });
+
+  return [
+    {
+      name: "upsert_inbox_item",
+      description:
+        "Idempotently register or update an actionable item in Conductor's generic Inbox using a stable deduplication key (`source_key`). Preserves `done`/`dismissed`/`converted` status on routine re-polling unless `reopen: true` or an explicit `status` is passed.",
+      inputSchema: schema(
+        {
+          source_key: s(
+            "Required stable unique deduplication key (e.g. message ID, permalink, or repo#number) so repeated runs update instead of duplicating",
+          ),
+          source: s("Required free-form source label (e.g. Slack, Teams, Outlook, GitHub, Email)"),
+          title: s("Required short actionable title"),
+          summary: s("Concise summary of background context and required action"),
+          priority: s("Priority level: high | medium | low (default: medium)"),
+          status: s("Optional explicit status: open | done | dismissed | converted"),
+          reopen: b("Set true to reopen an already done/dismissed/converted item back to open"),
+          sender: s("Optional sender/author display name"),
+          channel: s("Optional channel, folder, thread, or repository label"),
+          due_at: s("Optional deadline as ISO-8601 timestamp (e.g. 2026-12-05T18:00:00+09:00) or date string"),
+          source_url: s("Optional deep link or web URL to the original message/item (http/https/mailto/slack/msteams)"),
+          suggested_prompt: s("Optional concrete worker prompt used when the user clicks 'Start Agent Task'"),
+          suggested_project: s("Optional registered project name or ID hint for task conversion"),
+          tags: {
+            type: "array",
+            items: { type: "string" },
+            description: "Optional short tags (up to 12)",
+          },
+          related_task_id: s("Optional linked Conductor AgentTask ID"),
+          scheduled_job_id: s("Optional ScheduledJob ID (auto-populated when called by a scheduled job)"),
+        },
+        ["source_key", "source", "title"],
+      ),
+    },
+    {
+      name: "list_inbox_items",
+      description:
+        "List Conductor Inbox items sorted by priority (high -> medium -> low), due date, and recency, with optional status/priority/source/query filters.",
+      inputSchema: schema({
+        status: s("Status filter: all | open (default) | converted | done | dismissed"),
+        priority: s("Priority filter: all (default) | high | medium | low"),
+        source: s("Optional source label filter (case-insensitive exact match)"),
+        query: s("Optional case-insensitive search substring"),
+        limit: n("Max items to return (default 50, max 200)"),
+      }),
+    },
+    {
+      name: "update_inbox_item",
+      description:
+        "Update an existing Conductor Inbox item by `item_id` (UUID or `source_key`), e.g. changing status (`open` | `done` | `dismissed` | `converted`), priority, summary, due date, or related task ID.",
+      inputSchema: schema(
+        {
+          item_id: s("Inbox item ID (UUID) or `source_key`"),
+          status: s("New status: open | done | dismissed | converted"),
+          priority: s("New priority: high | medium | low"),
+          title: s("Updated title"),
+          summary: s("Updated summary"),
+          source: s("Updated source label"),
+          sender: s("Updated sender"),
+          channel: s("Updated channel/location"),
+          due_at: s("Updated deadline ISO string (empty string clears)"),
+          source_url: s("Updated source URL (empty string clears)"),
+          suggested_prompt: s("Updated suggested worker prompt"),
+          suggested_project: s("Updated suggested project name or ID"),
+          related_task_id: s("Updated linked AgentTask ID"),
+          tags: {
+            type: "array",
+            items: { type: "string" },
+            description: "Updated tags array",
+          },
+        },
+        ["item_id"],
+      ),
+    },
+    {
+      name: "delete_inbox_item",
+      description: "Permanently delete a Conductor Inbox item by `item_id` (UUID or `source_key`).",
+      inputSchema: schema({ item_id: s("Inbox item ID (UUID) or `source_key`") }, ["item_id"]),
+    },
+  ];
+}
+
+/**
+ * Orchestrator MCP tools for inspecting and manually triggering generic Scheduled Agent Jobs.
+ */
+export function scheduledJobMCPTools(): MCPToolDefinition[] {
+  const s = (description: string) => ({ type: "string", description });
+  const schema = (properties: Record<string, unknown>, required: string[] = []) => ({
+    type: "object",
+    properties,
+    required,
+  });
+
+  return [
+    {
+      name: "list_scheduled_jobs",
+      description:
+        "List configured generic Scheduled Agent Jobs, their schedule, enabled state, last run status, next run time, and last error.",
+      inputSchema: schema({}),
+    },
+    {
+      name: "run_scheduled_job",
+      description: "Trigger an immediate manual run of a configured Scheduled Agent Job by `job_id` or exact `name`.",
+      inputSchema: schema({ job_id: s("Scheduled job ID or exact job name") }, ["job_id"]),
+    },
+  ];
+}
+
+/**
+ * Worker-to-Main-Chat communication tools exposed on `/mcp/worker` to depth=0 parent workers.
+ * Enables workers to proactively notify Main Chat or pause cleanly in `needs_input` when user action is required.
+ */
+export function workerChatMCPTools(): MCPToolDefinition[] {
+  const s = (description: string) => ({ type: "string", description });
+  const schema = (properties: Record<string, unknown>, required: string[] = []) => ({
+    type: "object",
+    properties,
+    required,
+  });
+
+  return [
+    {
+      name: "request_user_action",
+      description:
+        "Pause this task in `needs_input` (waiting for user action) and immediately send an attention-grabbing message to Conductor's Main Chat. Use this INSTEAD of finishing with a normal completion report whenever you are blocked on user action or input (e.g., login/session expiry, MFA/2FA/CAPTCHA/anti-bot challenge, missing credentials/permissions, destructive-action approval, or a product/architecture decision). Auto-land will be skipped so unfinished work is never treated as completed. After calling this tool, end your turn promptly and wait for the user to resume you via `send_to_worker`.",
+      inputSchema: schema(
+        {
+          summary: s(
+            "Short 1-line summary of what user action is needed (e.g. 'AWS SSO ログインが必要です', 'デプロイ先環境の確認が必要です')",
+          ),
+          message: s(
+            "Clear Markdown message to post to Main Chat explaining what blocked progress, exact steps or choices for the user, and any relevant URLs/paths",
+          ),
+          kind: s("Optional category: login | mfa | approval | decision | manual_step | other (default: other)"),
+          resume_hint: s(
+            "Optional guidance on how the user should resume this task after completing the action (e.g. 'ログイン完了後、チャットで「再開して」と送ってください')",
+          ),
+          worker_token: s(
+            "Per-task worker session token provided in your instructions (required for Codex workers; auto-attached via URL/header for AGY and Claude)",
+          ),
+        },
+        ["summary", "message"],
+      ),
+    },
+    {
+      name: "send_message_to_chat",
+      description:
+        "Proactively post a message from this worker to Conductor's Main Chat while continuing execution (e.g., milestone progress, important findings, early warnings, or preview URLs) WITHOUT pausing or completing the task. If you are blocked and require user action/input before continuing, call `request_user_action` instead.",
+      inputSchema: schema(
+        {
+          message: s("Concise Markdown message to post to Main Chat"),
+          title: s("Optional short heading/label for the message (e.g. '進捗共有', '確認依頼')"),
+          worker_token: s(
+            "Per-task worker session token provided in your instructions (required for Codex workers; auto-attached via URL/header for AGY and Claude)",
+          ),
+        },
+        ["message"],
+      ),
+    },
+  ];
+}
+
+/**
+ * Full set of Worker MCP tools exposed on `/mcp/worker` to depth=0 parent workers:
+ * Main Chat communication / user-action escalation + generic Inbox tools + autonomous in-task subagent orchestration.
+ */
+export function workerMCPTools(): MCPToolDefinition[] {
+  return [
+    ...workerChatMCPTools(),
+    ...inboxMCPTools({ includeWorkerToken: true }),
+    ...workerSubagentMCPTools(),
   ];
 }
 
@@ -653,7 +885,6 @@ export function workerSubagentMCPTools(): MCPToolDefinition[] {
                 },
                 read_only: b("Set true for research/inspection subagents that do not write files (default false)"),
                 model_tier: s("inherit | strong | balanced | fast (default: configured tier)"),
-                timeout_sec: n("Optional per-subagent timeout in seconds (default 600, max 1200)"),
               },
               required: ["role", "title", "prompt"],
             },
@@ -676,7 +907,9 @@ export function workerSubagentMCPTools(): MCPToolDefinition[] {
           description: "Optional list of subagent_ids to wait for (defaults to all subagents in this task)",
         },
         mode: s("all (default) | any"),
-        timeout_sec: n("Optional wait timeout in seconds (default 600)"),
+        timeout_sec: n(
+          "Optional wait timeout in seconds (default 600; returning on wait timeout does not cancel running subagents)",
+        ),
         worker_token: s("Per-task worker session token (required for Codex workers)"),
       }),
     },

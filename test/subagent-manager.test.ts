@@ -127,12 +127,15 @@ describe("SubagentGuardrailConfig defaults (unlimited by default)", () => {
     expect(DEFAULT_SUBAGENT_GUARDRAIL_CONFIG.taskTokenHardCap).toBeNull();
   });
 
-  it("normalizes empty/zero/negative inputs to null and enforces maxNestingDepth = 1", () => {
+  it("normalizes empty/zero/negative inputs to null, enforces maxNestingDepth = 1, and ignores legacy overall timeout fields", () => {
     const normalized = normalizeSubagentGuardrailConfig({
       maxConcurrentPerTask: 0,
       maxConcurrentGlobal: -3,
       maxTotalSpawnsPerTask: "",
       maxNestingDepth: 5,
+      defaultTimeoutMs: 600_000,
+      maxTimeoutMs: 1_200_000,
+      inactivityTimeoutMs: 120_000,
       taskBudgetSoftWarnUsd: null,
       taskBudgetHardCapUsd: 0,
       taskTokenHardCap: -100,
@@ -141,6 +144,9 @@ describe("SubagentGuardrailConfig defaults (unlimited by default)", () => {
     expect(normalized.maxConcurrentGlobal).toBeNull();
     expect(normalized.maxTotalSpawnsPerTask).toBeNull();
     expect(normalized.maxNestingDepth).toBe(1);
+    expect(normalized.inactivityTimeoutMs).toBe(120_000);
+    expect("defaultTimeoutMs" in normalized).toBe(false);
+    expect("maxTimeoutMs" in normalized).toBe(false);
     expect(normalized.taskBudgetSoftWarnUsd).toBeNull();
     expect(normalized.taskBudgetHardCapUsd).toBeNull();
     expect(normalized.taskTokenHardCap).toBeNull();
@@ -341,13 +347,11 @@ describe("SubagentManager", () => {
     expect(manager.validateWorkerToken(auth.token)).toBeNull();
   });
 
-  it("triggers execution timeout and inactivity timeout and cancels running handles", async () => {
+  it("enforces only the inactivity watchdog and lets active subagents run past legacy overall limits", async () => {
     vi.useFakeTimers();
     try {
       const { manager, executions, issueAuth } = createHarness({
         initialConfig: {
-          defaultTimeoutMs: 5_000,
-          maxTimeoutMs: 10_000,
           inactivityTimeoutMs: 2_000,
         },
       });
@@ -355,32 +359,102 @@ describe("SubagentManager", () => {
 
       const res = manager.spawnSubagents(auth, [
         { role: "Staller", title: "Stalls", prompt: "hang", owned_paths: ["src/stall.ts"] },
-        { role: "Slow", title: "Hits overall", prompt: "slow", owned_paths: ["src/slow.ts"], timeout_sec: 4 },
+        {
+          role: "LongRunner",
+          title: "Keeps making progress",
+          prompt: "long work",
+          owned_paths: ["src/long.ts"],
+          // Deprecated no-op field must be ignored rather than imposing a hard cap
+          timeout_sec: 4,
+        },
       ]);
       expect(res.ok).toBe(true);
       const stallId = res.subagents![0]!.subagent_id;
-      const slowId = res.subagents![1]!.subagent_id;
+      const longId = res.subagents![1]!.subagent_id;
 
       await vi.advanceTimersByTimeAsync(10);
       expect(executions.has(stallId)).toBe(true);
-      expect(executions.has(slowId)).toBe(true);
+      expect(executions.has(longId)).toBe(true);
 
-      // Keep Slow alive past inactivity timeout via activity pings until overall 4s timeout hits
+      // Keep LongRunner alive past Staller's inactivity timeout via onTextDelta
       await vi.advanceTimersByTimeAsync(1_500);
-      executions.get(slowId)!.callbacks.onTextDelta?.("still working...");
+      executions.get(longId)!.callbacks.onTextDelta?.("working...");
 
-      // Advance another 1_000ms (total 2.5s): Staller exceeds 2s inactivity watchdog, Slow still running
+      // Advance another 1_000ms (total ~2.5s): Staller exceeds 2s inactivity watchdog, LongRunner keeps running
       await vi.advanceTimersByTimeAsync(1_000);
       expect(executions.get(stallId)!.cancelled).toBe(true);
-      expect(manager.getSubagentStatus("task-timeout", stallId)[0]!.status).toBe("timed_out");
-      expect(manager.getSubagentStatus("task-timeout", slowId)[0]!.status).toBe("running");
+      const stalledRun = manager.getSubagentStatus("task-timeout", stallId)[0]!;
+      expect(stalledRun.status).toBe("timed_out");
+      expect(stalledRun.errorMessage).toContain("stalled with no activity");
+      expect(manager.getSubagentStatus("task-timeout", longId)[0]!.status).toBe("running");
 
-      // Ping Slow once more, then cross 4s overall timeout
-      executions.get(slowId)!.callbacks.onTextDelta?.("almost...");
-      await vi.advanceTimersByTimeAsync(2_000);
-      expect(executions.get(slowId)!.cancelled).toBe(true);
-      expect(manager.getSubagentStatus("task-timeout", slowId)[0]!.status).toBe("timed_out");
+      // Continue sending progress events (onStep, onActivity, onTextDelta) every 1.5s well beyond the legacy 600s cap
+      for (let i = 0; i < 500; i += 1) {
+        if (i % 3 === 0) {
+          executions.get(longId)!.callbacks.onStep?.(`step-${i}`);
+        } else if (i % 3 === 1) {
+          executions.get(longId)!.callbacks.onActivity?.({
+            kind: "command",
+            title: `cmd-${i}`,
+          });
+        } else {
+          executions.get(longId)!.callbacks.onTextDelta?.(`chunk-${i}`);
+        }
+        await vi.advanceTimersByTimeAsync(1_500);
+      }
+
+      // After >750s of active work, LongRunner is still running and not cancelled
+      expect(executions.get(longId)!.cancelled).toBe(false);
+      expect(manager.getSubagentStatus("task-timeout", longId)[0]!.status).toBe("running");
+
+      // Completing normally succeeds and releases all remaining path leases
+      executions.get(longId)!.complete({ ok: true, finalText: "completed after long run" });
+      await vi.advanceTimersByTimeAsync(10);
+      expect(manager.getSubagentStatus("task-timeout", longId)[0]!.status).toBe("completed");
       expect(manager.getPathLeaseRegistry().getActiveLeases("task-timeout")).toHaveLength(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("times out an active subagent if it later stalls without progress events, and wait timeout does not cancel it", async () => {
+    vi.useFakeTimers();
+    try {
+      const { manager, executions, issueAuth } = createHarness({
+        initialConfig: {
+          inactivityTimeoutMs: 5_000,
+        },
+      });
+      const auth = issueAuth("task-late-stall");
+
+      const res = manager.spawnSubagents(auth, [
+        { role: "LaterStall", title: "Progresses then hangs", prompt: "work", owned_paths: ["src/late.ts"] },
+      ]);
+      expect(res.ok).toBe(true);
+      const subId = res.subagents![0]!.subagent_id;
+
+      await vi.advanceTimersByTimeAsync(10);
+
+      // waitSubagents with a short wait timeout returns timed_out_waiting without cancelling the subagent
+      const waitPromise = manager.waitSubagents("task-late-stall", { timeoutSec: 2 });
+      await vi.advanceTimersByTimeAsync(2_100);
+      const waitRes = await waitPromise;
+      expect(waitRes.ok).toBe(true);
+      expect(waitRes.timed_out_waiting).toBe(true);
+      expect(executions.get(subId)!.cancelled).toBe(false);
+      expect(manager.getSubagentStatus("task-late-stall", subId)[0]!.status).toBe("running");
+
+      // Send a step update to reset the 5s inactivity timer
+      executions.get(subId)!.callbacks.onStep?.("still alive");
+      await vi.advanceTimersByTimeAsync(4_000);
+      expect(executions.get(subId)!.cancelled).toBe(false);
+      expect(manager.getSubagentStatus("task-late-stall", subId)[0]!.status).toBe("running");
+
+      // Stop sending events -> after 1.5s more (5.5s since last event), inactivity watchdog fires
+      await vi.advanceTimersByTimeAsync(1_500);
+      expect(executions.get(subId)!.cancelled).toBe(true);
+      expect(manager.getSubagentStatus("task-late-stall", subId)[0]!.status).toBe("timed_out");
+      expect(manager.getPathLeaseRegistry().getActiveLeases("task-late-stall")).toHaveLength(0);
     } finally {
       vi.useRealTimers();
     }

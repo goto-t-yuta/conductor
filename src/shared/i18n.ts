@@ -1,4 +1,9 @@
-import type { AgentTaskStatus, IntegrationMode, PreferredLanguage } from "./types.js";
+import type {
+  AgentTaskStatus,
+  IntegrationMode,
+  PreferredLanguage,
+  TaskUserActionKind,
+} from "./types.js";
 import { DEFAULT_PREFERRED_LANGUAGE } from "./language.js";
 
 export type UiLocale = "ja" | "en";
@@ -105,6 +110,7 @@ export const UI_STRINGS = {
     // Task status & actions
     "taskStatus.queued": "待機中",
     "taskStatus.running": "実行中",
+    "taskStatus.needs_input": "要対応",
     "taskStatus.needs_review": "確認待ち",
     "taskStatus.done": "完了",
     "taskStatus.failed": "失敗",
@@ -114,10 +120,23 @@ export const UI_STRINGS = {
     "task.reopenTitle": "再オープンする",
     "task.doneBadge": "完了",
     "task.runningBadge": "実行中",
+    "task.needsInputBadge": "要対応",
+    "task.workerMessageBadge": "ワーカー連絡",
     "task.unlandedBadge": "未Land",
+    "task.replyToResume": "返信して再開",
+    "task.replyShort": "返信",
+    "task.replyToResumeTitle": "このタスクをチャットにメンションして返信・再開する",
+    "taskUserActionKind.login": "ログイン必要",
+    "taskUserActionKind.mfa": "MFA / 認証確認",
+    "taskUserActionKind.approval": "承認確認",
+    "taskUserActionKind.decision": "判断待ち",
+    "taskUserActionKind.manual_step": "手動操作",
+    "taskUserActionKind.other": "ユーザー対応",
     "task.blockedRunning": "実行中のタスクは直接完了にできません。先にワーカーを停止してください。",
     "task.blockedUnlanded":
       "未Landの変更が残っているため完了にできません。先に Land を実行（または Worktree を破棄）してください。",
+    "task.doneRecheckErrorTitle":
+      "親リポジトリの状態を再確認し、マージ済みまたは自動 Land 可能であればクリーンアップして完了にします",
 
     // TaskSidebar & Questions
     "sidebar.tasks": "タスク",
@@ -134,6 +153,18 @@ export const UI_STRINGS = {
     "sidebar.mentionInChat": "チャットで言及",
     "sidebar.removeFromList": "リストから除外",
     "sidebar.noMatchingProjects": "一致するプロジェクトがありません",
+    "sidebar.projectFilterMoreLabel": "+{count}",
+    "sidebar.projectFilterMoreTitle": "他 {count} 件のプロジェクトを表示・検索",
+    "sidebar.projectFilterMoreAria": "プロジェクトフィルタ一覧を開く（他 {count} 件）",
+    "sidebar.projectFilterPopoverAria": "プロジェクトでタスクを絞り込み",
+    "sidebar.projectFilterClearProjectTitle": "{name} の絞り込みを解除してすべて表示",
+    "sidebar.projectFilterSelectProjectTitle": "{name} で絞り込み（進行中 {active} 件 / 合計 {total} 件）",
+    "sidebar.projectFilterTasksSection": "タスクあり",
+    "sidebar.projectFilterOtherProjectsSection": "その他のプロジェクト",
+    "sidebar.projectFilterAllTasksTitle": "すべてのプロジェクトを表示（全 {count} 件）",
+    "sidebar.projectFilterActiveBadgeTitle": "進行中 {active} 件 / 合計 {total} 件",
+    "sidebar.projectFilterTotalBadgeTitle": "タスク {total} 件",
+    "sidebar.projectFilterShowAllBtn": "すべてのプロジェクトを表示",
     "sidebar.noTasksTitle": "タスクはまだありません",
     "sidebar.noTasksDescription":
       "チャットでプロジェクト名を出して依頼すると、エージェントが裏でワーカーを起動しここにタスクを表示します。",
@@ -143,7 +174,12 @@ export const UI_STRINGS = {
     "sidebar.groupByProjectOffTitle": "プロジェクト別グループ表示: OFF（クリックでプロジェクト別にグループ表示）",
     "sidebar.groupByProjectAria": "プロジェクト別にグループ表示を切替",
     "sidebar.projectGroupRunningTitle": "実行中 {count}件",
+    "sidebar.projectGroupNeedsInputTitle": "要対応 {count}件",
     "sidebar.projectGroupReviewTitle": "確認待ち {count}件",
+    "sidebar.needsInputFilter": "要対応",
+    "sidebar.needsInputFilterTitle": "ユーザー対応待ちのタスクのみを表示",
+    "sidebar.needsInputBadgeTitle": "ユーザー対応待ち {count}件（クリックで絞り込み）",
+    "sidebar.noMatchingNeedsInput": "要対応のタスクはありません",
     "sidebar.projectGroupTotalTitle": "タスク {count}件",
     "sidebar.projectGroupMatchTitle": "{filtered} / {total} 件一致",
     "sidebar.projectGroupExpandTitle": "{name} のタスクを展開",
@@ -292,7 +328,7 @@ export const UI_STRINGS = {
     "inspector.pushPrNoGhTitle": "ブランチを Push（gh CLI 未検出の場合は Push のみ実行）",
     "inspector.recheckLandBtn": "状態を再確認",
     "inspector.recheckLandTitle":
-      "親ブランチへのマージ済み・差分なし状態を再確認して同期します",
+      "親ブランチへのマージ済み・差分なし状態を再確認して同期します（自動Landエラー時は親リポがクリーンなら自動Landも再試行します）",
     "inspector.recheckingLand": "確認中...",
     "inspector.forceDoneBtn": "強制完了",
     "inspector.forceDoneTitle":
@@ -300,6 +336,12 @@ export const UI_STRINGS = {
     "inspector.deleteWorktree": "Worktree を削除",
     "inspector.summary": "概要",
     "inspector.latestOutput": "ワーカー最新出力",
+    "inspector.finalReport": "最終レポート",
+    "inspector.liveProgress": "実行中の進捗",
+    "inspector.streamingNow": "出力中...",
+    "inspector.progressLogSummary": "途中の進捗ログ（{count}件）",
+    "inspector.progressLogExpandAria": "途中の進捗ログを展開",
+    "inspector.progressLogCollapseAria": "途中の進捗ログを折りたたむ",
     "inspector.activityLog": "実行ログ ({count})",
     "inspector.toolLogSummary": "ツール実行ログ（全 {count}件: {breakdown}）",
     "inspector.toolLogSummaryEmptyBreakdown": "ツール実行ログ（全 {count}件）",
@@ -307,6 +349,10 @@ export const UI_STRINGS = {
     "inspector.toolLogExpandAria": "ツール実行ログを展開",
     "inspector.toolLogCollapseAria": "ツール実行ログを折りたたむ",
     "inspector.openInBrowser": "ブラウザで開く",
+    "inspector.userActionHeading": "ユーザー対応が必要です",
+    "inspector.userActionDefaultSummary": "ワーカーが作業を一時停止し、ユーザーからの操作・判断を待っています。",
+    "inspector.userActionResumeHint": "対応後の再開方法",
+    "inspector.replyInChat": "チャットで返信・再開",
 
     // SettingsModal
     "settings.title": "Conductor 設定",
@@ -516,6 +562,9 @@ export const UI_STRINGS = {
     // Main-process TaskEvent & currentStep labels
     "taskEvent.completedReview": "完了（確認待ち）",
     "taskEvent.completedReviewUnlanded": "完了（確認待ち・未Land）",
+    "taskEvent.needsInput": "要対応（ユーザー操作待ち）",
+    "taskEvent.workerMessage": "ワーカーからの連絡",
+    "taskEvent.resumeHintLabel": "再開方法",
     "taskEvent.failed": "失敗",
     "taskEvent.noOutput": "(出力なし)",
     "taskEvent.noChangesLabel": "(変更なし)",
@@ -532,6 +581,8 @@ export const UI_STRINGS = {
     "taskStep.completedNoChanges": "完了・確認待ち (変更なし)",
     "taskStep.completedLandedBranch": "完了・確認待ち (Landed → {branch})",
     "taskStep.completedLanded": "完了・確認待ち (Landed)",
+    "taskStep.needsInput": "要対応: {summary}",
+    "taskStep.needsInputGeneric": "要対応（ユーザー操作待ち）",
     "taskStep.autoLanding": "自動 Land を実行中...",
     "taskStep.autoLandError": "完了・自動 Land エラー",
     "taskStep.interrupted": "中断されました",
@@ -628,6 +679,78 @@ export const UI_STRINGS = {
     "remote.regenerateBtn": "再生成",
     "remote.connectUriLabel": "Android アプリ一括接続 URI（そのまま貼り付け可能）",
     "remote.copyUriBtn": "URI コピー",
+    "remote.manageTailnetNodesBtn": "他の Tailnet 端末へ接続・管理",
+
+    // Tailnet Multi-Node Connection
+    "settings.tailnetTabTitle": "Tailnet 端末",
+    "tailnet.title": "Tailnet 複数端末接続（Tailscale）",
+    "tailnet.desc":
+      "同一 Tailnet 上にある複数の Conductor 端末（MagicDNS 名・Tailscale IP・ポート）を登録し、ワンクリックで接続先を切り替えてチャットやタスクをリアルタイム操作できます。",
+    "tailnet.activeTargetLabel": "現在の接続先",
+    "tailnet.localNodeLabel": "この端末（Local）",
+    "tailnet.localBadge": "ローカル",
+    "tailnet.remoteBadge": "リモート",
+    "tailnet.connectedBadge": "接続中",
+    "tailnet.connectingBadge": "接続中…",
+    "tailnet.reconnectingBadge": "再接続中…",
+    "tailnet.authErrorBadge": "認証エラー",
+    "tailnet.offlineBadge": "オフライン",
+    "tailnet.onlineBadge": "オンライン",
+    "tailnet.checkingBadge": "確認中…",
+    "tailnet.unknownBadge": "未確認",
+    "tailnet.switchToLocalBtn": "ローカルへ戻る",
+    "tailnet.connectBtn": "接続",
+    "tailnet.reconnectBtn": "再接続",
+    "tailnet.checkHealthBtn": "疎通確認",
+    "tailnet.checkAllBtn": "すべて疎通確認",
+    "tailnet.discoverBtn": "Tailnet をスキャン",
+    "tailnet.discoveringBtn": "スキャン中…",
+    "tailnet.editBtn": "編集",
+    "tailnet.deleteBtn": "削除",
+    "tailnet.registeredNodesTitle": "接続先端末一覧",
+    "tailnet.noNodesHint":
+      "まだリモート端末が登録されていません。下のフォームまたは Tailnet スキャンから端末を追加してください。",
+    "tailnet.discoveredPeersTitle": "Tailnet 上で検出された端末",
+    "tailnet.discoveredPeersEmpty":
+      "「Tailnet をスキャン」を押すと tailscale status から同一 Tailnet 内の端末を取得します。",
+    "tailnet.discoveredPeersCount": "{count} 台検出",
+    "tailnet.peerAlreadyRegistered": "登録済み",
+    "tailnet.peerPrefillBtn": "フォームに入力",
+    "tailnet.peerOnline": "オンライン",
+    "tailnet.peerOffline": "オフライン",
+    "tailnet.formAddTitle": "Tailnet 端末を追加",
+    "tailnet.formEditTitle": "Tailnet 端末を編集",
+    "tailnet.uriImportLabel": "接続 URI / JSON から一括入力（任意）",
+    "tailnet.uriImportPlaceholder": "conductor://connect?url=http://100.x.x.x:4789&token=...",
+    "tailnet.uriImportBtn": "読み込む",
+    "tailnet.uriImportInvalid": "conductor://connect または JSON 形式の接続 URI を入力してください。",
+    "tailnet.labelField": "表示ラベル",
+    "tailnet.labelPlaceholder": "例: Mac Studio (自宅)",
+    "tailnet.schemeField": "スキーム",
+    "tailnet.hostField": "MagicDNS 名 / Tailscale IP",
+    "tailnet.hostPlaceholder": "例: mac-studio.tail1234.ts.net または 100.64.0.12",
+    "tailnet.portField": "ポート",
+    "tailnet.tokenField": "Bearer Token",
+    "tailnet.tokenPlaceholder": "接続先端末の Remote Bridge Bearer Token",
+    "tailnet.tokenKeepHint": "空欄のまま保存すると既存のトークンを維持します。",
+    "tailnet.allowNonTailnetLabel": "Tailnet 境界外の外部ホストへの接続を明示的に許可する",
+    "tailnet.outsideBoundaryWarning":
+      "このホストは Tailscale（100.64.0.0/10・*.ts.net 等）および LAN の外側に判定されます。意図した接続先の場合のみ許可してください。",
+    "tailnet.saveAndCheckBtn": "保存して疎通確認",
+    "tailnet.updateBtn": "更新",
+    "tailnet.cancelBtn": "キャンセル",
+    "tailnet.switcherAria": "接続先端末を切り替え",
+    "tailnet.switcherManageBtn": "Tailnet 端末を管理…",
+    "tailnet.switcherLocalSubtitle": "この Mac 上の Conductor",
+    "tailnet.remoteBannerTitle": "リモート端末に接続中: {label}",
+    "tailnet.hostKindTailscaleIp": "Tailscale IP",
+    "tailnet.hostKindTailscaleIpv6": "Tailscale IPv6",
+    "tailnet.hostKindMagicDns": "MagicDNS",
+    "tailnet.hostKindLan": "LAN",
+    "tailnet.hostKindLoopback": "Loopback",
+    "tailnet.hostKindExternal": "外部ホスト",
+    "tailnet.tokenConfigured": "トークン設定済み",
+    "tailnet.latencyMs": "{ms}ms",
 
     // Usage & Quota Dashboard
     "usage.periodAria": "集計期間",
@@ -715,6 +838,28 @@ export const UI_STRINGS = {
     "usage.subscriptionNoteAfterCode": " を返したターンは実測値を使用します）。",
     "usage.resetBtn": "履歴をリセット",
     "usage.resetConfirmBtn": "リセット実行",
+
+    // Per-Chat Token & Cache Usage Indicator
+    "chatUsage.pillAria": "このチャットのトークン使用量とキャッシュヒット率",
+    "chatUsage.popoverTitle": "このチャットの使用量",
+    "chatUsage.turnsCount": "{count} ターン",
+    "chatUsage.unmeasuredBadge": "未計測 {count}",
+    "chatUsage.liveBadge": "計測中",
+    "chatUsage.cacheHitRateLabel": "キャッシュヒット率",
+    "chatUsage.totalLabel": "合計",
+    "chatUsage.inputTotalLabel": "入力合計",
+    "chatUsage.cachedLabel": "キャッシュ",
+    "chatUsage.uncachedLabel": "非キャッシュ",
+    "chatUsage.cacheWriteLabel": "キャッシュ書込",
+    "chatUsage.outputLabel": "出力",
+    "chatUsage.reasoningLabel": "推論",
+    "chatUsage.costLabel": "利用料",
+    "chatUsage.recentTurnsTitle": "直近ターン",
+    "chatUsage.turnNumber": "#{num}",
+    "chatUsage.emptyUnmeasured": "未計測",
+    "chatUsage.emptyNoTurns": "まだ応答がありません",
+    "chatUsage.emptyLegacyHint": "使用量未対応の応答のみ ({count} ターン)",
+    "chatUsage.openFullUsage": "全体の使用量を開く",
 
     // App Updates (GitHub Releases)
     "chat.settingsTitleWithUpdate": "設定（新しいアップデート {tag} があります）",
@@ -850,6 +995,118 @@ export const UI_STRINGS = {
     "settings.subagentsTierFast": "高速・軽量 (fast)",
     "settings.subagentsTierStrong": "高精度 (strong)",
     "settings.subagentsResetUnlimited": "すべて無制限に戻す",
+
+    // Inbox & Scheduled Agent Jobs
+    "inbox.headerPillLabel": "Inbox",
+    "inbox.headerPillTitle": "汎用 Inbox と定期巡回ジョブを開く (⌘⇧I)",
+    "inbox.modalTitle": "Inbox & 定期巡回ジョブ",
+    "inbox.modalSubtitle": "優先度順に集約された対応候補と汎用スケジュールジョブを管理します",
+    "inbox.tabInbox": "Inbox",
+    "inbox.tabJobs": "定期巡回ジョブ",
+    "inbox.kpiOpen": "未対応",
+    "inbox.kpiHigh": "高優先度",
+    "inbox.kpiConverted": "タスク化済み",
+    "inbox.kpiDone": "完了 / 無視",
+    "inbox.filterStatusAll": "すべて",
+    "inbox.filterStatusOpen": "未対応",
+    "inbox.filterStatusConverted": "タスク化済み",
+    "inbox.filterStatusDone": "完了",
+    "inbox.filterStatusDismissed": "無視",
+    "inbox.filterPriorityAll": "全優先度",
+    "inbox.priorityHigh": "高",
+    "inbox.priorityMedium": "中",
+    "inbox.priorityLow": "低",
+    "inbox.filterSourceAll": "全ソース",
+    "inbox.searchPlaceholder": "タイトル・要約・送信者・ソースで検索...",
+    "inbox.addManualBtn": "手動追加",
+    "inbox.runAllEnabledJobsBtn": "有効ジョブを実行",
+    "inbox.openJobsTabBtn": "定期巡回ジョブを設定",
+    "inbox.emptyTitle": "表示できる Inbox 項目はありません",
+    "inbox.emptyDesc":
+      "定期巡回ジョブを設定するか、エージェントから MCP ツール upsert_inbox_item を呼び出すと、対応が必要なタスクが優先度順にここへ集約されます。",
+    "inbox.emptyFilteredDesc": "現在のフィルタ条件に一致する項目がありません。",
+    "inbox.clearFiltersBtn": "フィルタをリセット",
+    "inbox.openOriginalUrl": "元URLを開く",
+    "inbox.openInAppBrowser": "右ブラウザで開く",
+    "inbox.convertToTaskBtn": "タスク化して実行",
+    "inbox.convertingBtn": "起動中...",
+    "inbox.openLinkedTaskBtn": "タスク {code} を開く",
+    "inbox.projectGeneral": "General（プロジェクトなし）",
+    "inbox.markDone": "完了",
+    "inbox.markDismissed": "無視",
+    "inbox.reopen": "未対応に戻す",
+    "inbox.dueLabel": "期限: {due}",
+    "inbox.overdueBadge": "期限超過",
+    "inbox.lastSeen": "最終確認: {time}",
+    "inbox.manualFormTitle": "Inbox 項目を手動追加",
+    "inbox.fieldTitle": "タイトル",
+    "inbox.fieldTitlePlaceholder": "例: API 設計レビューへの返信",
+    "inbox.fieldSource": "ソース",
+    "inbox.fieldSourcePlaceholder": "例: Slack, Teams, Outlook, GitHub",
+    "inbox.fieldPriority": "優先度",
+    "inbox.fieldSender": "送信者（任意）",
+    "inbox.fieldChannel": "チャンネル / 場所（任意）",
+    "inbox.fieldDueAt": "期限（任意・ISO日付など）",
+    "inbox.fieldSourceUrl": "元メッセージ URL（任意）",
+    "inbox.fieldSummary": "要約 / 背景",
+    "inbox.fieldSummaryPlaceholder": "対応内容や背景メモ",
+    "inbox.fieldSuggestedPrompt": "タスク化時の作業指示（任意）",
+    "inbox.fieldSuggestedPromptPlaceholder": "ワンクリックで Agent Task 化した際にワーカーへ渡す指示",
+    "inbox.saveItemBtn": "追加する",
+
+    // Scheduled Jobs
+    "jobs.newJobBtn": "新規ジョブを作成",
+    "jobs.templatesHeading": "テンプレートから作成",
+    "jobs.templatesHint":
+      "Conductor 本体は特定サービスや OAuth に依存しません。実行プロンプトから手元のスキル・CLI・MCP を呼び出し、upsert_inbox_item へ登録します。",
+    "jobs.useTemplateBtn": "このテンプレートを使う",
+    "jobs.emptyTitle": "定期巡回ジョブはまだありません",
+    "jobs.emptyDesc":
+      "上のテンプレートまたは「新規ジョブを作成」から、任意のプロンプトを定期実行して Inbox を自動更新できます。",
+    "jobs.statusIdle": "待機中",
+    "jobs.statusRunning": "実行中",
+    "jobs.statusSuccess": "成功",
+    "jobs.statusError": "エラー",
+    "jobs.scheduleEveryMin": "{minutes}分ごと",
+    "jobs.scheduleCron": "Cron: {expr}",
+    "jobs.runNowBtn": "今すぐ実行",
+    "jobs.stopRunBtn": "停止",
+    "jobs.editBtn": "編集",
+    "jobs.duplicateBtn": "複製",
+    "jobs.enabledLabel": "有効",
+    "jobs.disabledLabel": "無効",
+    "jobs.lastRun": "最終実行: {time}",
+    "jobs.neverRun": "未実行",
+    "jobs.nextRun": "次回予定: {time}",
+    "jobs.upsertedCount": "更新: {count}件",
+    "jobs.runCount": "累計 {count}回",
+    "jobs.editorCreateTitle": "定期巡回ジョブを作成",
+    "jobs.editorEditTitle": "定期巡回ジョブを編集",
+    "jobs.fieldName": "ジョブ名",
+    "jobs.fieldNamePlaceholder": "例: 平日朝のメッセージ巡回",
+    "jobs.fieldDescription": "説明（任意）",
+    "jobs.fieldDescriptionPlaceholder": "このジョブの役割メモ",
+    "jobs.fieldScheduleKind": "スケジュール方式",
+    "jobs.scheduleKindInterval": "一定間隔（分）",
+    "jobs.scheduleKindCron": "Cron 式（5フィールド）",
+    "jobs.fieldIntervalMinutes": "実行間隔（分）",
+    "jobs.fieldCronExpression": "Cron 式（分 時 日 月 曜日）",
+    "jobs.cronValidNext": "次回実行予定: {time}",
+    "jobs.cronInvalid": "Cron 式が無効です: {error}",
+    "jobs.fieldProject": "対象プロジェクト（任意）",
+    "jobs.fieldProvider": "実行プロバイダ",
+    "jobs.providerDefault": "既定のワーカー設定を使用",
+    "jobs.fieldPrompt": "実行プロンプト",
+    "jobs.fieldPromptPlaceholder":
+      "手元のスキル・CLI・MCP で情報を確認し、対応が必要な項目を `upsert_inbox_item` で登録してください...",
+    "jobs.mcpHint":
+      "利用可能な Inbox MCP ツール: upsert_inbox_item / list_inbox_items / update_inbox_item / delete_inbox_item",
+    "jobs.saveJobBtn": "ジョブを保存",
+    "jobs.preset15m": "15分ごと",
+    "jobs.preset30m": "30分ごと",
+    "jobs.preset60m": "1時間ごと",
+    "jobs.presetWorkdays30m": "平日 9-19時 30分毎",
+    "jobs.presetWeekday9am": "平日 朝9時",
   },
   en: {
     // Common & App
@@ -873,6 +1130,7 @@ export const UI_STRINGS = {
     // Task status & actions
     "taskStatus.queued": "Queued",
     "taskStatus.running": "Running",
+    "taskStatus.needs_input": "Action Needed",
     "taskStatus.needs_review": "Needs Review",
     "taskStatus.done": "Completed",
     "taskStatus.failed": "Failed",
@@ -882,10 +1140,23 @@ export const UI_STRINGS = {
     "task.reopenTitle": "Reopen task",
     "task.doneBadge": "Completed",
     "task.runningBadge": "Running",
+    "task.needsInputBadge": "Action Needed",
+    "task.workerMessageBadge": "Worker Update",
     "task.unlandedBadge": "Unlanded",
+    "task.replyToResume": "Reply to resume",
+    "task.replyShort": "Reply",
+    "task.replyToResumeTitle": "Mention this task in chat to reply and resume",
+    "taskUserActionKind.login": "Login Required",
+    "taskUserActionKind.mfa": "MFA / Verification",
+    "taskUserActionKind.approval": "Approval Needed",
+    "taskUserActionKind.decision": "Decision Needed",
+    "taskUserActionKind.manual_step": "Manual Step",
+    "taskUserActionKind.other": "User Action",
     "task.blockedRunning": "Cannot mark a running task as done. Stop the worker first.",
     "task.blockedUnlanded":
       "Cannot mark as done while unlanded changes remain. Land the changes (or remove the worktree) first.",
+    "task.doneRecheckErrorTitle":
+      "Re-checks parent repo state and marks done if already merged or auto-landable",
 
     // TaskSidebar & Questions
     "sidebar.tasks": "Tasks",
@@ -902,6 +1173,18 @@ export const UI_STRINGS = {
     "sidebar.mentionInChat": "Mention in chat",
     "sidebar.removeFromList": "Remove from list",
     "sidebar.noMatchingProjects": "No matching projects",
+    "sidebar.projectFilterMoreLabel": "+{count}",
+    "sidebar.projectFilterMoreTitle": "Show and search {count} more projects",
+    "sidebar.projectFilterMoreAria": "Open project filter list ({count} more)",
+    "sidebar.projectFilterPopoverAria": "Filter tasks by project",
+    "sidebar.projectFilterClearProjectTitle": "Clear {name} filter and show all tasks",
+    "sidebar.projectFilterSelectProjectTitle": "Filter by {name} ({active} active / {total} total)",
+    "sidebar.projectFilterTasksSection": "With Tasks",
+    "sidebar.projectFilterOtherProjectsSection": "Other Projects",
+    "sidebar.projectFilterAllTasksTitle": "Show all projects ({count} tasks)",
+    "sidebar.projectFilterActiveBadgeTitle": "{active} active / {total} total",
+    "sidebar.projectFilterTotalBadgeTitle": "{total} tasks",
+    "sidebar.projectFilterShowAllBtn": "Show all projects",
     "sidebar.noTasksTitle": "No tasks yet",
     "sidebar.noTasksDescription":
       "Mention a project in chat to start a background worker — tasks will appear here automatically.",
@@ -911,7 +1194,12 @@ export const UI_STRINGS = {
     "sidebar.groupByProjectOffTitle": "Group by project: OFF (click to group by project)",
     "sidebar.groupByProjectAria": "Toggle grouping tasks by project",
     "sidebar.projectGroupRunningTitle": "{count} running",
+    "sidebar.projectGroupNeedsInputTitle": "{count} need action",
     "sidebar.projectGroupReviewTitle": "{count} needs review",
+    "sidebar.needsInputFilter": "Action Needed",
+    "sidebar.needsInputFilterTitle": "Show only tasks waiting for user action",
+    "sidebar.needsInputBadgeTitle": "{count} task(s) waiting for your action (click to filter)",
+    "sidebar.noMatchingNeedsInput": "No tasks waiting for user action",
     "sidebar.projectGroupTotalTitle": "{count} tasks",
     "sidebar.projectGroupMatchTitle": "{filtered} of {total} matched",
     "sidebar.projectGroupExpandTitle": "Expand tasks for {name}",
@@ -1060,7 +1348,7 @@ export const UI_STRINGS = {
     "inspector.pushPrNoGhTitle": "Push branch (push only if gh CLI is not available)",
     "inspector.recheckLandBtn": "Re-check Land",
     "inspector.recheckLandTitle":
-      "Re-check whether this worktree is already merged into the base/parent branch or has no diff",
+      "Re-check whether this worktree is already merged or has no diff (and retry local auto-land if the parent repo is now clean)",
     "inspector.recheckingLand": "Checking...",
     "inspector.forceDoneBtn": "Force Done",
     "inspector.forceDoneTitle":
@@ -1068,6 +1356,12 @@ export const UI_STRINGS = {
     "inspector.deleteWorktree": "Remove Worktree",
     "inspector.summary": "Summary",
     "inspector.latestOutput": "Latest Worker Output",
+    "inspector.finalReport": "Final Report",
+    "inspector.liveProgress": "Live Progress",
+    "inspector.streamingNow": "Streaming...",
+    "inspector.progressLogSummary": "Progress log ({count})",
+    "inspector.progressLogExpandAria": "Expand progress log",
+    "inspector.progressLogCollapseAria": "Collapse progress log",
     "inspector.activityLog": "Activity Log ({count})",
     "inspector.toolLogSummary": "Tool execution log ({count} total: {breakdown})",
     "inspector.toolLogSummaryEmptyBreakdown": "Tool execution log ({count} total)",
@@ -1075,6 +1369,10 @@ export const UI_STRINGS = {
     "inspector.toolLogExpandAria": "Expand tool execution log",
     "inspector.toolLogCollapseAria": "Collapse tool execution log",
     "inspector.openInBrowser": "Open in Browser",
+    "inspector.userActionHeading": "User Action Required",
+    "inspector.userActionDefaultSummary": "The worker paused and is waiting for your action or decision.",
+    "inspector.userActionResumeHint": "How to resume",
+    "inspector.replyInChat": "Reply & Resume in Chat",
 
     // SettingsModal
     "settings.title": "Conductor Settings",
@@ -1284,6 +1582,9 @@ export const UI_STRINGS = {
     // Main-process TaskEvent & currentStep labels
     "taskEvent.completedReview": "Completed (Needs Review)",
     "taskEvent.completedReviewUnlanded": "Completed (Needs Review · Unlanded)",
+    "taskEvent.needsInput": "Action Needed (Waiting for User)",
+    "taskEvent.workerMessage": "Message from Worker",
+    "taskEvent.resumeHintLabel": "How to resume",
     "taskEvent.failed": "Failed",
     "taskEvent.noOutput": "(no output)",
     "taskEvent.noChangesLabel": "(no changes)",
@@ -1300,6 +1601,8 @@ export const UI_STRINGS = {
     "taskStep.completedNoChanges": "Completed · Needs Review (no changes)",
     "taskStep.completedLandedBranch": "Completed · Needs Review (Landed → {branch})",
     "taskStep.completedLanded": "Completed · Needs Review (Landed)",
+    "taskStep.needsInput": "Action needed: {summary}",
+    "taskStep.needsInputGeneric": "Waiting for user action",
     "taskStep.autoLanding": "Auto-landing changes...",
     "taskStep.autoLandError": "Completed · Auto-land error",
     "taskStep.interrupted": "Interrupted",
@@ -1396,6 +1699,78 @@ export const UI_STRINGS = {
     "remote.regenerateBtn": "Regenerate",
     "remote.connectUriLabel": "Android One-Paste Connect URI",
     "remote.copyUriBtn": "Copy URI",
+    "remote.manageTailnetNodesBtn": "Connect & Manage Tailnet Nodes",
+
+    // Tailnet Multi-Node Connection
+    "settings.tailnetTabTitle": "Tailnet Nodes",
+    "tailnet.title": "Tailnet Multi-Node Connection (Tailscale)",
+    "tailnet.desc":
+      "Register multiple Conductor hosts across your Tailnet (MagicDNS, Tailscale IP, port) and switch active targets in one click for real-time chat and task control.",
+    "tailnet.activeTargetLabel": "Active Target",
+    "tailnet.localNodeLabel": "This Device (Local)",
+    "tailnet.localBadge": "Local",
+    "tailnet.remoteBadge": "Remote",
+    "tailnet.connectedBadge": "Connected",
+    "tailnet.connectingBadge": "Connecting...",
+    "tailnet.reconnectingBadge": "Reconnecting...",
+    "tailnet.authErrorBadge": "Auth Error",
+    "tailnet.offlineBadge": "Offline",
+    "tailnet.onlineBadge": "Online",
+    "tailnet.checkingBadge": "Checking...",
+    "tailnet.unknownBadge": "Unchecked",
+    "tailnet.switchToLocalBtn": "Back to Local",
+    "tailnet.connectBtn": "Connect",
+    "tailnet.reconnectBtn": "Reconnect",
+    "tailnet.checkHealthBtn": "Health Check",
+    "tailnet.checkAllBtn": "Check All",
+    "tailnet.discoverBtn": "Scan Tailnet",
+    "tailnet.discoveringBtn": "Scanning...",
+    "tailnet.editBtn": "Edit",
+    "tailnet.deleteBtn": "Delete",
+    "tailnet.registeredNodesTitle": "Target Devices",
+    "tailnet.noNodesHint":
+      "No remote Tailnet nodes registered yet. Add a host below or scan your Tailnet peers.",
+    "tailnet.discoveredPeersTitle": "Discovered Tailnet Peers",
+    "tailnet.discoveredPeersEmpty":
+      "Click Scan Tailnet to discover peers in your Tailnet via tailscale status.",
+    "tailnet.discoveredPeersCount": "{count} peers found",
+    "tailnet.peerAlreadyRegistered": "Registered",
+    "tailnet.peerPrefillBtn": "Prefill Form",
+    "tailnet.peerOnline": "Online",
+    "tailnet.peerOffline": "Offline",
+    "tailnet.formAddTitle": "Add Tailnet Node",
+    "tailnet.formEditTitle": "Edit Tailnet Node",
+    "tailnet.uriImportLabel": "Quick Import Connect URI / JSON (optional)",
+    "tailnet.uriImportPlaceholder": "conductor://connect?url=http://100.x.x.x:4789&token=...",
+    "tailnet.uriImportBtn": "Import",
+    "tailnet.uriImportInvalid": "Enter a valid conductor://connect URI or JSON pairing payload.",
+    "tailnet.labelField": "Display Label",
+    "tailnet.labelPlaceholder": "e.g. Mac Studio (Home)",
+    "tailnet.schemeField": "Scheme",
+    "tailnet.hostField": "MagicDNS Hostname / Tailscale IP",
+    "tailnet.hostPlaceholder": "e.g. mac-studio.tail1234.ts.net or 100.64.0.12",
+    "tailnet.portField": "Port",
+    "tailnet.tokenField": "Bearer Token",
+    "tailnet.tokenPlaceholder": "Remote Bridge Bearer Token from the target device",
+    "tailnet.tokenKeepHint": "Leave blank while editing to keep the saved token.",
+    "tailnet.allowNonTailnetLabel": "Explicitly allow connecting to a host outside the Tailnet boundary",
+    "tailnet.outsideBoundaryWarning":
+      "This host appears outside Tailscale (100.64.0.0/10, *.ts.net) and private LAN ranges. Only allow if this destination is intentional.",
+    "tailnet.saveAndCheckBtn": "Save & Check Health",
+    "tailnet.updateBtn": "Update",
+    "tailnet.cancelBtn": "Cancel",
+    "tailnet.switcherAria": "Switch active Conductor target device",
+    "tailnet.switcherManageBtn": "Manage Tailnet Nodes...",
+    "tailnet.switcherLocalSubtitle": "Local Conductor instance",
+    "tailnet.remoteBannerTitle": "Connected to remote device: {label}",
+    "tailnet.hostKindTailscaleIp": "Tailscale IP",
+    "tailnet.hostKindTailscaleIpv6": "Tailscale IPv6",
+    "tailnet.hostKindMagicDns": "MagicDNS",
+    "tailnet.hostKindLan": "LAN",
+    "tailnet.hostKindLoopback": "Loopback",
+    "tailnet.hostKindExternal": "External",
+    "tailnet.tokenConfigured": "Token saved",
+    "tailnet.latencyMs": "{ms}ms",
 
     // Usage & Quota Dashboard
     "usage.periodAria": "Usage period",
@@ -1483,6 +1858,28 @@ export const UI_STRINGS = {
     "usage.subscriptionNoteAfterCode": " use the exact reported cost).",
     "usage.resetBtn": "Reset History",
     "usage.resetConfirmBtn": "Confirm Reset",
+
+    // Per-Chat Token & Cache Usage Indicator
+    "chatUsage.pillAria": "Token usage and cache hit rate for this chat",
+    "chatUsage.popoverTitle": "Chat Usage",
+    "chatUsage.turnsCount": "{count} turns",
+    "chatUsage.unmeasuredBadge": "{count} unmeasured",
+    "chatUsage.liveBadge": "Live",
+    "chatUsage.cacheHitRateLabel": "Cache Hit Rate",
+    "chatUsage.totalLabel": "Total",
+    "chatUsage.inputTotalLabel": "Input",
+    "chatUsage.cachedLabel": "Cached",
+    "chatUsage.uncachedLabel": "Uncached",
+    "chatUsage.cacheWriteLabel": "Cache Write",
+    "chatUsage.outputLabel": "Output",
+    "chatUsage.reasoningLabel": "Reasoning",
+    "chatUsage.costLabel": "Cost",
+    "chatUsage.recentTurnsTitle": "Recent Turns",
+    "chatUsage.turnNumber": "#{num}",
+    "chatUsage.emptyUnmeasured": "Unmeasured",
+    "chatUsage.emptyNoTurns": "No replies yet",
+    "chatUsage.emptyLegacyHint": "No usage reported ({count} turns)",
+    "chatUsage.openFullUsage": "Open Full Usage",
 
     // App Updates (GitHub Releases)
     "chat.settingsTitleWithUpdate": "Settings (Update {tag} available)",
@@ -1618,6 +2015,118 @@ export const UI_STRINGS = {
     "settings.subagentsTierFast": "Fast (fast)",
     "settings.subagentsTierStrong": "Strong (strong)",
     "settings.subagentsResetUnlimited": "Reset all limits to unlimited",
+
+    // Inbox & Scheduled Agent Jobs
+    "inbox.headerPillLabel": "Inbox",
+    "inbox.headerPillTitle": "Open generic Inbox & Scheduled Jobs (⌘⇧I)",
+    "inbox.modalTitle": "Inbox & Scheduled Jobs",
+    "inbox.modalSubtitle": "Review prioritized action items and manage generic scheduled agent jobs",
+    "inbox.tabInbox": "Inbox",
+    "inbox.tabJobs": "Scheduled Jobs",
+    "inbox.kpiOpen": "Open",
+    "inbox.kpiHigh": "High Priority",
+    "inbox.kpiConverted": "Converted",
+    "inbox.kpiDone": "Done / Dismissed",
+    "inbox.filterStatusAll": "All",
+    "inbox.filterStatusOpen": "Open",
+    "inbox.filterStatusConverted": "Converted",
+    "inbox.filterStatusDone": "Done",
+    "inbox.filterStatusDismissed": "Dismissed",
+    "inbox.filterPriorityAll": "All Priorities",
+    "inbox.priorityHigh": "High",
+    "inbox.priorityMedium": "Medium",
+    "inbox.priorityLow": "Low",
+    "inbox.filterSourceAll": "All Sources",
+    "inbox.searchPlaceholder": "Search by title, summary, sender, or source...",
+    "inbox.addManualBtn": "Add Item",
+    "inbox.runAllEnabledJobsBtn": "Run Enabled Jobs",
+    "inbox.openJobsTabBtn": "Configure Scheduled Jobs",
+    "inbox.emptyTitle": "No Inbox items to display",
+    "inbox.emptyDesc":
+      "Configure a scheduled job or call Conductor's upsert_inbox_item MCP tool from any agent to collect prioritized action items here.",
+    "inbox.emptyFilteredDesc": "No items match the current filter criteria.",
+    "inbox.clearFiltersBtn": "Reset Filters",
+    "inbox.openOriginalUrl": "Open Source URL",
+    "inbox.openInAppBrowser": "Open in Right Browser",
+    "inbox.convertToTaskBtn": "Start Agent Task",
+    "inbox.convertingBtn": "Starting...",
+    "inbox.openLinkedTaskBtn": "Open Task {code}",
+    "inbox.projectGeneral": "General (No Project)",
+    "inbox.markDone": "Done",
+    "inbox.markDismissed": "Dismiss",
+    "inbox.reopen": "Reopen",
+    "inbox.dueLabel": "Due: {due}",
+    "inbox.overdueBadge": "Overdue",
+    "inbox.lastSeen": "Last seen: {time}",
+    "inbox.manualFormTitle": "Add Inbox Item Manually",
+    "inbox.fieldTitle": "Title",
+    "inbox.fieldTitlePlaceholder": "e.g. Reply to API design review",
+    "inbox.fieldSource": "Source",
+    "inbox.fieldSourcePlaceholder": "e.g. Slack, Teams, Outlook, GitHub",
+    "inbox.fieldPriority": "Priority",
+    "inbox.fieldSender": "Sender (optional)",
+    "inbox.fieldChannel": "Channel / Location (optional)",
+    "inbox.fieldDueAt": "Due Date (optional ISO date)",
+    "inbox.fieldSourceUrl": "Source Message URL (optional)",
+    "inbox.fieldSummary": "Summary / Context",
+    "inbox.fieldSummaryPlaceholder": "Background details and required action",
+    "inbox.fieldSuggestedPrompt": "Worker Prompt on Task Conversion (optional)",
+    "inbox.fieldSuggestedPromptPlaceholder": "Instructions passed to the worker when converted to an Agent Task",
+    "inbox.saveItemBtn": "Add to Inbox",
+
+    // Scheduled Jobs
+    "jobs.newJobBtn": "New Job",
+    "jobs.templatesHeading": "Start from a Template",
+    "jobs.templatesHint":
+      "Conductor stays 100% service-agnostic with zero OAuth coupling. Prompts invoke your local skills, CLIs, or MCP servers and upsert results via upsert_inbox_item.",
+    "jobs.useTemplateBtn": "Use Template",
+    "jobs.emptyTitle": "No scheduled jobs yet",
+    "jobs.emptyDesc":
+      "Pick a starter template above or create a custom job to run an agent prompt periodically and keep your Inbox updated.",
+    "jobs.statusIdle": "Idle",
+    "jobs.statusRunning": "Running",
+    "jobs.statusSuccess": "Success",
+    "jobs.statusError": "Error",
+    "jobs.scheduleEveryMin": "Every {minutes}m",
+    "jobs.scheduleCron": "Cron: {expr}",
+    "jobs.runNowBtn": "Run Now",
+    "jobs.stopRunBtn": "Stop",
+    "jobs.editBtn": "Edit",
+    "jobs.duplicateBtn": "Duplicate",
+    "jobs.enabledLabel": "Enabled",
+    "jobs.disabledLabel": "Disabled",
+    "jobs.lastRun": "Last run: {time}",
+    "jobs.neverRun": "Never run",
+    "jobs.nextRun": "Next run: {time}",
+    "jobs.upsertedCount": "Upserted: {count}",
+    "jobs.runCount": "{count} runs",
+    "jobs.editorCreateTitle": "Create Scheduled Job",
+    "jobs.editorEditTitle": "Edit Scheduled Job",
+    "jobs.fieldName": "Job Name",
+    "jobs.fieldNamePlaceholder": "e.g. Weekday Morning Message Triage",
+    "jobs.fieldDescription": "Description (optional)",
+    "jobs.fieldDescriptionPlaceholder": "Short note on what this job collects",
+    "jobs.fieldScheduleKind": "Schedule Type",
+    "jobs.scheduleKindInterval": "Interval (minutes)",
+    "jobs.scheduleKindCron": "Cron Expression (5-field)",
+    "jobs.fieldIntervalMinutes": "Interval (minutes)",
+    "jobs.fieldCronExpression": "Cron Expression (min hour dom month dow)",
+    "jobs.cronValidNext": "Next scheduled run: {time}",
+    "jobs.cronInvalid": "Invalid cron expression: {error}",
+    "jobs.fieldProject": "Target Project (optional)",
+    "jobs.fieldProvider": "Agent Provider",
+    "jobs.providerDefault": "Use default worker provider",
+    "jobs.fieldPrompt": "Execution Prompt",
+    "jobs.fieldPromptPlaceholder":
+      "Inspect your local skills, CLIs, or MCP tools and call `upsert_inbox_item` for actionable items...",
+    "jobs.mcpHint":
+      "Available Inbox MCP tools: upsert_inbox_item / list_inbox_items / update_inbox_item / delete_inbox_item",
+    "jobs.saveJobBtn": "Save Job",
+    "jobs.preset15m": "Every 15m",
+    "jobs.preset30m": "Every 30m",
+    "jobs.preset60m": "Hourly",
+    "jobs.presetWorkdays30m": "Weekdays 9–19h / 30m",
+    "jobs.presetWeekday9am": "Weekdays 9:00 AM",
   },
 } as const satisfies Record<UiLocale, Record<string, string>>;
 
@@ -1643,12 +2152,34 @@ export function formatTaskStatusLabel(status: AgentTaskStatus, locale: UiLocale 
       return t(locale, "taskStatus.queued");
     case "running":
       return t(locale, "taskStatus.running");
+    case "needs_input":
+      return t(locale, "taskStatus.needs_input");
     case "needs_review":
       return t(locale, "taskStatus.needs_review");
     case "done":
       return t(locale, "taskStatus.done");
     case "failed":
       return t(locale, "taskStatus.failed");
+  }
+}
+
+export function formatTaskUserActionKindLabel(
+  kind: TaskUserActionKind | undefined,
+  locale: UiLocale = "ja",
+): string {
+  switch (kind) {
+    case "login":
+      return t(locale, "taskUserActionKind.login");
+    case "mfa":
+      return t(locale, "taskUserActionKind.mfa");
+    case "approval":
+      return t(locale, "taskUserActionKind.approval");
+    case "decision":
+      return t(locale, "taskUserActionKind.decision");
+    case "manual_step":
+      return t(locale, "taskUserActionKind.manual_step");
+    default:
+      return t(locale, "taskUserActionKind.other");
   }
 }
 
@@ -1669,6 +2200,10 @@ export function getFriendlyToolLabel(name: string, locale: UiLocale = "ja"): str
         return "Create task";
       case "update_task":
         return "Update task";
+      case "sync_task_land_status":
+        return "Sync task land status";
+      case "land_task":
+        return "Land task worktree";
       case "start_worker":
         return "Start worker";
       case "send_to_worker":
@@ -1695,6 +2230,22 @@ export function getFriendlyToolLabel(name: string, locale: UiLocale = "ja"): str
         return "Capture screenshot";
       case "browser_console_errors":
         return "Check console/network errors";
+      case "request_user_action":
+        return "Request user action";
+      case "send_message_to_chat":
+        return "Send message to chat";
+      case "upsert_inbox_item":
+        return "Upsert Inbox item";
+      case "list_inbox_items":
+        return "List Inbox items";
+      case "update_inbox_item":
+        return "Update Inbox item";
+      case "delete_inbox_item":
+        return "Delete Inbox item";
+      case "list_scheduled_jobs":
+        return "List scheduled jobs";
+      case "run_scheduled_job":
+        return "Run scheduled job";
       default:
         return name;
     }
@@ -1715,6 +2266,10 @@ export function getFriendlyToolLabel(name: string, locale: UiLocale = "ja"): str
       return "タスクを作成";
     case "update_task":
       return "タスクを更新";
+    case "sync_task_land_status":
+      return "Land状態を再確認・同期";
+    case "land_task":
+      return "Worktree を Land";
     case "start_worker":
       return "ワーカーを起動";
     case "send_to_worker":
@@ -1741,6 +2296,22 @@ export function getFriendlyToolLabel(name: string, locale: UiLocale = "ja"): str
       return "ブラウザ画面を撮影";
     case "browser_console_errors":
       return "コンソール/通信エラー確認";
+    case "request_user_action":
+      return "ユーザー対応を依頼";
+    case "send_message_to_chat":
+      return "チャットへ連絡を送信";
+    case "upsert_inbox_item":
+      return "Inbox 項目を登録/更新";
+    case "list_inbox_items":
+      return "Inbox 一覧を取得";
+    case "update_inbox_item":
+      return "Inbox 項目を更新";
+    case "delete_inbox_item":
+      return "Inbox 項目を削除";
+    case "list_scheduled_jobs":
+      return "定期ジョブ一覧を取得";
+    case "run_scheduled_job":
+      return "定期ジョブを実行";
     default:
       return name;
   }

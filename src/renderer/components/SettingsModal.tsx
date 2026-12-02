@@ -16,6 +16,7 @@ import {
   Link2,
   Loader2,
   Mic,
+  Network,
   Power,
   QrCode,
   RefreshCw,
@@ -50,6 +51,10 @@ import type {
   RemoteAccessStatus,
   SubagentGuardrailConfig,
   SubagentModelTier,
+  TailnetNodeMutationResult,
+  TailnetNodeUpsertInput,
+  TailnetStateSnapshot,
+  TailnetSwitchResult,
   UsageBudgetSettings,
   UsageRecord,
 } from "../../shared/types.js";
@@ -67,9 +72,10 @@ import {
   getIntegrationModeOptions,
 } from "../lib/integration-mode.js";
 import { QrCodeSvg } from "./QrCodeSvg.js";
+import { TailnetPanel } from "./TailnetPanel.js";
 import { UsagePanel } from "./UsagePanel.js";
 
-export type SettingsModalTab = "general" | "usage";
+export type SettingsModalTab = "general" | "tailnet" | "usage";
 
 export interface SettingsModalProps {
   defaultIntegrationMode: IntegrationMode;
@@ -78,6 +84,7 @@ export interface SettingsModalProps {
   voiceReadbackEnabled?: boolean;
   voiceAutoSend?: boolean;
   remoteAccess?: RemoteAccessStatus;
+  tailnet?: TailnetStateSnapshot;
   locale?: UiLocale;
   projects: Project[];
   initialTab?: SettingsModalTab;
@@ -100,6 +107,14 @@ export interface SettingsModalProps {
   onSetRemoteAccessPort?: (port: number) => void;
   onRegenerateRemoteAccessToken?: () => void;
   onRefreshRemoteAccessStatus?: () => void;
+  onSelectTailnetNode?: (nodeId: string) => Promise<TailnetSwitchResult | void> | void;
+  onUpsertTailnetNode?: (
+    input: TailnetNodeUpsertInput,
+  ) => Promise<TailnetNodeMutationResult | void> | void;
+  onRemoveTailnetNode?: (nodeId: string) => Promise<TailnetNodeMutationResult | void> | void;
+  onCheckTailnetNodeHealth?: (nodeId: string) => Promise<unknown> | void;
+  onCheckAllTailnetNodesHealth?: () => Promise<unknown> | void;
+  onDiscoverTailnetPeers?: () => Promise<unknown> | void;
   appUpdate?: AppUpdateState | null;
   onCheckForUpdates?: () => void;
   onDownloadAndOpenUpdate?: () => void;
@@ -1676,6 +1691,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   voiceReadbackEnabled = DEFAULT_VOICE_READBACK_ENABLED,
   voiceAutoSend = DEFAULT_VOICE_AUTO_SEND,
   remoteAccess,
+  tailnet,
   locale,
   projects,
   initialTab = "general",
@@ -1698,6 +1714,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onSetRemoteAccessPort,
   onRegenerateRemoteAccessToken,
   onRefreshRemoteAccessStatus,
+  onSelectTailnetNode,
+  onUpsertTailnetNode,
+  onRemoveTailnetNode,
+  onCheckTailnetNodeHealth,
+  onCheckAllTailnetNodesHealth,
+  onDiscoverTailnetPeers,
   appUpdate,
   onCheckForUpdates,
   onDownloadAndOpenUpdate,
@@ -1747,7 +1769,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     >
       <div
         className={`w-full ${
-          activeTab === "usage" ? "max-w-3xl" : "max-w-2xl"
+          activeTab === "usage" || activeTab === "tailnet" ? "max-w-3xl" : "max-w-2xl"
         } max-h-[84vh] flex flex-col rounded-2xl bg-white dark:bg-[#161a22] border border-zinc-200 dark:border-zinc-800 shadow-2xl overflow-hidden`}
         onClick={(e) => e.stopPropagation()}
       >
@@ -1755,13 +1777,17 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         <div className="flex items-center gap-2.5 px-5 py-3.5 border-b border-zinc-200 dark:border-zinc-800">
           {activeTab === "usage" ? (
             <BarChart3 className="w-4 h-4 text-indigo-500 shrink-0" />
+          ) : activeTab === "tailnet" ? (
+            <Network className="w-4 h-4 text-indigo-500 shrink-0" />
           ) : (
             <Settings className="w-4 h-4 text-indigo-500 shrink-0" />
           )}
           <h2 className="text-[15px] font-semibold">
             {activeTab === "usage"
               ? t(activeLocale, "settings.usageTabTitle")
-              : t(activeLocale, "settings.title")}
+              : activeTab === "tailnet"
+                ? t(activeLocale, "settings.tailnetTabTitle")
+                : t(activeLocale, "settings.title")}
           </h2>
 
           <div className="flex-1 flex items-center justify-end gap-2">
@@ -1785,6 +1811,28 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 <Settings className="w-3 h-3" />
                 <span>{t(activeLocale, "settings.generalTab")}</span>
               </button>
+              {tailnet && (
+                <button
+                  type="button"
+                  role="tab"
+                  data-testid="settings-tab-tailnet"
+                  aria-selected={activeTab === "tailnet"}
+                  onClick={() => setActiveTab("tailnet")}
+                  className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-[11.5px] font-medium transition-colors cursor-pointer ${
+                    activeTab === "tailnet"
+                      ? "bg-white dark:bg-zinc-800 text-zinc-900 dark:text-zinc-100 shadow-xs"
+                      : "text-zinc-500 dark:text-zinc-400 hover:text-zinc-800 dark:hover:text-zinc-200"
+                  }`}
+                >
+                  <Network className="w-3 h-3" />
+                  <span>{t(activeLocale, "settings.tailnetTabTitle")}</span>
+                  {tailnet.nodes.length > 0 && (
+                    <span className="px-1.2 py-0.2 rounded-full text-[10px] tabular-nums bg-indigo-500/15 text-indigo-600 dark:text-indigo-300">
+                      {tailnet.nodes.length}
+                    </span>
+                  )}
+                </button>
+              )}
               <button
                 type="button"
                 role="tab"
@@ -1825,6 +1873,17 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               onUpdateBudgets={onUpdateUsageBudgets}
               onRefreshProviderQuotas={onRefreshProviderQuotas}
             />
+          ) : activeTab === "tailnet" && tailnet ? (
+            <TailnetPanel
+              tailnet={tailnet}
+              locale={activeLocale}
+              onSelectNode={onSelectTailnetNode}
+              onUpsertNode={onUpsertTailnetNode}
+              onRemoveNode={onRemoveTailnetNode}
+              onCheckNodeHealth={onCheckTailnetNodeHealth}
+              onCheckAllNodesHealth={onCheckAllTailnetNodesHealth}
+              onDiscoverPeers={onDiscoverTailnetPeers}
+            />
           ) : (
             <>
               {/* App Updates (GitHub Releases) */}
@@ -1863,15 +1922,30 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
               {/* Remote Access / Tailscale Mobile Bridge */}
               {remoteAccess && (
-                <RemoteAccessSettingsSection
-                  remoteAccess={remoteAccess}
-                  locale={activeLocale}
-                  onSetRemoteAccessEnabled={onSetRemoteAccessEnabled}
-                  onSetRemoteAccessPort={onSetRemoteAccessPort}
-                  onRegenerateRemoteAccessToken={onRegenerateRemoteAccessToken}
-                  onRefreshRemoteAccessStatus={onRefreshRemoteAccessStatus}
-                  onOpenExternalUrl={onOpenUpdateReleasePage}
-                />
+                <div className="space-y-3">
+                  <RemoteAccessSettingsSection
+                    remoteAccess={remoteAccess}
+                    locale={activeLocale}
+                    onSetRemoteAccessEnabled={onSetRemoteAccessEnabled}
+                    onSetRemoteAccessPort={onSetRemoteAccessPort}
+                    onRegenerateRemoteAccessToken={onRegenerateRemoteAccessToken}
+                    onRefreshRemoteAccessStatus={onRefreshRemoteAccessStatus}
+                    onOpenExternalUrl={onOpenUpdateReleasePage}
+                  />
+                  {tailnet && (
+                    <div className="flex items-center justify-end">
+                      <button
+                        type="button"
+                        data-testid="remote-access-open-tailnet-nodes"
+                        onClick={() => setActiveTab("tailnet")}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-[11.5px] font-medium bg-indigo-500/10 hover:bg-indigo-500/20 text-indigo-700 dark:text-indigo-300 border border-indigo-500/25 cursor-pointer"
+                      >
+                        <Network className="w-3.5 h-3.5" />
+                        <span>{t(activeLocale, "remote.manageTailnetNodesBtn")}</span>
+                      </button>
+                    </div>
+                  )}
+                </div>
               )}
 
           {/* Global Default Integration Mode */}
@@ -2095,8 +2169,6 @@ const DEFAULT_UI_SUBAGENT_GUARDRAILS: SubagentGuardrailConfig = {
   maxConcurrentGlobal: null,
   maxTotalSpawnsPerTask: null,
   maxNestingDepth: 1,
-  defaultTimeoutMs: 600_000,
-  maxTimeoutMs: 1_200_000,
   inactivityTimeoutMs: 300_000,
   taskBudgetSoftWarnUsd: null,
   taskBudgetHardCapUsd: null,

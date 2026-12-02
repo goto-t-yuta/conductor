@@ -27,6 +27,7 @@ import {
 } from "../shared/voice.js";
 import { speakTextWithFallback, stopAllVoicePlayback } from "./lib/voice-client.js";
 import { ImageLightboxModal } from "./components/ImageLightboxModal.js";
+import { InboxModal, type InboxModalTab } from "./components/InboxModal.js";
 import type { MarkdownOpenedImage } from "./components/MarkdownView.js";
 import type { MarkdownViewerTab } from "./components/MarkdownViewerPane.js";
 import { SettingsModal, type SettingsModalTab } from "./components/SettingsModal.js";
@@ -163,6 +164,7 @@ export const App: React.FC = () => {
   const [selectedProjectId, setSelectedProjectId] = useState<string | null>(null);
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
   const [settingsModalTab, setSettingsModalTab] = useState<SettingsModalTab | null>(null);
+  const [inboxModalTab, setInboxModalTab] = useState<InboxModalTab | null>(null);
   const [appUpdate, setAppUpdate] = useState<AppUpdateState | null>(null);
   const [dismissedUpdateTag, setDismissedUpdateTag] = useState<string | null>(null);
   const [voiceAutoSend, setVoiceAutoSend] = useState<boolean>(() => loadVoiceAutoSend());
@@ -1900,6 +1902,9 @@ export const App: React.FC = () => {
           setDismissedUpdateTag(null);
           setSettingsModalTab("general");
           break;
+        case "open-inbox":
+          setInboxModalTab((prev) => (prev === null ? "inbox" : null));
+          break;
       }
     });
   }, [
@@ -2221,9 +2226,50 @@ export const App: React.FC = () => {
     void window.conductor.refreshProviderQuotas();
   }, []);
 
+  const handleOpenInbox = useCallback(() => {
+    setInboxModalTab("inbox");
+  }, []);
+
   const handleOpenSettings = useCallback(() => {
     setSettingsModalTab("general");
   }, []);
+
+  const handleOpenTailnetSettings = useCallback(() => {
+    setSettingsModalTab("tailnet");
+    void window.conductor.discoverTailnetPeers?.();
+  }, []);
+
+  const handleSelectTailnetNode = useCallback(async (nodeId: string) => {
+    setSelectedTaskId(null);
+    setSelectedProjectId(null);
+    return window.conductor.selectTailnetNode?.(nodeId);
+  }, []);
+
+  const handleUpsertTailnetNode = useCallback(
+    async (input: Parameters<typeof window.conductor.upsertTailnetNode>[0]) =>
+      window.conductor.upsertTailnetNode?.(input),
+    [],
+  );
+
+  const handleRemoveTailnetNode = useCallback(
+    async (nodeId: string) => window.conductor.removeTailnetNode?.(nodeId),
+    [],
+  );
+
+  const handleCheckTailnetNodeHealth = useCallback(
+    async (nodeId: string) => window.conductor.checkTailnetNodeHealth?.(nodeId),
+    [],
+  );
+
+  const handleCheckAllTailnetNodesHealth = useCallback(
+    async () => window.conductor.checkAllTailnetNodesHealth?.(),
+    [],
+  );
+
+  const handleDiscoverTailnetPeers = useCallback(
+    async () => window.conductor.discoverTailnetPeers?.(),
+    [],
+  );
 
   const handleToggleVoiceReadback = useCallback(() => {
     const snap = snapshotRef.current;
@@ -2363,6 +2409,125 @@ export const App: React.FC = () => {
     }
   }, [appUpdate?.latestRelease?.tagName]);
 
+  const selectedTask = useMemo(
+    () =>
+      selectedTaskId && snapshot
+        ? snapshot.tasks.find((t) => t.id === selectedTaskId) ?? null
+        : null,
+    [selectedTaskId, snapshot?.tasks],
+  );
+
+  const selectedTaskProject = useMemo(
+    () =>
+      selectedTask && snapshot
+        ? snapshot.projects.find(
+            (p) =>
+              p.id === selectedTask.projectId ||
+              p.name.toLowerCase() === selectedTask.projectName.toLowerCase(),
+          ) ?? null
+        : null,
+    [selectedTask, snapshot?.projects],
+  );
+
+  const selectedTaskRef = useRef<AgentTask | null>(null);
+  selectedTaskRef.current = selectedTask;
+  const selectedTaskProjectRef = useRef<Project | null>(null);
+  selectedTaskProjectRef.current = selectedTaskProject;
+
+  const handleCloseTaskInspector = useCallback(() => {
+    setSelectedTaskId(null);
+  }, []);
+
+  const handleInspectorUpdateStatus = useCallback(
+    (st: AgentTaskStatus) => {
+      const task = selectedTaskRef.current;
+      if (!task) return;
+      return handleUpdateTaskStatus(task.id, st);
+    },
+    [handleUpdateTaskStatus],
+  );
+
+  const handleInspectorOpenPreviewUrl = useCallback(
+    (url: string) => {
+      const task = selectedTaskRef.current;
+      if (!task) return;
+      void handleOpenUrlInBrowser(url, { task });
+    },
+    [handleOpenUrlInBrowser],
+  );
+
+  const handleInspectorOpenMarkdownFile = useCallback(
+    (target: string, base?: string) => {
+      handleOpenMarkdownFile(target, base, {
+        fallbackProjectId: selectedTaskProjectRef.current?.id ?? null,
+      });
+    },
+    [handleOpenMarkdownFile],
+  );
+
+  const handleInspectorOpenImage = useCallback(
+    (image: MarkdownOpenedImage) => {
+      handleOpenMarkdownImage(image, {
+        projectId: selectedTaskProjectRef.current?.id ?? null,
+      });
+    },
+    [handleOpenMarkdownImage],
+  );
+
+  const handleInspectorMentionInChat = useCallback(() => {
+    const task = selectedTaskRef.current;
+    if (!task) return;
+    handleMentionTask(task);
+  }, [handleMentionTask]);
+
+  const handleInspectorStopWorker = useCallback(() => {
+    const task = selectedTaskRef.current;
+    if (!task) return;
+    void window.conductor.stopTaskWorker(task.id);
+  }, []);
+
+  const handleInspectorLandTask = useCallback((opts?: { createPr?: boolean }) => {
+    const task = selectedTaskRef.current;
+    if (!task) return;
+    return window.conductor.landTask(task.id, opts);
+  }, []);
+
+  const handleInspectorSyncLandStatus = useCallback(() => {
+    const task = selectedTaskRef.current;
+    if (!task) return;
+    return window.conductor.syncTaskLandStatus(task.id);
+  }, []);
+
+  const handleInspectorForceMarkDone = useCallback(() => {
+    const task = selectedTaskRef.current;
+    if (!task) return;
+    return handleUpdateTaskStatus(task.id, "done", { force: true });
+  }, [handleUpdateTaskStatus]);
+
+  const handleInspectorResolveConflictWithAI = useCallback(() => {
+    const task = selectedTaskRef.current;
+    if (!task) return;
+    return window.conductor.resolveTaskConflictWithAI(task.id);
+  }, []);
+
+  const handleInspectorCleanupWorktree = useCallback(async () => {
+    const task = selectedTaskRef.current;
+    if (!task) return;
+    await window.conductor.cleanupTaskWorktree(task.id);
+  }, []);
+
+  const handleInspectorGetSubagentDetail = useCallback((subagentId: string) => {
+    const task = selectedTaskRef.current;
+    if (!task) return Promise.resolve(null);
+    return window.conductor.getSubagentDetail(task.id, subagentId);
+  }, []);
+
+  const handleInspectorCancelSubagent = useCallback((subagentId: string) => {
+    const task = selectedTaskRef.current;
+    if (!task) return;
+    return window.conductor.cancelSubagent(task.id, subagentId);
+  }, []);
+
   if (!snapshot) {
     return (
       <div className="h-full w-full flex items-center justify-center text-[13px] text-zinc-400">
@@ -2370,18 +2535,6 @@ export const App: React.FC = () => {
       </div>
     );
   }
-
-  const selectedTask = selectedTaskId
-    ? snapshot.tasks.find((t) => t.id === selectedTaskId) ?? null
-    : null;
-
-  const selectedTaskProject = selectedTask
-    ? snapshot.projects.find(
-        (p) =>
-          p.id === selectedTask.projectId ||
-          p.name.toLowerCase() === selectedTask.projectName.toLowerCase(),
-      ) ?? null
-    : null;
 
   const selectedTaskColor = selectedTaskProject?.colorHex ?? "#6366F1";
 
@@ -2484,6 +2637,7 @@ export const App: React.FC = () => {
           onOpenImageAttachment={handleOpenImageAttachment}
           onOpenMarkdownImage={handleOpenMarkdownImage}
           onOpenTask={setSelectedTaskId}
+          onMentionTask={handleMentionTask}
           onUpdateTaskStatus={handleUpdateTaskStatus}
           onLandTask={handleLandTask}
           onToggleElementPicker={handleToggleElementPicker}
@@ -2498,8 +2652,12 @@ export const App: React.FC = () => {
           onSetWorkerProvider={handleSetWorkerProvider}
           onSetChatModel={handleSetChatModel}
           onSetWorkerModel={handleSetWorkerModel}
+          onOpenInbox={handleOpenInbox}
           onOpenUsage={handleOpenUsage}
           onOpenSettings={handleOpenSettings}
+          onOpenTailnetSettings={handleOpenTailnetSettings}
+          onSelectTailnetNode={handleSelectTailnetNode}
+          onCheckAllTailnetNodesHealth={handleCheckAllTailnetNodesHealth}
           voiceReadbackEnabled={Boolean(snapshot.voiceReadbackEnabled)}
           isSpeaking={isSpeaking}
           voiceAutoSend={voiceAutoSend}
@@ -2538,7 +2696,10 @@ export const App: React.FC = () => {
               locale={uiLocale}
               isPickingElement={snapshot.isPickingElement}
               hideNativeView={Boolean(
-                selectedTask || settingsModalTab !== null || lightboxImage !== null,
+                selectedTask ||
+                  settingsModalTab !== null ||
+                  inboxModalTab !== null ||
+                  lightboxImage !== null,
               )}
               onNavigateBrowser={handleNavigateBrowserProp}
               onNewBrowserTab={handleNewBrowserTabClick}
@@ -2595,32 +2756,20 @@ export const App: React.FC = () => {
           projectColorHex={selectedTaskColor}
           defaultIntegrationMode={snapshot.defaultIntegrationMode}
           locale={uiLocale}
-          onClose={() => setSelectedTaskId(null)}
-          onUpdateStatus={(st) => handleUpdateTaskStatus(selectedTask.id, st)}
-          onOpenPreviewUrl={(url) => void handleOpenUrlInBrowser(url, { task: selectedTask })}
-          onOpenMarkdownFile={(target, base) =>
-            handleOpenMarkdownFile(target, base, {
-              fallbackProjectId: selectedTaskProject?.id ?? null,
-            })
-          }
-          onOpenImage={(image) =>
-            handleOpenMarkdownImage(image, { projectId: selectedTaskProject?.id ?? null })
-          }
-          onMentionInChat={() => handleMentionTask(selectedTask)}
-          onStopWorker={() => void window.conductor.stopTaskWorker(selectedTask.id)}
-          onLandTask={(opts) => window.conductor.landTask(selectedTask.id, opts)}
-          onSyncLandStatus={() => window.conductor.syncTaskLandStatus(selectedTask.id)}
-          onForceMarkDone={() => handleUpdateTaskStatus(selectedTask.id, "done", { force: true })}
-          onResolveConflictWithAI={() => window.conductor.resolveTaskConflictWithAI(selectedTask.id)}
-          onCleanupWorktree={async () => {
-            await window.conductor.cleanupTaskWorktree(selectedTask.id);
-          }}
-          onGetSubagentDetail={(subagentId) =>
-            window.conductor.getSubagentDetail(selectedTask.id, subagentId)
-          }
-          onCancelSubagent={(subagentId) =>
-            window.conductor.cancelSubagent(selectedTask.id, subagentId)
-          }
+          onClose={handleCloseTaskInspector}
+          onUpdateStatus={handleInspectorUpdateStatus}
+          onOpenPreviewUrl={handleInspectorOpenPreviewUrl}
+          onOpenMarkdownFile={handleInspectorOpenMarkdownFile}
+          onOpenImage={handleInspectorOpenImage}
+          onMentionInChat={handleInspectorMentionInChat}
+          onStopWorker={handleInspectorStopWorker}
+          onLandTask={handleInspectorLandTask}
+          onSyncLandStatus={handleInspectorSyncLandStatus}
+          onForceMarkDone={handleInspectorForceMarkDone}
+          onResolveConflictWithAI={handleInspectorResolveConflictWithAI}
+          onCleanupWorktree={handleInspectorCleanupWorktree}
+          onGetSubagentDetail={handleInspectorGetSubagentDetail}
+          onCancelSubagent={handleInspectorCancelSubagent}
         />
       )}
 
@@ -2633,6 +2782,7 @@ export const App: React.FC = () => {
           voiceReadbackEnabled={Boolean(snapshot.voiceReadbackEnabled)}
           voiceAutoSend={voiceAutoSend}
           remoteAccess={snapshot.remoteAccess}
+          tailnet={snapshot.tailnet}
           locale={uiLocale}
           projects={snapshot.projects}
           initialTab={settingsModalTab}
@@ -2678,6 +2828,12 @@ export const App: React.FC = () => {
           onRefreshRemoteAccessStatus={() =>
             void window.conductor.refreshRemoteAccessStatus()
           }
+          onSelectTailnetNode={handleSelectTailnetNode}
+          onUpsertTailnetNode={handleUpsertTailnetNode}
+          onRemoveTailnetNode={handleRemoveTailnetNode}
+          onCheckTailnetNodeHealth={handleCheckTailnetNodeHealth}
+          onCheckAllTailnetNodesHealth={handleCheckAllTailnetNodesHealth}
+          onDiscoverTailnetPeers={handleDiscoverTailnetPeers}
           appUpdate={appUpdate}
           onCheckForUpdates={handleCheckForUpdates}
           onDownloadAndOpenUpdate={handleDownloadAndOpenUpdate}
@@ -2687,6 +2843,41 @@ export const App: React.FC = () => {
           onOpenUpdateReleasePage={handleOpenUpdateReleasePage}
           onInstallAndRestartUpdate={handleInstallAndRestartUpdate}
           onSetApplyUpdateOnQuit={handleSetApplyUpdateOnQuit}
+        />
+      )}
+      {/* Generic Inbox & Scheduled Agent Jobs Modal (automatically hides WebContentsView while open) */}
+      {inboxModalTab !== null && (
+        <InboxModal
+          items={snapshot.inboxItems ?? []}
+          jobs={snapshot.scheduledJobs ?? []}
+          projects={snapshot.projects}
+          tasks={snapshot.tasks}
+          providers={snapshot.providers}
+          locale={uiLocale}
+          initialTab={inboxModalTab}
+          onClose={() => setInboxModalTab(null)}
+          onUpsertInboxItem={(input) => window.conductor.upsertInboxItem?.(input)}
+          onUpdateInboxItem={(itemId, patch) => window.conductor.updateInboxItem?.(itemId, patch)}
+          onDeleteInboxItem={(itemId) => window.conductor.deleteInboxItem?.(itemId)}
+          onConvertInboxItemToTask={(itemId, options) =>
+            window.conductor.convertInboxItemToTask?.(itemId, options)
+          }
+          onOpenExternalUrl={(url) => window.conductor.openExternalUrl?.(url)}
+          onOpenInAppBrowser={(url) => {
+            setInboxModalTab(null);
+            void handleOpenUrlInBrowser(url);
+          }}
+          onOpenTask={(taskId) => {
+            setInboxModalTab(null);
+            setSelectedTaskId(taskId);
+          }}
+          onUpsertScheduledJob={(input) => window.conductor.upsertScheduledJob?.(input)}
+          onDeleteScheduledJob={(jobId) => window.conductor.deleteScheduledJob?.(jobId)}
+          onToggleScheduledJob={(jobId, enabled) =>
+            window.conductor.toggleScheduledJob?.(jobId, enabled)
+          }
+          onRunScheduledJobNow={(jobId) => window.conductor.runScheduledJobNow?.(jobId)}
+          onCancelScheduledJob={(jobId) => window.conductor.cancelScheduledJob?.(jobId)}
         />
       )}
       {/* Center Image Lightbox Modal (automatically hides WebContentsView while open) */}

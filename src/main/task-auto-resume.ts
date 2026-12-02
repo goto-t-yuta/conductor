@@ -57,7 +57,11 @@ export function markTasksForAutoResumeOnShutdown(
 
   const nextTasks = tasks.map((task) => {
     const wasRunning = task.status === "running";
-    const wasPendingResume = pendingSet.has(task.id) && task.status !== "done" && task.status !== "failed";
+    const wasPendingResume =
+      pendingSet.has(task.id) &&
+      task.status !== "done" &&
+      task.status !== "failed" &&
+      task.status !== "needs_input";
     if (!wasRunning && !wasPendingResume) {
       return task;
     }

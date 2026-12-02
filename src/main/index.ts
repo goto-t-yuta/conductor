@@ -6,16 +6,24 @@ import type {
   AgentTaskStatus,
   BrowserBounds,
   ChatAttachment,
+  ConvertInboxItemToTaskOptions,
+  InboxFilterCriteria,
   IntegrationMode,
   PreferredLanguage,
+  ScheduledJobUpsertInput,
   SendMessagePayload,
   SubagentGuardrailConfig,
+  SyncTaskLandStatusOptions,
+  TailnetNodeUpsertInput,
   TaskStatusUpdateOptions,
   TerminalCreateOptions,
+  UpdateInboxItemPatch,
+  UpsertInboxItemInput,
   UsageBudgetSettings,
   VoiceMicPermissionResult,
   VoiceSpeakRequest,
 } from "../shared/types.js";
+import { isSafeInboxExternalUrl } from "../shared/inbox.js";
 import { AppUpdater } from "./app-updater.js";
 import { loadAppIcon } from "./app-icon.js";
 import { BrowserManager } from "./browser-manager.js";
@@ -227,6 +235,11 @@ function createApplicationMenu(): void {
           accelerator: "CmdOrCtrl+Shift+T",
           click: () => sendToRenderer("conductor:shortcut", "new-terminal"),
         },
+        {
+          label: "Inbox & 定期巡回ジョブを開く",
+          accelerator: "CmdOrCtrl+Shift+I",
+          click: () => sendToRenderer("conductor:shortcut", "open-inbox"),
+        },
         { type: "separator" },
         {
           label: "ブラウザ要素選択モード",
@@ -278,8 +291,13 @@ function createApplicationMenu(): void {
 }
 
 function registerIpcHandlers(): void {
-  ipcMain.handle("conductor:getSnapshot", () => controller?.getSnapshot());
-  ipcMain.handle("conductor:reconnect", () => controller?.start());
+  ipcMain.handle("conductor:getSnapshot", () => controller?.getActiveDesktopSnapshot());
+  ipcMain.handle("conductor:reconnect", () => {
+    if (controller?.isRemoteTailnetActive()) {
+      return controller.getTailnetManager().reconnectActiveNode().then(() => undefined);
+    }
+    return controller?.start();
+  });
   ipcMain.handle("conductor:setChatProvider", (_e, provider: AgentProvider) =>
     controller?.setChatProvider(provider),
   );
@@ -292,7 +310,12 @@ function registerIpcHandlers(): void {
   ipcMain.handle("conductor:setWorkerModel", (_e, model: string, effort?: string) =>
     controller?.setWorkerModel(model, effort),
   );
-  ipcMain.handle("conductor:dismissError", () => controller?.dismissError());
+  ipcMain.handle("conductor:dismissError", () => {
+    if (controller?.isRemoteTailnetActive()) {
+      controller.getTailnetManager().dismissConnectionError();
+    }
+    return controller?.dismissError();
+  });
   ipcMain.handle("conductor:setLayout", (_e, patch: { showTaskSidebar?: boolean; showBrowserPane?: boolean }) =>
     controller?.setLayout(patch),
   );
@@ -331,15 +354,37 @@ function registerIpcHandlers(): void {
     }
   });
 
-  ipcMain.handle("conductor:sendMessage", (_e, payload: SendMessagePayload) => controller?.sendMessage(payload));
-  ipcMain.handle("conductor:stopMessage", (_e, messageId: string) => controller?.stopMessage(messageId));
-  ipcMain.handle("conductor:stopAllResponders", () => controller?.stopAllResponders());
-  ipcMain.handle("conductor:startFreshChat", () => controller?.startFreshChat());
+  ipcMain.handle("conductor:sendMessage", (_e, payload: SendMessagePayload) =>
+    controller?.isRemoteTailnetActive()
+      ? controller.getTailnetManager().sendMessage(payload)
+      : controller?.sendMessage(payload),
+  );
+  ipcMain.handle("conductor:stopMessage", (_e, messageId: string) =>
+    controller?.isRemoteTailnetActive()
+      ? controller.getTailnetManager().stopMessage(messageId)
+      : controller?.stopMessage(messageId),
+  );
+  ipcMain.handle("conductor:stopAllResponders", () =>
+    controller?.isRemoteTailnetActive()
+      ? controller.getTailnetManager().stopAllResponders()
+      : controller?.stopAllResponders(),
+  );
+  ipcMain.handle("conductor:startFreshChat", () =>
+    controller?.isRemoteTailnetActive()
+      ? controller.getTailnetManager().startFreshChat()
+      : controller?.startFreshChat(),
+  );
   ipcMain.handle("conductor:selectChatSession", async (_e, sessionId: string) => {
+    if (controller?.isRemoteTailnetActive()) {
+      await controller.getTailnetManager().selectChatSession(sessionId);
+      return;
+    }
     await controller?.selectChatSession(sessionId);
   });
   ipcMain.handle("conductor:deleteChatSession", (_e, sessionId: string) =>
-    controller?.deleteChatSession(sessionId),
+    controller?.isRemoteTailnetActive()
+      ? controller.getTailnetManager().deleteChatSession(sessionId)
+      : controller?.deleteChatSession(sessionId),
   );
 
   ipcMain.handle("conductor:pickLocalImages", async (): Promise<ChatAttachment[]> => {
@@ -410,6 +455,25 @@ function registerIpcHandlers(): void {
   ipcMain.handle("conductor:refreshRemoteAccessStatus", () =>
     controller?.refreshRemoteAccessStatus(),
   );
+  ipcMain.handle("conductor:getTailnetState", () => controller?.getTailnetState());
+  ipcMain.handle("conductor:upsertTailnetNode", (_e, input: TailnetNodeUpsertInput) =>
+    controller?.upsertTailnetNode(input),
+  );
+  ipcMain.handle("conductor:removeTailnetNode", (_e, nodeId: string) =>
+    controller?.removeTailnetNode(nodeId),
+  );
+  ipcMain.handle("conductor:selectTailnetNode", (_e, nodeId: string) =>
+    controller?.selectTailnetNode(nodeId),
+  );
+  ipcMain.handle("conductor:checkTailnetNodeHealth", (_e, nodeId: string) =>
+    controller?.checkTailnetNodeHealth(nodeId),
+  );
+  ipcMain.handle("conductor:checkAllTailnetNodesHealth", () =>
+    controller?.checkAllTailnetNodesHealth(),
+  );
+  ipcMain.handle("conductor:discoverTailnetPeers", () =>
+    controller?.discoverTailnetPeers(),
+  );
   ipcMain.handle("conductor:clearUsageRecords", () => controller?.clearUsageRecords());
   ipcMain.handle("conductor:setUsageBudgets", (_e, budgets: UsageBudgetSettings) =>
     controller?.setUsageBudgets(budgets),
@@ -456,34 +520,60 @@ function registerIpcHandlers(): void {
   ipcMain.handle(
     "conductor:updateTaskStatus",
     (_e, taskId: string, status: AgentTaskStatus, options?: TaskStatusUpdateOptions) =>
-      controller?.updateTaskStatus(taskId, status, options) ?? {
-        ok: false,
-        error: "Controller not initialized",
-      },
+      controller?.isRemoteTailnetActive()
+        ? controller.getTailnetManager().updateTaskStatus(taskId, status, options)
+        : controller?.updateTaskStatus(taskId, status, options) ?? {
+            ok: false,
+            error: "Controller not initialized",
+          },
   );
-  ipcMain.handle("conductor:stopTaskWorker", (_e, taskId: string) => controller?.stopTaskWorker(taskId));
-  ipcMain.handle("conductor:deleteTask", (_e, taskId: string) => controller?.deleteTask(taskId));
-  ipcMain.handle("conductor:getTaskGitStatus", (_e, taskId: string) => controller?.getTaskGitStatus(taskId) ?? null);
-  ipcMain.handle("conductor:getTaskWorktreeStatus", (_e, taskId: string) =>
-    controller?.getTaskWorktreeStatus(taskId) ?? null,
+  ipcMain.handle("conductor:stopTaskWorker", (_e, taskId: string) =>
+    controller?.isRemoteTailnetActive()
+      ? controller.getTailnetManager().stopTaskWorker(taskId)
+      : controller?.stopTaskWorker(taskId),
   );
+  ipcMain.handle("conductor:deleteTask", (_e, taskId: string) =>
+    controller?.isRemoteTailnetActive()
+      ? controller.getTailnetManager().deleteTask(taskId)
+      : controller?.deleteTask(taskId),
+  );
+  ipcMain.handle("conductor:getTaskGitStatus", async (_e, taskId: string) => {
+    if (controller?.isRemoteTailnetActive()) {
+      const detail = await controller.getTailnetManager().getTaskDetail(taskId);
+      return detail.gitStatus;
+    }
+    return controller?.getTaskGitStatus(taskId) ?? null;
+  });
+  ipcMain.handle("conductor:getTaskWorktreeStatus", async (_e, taskId: string) => {
+    if (controller?.isRemoteTailnetActive()) {
+      const detail = await controller.getTailnetManager().getTaskDetail(taskId);
+      return detail.worktreeStatus;
+    }
+    return controller?.getTaskWorktreeStatus(taskId) ?? null;
+  });
   ipcMain.handle(
     "conductor:landTask",
     (_e, taskId: string, options?: { createPr?: boolean }) =>
-      controller?.landTask(taskId, options) ?? {
-        ok: false,
-        mode: "feature-branch",
-        action: "error",
-        message: "Controller not initialized",
-      },
+      controller?.isRemoteTailnetActive()
+        ? controller.getTailnetManager().landTask(taskId, options)
+        : controller?.landTask(taskId, options) ?? {
+            ok: false,
+            mode: "feature-branch",
+            action: "error",
+            message: "Controller not initialized",
+          },
   );
-  ipcMain.handle("conductor:syncTaskLandStatus", (_e, taskId: string) =>
-    controller?.syncTaskLandStatus(taskId) ?? {
-      ok: false,
-      updated: false,
-      reason: "error",
-      message: "Controller not initialized",
-    },
+  ipcMain.handle(
+    "conductor:syncTaskLandStatus",
+    (_e, taskId: string, options?: SyncTaskLandStatusOptions) =>
+      controller?.isRemoteTailnetActive()
+        ? controller.getTailnetManager().syncTaskLandStatus(taskId, options)
+        : controller?.syncTaskLandStatus(taskId, options) ?? {
+            ok: false,
+            updated: false,
+            reason: "error",
+            message: "Controller not initialized",
+          },
   );
   ipcMain.handle("conductor:resolveTaskConflictWithAI", (_e, taskId: string) =>
     controller?.resolveTaskConflictWithAI(taskId) ?? {
@@ -495,7 +585,9 @@ function registerIpcHandlers(): void {
     controller?.cleanupTaskWorktree(taskId) ?? { ok: false, error: "Controller not initialized" },
   );
   ipcMain.handle("conductor:getSubagentDetail", (_e, taskId: string, subagentId: string) =>
-    controller?.getSubagentDetail(taskId, subagentId) ?? null,
+    controller?.isRemoteTailnetActive()
+      ? controller.getTailnetManager().getSubagentDetail(taskId, subagentId)
+      : controller?.getSubagentDetail(taskId, subagentId) ?? null,
   );
   ipcMain.handle(
     "conductor:cancelSubagent",
@@ -504,6 +596,86 @@ function registerIpcHandlers(): void {
         ok: false,
         error: "Controller not initialized",
       },
+  );
+
+  // Generic Inbox & Scheduled Agent Jobs IPC
+  ipcMain.handle("conductor:openExternalUrl", async (_e, url: string) => {
+    const trimmed = typeof url === "string" ? url.trim() : "";
+    if (!isSafeInboxExternalUrl(trimmed)) {
+      return { ok: false, error: "Unsupported or unsafe URL scheme" };
+    }
+    try {
+      await shell.openExternal(trimmed);
+      return { ok: true };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : String(err) };
+    }
+  });
+  ipcMain.handle("conductor:listInboxItems", (_e, filter?: InboxFilterCriteria) =>
+    controller?.listInboxItems(filter) ?? [],
+  );
+  ipcMain.handle("conductor:upsertInboxItem", (_e, input: UpsertInboxItemInput) =>
+    controller?.upsertInboxItem(input) ?? {
+      ok: false,
+      created: false,
+      updated: false,
+      error: "Controller not initialized",
+    },
+  );
+  ipcMain.handle(
+    "conductor:updateInboxItem",
+    (_e, itemId: string, patch: UpdateInboxItemPatch) =>
+      controller?.updateInboxItem(itemId, patch) ?? {
+        ok: false,
+        created: false,
+        updated: false,
+        error: "Controller not initialized",
+      },
+  );
+  ipcMain.handle("conductor:deleteInboxItem", (_e, itemId: string) =>
+    controller?.deleteInboxItem(itemId) ?? {
+      ok: false,
+      error: "Controller not initialized",
+    },
+  );
+  ipcMain.handle(
+    "conductor:convertInboxItemToTask",
+    (_e, itemId: string, options?: ConvertInboxItemToTaskOptions) =>
+      controller?.convertInboxItemToTask(itemId, options) ?? {
+        ok: false,
+        error: "Controller not initialized",
+      },
+  );
+  ipcMain.handle("conductor:listScheduledJobs", () => controller?.listScheduledJobs() ?? []);
+  ipcMain.handle("conductor:upsertScheduledJob", (_e, input: ScheduledJobUpsertInput) =>
+    controller?.upsertScheduledJob(input) ?? {
+      ok: false,
+      error: "Controller not initialized",
+    },
+  );
+  ipcMain.handle("conductor:deleteScheduledJob", (_e, jobId: string) =>
+    controller?.deleteScheduledJob(jobId) ?? {
+      ok: false,
+      error: "Controller not initialized",
+    },
+  );
+  ipcMain.handle("conductor:toggleScheduledJob", (_e, jobId: string, enabled: boolean) =>
+    controller?.toggleScheduledJob(jobId, Boolean(enabled)) ?? {
+      ok: false,
+      error: "Controller not initialized",
+    },
+  );
+  ipcMain.handle("conductor:runScheduledJobNow", (_e, jobId: string) =>
+    controller?.runScheduledJobNow(jobId) ?? {
+      ok: false,
+      error: "Controller not initialized",
+    },
+  );
+  ipcMain.handle("conductor:cancelScheduledJob", (_e, jobId: string) =>
+    controller?.cancelScheduledJob(jobId) ?? {
+      ok: false,
+      error: "Controller not initialized",
+    },
   );
 
   // Browser IPC
@@ -545,7 +717,9 @@ function registerIpcHandlers(): void {
   ipcMain.handle(
     "markdown:readFile",
     (_e, filePathOrUrl: string, baseFilePath?: string) =>
-      readLocalMarkdownFile(filePathOrUrl, baseFilePath),
+      controller?.isRemoteTailnetActive()
+        ? controller.getTailnetManager().readRemoteMarkdownFile(filePathOrUrl)
+        : readLocalMarkdownFile(filePathOrUrl, baseFilePath),
   );
 
   ipcMain.handle(
@@ -574,7 +748,9 @@ function registerIpcHandlers(): void {
 
   // Local Image & Video Viewer IPC
   ipcMain.handle("image:readFile", (_e, filePathOrUrl: string, baseFilePath?: string) =>
-    readLocalImageFile(filePathOrUrl, baseFilePath),
+    controller?.isRemoteTailnetActive()
+      ? controller.getTailnetManager().readRemoteImageFile(filePathOrUrl)
+      : readLocalImageFile(filePathOrUrl, baseFilePath),
   );
   ipcMain.handle("media:readVideo", (_e, filePathOrUrl: string, baseFilePath?: string) =>
     readLocalVideoFile(filePathOrUrl, baseFilePath),
@@ -738,6 +914,11 @@ async function createWindow(): Promise<void> {
     } else {
       await mainWindow.loadFile(rendererHtmlPath);
     }
+
+    mainWindow.on("focus", () => {
+      if (controller !== nextController) return;
+      nextController.reconcileStaleTasksOnFocus();
+    });
 
     mainWindow.on("closed", () => {
       voiceTts.stop();

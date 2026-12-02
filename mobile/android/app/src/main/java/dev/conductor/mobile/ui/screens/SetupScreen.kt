@@ -3,9 +3,11 @@ package dev.conductor.mobile.ui.screens
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -23,12 +25,17 @@ import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.Error
+import androidx.compose.material.icons.filled.Hub
 import androidx.compose.material.icons.filled.Link
 import androidx.compose.material.icons.filled.QrCodeScanner
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CheckboxDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -41,6 +48,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -57,15 +65,24 @@ import dev.conductor.mobile.data.ConnectionTestResult
 import dev.conductor.mobile.model.AppUpdateState
 import dev.conductor.mobile.model.ConnectUriParser
 import dev.conductor.mobile.model.ConnectionConfig
+import dev.conductor.mobile.model.TailnetEndpointLogic
+import dev.conductor.mobile.model.TailnetNode
+import dev.conductor.mobile.model.TailnetNodeHealth
+import dev.conductor.mobile.model.TailnetNodeHealthState
 import dev.conductor.mobile.model.ThemeMode
 import dev.conductor.mobile.ui.components.AppUpdateCard
 import dev.conductor.mobile.ui.components.ConductorCard
+import dev.conductor.mobile.ui.components.TailnetNodeCard
 import dev.conductor.mobile.ui.components.ThemeModeSelector
 import dev.conductor.mobile.ui.theme.ConductorTheme
 
 @Composable
 fun SetupScreen(
     initialConfig: ConnectionConfig,
+    savedNodes: List<TailnetNode>,
+    nodeHealthById: Map<String, TailnetNodeHealth>,
+    isCheckingAllNodes: Boolean,
+    switchingNodeId: String?,
     pendingDeepLink: ConnectionConfig?,
     themeMode: ThemeMode,
     isTesting: Boolean,
@@ -80,16 +97,28 @@ fun SetupScreen(
     onOpenReleasePage: (String?) -> Unit,
     onConsumeDeepLink: () -> Unit,
     onOpenQrScanner: () -> Unit,
-    onTestConnection: (url: String, token: String) -> Unit,
-    onSaveAndConnect: (url: String, token: String) -> Unit,
+    onSelectSavedNode: (String) -> Unit,
+    onCheckNodeHealth: (String) -> Unit,
+    onCheckAllNodesHealth: () -> Unit,
+    onOpenEditNode: (TailnetNode) -> Unit,
+    onRequestDeleteNode: (TailnetNode) -> Unit,
+    onTestConnection: (url: String, token: String, allowNonTailnet: Boolean) -> Unit,
+    onSaveAndConnect: (url: String, token: String, label: String, allowNonTailnet: Boolean) -> Unit,
 ) {
     val colors = ConductorTheme.colors
     val clipboard = LocalClipboardManager.current
     var uriDraft by rememberSaveable { mutableStateOf("") }
+    var nodeLabel by rememberSaveable { mutableStateOf("") }
     var serverUrl by rememberSaveable { mutableStateOf(initialConfig.serverUrl) }
     var bearerToken by rememberSaveable { mutableStateOf(initialConfig.bearerToken) }
+    var allowNonTailnet by rememberSaveable { mutableStateOf(false) }
     var showToken by rememberSaveable { mutableStateOf(false) }
     var parseFeedback by rememberSaveable { mutableStateOf<String?>(null) }
+
+    val draftHostKind = remember(serverUrl) {
+        TailnetEndpointLogic.classifyDraftHostInput(serverUrl)
+    }
+    val draftOutsideTailnet = draftHostKind != null && !draftHostKind.isWithinTailnetBoundary
 
     LaunchedEffect(pendingDeepLink) {
         if (pendingDeepLink != null) {
@@ -167,19 +196,90 @@ fun SetupScreen(
                         color = colors.textPrimary,
                     )
                     Text(
-                        text = "Desktop Remote Companion",
+                        text = "Tailnet Multi-Device Companion",
                         fontSize = 12.sp,
                         color = colors.textMuted,
                     )
                 }
             }
 
-            Text(
-                text = "Mac 上の Conductor と Tailscale 経由で接続します。デスクトップの「設定 → リモートアクセス」から Step 2 の QR コードをスキャンするだけで自動接続できます。",
-                fontSize = 13.sp,
-                lineHeight = 20.sp,
-                color = colors.textSecondary,
-            )
+            // Saved Tailnet Nodes (shown when nodes are already registered, e.g. after Disconnect)
+            if (savedNodes.isNotEmpty()) {
+                val onlineCount = savedNodes.count { nodeHealthById[it.id]?.state == TailnetNodeHealthState.ONLINE }
+                ConductorCard(
+                    modifier = Modifier.fillMaxWidth(),
+                    cornerRadius = 14.dp,
+                ) {
+                    Column(
+                        modifier = Modifier.padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(7.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Hub,
+                                contentDescription = null,
+                                tint = colors.indigo,
+                                modifier = Modifier.size(17.dp),
+                            )
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "保存済みの Tailnet 端末",
+                                    fontSize = 13.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = colors.textPrimary,
+                                )
+                                Text(
+                                    text = "$onlineCount/${savedNodes.size} 台オンライン",
+                                    fontSize = 11.sp,
+                                    color = colors.textMuted,
+                                )
+                            }
+                            OutlinedButton(
+                                onClick = onCheckAllNodesHealth,
+                                enabled = !isCheckingAllNodes,
+                                shape = RoundedCornerShape(8.dp),
+                                border = BorderStroke(1.dp, colors.borderStrong),
+                                contentPadding = PaddingValues(horizontal = 9.dp, vertical = 5.dp),
+                            ) {
+                                if (isCheckingAllNodes) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(12.dp),
+                                        strokeWidth = 1.8.dp,
+                                        color = colors.indigo,
+                                    )
+                                } else {
+                                    Icon(
+                                        imageVector = Icons.Default.Refresh,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(13.dp),
+                                    )
+                                }
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text("すべて確認", fontSize = 11.sp)
+                            }
+                        }
+
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            savedNodes.forEach { node ->
+                                TailnetNodeCard(
+                                    node = node,
+                                    health = nodeHealthById[node.id] ?: TailnetNodeHealth(),
+                                    isActive = false,
+                                    isSwitching = switchingNodeId == node.id,
+                                    onConnect = { onSelectSavedNode(node.id) },
+                                    onCheckHealth = { onCheckNodeHealth(node.id) },
+                                    onEdit = { onOpenEditNode(node) },
+                                    onDelete = { onRequestDeleteNode(node) },
+                                )
+                            }
+                        }
+                    }
+                }
+            }
 
             // Compact theme toggle right on pairing screen
             ThemeModeSelector(
@@ -199,13 +299,13 @@ fun SetupScreen(
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
                     Text(
-                        text = "QRコードでかんたんリンク（推奨）",
+                        text = "QRコードで端末を追加・接続",
                         fontSize = 13.5.sp,
                         fontWeight = FontWeight.SemiBold,
                         color = colors.textPrimary,
                     )
                     Text(
-                        text = "デスクトップの Step 2 QR コードを読み取ると、URL と認証トークンが自動保存されて即座に接続します。",
+                        text = "デスクトップの「設定 → リモートアクセス」の Step 2 QR を読み取ると自動登録して接続します。",
                         fontSize = 12.sp,
                         lineHeight = 18.sp,
                         color = colors.textSecondary,
@@ -306,11 +406,42 @@ fun SetupScreen(
                     modifier = Modifier.padding(16.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
-                    Text(
-                        text = "手動で接続先を設定",
-                        fontSize = 13.5.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = colors.textPrimary,
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Text(
+                            text = "手動で端末を追加して接続",
+                            fontSize = 13.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = colors.textPrimary,
+                        )
+                        if (draftHostKind != null) {
+                            Surface(
+                                color = if (draftOutsideTailnet) colors.amberBg else colors.emeraldBg,
+                                shape = RoundedCornerShape(6.dp),
+                            ) {
+                                Text(
+                                    text = draftHostKind.displayLabel,
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = if (draftOutsideTailnet) colors.amberText else colors.emeraldText,
+                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                                )
+                            }
+                        }
+                    }
+
+                    OutlinedTextField(
+                        value = nodeLabel,
+                        onValueChange = { nodeLabel = it },
+                        modifier = Modifier.fillMaxWidth(),
+                        singleLine = true,
+                        shape = RoundedCornerShape(10.dp),
+                        colors = fieldColors,
+                        label = { Text("表示ラベル（任意）", fontSize = 12.sp) },
+                        placeholder = { Text("例: Mac Studio (自宅)", color = colors.textSubtle) },
                     )
 
                     OutlinedTextField(
@@ -320,8 +451,8 @@ fun SetupScreen(
                         singleLine = true,
                         shape = RoundedCornerShape(10.dp),
                         colors = fieldColors,
-                        label = { Text("Tailscale サーバー URL", fontSize = 12.sp) },
-                        placeholder = { Text("http://100.x.x.x:4789", color = colors.textSubtle) },
+                        label = { Text("Tailscale URL / MagicDNS / IP", fontSize = 12.sp) },
+                        placeholder = { Text("http://100.x.x.x:4789 または mac.tail.ts.net", color = colors.textSubtle) },
                     )
 
                     OutlinedTextField(
@@ -351,6 +482,60 @@ fun SetupScreen(
                             }
                         },
                     )
+
+                    if (draftOutsideTailnet) {
+                        Surface(
+                            color = colors.amberBg,
+                            shape = RoundedCornerShape(10.dp),
+                            border = BorderStroke(1.dp, colors.amberBorder),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(10.dp),
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.Top,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Shield,
+                                        contentDescription = null,
+                                        tint = colors.amber,
+                                        modifier = Modifier.size(16.dp),
+                                    )
+                                    Text(
+                                        text = "Tailnet 境界外の外部ホストです。意図した接続先である場合のみ許可してください。",
+                                        fontSize = 11.5.sp,
+                                        lineHeight = 16.sp,
+                                        color = colors.amberText,
+                                    )
+                                }
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .clickable { allowNonTailnet = !allowNonTailnet },
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Checkbox(
+                                        checked = allowNonTailnet,
+                                        onCheckedChange = { allowNonTailnet = it },
+                                        colors = CheckboxDefaults.colors(
+                                            checkedColor = colors.amber,
+                                            uncheckedColor = colors.amberText,
+                                        ),
+                                    )
+                                    Text(
+                                        text = "外部ホストへの接続を明示的に許可する",
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        color = colors.amberText,
+                                    )
+                                }
+                            }
+                        }
+                    }
 
                     if (lastTestResult != null) {
                         Surface(
@@ -391,7 +576,7 @@ fun SetupScreen(
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
                         OutlinedButton(
-                            onClick = { onTestConnection(serverUrl, bearerToken) },
+                            onClick = { onTestConnection(serverUrl, bearerToken, allowNonTailnet) },
                             enabled = !isTesting && serverUrl.isNotBlank() && bearerToken.isNotBlank(),
                             shape = RoundedCornerShape(10.dp),
                             border = BorderStroke(1.dp, colors.borderStrong),
@@ -409,7 +594,7 @@ fun SetupScreen(
                         }
 
                         Button(
-                            onClick = { onSaveAndConnect(serverUrl, bearerToken) },
+                            onClick = { onSaveAndConnect(serverUrl, bearerToken, nodeLabel, allowNonTailnet) },
                             enabled = serverUrl.isNotBlank() && bearerToken.isNotBlank(),
                             shape = RoundedCornerShape(10.dp),
                             colors = ButtonDefaults.buttonColors(
@@ -423,13 +608,6 @@ fun SetupScreen(
                     }
                 }
             }
-
-            Text(
-                text = "ヒント: Tailscale アプリがこの Android 端末と Mac の両方で ON になっていることを確認してください。",
-                fontSize = 11.5.sp,
-                lineHeight = 16.sp,
-                color = colors.textMuted,
-            )
 
             AppUpdateCard(
                 appUpdate = appUpdate,

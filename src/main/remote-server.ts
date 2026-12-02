@@ -13,6 +13,7 @@ import {
   MAX_IMAGE_FILE_BYTES,
   type LocalImageErrorCode,
 } from "./image-viewer.js";
+import { sanitizeProgressMessages } from "../shared/worker-output.js";
 import {
   ensureCompatMp4ForVideo,
   inspectLocalVideoFile,
@@ -57,14 +58,26 @@ import type {
   AgentTaskStatus,
   AppSnapshot,
   ChatAttachment,
+  ConvertInboxItemToTaskOptions,
+  ConvertInboxItemToTaskResult,
   ExplicitMentionTarget,
+  InboxFilterCriteria,
+  InboxItem,
   LandTaskResult,
   RemoteAccessStatus,
+  ScheduledJob,
+  ScheduledJobMutationResult,
+  ScheduledJobRunResult,
+  ScheduledJobUpsertInput,
   SendMessagePayload,
+  SyncTaskLandStatusOptions,
   SyncTaskLandStatusResult,
   TaskStatusUpdateOptions,
   TaskStatusUpdateResult,
   TaskWorktreeStatus,
+  UpdateInboxItemPatch,
+  UpsertInboxItemInput,
+  UpsertInboxItemResult,
 } from "../shared/types.js";
 
 export {
@@ -97,6 +110,7 @@ const SERVER_HEADERS_TIMEOUT_MS = 70_000;
 const VALID_TASK_STATUSES: ReadonlySet<AgentTaskStatus> = new Set([
   "queued",
   "running",
+  "needs_input",
   "needs_review",
   "done",
   "failed",
@@ -108,6 +122,18 @@ export interface TailscaleNetworkInfo {
   lanIp: string | null;
 }
 
+export interface DiscoveredTailnetPeerRaw {
+  id: string;
+  hostName: string;
+  dnsName: string | null;
+  tailscaleIp: string | null;
+  tailscaleIpv6: string | null;
+  os: string | null;
+  online: boolean;
+  active: boolean;
+  relay: string | null;
+}
+
 export interface RemoteBridgeController {
   getSnapshot(): AppSnapshot;
   syncExternalState?(): boolean;
@@ -116,6 +142,7 @@ export interface RemoteBridgeController {
   stopAllResponders(): Promise<void>;
   startFreshChat(): Promise<void>;
   selectChatSession?(sessionId: string): Promise<boolean | void>;
+  deleteChatSession?(sessionId: string): void;
   saveRemoteImageAttachment?(args: {
     buffer: Buffer;
     mimeType: string;
@@ -128,11 +155,26 @@ export interface RemoteBridgeController {
     options?: TaskStatusUpdateOptions,
   ): TaskStatusUpdateResult;
   stopTaskWorker(taskId: string): Promise<void>;
+  deleteTask?(taskId: string): void;
   landTask(taskId: string, options?: { createPr?: boolean }): Promise<LandTaskResult>;
-  syncTaskLandStatus?(taskId: string): SyncTaskLandStatusResult;
+  syncTaskLandStatus?(taskId: string, options?: SyncTaskLandStatusOptions): SyncTaskLandStatusResult;
   getTaskGitStatus(taskId: string): string | null;
   getTaskWorktreeStatus(taskId: string): TaskWorktreeStatus | null;
   getSubagentDetail?(taskId: string, subagentId: string): unknown | null;
+  listInboxItems?(filter?: InboxFilterCriteria): InboxItem[];
+  upsertInboxItem?(input: UpsertInboxItemInput): UpsertInboxItemResult;
+  updateInboxItem?(itemId: string, patch: UpdateInboxItemPatch): UpsertInboxItemResult;
+  deleteInboxItem?(itemId: string): { ok: boolean; error?: string };
+  convertInboxItemToTask?(
+    itemId: string,
+    options?: ConvertInboxItemToTaskOptions,
+  ): Promise<ConvertInboxItemToTaskResult>;
+  listScheduledJobs?(): ScheduledJob[];
+  upsertScheduledJob?(input: ScheduledJobUpsertInput): ScheduledJobMutationResult;
+  deleteScheduledJob?(jobId: string): { ok: boolean; error?: string };
+  toggleScheduledJob?(jobId: string, enabled: boolean): ScheduledJobMutationResult;
+  runScheduledJobNow?(jobId: string): ScheduledJobRunResult;
+  cancelScheduledJob?(jobId: string): { ok: boolean; error?: string };
 }
 
 export interface RemoteBridgeServerOptions {
@@ -354,6 +396,98 @@ export function detectTailscaleNetwork(options?: {
   }
 
   return { tailscaleIp, magicDnsName, lanIp };
+}
+
+/**
+ * Discovers peer devices on the same Tailnet using `tailscale status --json`.
+ * Returns an empty list if Tailscale is unavailable, stopped, or has no peers.
+ */
+export function discoverTailnetPeersFromCli(options?: {
+  runTailscale?: (args: string[]) => string | null;
+}): DiscoveredTailnetPeerRaw[] {
+  const rawRun = options?.runTailscale ?? defaultRunTailscaleCli;
+  let statusRaw: string | null = null;
+  try {
+    const out = rawRun(["status", "--json"]);
+    statusRaw = typeof out === "string" && out.trim() ? out.trim() : null;
+  } catch {
+    return [];
+  }
+  if (!statusRaw) return [];
+
+  try {
+    const parsed = JSON.parse(statusRaw) as {
+      BackendState?: unknown;
+      Self?: { ID?: unknown; PublicKey?: unknown; TailscaleIPs?: unknown };
+      Peer?: Record<string, Record<string, unknown>>;
+    };
+    const backendState =
+      typeof parsed.BackendState === "string" ? parsed.BackendState.trim() : "";
+    if (backendState && backendState.toLowerCase() !== "running") {
+      return [];
+    }
+    const peerMap = parsed.Peer;
+    if (!peerMap || typeof peerMap !== "object" || Array.isArray(peerMap)) {
+      return [];
+    }
+
+    const selfId = typeof parsed.Self?.ID === "string" ? parsed.Self.ID.trim() : "";
+    const selfIps = new Set(
+      (Array.isArray(parsed.Self?.TailscaleIPs) ? parsed.Self.TailscaleIPs : [])
+        .filter((v): v is string => typeof v === "string")
+        .map((v) => v.trim()),
+    );
+
+    const peers: DiscoveredTailnetPeerRaw[] = [];
+    for (const [peerKey, rec] of Object.entries(peerMap)) {
+      if (!rec || typeof rec !== "object") continue;
+      const peerId =
+        typeof rec.ID === "string" && rec.ID.trim() ? rec.ID.trim() : peerKey.trim();
+      if (!peerId || (selfId && peerId === selfId)) continue;
+
+      const ips = Array.isArray(rec.TailscaleIPs)
+        ? rec.TailscaleIPs.filter((v): v is string => typeof v === "string").map((v) => v.trim())
+        : [];
+      let tailscaleIp: string | null = null;
+      let tailscaleIpv6: string | null = null;
+      for (const ip of ips) {
+        if (!tailscaleIp && isTailscaleIpv4(ip)) {
+          tailscaleIp = ip;
+        } else if (!tailscaleIpv6 && ip.includes(":")) {
+          tailscaleIpv6 = ip;
+        }
+      }
+      if (tailscaleIp && selfIps.has(tailscaleIp)) continue;
+
+      const rawDns = typeof rec.DNSName === "string" ? rec.DNSName.trim().replace(/\.+$/, "") : "";
+      const dnsName = rawDns && rawDns.includes(".") ? rawDns : null;
+      const rawHostName = typeof rec.HostName === "string" ? rec.HostName.trim() : "";
+      const hostName =
+        rawHostName || (dnsName ? dnsName.split(".")[0] || dnsName : tailscaleIp || peerId);
+      if (!tailscaleIp && !dnsName && !tailscaleIpv6) continue;
+
+      peers.push({
+        id: peerId,
+        hostName,
+        dnsName,
+        tailscaleIp,
+        tailscaleIpv6,
+        os: typeof rec.OS === "string" && rec.OS.trim() ? rec.OS.trim() : null,
+        online: rec.Online === true,
+        active: rec.Active === true,
+        relay: typeof rec.Relay === "string" && rec.Relay.trim() ? rec.Relay.trim() : null,
+      });
+    }
+
+    peers.sort((a, b) => {
+      if (a.online !== b.online) return a.online ? -1 : 1;
+      if (a.active !== b.active) return a.active ? -1 : 1;
+      return a.hostName.localeCompare(b.hostName);
+    });
+    return peers;
+  } catch {
+    return [];
+  }
 }
 
 function timingSafeTokenEquals(expected: string, actual: string | null | undefined): boolean {
@@ -588,6 +722,10 @@ export function buildRemoteSnapshot(snapshot: AppSnapshot): Record<string, unkno
         }
       : null;
     const rawOutput = typeof t.latestOutput === "string" ? t.latestOutput : "";
+    const rawFinalReport = typeof t.finalReport === "string" ? t.finalReport : t.finalReport;
+    const rawProgress = Array.isArray(t.progressMessages) ? t.progressMessages : [];
+    const projectedProgress =
+      rawProgress.length > 0 ? sanitizeProgressMessages(rawProgress, 10, 600) ?? [] : [];
     return {
       id: t.id,
       taskNumber: t.taskNumber,
@@ -604,6 +742,20 @@ export function buildRemoteSnapshot(snapshot: AppSnapshot): Record<string, unkno
         rawOutput.length > REMOTE_TASK_OUTPUT_MAX_CHARS
           ? rawOutput.slice(-REMOTE_TASK_OUTPUT_MAX_CHARS)
           : rawOutput,
+      ...(rawFinalReport !== undefined
+        ? {
+            finalReport:
+              typeof rawFinalReport === "string" && rawFinalReport.length > REMOTE_TASK_OUTPUT_MAX_CHARS
+                ? rawFinalReport.slice(-REMOTE_TASK_OUTPUT_MAX_CHARS)
+                : rawFinalReport,
+          }
+        : {}),
+      ...(projectedProgress.length > 0
+        ? {
+            progressMessages: projectedProgress,
+            progressCount: rawProgress.length,
+          }
+        : {}),
       outputLength: rawOutput.length,
       activities: [],
       activityCount: rawActivities.length,
@@ -677,6 +829,7 @@ export function buildRemoteSnapshot(snapshot: AppSnapshot): Record<string, unkno
     ...(m.relatedTaskId ? { relatedTaskId: m.relatedTaskId } : {}),
     ...(m.replyToMessageId ? { replyToMessageId: m.replyToMessageId } : {}),
     ...(m.replyToSnippet ? { replyToSnippet: m.replyToSnippet } : {}),
+    ...(m.usage ? { usage: m.usage } : {}),
     isStreaming: m.isStreaming,
     createdAt: m.createdAt,
   }));
@@ -698,6 +851,7 @@ export function buildRemoteSnapshot(snapshot: AppSnapshot): Record<string, unkno
     tasks,
     messages,
     activeChatSessionId: snapshot.activeChatSessionId,
+    ...(snapshot.activeChatUsage ? { activeChatUsage: snapshot.activeChatUsage } : {}),
     chatSessions: snapshot.chatSessions ?? [],
     browserTabs,
     activeBrowserTabId: snapshot.activeBrowserTabId ?? null,
@@ -734,8 +888,12 @@ function computeSnapshotPriorityKey(snapshot: AppSnapshot): string {
   const browserSig = (snapshot.browserTabs ?? [])
     .map((tab) => `${tab.id}:${tab.title ?? ""}:${tab.url ?? ""}`)
     .join("|");
+  const activeUsageSig = snapshot.activeChatUsage
+    ? `${snapshot.activeChatUsage.measuredTurnCount}:${snapshot.activeChatUsage.totalTokens}:${snapshot.activeChatUsage.cachedInputTokens}:${snapshot.activeChatUsage.hasLiveUsage ? "1" : "0"}`
+    : "";
   return [
     snapshot.activeChatSessionId ?? "",
+    activeUsageSig,
     String(msgs.length),
     lastMsg ? `${lastMsg.id}:${lastMsg.isStreaming ? "1" : "0"}` : "",
     String(snapshot.activeResponderCount ?? 0),
@@ -1824,6 +1982,29 @@ export class RemoteBridgeServer {
       return;
     }
 
+    if (method === "POST" && pathname === "/api/chat/session/delete") {
+      this.controller.syncExternalState?.();
+      const parsed = await this.readJsonBody(req);
+      if (!parsed.ok) {
+        this.sendJson(res, parsed.status, { ok: false, error: parsed.error }, req);
+        return;
+      }
+      const sessionId =
+        typeof parsed.data.sessionId === "string" ? parsed.data.sessionId.trim() : "";
+      if (!sessionId) {
+        this.sendJson(res, 400, { ok: false, error: "sessionId is required" }, req);
+        return;
+      }
+      this.controller.deleteChatSession?.(sessionId);
+      this.sendJson(
+        res,
+        200,
+        { ok: true, snapshot: buildRemoteSnapshot(this.controller.getSnapshot()) },
+        req,
+      );
+      return;
+    }
+
     // GET /api/tasks/:id/subagents/:subId
     const subagentDetailMatch = /^\/api\/tasks\/([^/]+)\/subagents\/([^/]+)$/.exec(pathname);
     if (subagentDetailMatch && method === "GET") {
@@ -1848,9 +2029,9 @@ export class RemoteBridgeServer {
       return;
     }
 
-    // /api/tasks/:id and /api/tasks/:id/(status|stop|land|sync-land)
+    // /api/tasks/:id and /api/tasks/:id/(status|stop|land|sync-land|delete)
     const taskActionMatch =
-      /^\/api\/tasks\/([^/]+)(?:\/(status|stop|land|sync-land))?$/.exec(pathname);
+      /^\/api\/tasks\/([^/]+)(?:\/(status|stop|land|sync-land|delete))?$/.exec(pathname);
     if (taskActionMatch) {
       this.controller.syncExternalState?.();
       const rawTaskId = decodeURIComponent(taskActionMatch[1]);
@@ -1898,7 +2079,7 @@ export class RemoteBridgeServer {
         if (!VALID_TASK_STATUSES.has(status as AgentTaskStatus)) {
           this.sendJson(res, 400, {
             ok: false,
-            error: "Invalid status. Expected queued | running | needs_review | done | failed",
+            error: "Invalid status. Expected queued | running | needs_input | needs_review | done | failed",
           });
           return;
         }
@@ -1938,8 +2119,20 @@ export class RemoteBridgeServer {
       }
 
       if (method === "POST" && action === "sync-land") {
+        const parsed = await this.readJsonBody(req);
+        if (!parsed.ok) {
+          this.sendJson(res, parsed.status, { ok: false, error: parsed.error });
+          return;
+        }
+        const retryLandIfClean =
+          typeof parsed.data.retryLandIfClean === "boolean"
+            ? parsed.data.retryLandIfClean
+            : undefined;
         const syncResult = this.controller.syncTaskLandStatus
-          ? this.controller.syncTaskLandStatus(task.id)
+          ? this.controller.syncTaskLandStatus(
+              task.id,
+              retryLandIfClean !== undefined ? { retryLandIfClean } : undefined,
+            )
           : {
               ok: false,
               updated: false,
@@ -1955,7 +2148,167 @@ export class RemoteBridgeServer {
         return;
       }
 
+      if (method === "POST" && action === "delete") {
+        this.controller.deleteTask?.(task.id);
+        this.sendJson(
+          res,
+          200,
+          { ok: true, snapshot: buildRemoteSnapshot(this.controller.getSnapshot()) },
+          req,
+        );
+        return;
+      }
+
       this.sendJson(res, 405, { ok: false, error: "Method Not Allowed" });
+      return;
+    }
+
+    // Generic Inbox REST endpoints: GET/POST /api/inbox, PATCH/DELETE /api/inbox/:id, POST /api/inbox/:id/convert
+    if (pathname === "/api/inbox") {
+      if (method === "GET") {
+        const statusParam = parsedUrl.searchParams.get("status") ?? undefined;
+        const priorityParam = parsedUrl.searchParams.get("priority") ?? undefined;
+        const sourceParam = parsedUrl.searchParams.get("source") ?? undefined;
+        const queryParam = parsedUrl.searchParams.get("query") ?? undefined;
+        const items =
+          this.controller.listInboxItems?.({
+            ...(statusParam ? { status: statusParam as InboxFilterCriteria["status"] } : {}),
+            ...(priorityParam ? { priority: priorityParam as InboxFilterCriteria["priority"] } : {}),
+            ...(sourceParam ? { source: sourceParam } : {}),
+            ...(queryParam ? { query: queryParam } : {}),
+          }) ??
+          this.controller.getSnapshot().inboxItems ??
+          [];
+        this.sendJson(res, 200, { ok: true, items }, req);
+        return;
+      }
+      if (method === "POST") {
+        const parsed = await this.readJsonBody(req);
+        if (!parsed.ok) {
+          this.sendJson(res, parsed.status, { ok: false, error: parsed.error }, req);
+          return;
+        }
+        const result = this.controller.upsertInboxItem?.(
+          parsed.data as unknown as UpsertInboxItemInput,
+        ) ?? { ok: false, created: false, updated: false, error: "Inbox not supported" };
+        this.sendJson(res, result.ok ? 200 : 400, result, req);
+        return;
+      }
+      this.sendJson(res, 405, { ok: false, error: "Method Not Allowed" }, req);
+      return;
+    }
+
+    const inboxMatch = pathname.match(/^\/api\/inbox\/([^/]+)(?:\/(convert))?$/);
+    if (inboxMatch) {
+      const itemId = decodeURIComponent(inboxMatch[1]!);
+      const action = inboxMatch[2] ?? null;
+      if (action === "convert" && method === "POST") {
+        const parsed = await this.readJsonBody(req);
+        if (!parsed.ok) {
+          this.sendJson(res, parsed.status, { ok: false, error: parsed.error }, req);
+          return;
+        }
+        const result =
+          (await this.controller.convertInboxItemToTask?.(
+            itemId,
+            parsed.data as unknown as ConvertInboxItemToTaskOptions,
+          )) ?? { ok: false, error: "Inbox convert not supported" };
+        this.sendJson(res, result.ok ? 200 : 400, result, req);
+        return;
+      }
+      if (!action && (method === "PATCH" || method === "POST")) {
+        const parsed = await this.readJsonBody(req);
+        if (!parsed.ok) {
+          this.sendJson(res, parsed.status, { ok: false, error: parsed.error }, req);
+          return;
+        }
+        const result = this.controller.updateInboxItem?.(
+          itemId,
+          parsed.data as unknown as UpdateInboxItemPatch,
+        ) ?? { ok: false, created: false, updated: false, error: "Inbox not supported" };
+        this.sendJson(res, result.ok ? 200 : 404, result, req);
+        return;
+      }
+      if (!action && method === "DELETE") {
+        const result = this.controller.deleteInboxItem?.(itemId) ?? {
+          ok: false,
+          error: "Inbox not supported",
+        };
+        this.sendJson(res, result.ok ? 200 : 404, result, req);
+        return;
+      }
+      this.sendJson(res, 405, { ok: false, error: "Method Not Allowed" }, req);
+      return;
+    }
+
+    // Generic Scheduled Jobs REST endpoints: GET/POST /api/jobs, DELETE /api/jobs/:id, POST /api/jobs/:id/(run|cancel|toggle)
+    if (pathname === "/api/jobs") {
+      if (method === "GET") {
+        const jobs =
+          this.controller.listScheduledJobs?.() ??
+          this.controller.getSnapshot().scheduledJobs ??
+          [];
+        this.sendJson(res, 200, { ok: true, jobs }, req);
+        return;
+      }
+      if (method === "POST") {
+        const parsed = await this.readJsonBody(req);
+        if (!parsed.ok) {
+          this.sendJson(res, parsed.status, { ok: false, error: parsed.error }, req);
+          return;
+        }
+        const result = this.controller.upsertScheduledJob?.(
+          parsed.data as unknown as ScheduledJobUpsertInput,
+        ) ?? { ok: false, error: "Scheduled jobs not supported" };
+        this.sendJson(res, result.ok ? 200 : 400, result, req);
+        return;
+      }
+      this.sendJson(res, 405, { ok: false, error: "Method Not Allowed" }, req);
+      return;
+    }
+
+    const jobMatch = pathname.match(/^\/api\/jobs\/([^/]+)(?:\/(run|cancel|toggle))?$/);
+    if (jobMatch) {
+      const jobId = decodeURIComponent(jobMatch[1]!);
+      const action = jobMatch[2] ?? null;
+      if (action === "run" && method === "POST") {
+        const result = this.controller.runScheduledJobNow?.(jobId) ?? {
+          ok: false,
+          error: "Scheduled jobs not supported",
+        };
+        this.sendJson(res, result.ok ? 200 : 409, result, req);
+        return;
+      }
+      if (action === "cancel" && method === "POST") {
+        const result = this.controller.cancelScheduledJob?.(jobId) ?? {
+          ok: false,
+          error: "Scheduled jobs not supported",
+        };
+        this.sendJson(res, result.ok ? 200 : 404, result, req);
+        return;
+      }
+      if (action === "toggle" && method === "POST") {
+        const parsed = await this.readJsonBody(req);
+        if (!parsed.ok) {
+          this.sendJson(res, parsed.status, { ok: false, error: parsed.error }, req);
+          return;
+        }
+        const result = this.controller.toggleScheduledJob?.(
+          jobId,
+          Boolean(parsed.data.enabled),
+        ) ?? { ok: false, error: "Scheduled jobs not supported" };
+        this.sendJson(res, result.ok ? 200 : 404, result, req);
+        return;
+      }
+      if (!action && method === "DELETE") {
+        const result = this.controller.deleteScheduledJob?.(jobId) ?? {
+          ok: false,
+          error: "Scheduled jobs not supported",
+        };
+        this.sendJson(res, result.ok ? 200 : 404, result, req);
+        return;
+      }
+      this.sendJson(res, 405, { ok: false, error: "Method Not Allowed" }, req);
       return;
     }
 
@@ -3019,7 +3372,9 @@ export function renderMobileFallbackHtml(): string {
     .chip.code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; border-radius: 6px; border: 1px solid var(--accent-border); }
     .chip.neutral { background: rgba(148,163,184,0.14); color: var(--text-secondary); }
     .chip.running { background: var(--accent-soft); color: #a5b4fc; border: 1px solid var(--accent-border); }
+    .chip.needs_input { background: rgba(249,115,22,0.18); color: #fdba74; border: 1px solid rgba(249,115,22,0.45); }
     .chip.needs_review { background: var(--warn-soft); color: #fcd34d; border: 1px solid var(--warn-border); }
+    .card.task-card.needs_input { border-color: rgba(249,115,22,0.5); background: rgba(249,115,22,0.08); }
     .chip.done { background: var(--ok-soft); color: #6ee7b7; border: 1px solid var(--ok-border); }
     .chip.failed { background: var(--err-soft); color: #fca5a5; border: 1px solid var(--err-border); }
     .chip.queued { background: rgba(148,163,184,0.15); color: var(--muted); }
@@ -3815,7 +4170,9 @@ export function renderMobileFallbackHtml(): string {
       let text = "";
       let label = "コピーしました";
       if (field === "latestOutput") {
-        text = (t && t.latestOutput) || "";
+        text = (t && t.status !== "running" && typeof t.finalReport === "string"
+          ? t.finalReport
+          : (t && t.latestOutput)) || "";
         label = "タスク出力をコピーしました";
       } else if (field === "summary") {
         text = (t && t.summary) || "";
@@ -4323,6 +4680,7 @@ export function renderMobileFallbackHtml(): string {
 
     function statusLabel(status) {
       if (status === "running") return "実行中";
+      if (status === "needs_input") return "要対応";
       if (status === "needs_review") return "確認待ち";
       if (status === "done") return "完了";
       if (status === "failed") return "エラー";
@@ -5066,8 +5424,17 @@ export function renderMobileFallbackHtml(): string {
       const mergedActivities = (detailTask.activities && detailTask.activities.length > 0)
         ? detailTask.activities
         : (snapTask.latestActivity ? [snapTask.latestActivity] : []);
+      const detailProgress = Array.isArray(detailTask.progressMessages) ? detailTask.progressMessages : [];
+      const snapProgress = Array.isArray(snapTask.progressMessages) ? snapTask.progressMessages : [];
+      const mergedProgress = detailProgress.length >= snapProgress.length ? detailProgress : snapProgress;
+      const mergedFinalReport =
+        detailTime >= snapTime && detailTask.finalReport !== undefined
+          ? detailTask.finalReport
+          : (snapTask.finalReport !== undefined ? snapTask.finalReport : detailTask.finalReport);
       return Object.assign({}, detailTask, snapTask, {
         latestOutput: useDetailOutput ? detailOutput : (snapOutput || detailOutput),
+        ...(mergedFinalReport !== undefined ? { finalReport: mergedFinalReport } : {}),
+        progressMessages: mergedProgress,
         activities: mergedActivities,
       });
     }
@@ -5507,6 +5874,7 @@ export function renderMobileFallbackHtml(): string {
         return hay.includes(q);
       });
 
+      const needsInput = filtered.filter((t) => t.status === "needs_input");
       const running = filtered.filter((t) => t.status === "running");
       const review = filtered.filter((t) => t.status === "needs_review" || t.status === "queued" || t.status === "failed");
       const done = filtered.filter((t) => t.status === "done");
@@ -5515,8 +5883,16 @@ export function renderMobileFallbackHtml(): string {
         const proj = projectById.get(t.projectId);
         const projColor = (proj && proj.colorHex) || "#6366f1";
         const actCount = typeof t.activityCount === "number" ? t.activityCount : ((t.activities || []).length);
-        const stepText = t.currentStep || (t.latestActivity && t.latestActivity.title) || "";
-        const outputSnippet = (t.latestOutput || "").replace(/\\s+/g, " ").trim().slice(0, 140);
+        const stepText = (t.status === "needs_input" && t.pendingUserAction && t.pendingUserAction.summary)
+          ? t.pendingUserAction.summary
+          : (t.currentStep || (t.latestActivity && t.latestActivity.title) || "");
+        const progressArr = Array.isArray(t.progressMessages) ? t.progressMessages : [];
+        const rawSnippetSource = t.status === "running"
+          ? ((t.latestOutput || "").trim() || (progressArr.length > 0 ? String(progressArr[progressArr.length - 1].text || "") : ""))
+          : (typeof t.finalReport === "string"
+              ? t.finalReport
+              : (t.finalReport === null ? "" : (t.latestOutput || "")));
+        const outputSnippet = rawSnippetSource.replace(/\\s+/g, " ").trim().slice(0, 140);
         const landBadge = t.landStatus === "landed" && t.landedBranch
           ? '<span class="chip ok">Landed → ' + esc(t.landedBranch) + "</span>"
           : (t.worktreeBranch ? '<span class="chip neutral">' + esc(t.worktreeBranch) + "</span>" : "");
@@ -5547,7 +5923,7 @@ export function renderMobileFallbackHtml(): string {
         if (arr.length === 0) return "";
         return '<div class="group-title">' + esc(title) + ' <span class="chip neutral" style="padding:1px 6px;font-size:10px;">' + arr.length + "</span></div>" + arr.map(renderCard).join("");
       };
-      el.innerHTML = section("実行中", running) + section("確認待ち / その他", review) + section("完了", done) ||
+      el.innerHTML = section("要対応（ユーザー操作待ち）", needsInput) + section("実行中", running) + section("確認待ち / その他", review) + section("完了", done) ||
         '<div style="text-align:center;color:var(--muted);margin-top:40px;font-size:13px;">' + (tasks.length === 0 ? "タスクはありません" : "条件に一致するタスクがありません") + "</div>";
     }
 
@@ -5629,13 +6005,28 @@ export function renderMobileFallbackHtml(): string {
     }
 
     function toggleTaskToolLog(taskId) {
-      const prefs = taskUiPrefs.get(taskId) || { toolLogExpanded: null };
+      const prefs = taskUiPrefs.get(taskId) || { toolLogExpanded: null, progressLogExpanded: null };
       const snapTask = ((snapshot && snapshot.tasks) || []).find((x) => x.id === taskId);
       const cached = taskDetailCache.get(taskId);
       const t = mergeTaskForDisplay(snapTask, cached && cached.task);
       const defaultExpanded = Boolean(t && t.status === "running" && !(t.latestOutput || "").trim());
       const current = prefs.toolLogExpanded === null ? defaultExpanded : prefs.toolLogExpanded;
       prefs.toolLogExpanded = !current;
+      taskUiPrefs.set(taskId, prefs);
+      if (openTaskId === taskId) renderTaskSheet(taskId, true);
+    }
+
+    function toggleTaskProgressLog(taskId) {
+      const prefs = taskUiPrefs.get(taskId) || { toolLogExpanded: null, progressLogExpanded: null };
+      const snapTask = ((snapshot && snapshot.tasks) || []).find((x) => x.id === taskId);
+      const cached = taskDetailCache.get(taskId);
+      const t = mergeTaskForDisplay(snapTask, cached && cached.task);
+      const finalText = t && t.status !== "running"
+        ? (typeof t.finalReport === "string" ? t.finalReport : (t.finalReport === null ? "" : (t.latestOutput || "")))
+        : "";
+      const defaultExpanded = !finalText.trim();
+      const current = prefs.progressLogExpanded === null ? defaultExpanded : prefs.progressLogExpanded;
+      prefs.progressLogExpanded = !current;
       taskUiPrefs.set(taskId, prefs);
       if (openTaskId === taskId) renderTaskSheet(taskId, true);
     }
@@ -5659,6 +6050,7 @@ export function renderMobileFallbackHtml(): string {
       const prevScrollTop = prevBodyEl ? prevBodyEl.scrollTop : 0;
 
       const isRunning = t.status === "running";
+      const isNeedsInput = t.status === "needs_input";
       const isDone = t.status === "done";
       const isFailed = t.status === "failed";
       const hasWorktree = Boolean(t.worktreePath || t.worktreeBranch);
@@ -5668,11 +6060,25 @@ export function renderMobileFallbackHtml(): string {
       const activities = Array.isArray(t.activities) ? t.activities : [];
       const totalActCount = Math.max(activities.length, typeof t.activityCount === "number" ? t.activityCount : 0);
       const partitioned = partitionTaskActivities(activities);
-      const prefs = taskUiPrefs.get(taskId) || { toolLogExpanded: null };
-      const hasOutput = Boolean((t.latestOutput || "").trim());
+      const prefs = taskUiPrefs.get(taskId) || { toolLogExpanded: null, progressLogExpanded: null };
+      const progressEntries = Array.isArray(t.progressMessages)
+        ? t.progressMessages.filter((p) => p && typeof p.text === "string" && p.text.trim())
+        : [];
+      const finalReportText = !isRunning
+        ? (typeof t.finalReport === "string"
+            ? t.finalReport
+            : (t.finalReport === null ? "" : String(t.latestOutput || "")))
+        : "";
+      const liveOutputText = isRunning ? String(t.latestOutput || "") : "";
+      const hasOutput = isRunning
+        ? Boolean(liveOutputText.trim() || progressEntries.length > 0)
+        : Boolean(finalReportText.trim());
       const toolLogExpanded = prefs.toolLogExpanded === null
         ? (isRunning && !hasOutput)
         : prefs.toolLogExpanded;
+      const progressLogExpanded = prefs.progressLogExpanded === null
+        ? (!finalReportText.trim() && progressEntries.length > 0)
+        : prefs.progressLogExpanded;
 
       const wt = cached && cached.worktreeStatus;
       const gitStatus = cached && cached.gitStatus;
@@ -5694,30 +6100,65 @@ export function renderMobileFallbackHtml(): string {
 
       const actionsHtml =
         '<div class="row-left">' +
+          (isNeedsInput ? '<button class="btn sm warn" onclick="mentionTaskFromSheet(\\'' + esc(t.id) + '\\')">返信して再開</button>' : "") +
           (isRunning ? '<button class="btn sm danger" onclick="taskStop(\\'' + esc(t.id) + '\\')">ワーカー停止</button>' : "") +
-          (!isRunning && (hasWorktree || isUnlanded) && t.landStatus !== "landed" ? '<button class="btn sm primary" onclick="taskLand(\\'' + esc(t.id) + '\\')">Land</button>' : "") +
-          (!isRunning && isUnlanded ? '<button class="btn sm" onclick="taskSyncLand(\\'' + esc(t.id) + '\\')">状態再確認</button>' : "") +
-          (!isDone ? (!isRunning && isUnlanded
+          (!isRunning && !isNeedsInput && (hasWorktree || isUnlanded) && t.landStatus !== "landed" ? '<button class="btn sm primary" onclick="taskLand(\\'' + esc(t.id) + '\\')">Land</button>' : "") +
+          (!isRunning && !isNeedsInput && isUnlanded ? '<button class="btn sm" onclick="taskSyncLand(\\'' + esc(t.id) + '\\')">状態再確認</button>' : "") +
+          (!isDone && !isNeedsInput && !isRunning && isUnlanded && t.landStatus === "error"
+            ? '<button class="btn sm ok" onclick="taskStatus(\\'' + esc(t.id) + '\\', \\'done\\', false)">再評価して完了</button>'
+            : "") +
+          (!isDone && !isNeedsInput ? (!isRunning && isUnlanded
             ? '<button class="btn sm warn" onclick="taskStatus(\\'' + esc(t.id) + '\\', \\'done\\', true)">強制完了</button>'
             : (!isRunning ? '<button class="btn sm ok" onclick="taskStatus(\\'' + esc(t.id) + '\\', \\'done\\', false)">完了にする</button>' : ""))
-            : '<button class="btn sm" onclick="taskStatus(\\'' + esc(t.id) + '\\', \\'needs_review\\', false)">再オープン</button>') +
-          '<button class="btn sm" onclick="mentionTaskFromSheet(\\'' + esc(t.id) + '\\')">@ チャットで参照</button>' +
+            : (isDone ? '<button class="btn sm" onclick="taskStatus(\\'' + esc(t.id) + '\\', \\'needs_review\\', false)">再オープン</button>' : "")) +
+          (!isNeedsInput ? '<button class="btn sm" onclick="mentionTaskFromSheet(\\'' + esc(t.id) + '\\')">@ チャットで参照</button>' : "") +
         "</div>";
 
-      const outputSectionHtml = hasOutput
-        ? '<div class="section-label">' +
-            '<span class="row-left"><span>' + (isRunning ? "ストリーミング出力" : "最新出力・完了レポート") + "</span>" +
-              (isRunning ? '<span class="row-left" style="font-size:10.5px;color:#a5b4fc;text-transform:none;"><span class="live-pulse"></span>更新中</span>' : "") +
-            "</span>" +
-            '<button type="button" class="copy-btn" data-testid="mobile-task-output-copy-btn" onclick="copyTaskField(this, \\'' + escAttr(t.id) + '\\', \\'latestOutput\\', event)">コピー</button>' +
+      const progressItemsHtml = progressEntries.map((entry, idx) =>
+        '<div class="tool-log-item" data-testid="mobile-progress-log-item">' +
+          '<div class="tool-log-title">' +
+            '<span class="tool-log-idx">#' + (idx + 1) + "</span>" +
+            (entry.timestamp ? '<span class="activity-time">' + esc(formatShortTime(entry.timestamp)) + "</span>" : "") +
           "</div>" +
-          '<div class="panel-box" data-testid="mobile-task-output">' + renderMarkdown(t.latestOutput, basePath) + "</div>"
-        : (isRunning
-            ? '<div class="section-label"><span>最新出力</span><span style="font-size:10.5px;color:#a5b4fc;text-transform:none;">出力待機中</span></div>' +
+          '<div style="margin-top:4px;font-size:12.5px;">' + renderMarkdown(entry.text, basePath) + "</div>" +
+        "</div>"
+      ).join("");
+
+      const outputSectionHtml = isRunning
+        ? ((progressEntries.length > 0 || liveOutputText.trim())
+            ? '<div class="section-label">' +
+                '<span class="row-left"><span>実行中の進捗</span>' +
+                  '<span class="row-left" style="font-size:10.5px;color:#a5b4fc;text-transform:none;"><span class="live-pulse"></span>更新中</span>' +
+                "</span>" +
+              "</div>" +
+              (progressEntries.length > 0
+                ? '<div class="tool-log-box" data-testid="mobile-live-progress-history"><div class="tool-log-list">' + progressItemsHtml + "</div></div>"
+                : "") +
+              (liveOutputText.trim()
+                ? '<div class="panel-box" data-testid="mobile-task-output">' + renderMarkdown(liveOutputText, basePath) + "</div>"
+                : "")
+            : '<div class="section-label"><span>実行中の進捗</span><span style="font-size:10.5px;color:#a5b4fc;text-transform:none;">出力待機中</span></div>' +
               '<div class="panel-box" style="color:var(--muted);font-size:12.5px;">' +
-                '<div class="row-left"><span class="spinner"></span><span>エージェントが作業を進めています。ツール実行ログや出力が届き次第ここに表示されます。</span></div>' +
+                '<div class="row-left"><span class="spinner"></span><span>エージェントが作業を進めています。進捗や出力が届き次第ここに表示されます。</span></div>' +
+              "</div>")
+        : ((finalReportText.trim()
+            ? '<div class="section-label">' +
+                '<span>最終レポート</span>' +
+                '<button type="button" class="copy-btn" data-testid="mobile-task-output-copy-btn" onclick="copyTaskField(this, \\'' + escAttr(t.id) + '\\', \\'latestOutput\\', event)">コピー</button>' +
+              "</div>" +
+              '<div class="panel-box" data-testid="mobile-task-output">' + renderMarkdown(finalReportText, basePath) + "</div>"
+            : "") +
+          (progressEntries.length > 0
+            ? '<div class="tool-log-box" data-testid="mobile-progress-log-section" style="margin-top:8px;">' +
+                '<button type="button" class="tool-log-toggle" data-testid="mobile-progress-log-toggle" onclick="toggleTaskProgressLog(\\'' + esc(t.id) + '\\')">' +
+                  '<span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">途中の進捗ログ（' + esc(progressEntries.length) + "件）</span>" +
+                  '<span style="flex-shrink:0;">' + (progressLogExpanded ? "▾" : "▸") + "</span>" +
+                "</button>" +
+                (progressLogExpanded
+                  ? '<div class="tool-log-list" data-testid="mobile-progress-log-list">' + progressItemsHtml + "</div>"
+                  : "") +
               "</div>"
-            : "");
+            : ""));
 
       const highSignalIcon = (kind) => {
         if (kind === "error") return "⚠";

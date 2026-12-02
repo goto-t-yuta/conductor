@@ -394,7 +394,7 @@ describe("English UI rendering has zero leaked Japanese strings across all major
     );
     expect(inspectorHtml).toContain("Remove Worktree");
     expect(inspectorHtml).toContain("Summary");
-    expect(inspectorHtml).toContain("Latest Worker Output");
+    expect(inspectorHtml).toContain("Final Report");
     expect(inspectorHtml).toContain("Open in Browser");
     expect(inspectorHtml).toContain("Mention in chat");
     expect(inspectorHtml).not.toContain("Delete");

@@ -196,12 +196,20 @@ describe("Conductor core", () => {
 
       const list = await postMcp({ jsonrpc: "2.0", id: 2, method: "tools/list" });
       const tools = (list.result as { tools: Array<{ name: string }> }).tools;
-      expect(tools.length).toBe(20);
+      expect(tools.length).toBe(28);
       expect(tools.some((t) => t.name === "search_projects")).toBe(true);
       expect(tools.some((t) => t.name === "search_chat_history")).toBe(true);
       expect(tools.some((t) => t.name === "scan_directory_projects")).toBe(true);
+      expect(tools.some((t) => t.name === "sync_task_land_status")).toBe(true);
+      expect(tools.some((t) => t.name === "land_task")).toBe(true);
       expect(tools.some((t) => t.name === "browser_click")).toBe(true);
       expect(tools.some((t) => t.name === "browser_console_errors")).toBe(true);
+      expect(tools.some((t) => t.name === "upsert_inbox_item")).toBe(true);
+      expect(tools.some((t) => t.name === "list_inbox_items")).toBe(true);
+      expect(tools.some((t) => t.name === "update_inbox_item")).toBe(true);
+      expect(tools.some((t) => t.name === "delete_inbox_item")).toBe(true);
+      expect(tools.some((t) => t.name === "list_scheduled_jobs")).toBe(true);
+      expect(tools.some((t) => t.name === "run_scheduled_job")).toBe(true);
 
       const call = await postMcp({
         jsonrpc: "2.0",
@@ -245,13 +253,17 @@ describe("Conductor core", () => {
     if (!agyPath) return;
     const models = await listAgyModels();
     expect(models.length).toBeGreaterThan(0);
+    const smokeModel =
+      models.find((m) => /flash/i.test(m.id))?.id ??
+      models.find((m) => m.isDefault)?.id ??
+      models[0]!.id;
 
     const outcome = await new Promise<{ ok: boolean; finalText: string }>((resolve) => {
       runAgyTurn(
         {
           cwd: os.tmpdir(),
           prompt: "Reply with just the single word OK.",
-          model: "gemini-3.8-flash-low",
+          model: smokeModel,
         },
         {
           onComplete: (res) => resolve({ ok: res.ok, finalText: res.finalText }),

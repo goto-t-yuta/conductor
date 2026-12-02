@@ -6,6 +6,11 @@ import type {
   ChatSessionBackendIds,
   ChatSessionSummary,
 } from "./types.js";
+import {
+  normalizeChatMessageUsage,
+  summarizeChatSessionUsage,
+  toCompactChatSessionUsage,
+} from "./usage.js";
 
 export const DEFAULT_CHAT_TITLE = "新しいチャット";
 export const MAX_CHAT_SESSIONS = 50;
@@ -102,13 +107,17 @@ export function createEmptyChatSession(
 }
 
 export function sanitizeChatMessages(messages: readonly ChatMessage[]): ChatMessage[] {
-  return messages.slice(-MAX_MESSAGES_PER_SESSION).map((m) => ({
-    ...m,
-    attachments: Array.isArray(m.attachments) ? m.attachments : [],
-    toolChips: Array.isArray(m.toolChips) ? m.toolChips : [],
-    isStreaming: false,
-    responderTurnId: undefined,
-  }));
+  return messages.slice(-MAX_MESSAGES_PER_SESSION).map((m) => {
+    const normalizedUsage = normalizeChatMessageUsage(m.usage, { preserveLive: false });
+    return {
+      ...m,
+      attachments: Array.isArray(m.attachments) ? m.attachments : [],
+      toolChips: Array.isArray(m.toolChips) ? m.toolChips : [],
+      usage: normalizedUsage,
+      isStreaming: false,
+      responderTurnId: undefined,
+    };
+  });
 }
 
 export function sortChatSessionsByRecency(sessions: readonly ChatSession[]): ChatSession[] {
@@ -140,6 +149,9 @@ export function capChatSessionsPreservingActive(
 }
 
 export function toChatSessionSummary(session: ChatSession): ChatSessionSummary {
+  const usageSummary =
+    session.usageSummary ??
+    toCompactChatSessionUsage(summarizeChatSessionUsage(session.messages, { maxRecentTurns: 0 }));
   return {
     id: session.id,
     title: session.title || deriveChatSessionTitle(session.messages),
@@ -148,6 +160,7 @@ export function toChatSessionSummary(session: ChatSession): ChatSessionSummary {
     createdAt: session.createdAt,
     updatedAt: session.updatedAt,
     provider: session.provider,
+    ...(usageSummary.measuredTurnCount > 0 ? { usageSummary } : {}),
   };
 }
 
@@ -205,6 +218,10 @@ export function normalizeChatSessions(input: {
       [...messages].reverse().find((m) => m.provider)?.provider ??
       input.chatProvider;
 
+    const usageSummary = toCompactChatSessionUsage(
+      summarizeChatSessionUsage(messages, { maxRecentTurns: 0 }),
+    );
+
     normalized.push({
       id,
       title,
@@ -214,6 +231,7 @@ export function normalizeChatSessions(input: {
       updatedAt,
       provider: inferredProvider,
       backendSessionIds,
+      ...(usageSummary.measuredTurnCount > 0 ? { usageSummary } : {}),
     });
   }
 
@@ -224,6 +242,9 @@ export function normalizeChatSessions(input: {
     const updatedAt = messages[messages.length - 1]?.createdAt ?? now;
     const inferredProvider =
       [...messages].reverse().find((m) => m.provider)?.provider ?? input.chatProvider;
+    const usageSummary = toCompactChatSessionUsage(
+      summarizeChatSessionUsage(messages, { maxRecentTurns: 0 }),
+    );
     const migrated: ChatSession = {
       id: crypto.randomUUID(),
       title: deriveChatSessionTitle(messages),
@@ -233,6 +254,7 @@ export function normalizeChatSessions(input: {
       updatedAt,
       provider: inferredProvider,
       backendSessionIds: extractBackendSessionIdsFromMessages(messages),
+      ...(usageSummary.measuredTurnCount > 0 ? { usageSummary } : {}),
     };
     normalized.push(migrated);
     changed = true;

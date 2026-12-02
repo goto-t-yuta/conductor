@@ -8,14 +8,19 @@ import {
 import {
   COLLAPSED_PROJECT_GROUPS_STORAGE_KEY,
   DEFAULT_TASK_GROUP_BY_PROJECT,
+  MAX_QUICK_FILTER_PROJECTS,
+  MAX_QUICK_FILTER_PROJECTS_WITHOUT_OVERFLOW,
+  MAX_QUICK_FILTER_PROJECTS_WITH_NEEDS_INPUT,
   QUESTIONS_SECTION_HEIGHT_STORAGE_KEY,
   QUESTIONS_SECTION_MIN_HEIGHT,
   REOPEN_TARGET_STATUS,
   TASK_GROUP_BY_PROJECT_STORAGE_KEY,
   UNASSIGNED_PROJECT_GROUP_KEY,
+  buildProjectFilterEntries,
   clampQuestionsSectionHeight,
   countTasksByProjectGroup,
   filterCompletedTasks,
+  filterProjectFilterEntries,
   formatCompletedCountBadge,
   getQuestionsSectionMaxHeight,
   getQuickStatusTransition,
@@ -30,6 +35,7 @@ import {
   parseCollapsedProjectGroups,
   parseQuestionsSectionHeight,
   parseTaskGroupByProject,
+  partitionQuickFilterProjects,
   partitionSidebarTasks,
   saveCollapsedProjectGroups,
   saveQuestionsSectionHeight,
@@ -502,5 +508,125 @@ describe("task-sidebar helpers", () => {
     expect(loadCollapsedProjectGroups(null).size).toBe(0);
     expect(loadCollapsedProjectGroups(throwingStorage).size).toBe(0);
     expect(() => saveCollapsedProjectGroups(new Set([k1]), throwingStorage)).not.toThrow();
+  });
+
+  it("ranks project filter entries by activity tier & recency, caps visible pills for 75+ projects, pins selected project, and supports search", () => {
+    const projects: Project[] = Array.from({ length: 76 }, (_, idx) => {
+      const n = idx + 1;
+      const padded = String(n).padStart(2, "0");
+      return {
+        id: `proj-${padded}`,
+        name: n === 1 ? "work-admin" : n === 2 ? "omouke" : n === 3 ? "conductor" : `repo-${padded}`,
+        path: `/Users/dev/workspaces/repo-${padded}`,
+        colorHex: "#3B82F6",
+        gitBranch: "main",
+        addedAt: "2026-11-01T00:00:00.000Z",
+        lastActiveAt: `2026-11-${String((idx % 28) + 1).padStart(2, "0")}T00:00:00.000Z`,
+      };
+    });
+
+    // Give 75 projects tasks (leaving proj-76 without tasks)
+    const tasks: AgentTask[] = projects.slice(0, 75).map((project, idx) => {
+      let status: AgentTaskStatus = "done";
+      let updatedAt = `2026-11-20T00:${String(idx % 60).padStart(2, "0")}:00.000Z`;
+      if (project.id === "proj-02") {
+        status = "needs_input";
+        updatedAt = "2026-12-01T10:00:00.000Z";
+      } else if (project.id === "proj-03") {
+        status = "running";
+        updatedAt = "2026-12-01T11:00:00.000Z";
+      } else if (project.id === "proj-01") {
+        status = "needs_review";
+        updatedAt = "2026-12-01T12:00:00.000Z";
+      }
+      return makeTask({
+        id: `task-${idx + 1}`,
+        taskNumber: idx + 1,
+        title: `Task for ${project.name}`,
+        status,
+        projectId: project.id,
+        projectName: project.name,
+        projectPath: project.path,
+        updatedAt,
+      });
+    });
+
+    const catalog = buildProjectFilterEntries(projects, tasks, null);
+    expect(catalog.withTasks).toHaveLength(75);
+    expect(catalog.withoutTasks.map((e) => e.project.id)).toEqual(["proj-76"]);
+
+    // Priority order: needs_input (proj-02) -> running (proj-03) -> needs_review (proj-01) -> done...
+    expect(catalog.withTasks.slice(0, 3).map((e) => e.project.id)).toEqual([
+      "proj-02",
+      "proj-03",
+      "proj-01",
+    ]);
+
+    // Caps visible pills strictly even with 75 projects
+    const defaultPartition = partitionQuickFilterProjects(catalog.withTasks, null, {
+      hasNeedsInputPill: false,
+    });
+    expect(defaultPartition.visible).toHaveLength(MAX_QUICK_FILTER_PROJECTS);
+    expect(defaultPartition.visible.map((e) => e.project.id)).toEqual([
+      "proj-02",
+      "proj-03",
+      "proj-01",
+    ]);
+    expect(defaultPartition.overflowCount).toBe(75 - MAX_QUICK_FILTER_PROJECTS);
+    expect(defaultPartition.selectedEntry).toBeNull();
+
+    // When needs_input pill is also rendered, reserves space by capping project pills to 2
+    const withNeedsInputPartition = partitionQuickFilterProjects(catalog.withTasks, null, {
+      hasNeedsInputPill: true,
+    });
+    expect(withNeedsInputPartition.visible).toHaveLength(
+      MAX_QUICK_FILTER_PROJECTS_WITH_NEEDS_INPUT,
+    );
+    expect(withNeedsInputPartition.overflowCount).toBe(
+      75 - MAX_QUICK_FILTER_PROJECTS_WITH_NEEDS_INPUT,
+    );
+
+    // Selecting an overflow project (#65) pins it first while keeping total visible capped at 3
+    const selectedPartition = partitionQuickFilterProjects(catalog.withTasks, "proj-65", {
+      hasNeedsInputPill: false,
+    });
+    expect(selectedPartition.visible.map((e) => e.project.id)).toEqual([
+      "proj-65",
+      "proj-02",
+      "proj-03",
+    ]);
+    expect(selectedPartition.overflowCount).toBe(72);
+    expect(selectedPartition.selectedEntry?.project.id).toBe("proj-65");
+
+    // Small lists (<= 4) show all without overflow
+    const smallPartition = partitionQuickFilterProjects(
+      catalog.withTasks.slice(0, MAX_QUICK_FILTER_PROJECTS_WITHOUT_OVERFLOW),
+      null,
+      { hasNeedsInputPill: false },
+    );
+    expect(smallPartition.visible).toHaveLength(MAX_QUICK_FILTER_PROJECTS_WITHOUT_OVERFLOW);
+    expect(smallPartition.overflowCount).toBe(0);
+
+    // Selecting a project with 0 tasks promotes it into withTasks so the active pill is visible
+    const selectedZeroTaskCatalog = buildProjectFilterEntries(projects, tasks, "proj-76");
+    expect(selectedZeroTaskCatalog.withTasks.some((e) => e.project.id === "proj-76")).toBe(true);
+    expect(selectedZeroTaskCatalog.withoutTasks).toHaveLength(0);
+
+    // Search filters both withTasks and withoutTasks by name and path tokens
+    const searched = filterProjectFilterEntries(
+      catalog.withTasks,
+      catalog.withoutTasks,
+      "workspaces repo-76",
+    );
+    expect(searched.withTasks).toHaveLength(0);
+    expect(searched.withoutTasks.map((e) => e.project.id)).toEqual(["proj-76"]);
+
+    const searchedActive = filterProjectFilterEntries(
+      catalog.withTasks,
+      catalog.withoutTasks,
+      "omouke",
+    );
+    expect(searchedActive.withTasks.map((e) => e.project.id)).toEqual(["proj-02"]);
+    expect(searchedActive.withoutTasks).toHaveLength(0);
   });
 });

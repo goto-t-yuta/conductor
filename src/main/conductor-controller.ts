@@ -11,7 +11,14 @@ import type {
   ChatMessage,
   ChatMessageMentionRef,
   ChatSession,
+  ChatTaskEventKind,
+  ConvertInboxItemToTaskOptions,
+  ConvertInboxItemToTaskResult,
   ExplicitMentionTarget,
+  InboxFilterCriteria,
+  InboxItem,
+  InboxItemPriority,
+  InboxItemStatus,
   IntegrationMode,
   LandTaskResult,
   ModelOption,
@@ -23,30 +30,71 @@ import type {
   ProviderQuotaWindow,
   ProviderStatus,
   RemoteAccessStatus,
+  ScheduledJob,
+  ScheduledJobMutationResult,
+  ScheduledJobRunResult,
+  ScheduledJobScheduleKind,
+  ScheduledJobUpsertInput,
   SendMessagePayload,
   SubagentGuardrailConfig,
   SubagentRealtimeEvent,
+  SyncTaskLandStatusOptions,
   SyncTaskLandStatusResult,
+  TaskPendingUserAction,
   TaskStatusUpdateOptions,
   TaskStatusUpdateResult,
   TaskSubagentDetail,
   TaskSubagentRun,
+  TaskUserActionKind,
   TaskWorktreeStatus,
   TokenUsage,
+  UpdateInboxItemPatch,
+  UpsertInboxItemInput,
+  UpsertInboxItemResult,
   UsageBudgetSettings,
+  TailnetHealthCheckResult,
+  TailnetNodeConfig,
+  TailnetNodeMutationResult,
+  TailnetNodeUpsertInput,
+  TailnetStateSnapshot,
+  TailnetSwitchResult,
   UsageRecord,
   UsageSource,
   WorkerActivityEntry,
 } from "../shared/types.js";
+import { normalizePersistedTailnetNodes } from "../shared/tailnet.js";
+import {
+  DEFAULT_JOB_CRON_EXPRESSION,
+  applyUpsertInboxItem,
+  buildInboxTaskWorkerPrompt,
+  clampJobIntervalMinutes,
+  computeNextJobRunAt,
+  filterInboxItems,
+  isSafeInboxExternalUrl,
+  isValidInboxPriority,
+  isValidInboxStatus,
+  isValidScheduleKind,
+  normalizeDueAt,
+  normalizePersistedInboxItems,
+  normalizePersistedScheduledJobs,
+  normalizeTags,
+  sortInboxItems,
+  summarizeInboxItems,
+  validateCronExpression,
+} from "../shared/inbox.js";
 import { PROJECT_PALETTE } from "../shared/types.js";
 import {
   appendUsageRecord,
+  buildChatMessageUsage,
   createUsageRecord,
   mergeProviderQuotaSnapshot,
   normalizeRawTokenUsage,
   normalizeUsageBudgetSettings,
   normalizeUsageRecords,
+  summarizeChatSessionUsage,
   summarizeTaskUsage,
+  toCompactChatSessionUsage,
+  type ChatSessionUsageSummary,
   type NormalizedRawUsage,
 } from "../shared/usage.js";
 import {
@@ -58,6 +106,7 @@ import {
 } from "../shared/language.js";
 import { DEFAULT_VOICE_READBACK_ENABLED } from "../shared/voice.js";
 import {
+  formatTaskUserActionKindLabel,
   getFriendlyToolLabel,
   resolveUiLocale,
   t,
@@ -89,6 +138,11 @@ import {
 } from "../shared/task-status.js";
 import type { BrowserManager } from "./browser-manager.js";
 import {
+  WorkerOutputCollector,
+  getTaskProgressMessages,
+  resolveTaskFinalReport,
+} from "../shared/worker-output.js";
+import {
   AgyAcpClient,
   parseAgySessionUpdate,
   type AgyAcpMcpServerConfig,
@@ -119,6 +173,7 @@ import {
   createTaskWorktree,
   evaluateWorktreeLandState,
   getGitHeadCommit,
+  getGitRepoRoot,
   inspectTaskWorktree,
   isValidIntegrationMode,
   landTaskWorktree,
@@ -129,7 +184,7 @@ import {
 import {
   LocalMCPServer,
   conductorMCPTools,
-  workerSubagentMCPTools,
+  workerMCPTools,
   type MCPToolCallContext,
   type MCPToolResult,
 } from "./local-mcp-server.js";
@@ -151,8 +206,10 @@ import {
   generateRemoteAccessToken,
   normalizeRemoteAccessPort,
   parseImageDataUrl,
+  type DiscoveredTailnetPeerRaw,
   type TailscaleNetworkInfo,
 } from "./remote-server.js";
+import { TailnetConnectionManager } from "./tailnet-manager.js";
 import {
   canonicalDirectory,
   getGitBranch,
@@ -161,6 +218,13 @@ import {
   resolveCodexExecutable,
 } from "./shell-env.js";
 import { mergePersistedStates, type StateStore } from "./state-store.js";
+import {
+  ScheduledJobScheduler,
+  buildScheduledJobSystemInstructions,
+  type ScheduledJobExecutionHandle,
+  type ScheduledJobExecutionOutcome,
+  type ScheduledJobExecutor,
+} from "./scheduled-job-runner.js";
 import {
   buildFallbackRerunPrompt,
   buildSessionResumePrompt,
@@ -293,6 +357,8 @@ function buildMcpArgsCorrelationKey(
     case "send_to_worker":
     case "get_task_detail":
     case "update_task":
+    case "land_task":
+    case "sync_task_land_status":
     case "stop_worker": {
       const taskId = pick("task_id").toLowerCase();
       return taskId ? `task:${taskId}` : null;
@@ -348,7 +414,7 @@ export function buildOrchestratorDeveloperInstructions(
     "3. **Non-blocking read-only task Q&A vs. `send_to_worker` steering (STRICT)**:",
     "   - When the user asks a **question, status/progress check, design/code inquiry, or error-cause investigation about a task** (e.g., 「今どうなってる？」「どこまで進んだ？」「どんな実装？」「なんでエラー？」), ONLY call `get_task_detail` (and read-only inspection of files/logs/worktree if needed) and answer **immediately**.",
     "   - NEVER call `send_to_worker` just to ask a question about a task, and NEVER wait or poll for a running task to finish before answering.",
-    "   - Call `send_to_worker` **ONLY** when the user explicitly wants to give additional instructions, change direction / steer a running worker, fix something, or resume work on that task.",
+    "   - Call `send_to_worker` **ONLY** when the user explicitly wants to give additional instructions, change direction / steer a running worker, fix something, or resume work on a paused/`needs_input` task (for example, when a task is in `needs_input` waiting for login, MFA, approval, or a decision and the user replies that they completed the action or answers the question, call `send_to_worker` with the user's response so the worker resumes seamlessly).",
     "4. **No LLM-Memory-Only Answers — Mandatory Fact Verification (STRICT)**:",
     "   - **NEVER answer from LLM internal knowledge/memory alone**: For any question about facts, specifications, latest developments/versions, numbers/metrics, protocol or API design, laws/regulations, or repository/codebase contents, DO NOT give an assertive answer from memory without verifying via tools first.",
     "   - **Pattern 1 — Fast-verifiable questions (verify before answering)**: When the question can be checked quickly, ALWAYS verify primary/authoritative and up-to-date sources first using available tools (`search_web`, `read_file`, `get_task_detail`, `run_command`, `search_chat_history`, browser inspection, etc.), then answer with explicit sources/evidence (file paths, URLs, command/tool outputs, or citations).",
@@ -359,7 +425,8 @@ export function buildOrchestratorDeveloperInstructions(
     "7. **Explicit target mentions**: Users may explicitly attach project/task mention chips (without repeating `@...` in the message text) or type `@<projectName>`, `@T<number>`, or `@<projectName>/T<number>` inline (e.g., `@agent_terminal_2`, `@T1`, `@agent_terminal_2/T1`). When an `[Explicitly Mentioned Context]` section is provided, treat those resolved projects and tasks as authoritative targets—operate directly on their exact path, project name, `task_id` (UUID), or `T#` code without guessing.",
     "8. **Answer quick verified questions directly**: For quick questions that can be verified immediately with fast read-only tools (`search_web`, `read_file`, `get_task_detail`, `run_command`, browser inspection), status checks, or browser inspection, verify first and reply directly without creating unnecessary tasks; when verification requires deeper work, give a clearly labeled unverified provisional view and immediately launch `start_worker` to validate.",
     "9. **Past chat history lookup**: When you need earlier conversation details, prior decisions, file paths, or messages beyond the recent transcript window, call `search_chat_history` (read-only keyword/time/offset search over Unified Chat history).",
-    `10. **Language (STRICT)**: ${buildOrchestratorLanguageInstruction(preferredLanguage)}`,
+    "10. **Recovering stuck `land_status: error` / unlanded worktree tasks**: Whenever a past task is stuck in `land_status: error` or `unlanded` (for example after a parent repo is cleaned up, a PR is merged, or manual git operations finish), call `sync_task_land_status` (with `task_id`, `project_name`, or no filter to sweep all projects) or `land_task` (to explicitly Land / retry Land for a specific task) to safely reconcile or retry local Land and clean up stale worktrees—prefer these over `update_task(..., force: true)`.",
+    `11. **Language (STRICT)**: ${buildOrchestratorLanguageInstruction(preferredLanguage)}`,
   ].join("\n");
 }
 
@@ -430,9 +497,33 @@ export function buildWorkerVisualVerificationInstruction(): string {
   ].join("\n");
 }
 
+export function buildWorkerUserActionProtocolInstruction(options?: {
+  workerToken?: string | null;
+  provider?: AgentProvider;
+}): string {
+  const lines = [
+    "User Action Escalation & Proactive Main Chat Messaging (Conductor Worker MCP — REQUIRED):",
+    "- Whenever you CANNOT proceed without user intervention or input — such as expired login/session, MFA/2FA, CAPTCHA/anti-bot verification, missing credentials/permissions, approval for a destructive/external action, or an ambiguous product/architecture decision — DO NOT finish with a normal completion report (doing so marks the task as `needs_review` / completed and may trigger Auto-Land on unfinished work).",
+    "- Instead, immediately call the Worker MCP tool `request_user_action` with:",
+    "  - `summary`: a concise 1-line description of what user action is needed,",
+    "  - `message`: a clear Markdown explanation of what blocked you, exact steps or choices for the user, and any relevant URLs/paths,",
+    "  - `kind`: one of `login` | `mfa` | `approval` | `decision` | `manual_step` | `other`,",
+    "  - `resume_hint`: short guidance on how to resume after completing the action (e.g. 「ログイン完了後、チャットで「再開して」と送ってください」).",
+    "  Then STOP your current turn promptly and wait for the user to resume you via `send_to_worker`.",
+    "- Whenever you want to proactively share an important milestone, early warning, question, or preview URL with the Main Chat while continuing execution (without pausing or blocking), call `send_message_to_chat`.",
+  ];
+  if (options?.workerToken) {
+    lines.push(
+      `- Worker MCP session token (pass as \`worker_token\` if required by your MCP client, e.g. Codex): ${options.workerToken}`,
+    );
+  }
+  return lines.join("\n");
+}
+
 function buildWorkerSubagentProtocolInstruction(options: {
   workerToken?: string | null;
   provider?: AgentProvider;
+  includeTokenLine?: boolean;
 }): string {
   const lines = [
     "Autonomous In-Task Parallel Subagents (Conductor Worker MCP — depth=0 parent worker):",
@@ -442,7 +533,7 @@ function buildWorkerSubagentProtocolInstruction(options: {
     "- Contract-First & Path Ownership: Before spawning writable subagents in `shared` mode, establish shared types/interfaces first and keep shared files (`package.json`, root `index.ts`, router configs, shared types) owned exclusively by you (the parent worker). Assign non-overlapping `owned_paths` to each writable subagent, or set `read_only: true` for research/review subagents.",
     "- Partial failures do not abort sibling subagents: inspect `wait_subagents` results, recover/complete any failed piece, wire everything together, and ALWAYS run final typecheck/tests/build (and UI visual verification if frontend changed) yourself before completing the task.",
   ];
-  if (options.workerToken) {
+  if (options.includeTokenLine !== false && options.workerToken) {
     lines.push(
       `- Worker MCP session token (pass as \`worker_token\` if required by your MCP client, e.g. Codex): ${options.workerToken}`,
     );
@@ -456,6 +547,11 @@ export function buildWorkerDeveloperInstructions(options: {
   projectPath?: string | null;
   worktreeBranch?: string | null;
   preferredLanguage?: PreferredLanguage;
+  workerChatProtocol?: {
+    enabled: boolean;
+    workerToken?: string | null;
+    provider?: AgentProvider;
+  };
   subagentProtocol?: {
     enabled: boolean;
     workerToken?: string | null;
@@ -471,10 +567,20 @@ export function buildWorkerDeveloperInstructions(options: {
   );
   const factVerificationInstruction = buildWorkerFactVerificationInstruction();
   const visualInstruction = buildWorkerVisualVerificationInstruction();
+  const resolvedWorkerToken =
+    options.workerChatProtocol?.workerToken ?? options.subagentProtocol?.workerToken ?? null;
+  const userActionInstruction =
+    options.workerChatProtocol?.enabled === false
+      ? null
+      : buildWorkerUserActionProtocolInstruction({
+          workerToken: resolvedWorkerToken,
+          provider: options.workerChatProtocol?.provider ?? options.subagentProtocol?.provider,
+        });
   const subagentInstruction = options.subagentProtocol?.enabled
     ? buildWorkerSubagentProtocolInstruction({
-        workerToken: options.subagentProtocol.workerToken,
+        workerToken: resolvedWorkerToken,
         provider: options.subagentProtocol.provider,
+        includeTokenLine: !userActionInstruction,
       })
     : null;
   const langInstruction = buildWorkerLanguageInstruction(
@@ -485,6 +591,7 @@ export function buildWorkerDeveloperInstructions(options: {
     repoGuidelinesInstruction,
     factVerificationInstruction,
     visualInstruction,
+    userActionInstruction,
     subagentInstruction,
     langInstruction,
   ]
@@ -788,18 +895,54 @@ export class ConductorController {
   private remoteAccessEnabled = false;
   private remoteAccessPort = DEFAULT_REMOTE_ACCESS_PORT;
   private remoteAccessToken = generateRemoteAccessToken();
+  private tailnetNodes: TailnetNodeConfig[] = [];
   private usageRecords: UsageRecord[] = [];
   private usageBudgets: UsageBudgetSettings = normalizeUsageBudgetSettings(undefined);
+  private cachedActiveChatUsageMessages: readonly ChatMessage[] | null = null;
+  private cachedActiveChatUsage: ChatSessionUsageSummary | null = null;
   private subagentGuardrails: SubagentGuardrailConfig = { ...DEFAULT_SUBAGENT_GUARDRAIL_CONFIG };
+  private inboxItems: InboxItem[] = [];
+  private scheduledJobs: ScheduledJob[] = [];
+  private readonly scheduledJobScheduler: ScheduledJobScheduler;
+  private readonly jobRunUpsertCounts = new Map<string, number>();
+  private readonly activeJobCodexTurns = new Map<
+    string,
+    {
+      jobId: string;
+      threadId: string;
+      turnId: string;
+      finalText: string;
+      resolve: (outcome: ScheduledJobExecutionOutcome) => void;
+    }
+  >();
+  private readonly activeJobAgySessions = new Map<
+    string,
+    {
+      jobId: string;
+      accumulated: string;
+    }
+  >();
+  private readonly jobClaudeMcpConfigPaths = new Map<string, string>();
   private providerQuotas: ProviderQuotasMap = {};
   private readonly codexThreadLastTotalUsage = new Map<string, NormalizedRawUsage>();
   private readonly codexWorkerPendingUsage = new Map<string, TokenUsage>();
+  private readonly codexWorkerOutputTrackers = new Map<
+    string,
+    {
+      collector: WorkerOutputCollector;
+      activeItemId: string | null;
+    }
+  >();
   private lastErrorBanner: string | null = null;
   private readonly repoLandLocks = new Map<string, Promise<unknown>>();
+  private readonly activeProjectReconcileRepos = new Set<string>();
+  private lastFocusReconcileAtMs = 0;
   private readonly activeConflictResolveTaskIds = new Set<string>();
+  private readonly pendingUserActionTaskIds = new Set<string>();
 
   private mcpServer: LocalMCPServer | null = null;
   private remoteServer: RemoteBridgeServer | null = null;
+  private readonly tailnetManager: TailnetConnectionManager;
   private readonly detectRemoteNetwork?: () => TailscaleNetworkInfo;
   private claudeMcpConfigPath: string | null = null;
   private agyMcpConfig: AgyAcpMcpServerConfig | null = null;
@@ -886,6 +1029,10 @@ export class ConductorController {
     metricsLogMaxBytes?: number;
     agyBrainBaseDir?: string;
     detectRemoteNetwork?: () => TailscaleNetworkInfo;
+    discoverTailnetPeers?: () => DiscoveredTailnetPeerRaw[];
+    scheduledJobExecutor?: ScheduledJobExecutor;
+    scheduledJobTickIntervalMs?: number;
+    scheduledJobTimeoutMs?: number;
   }) {
     this.store = options.store;
     this.browser = options.browser;
@@ -965,11 +1112,92 @@ export class ConductorController {
     );
     this.subagentManager.hydrateFromTasks(this.tasks);
 
+    this.scheduledJobScheduler = new ScheduledJobScheduler({
+      getJobs: () => this.scheduledJobs,
+      resolveJobCwd: (job) => this.resolveScheduledJobCwd(job),
+      buildSystemInstructions: (job) => {
+        const project = job.projectId
+          ? this.projects.find((p) => p.id === job.projectId) ?? null
+          : null;
+        return buildScheduledJobSystemInstructions({
+          job,
+          projectName: project?.name ?? null,
+          preferredLanguage: this.preferredLanguage,
+        });
+      },
+      executeJob:
+        options.scheduledJobExecutor ??
+        ((job, ctx) => this.executeScheduledJobInternal(job, ctx)),
+      onJobStarted: (jobId, startedAtIso) => {
+        this.jobRunUpsertCounts.set(jobId, 0);
+        this.scheduledJobs = this.scheduledJobs.map((j) =>
+          j.id === jobId
+            ? {
+                ...j,
+                lastStatus: "running",
+                lastError: null,
+                lastRunAt: startedAtIso,
+                updatedAt: startedAtIso,
+              }
+            : j,
+        );
+        this.persist();
+        this.broadcastSnapshot();
+      },
+      onJobFinished: (jobId, res) => {
+        const upsertedCount = this.jobRunUpsertCounts.get(jobId) ?? 0;
+        this.jobRunUpsertCounts.delete(jobId);
+        this.scheduledJobs = this.scheduledJobs.map((j) =>
+          j.id === jobId
+            ? {
+                ...j,
+                lastStatus: res.ok ? "success" : res.cancelled ? "idle" : "error",
+                lastError: res.ok ? null : res.errorMessage,
+                lastOutputSummary: res.outputSummary ?? j.lastOutputSummary,
+                lastItemsUpserted: upsertedCount,
+                nextRunAt: res.nextRunAt,
+                runCount: res.cancelled ? j.runCount : j.runCount + 1,
+                updatedAt: res.finishedAtIso,
+              }
+            : j,
+        );
+        this.persist();
+        this.broadcastSnapshot();
+      },
+      now: this.now,
+      ...(options.scheduledJobTickIntervalMs !== undefined
+        ? { tickIntervalMs: options.scheduledJobTickIntervalMs }
+        : {}),
+      ...(options.scheduledJobTimeoutMs !== undefined
+        ? { defaultTimeoutMs: options.scheduledJobTimeoutMs }
+        : {}),
+    });
+
     this.remoteServer = new RemoteBridgeServer(this, {
       port: this.remoteAccessPort,
       token: this.remoteAccessToken,
       detectNetwork: this.detectRemoteNetwork,
       onClientsChanged: () => this.scheduleBroadcast(),
+    });
+
+    this.tailnetManager = new TailnetConnectionManager({
+      initialNodes: this.tailnetNodes,
+      getLocalNetworkInfo: () => {
+        const status = this.getRemoteAccessStatus();
+        return {
+          tailscaleIp: status.tailscaleIp,
+          magicDnsName: status.magicDnsName,
+          lanIp: status.lanIp,
+        };
+      },
+      discoverPeers: options.discoverTailnetPeers,
+      onNodesChanged: (nodes) => {
+        this.tailnetNodes = nodes;
+        this.persist();
+      },
+      onStateChanged: () => {
+        this.broadcastSnapshot();
+      },
     });
 
     this.orchestratorClient.onNotification((n) => this.handleOrchestratorNotification(n));
@@ -1019,6 +1247,7 @@ export class ConductorController {
       tasks: this.tasks,
       messages: this.messages,
       activeChatSessionId: this.activeChatSessionId,
+      activeChatUsage: this.getActiveChatUsageSummary(),
       chatSessions: this.chatSessions.map((s) => toChatSessionSummary(s)),
       browserTabs: this.browser.getTabs(),
       activeBrowserTabId: this.browser.getActiveTabId(),
@@ -1044,10 +1273,13 @@ export class ConductorController {
       remoteAccessPort: this.remoteAccessPort,
       remoteAccessToken: this.remoteAccessToken,
       remoteAccess: this.getRemoteAccessStatus(),
+      tailnet: this.tailnetManager.getStateSnapshot(),
       usageRecords: this.usageRecords,
       usageBudgets: this.usageBudgets,
       providerQuotas: this.providerQuotas,
       subagentGuardrails: this.subagentGuardrails,
+      inboxItems: this.inboxItems,
+      scheduledJobs: this.scheduledJobs,
       lastErrorBanner: this.lastErrorBanner,
     };
   }
@@ -1083,6 +1315,9 @@ export class ConductorController {
     this.discoverLocalWorkspaceProjects();
     this.reconcileAllUnlandedTasks({ allowNoChanges: false });
     this.broadcastSnapshot();
+    if (this.tasks.some((t) => t.landStatus === "error" && t.status !== "running")) {
+      void this.reconcileAllProjectsUnlandedTasks({ retryErroredAutoLand: true });
+    }
 
     try {
       if (!this.mcpServer) {
@@ -1091,7 +1326,7 @@ export class ConductorController {
           (name, args, context) => this.handleMCPToolCall(name, args, context),
           {
             workerEndpoint: {
-              tools: workerSubagentMCPTools(),
+              tools: workerMCPTools(),
               handler: (name, args, auth) => this.handleWorkerMCPToolCall(name, args, auth),
               validateToken: (token, expected) =>
                 this.subagentManager.validateWorkerToken(token, expected),
@@ -1156,6 +1391,7 @@ export class ConductorController {
       }
       this.persist();
       this.broadcastSnapshot();
+      this.scheduledJobScheduler.start();
 
       if (this.pendingAutoResumeTaskIds.length > 0 && !this.isShuttingDown) {
         void this.resumePendingInterruptedTasks();
@@ -1409,6 +1645,7 @@ export class ConductorController {
   public async rescanAllProjects(): Promise<void> {
     this.discoverLocalWorkspaceProjects();
     this.reconcileAllUnlandedTasks({ allowNoChanges: false });
+    await this.reconcileAllProjectsUnlandedTasks({ retryErroredAutoLand: true });
     this.broadcastSnapshot();
     if (this.isConnected) {
       await this.discoverCodexHistoryProjects();
@@ -1480,6 +1717,14 @@ export class ConductorController {
     this.orchestratorClient.stop();
     this.workerClient.stop();
     this.subagentCodexClient.stop();
+    this.scheduledJobScheduler.stop();
+    for (const [jobId, cfgPath] of this.jobClaudeMcpConfigPaths.entries()) {
+      removeWorkerClaudeMcpConfig(cfgPath);
+      this.jobClaudeMcpConfigPaths.delete(jobId);
+    }
+    this.activeJobCodexTurns.clear();
+    this.activeJobAgySessions.clear();
+    this.tailnetManager.dispose();
     if (this.remoteServer) {
       await this.remoteServer.stop();
     }
@@ -1771,6 +2016,46 @@ export class ConductorController {
     return this.getRemoteAccessStatus();
   }
 
+  public getTailnetManager(): TailnetConnectionManager {
+    return this.tailnetManager;
+  }
+
+  public isRemoteTailnetActive(): boolean {
+    return this.tailnetManager.isRemoteActive();
+  }
+
+  public getActiveDesktopSnapshot(): AppSnapshot {
+    return this.tailnetManager.composeSnapshot(this.getSnapshot());
+  }
+
+  public getTailnetState(): TailnetStateSnapshot {
+    return this.tailnetManager.getStateSnapshot();
+  }
+
+  public upsertTailnetNode(input: TailnetNodeUpsertInput): TailnetNodeMutationResult {
+    return this.tailnetManager.upsertNode(input);
+  }
+
+  public removeTailnetNode(nodeId: string): TailnetNodeMutationResult {
+    return this.tailnetManager.removeNode(nodeId);
+  }
+
+  public async selectTailnetNode(nodeId: string): Promise<TailnetSwitchResult> {
+    return this.tailnetManager.selectNode(nodeId);
+  }
+
+  public async checkTailnetNodeHealth(nodeId: string): Promise<TailnetHealthCheckResult> {
+    return this.tailnetManager.checkNodeHealth(nodeId);
+  }
+
+  public async checkAllTailnetNodesHealth(): Promise<TailnetStateSnapshot> {
+    return this.tailnetManager.checkAllNodesHealth();
+  }
+
+  public discoverTailnetPeers(): TailnetStateSnapshot {
+    return this.tailnetManager.discoverPeers();
+  }
+
   public saveRemoteImageAttachment(args: {
     buffer: Buffer;
     mimeType: string;
@@ -1816,6 +2101,49 @@ export class ConductorController {
     return null;
   }
 
+  private getActiveChatUsageSummary(): ChatSessionUsageSummary {
+    if (
+      this.cachedActiveChatUsage &&
+      this.cachedActiveChatUsageMessages === this.messages
+    ) {
+      return this.cachedActiveChatUsage;
+    }
+    const summary = summarizeChatSessionUsage(this.messages);
+    this.cachedActiveChatUsageMessages = this.messages;
+    this.cachedActiveChatUsage = summary;
+    return summary;
+  }
+
+  private findChatSessionIdForMessage(messageId: string | null): string | null {
+    if (!messageId) return this.activeChatSessionId || null;
+    if (this.messages.some((m) => m.id === messageId)) {
+      return this.activeChatSessionId || null;
+    }
+    for (const session of this.chatSessions) {
+      if (session.messages.some((m) => m.id === messageId)) {
+        return session.id;
+      }
+    }
+    return this.activeChatSessionId || null;
+  }
+
+  private attachChatMessageUsage(
+    messageId: string,
+    input: {
+      provider: AgentProvider;
+      model?: string | null;
+      tokens: TokenUsage;
+      exactCostUsd?: number | null;
+      isLive?: boolean;
+    },
+  ): void {
+    const built = buildChatMessageUsage(input);
+    if (!built) return;
+    this.updateMessage(messageId, (m) => {
+      m.usage = built;
+    });
+  }
+
   private recordTurnUsage(input: {
     source: UsageSource;
     provider: AgentProvider;
@@ -1823,6 +2151,8 @@ export class ConductorController {
     projectName?: string | null;
     taskId?: string | null;
     subagentId?: string | null;
+    chatSessionId?: string | null;
+    messageId?: string | null;
     tokens: TokenUsage;
     exactCostUsd?: number | null;
   }): void {
@@ -2046,6 +2376,9 @@ export class ConductorController {
       this.messages = cappedMessages;
     }
     const nextUpdatedAt = touchUpdatedAt ? new Date().toISOString() : active.updatedAt;
+    const compactUsage = toCompactChatSessionUsage(
+      summarizeChatSessionUsage(cappedMessages, { maxRecentTurns: 0 }),
+    );
     const updated: ChatSession = {
       ...active,
       title: deriveChatSessionTitle(cappedMessages),
@@ -2057,6 +2390,7 @@ export class ConductorController {
           ? active.provider ?? this.chatProvider
           : this.chatProvider,
       backendSessionIds: { ...(active.backendSessionIds ?? {}) },
+      usageSummary: compactUsage.measuredTurnCount > 0 ? compactUsage : undefined,
     };
     const nextSessions = this.chatSessions.map((s) => (s.id === active.id ? updated : s));
     this.chatSessions = capChatSessionsPreservingActive(
@@ -2921,6 +3255,17 @@ export class ConductorController {
       onRateLimit: (window: ProviderQuotaWindow) => {
         this.recordClaudeRateLimitWindow(window);
       },
+      onUsageUpdate: (liveUsage: CliTurnUsage) => {
+        if (isStaleClaudeCallback()) return;
+        this.attachChatMessageUsage(args.assistantMessageId, {
+          provider: "claude",
+          model: liveUsage.model ?? this.chatModel ?? "claude",
+          tokens: liveUsage,
+          exactCostUsd: liveUsage.costUsd,
+          isLive: true,
+        });
+        this.scheduleBroadcast();
+      },
       onComplete: (outcome: {
         ok: boolean;
         finalText: string;
@@ -2956,11 +3301,21 @@ export class ConductorController {
           this.rebindContextNeeded.delete(rebindKey);
         }
         if (outcome.usage) {
+          const resolvedModel = outcome.usage.model ?? this.chatModel ?? "claude";
+          this.attachChatMessageUsage(args.assistantMessageId, {
+            provider: "claude",
+            model: resolvedModel,
+            tokens: outcome.usage,
+            exactCostUsd: outcome.usage.costUsd,
+            isLive: false,
+          });
           this.recordTurnUsage({
             source: "chat",
             provider: "claude",
-            model: outcome.usage.model ?? this.chatModel ?? "claude",
+            model: resolvedModel,
             projectName: this.inferChatProjectName(args.assistantMessageId),
+            chatSessionId: args.chatSessionId,
+            messageId: args.assistantMessageId,
             tokens: outcome.usage,
             exactCostUsd: outcome.usage.costUsd,
           });
@@ -3449,11 +3804,22 @@ export class ConductorController {
           null;
         lane.pendingUsage = null;
         if (agyUsage) {
+          const resolvedModel =
+            agyUsage.model ?? lane.currentModel ?? args.model ?? this.chatModel ?? "agy";
+          this.attachChatMessageUsage(args.assistantMessageId, {
+            provider: "agy",
+            model: resolvedModel,
+            tokens: agyUsage,
+            exactCostUsd: agyUsage.costUsd,
+            isLive: false,
+          });
           this.recordTurnUsage({
             source: "chat",
             provider: "agy",
-            model: agyUsage.model ?? lane.currentModel ?? args.model ?? this.chatModel ?? "agy",
+            model: resolvedModel,
             projectName: this.inferChatProjectName(args.assistantMessageId),
+            chatSessionId: args.chatSessionId,
+            messageId: args.assistantMessageId,
             tokens: agyUsage,
             exactCostUsd: agyUsage.costUsd,
           });
@@ -3508,6 +3874,14 @@ export class ConductorController {
   }
 
   private handleAgySessionUpdate(event: AgyAcpSessionUpdate): void {
+    const jobSession = this.activeJobAgySessions.get(event.sessionId);
+    if (jobSession) {
+      const parsed = parseAgySessionUpdate(event.raw);
+      if (parsed.kind === "textDelta") {
+        jobSession.accumulated += parsed.text;
+      }
+      return;
+    }
     const lane = this.agyResponderLanes.find((l) => l.sessionId === event.sessionId);
     if (!lane || !lane.activeAssistantMessageId || lane.cancelled) return;
     const messageId = lane.activeAssistantMessageId;
@@ -3559,6 +3933,14 @@ export class ConductorController {
 
       case "usageUpdate":
         lane.pendingUsage = parsed.usage;
+        this.attachChatMessageUsage(messageId, {
+          provider: "agy",
+          model: parsed.usage.model ?? lane.currentModel ?? this.chatModel ?? "agy",
+          tokens: parsed.usage,
+          exactCostUsd: parsed.usage.costUsd,
+          isLive: true,
+        });
+        this.scheduleBroadcast();
         break;
 
       default:
@@ -3830,6 +4212,10 @@ export class ConductorController {
     this.updateMessage(messageId, (m) => {
       m.isStreaming = false;
       m.responderTurnId = undefined;
+      if (m.usage?.isLive) {
+        const { isLive: _live, ...settledUsage } = m.usage;
+        m.usage = settledUsage;
+      }
       if (!m.text.trim()) {
         if (m.toolChips.length > 0) {
           m.text = "操作を完了しました。";
@@ -3888,6 +4274,9 @@ export class ConductorController {
         .map(
           (t) =>
             `- [${t.status}] ${formatTaskCode(t.taskNumber)} id=${t.id} project=${t.projectName} title="${t.title}"` +
+            (t.status === "needs_input" && t.pendingUserAction?.summary
+              ? ` action_needed="${t.pendingUserAction.summary}"`
+              : "") +
             (t.currentStep ? ` step="${t.currentStep}"` : "") +
             (t.previewURL ? ` url=${t.previewURL}` : ""),
         )
@@ -3985,6 +4374,25 @@ export class ConductorController {
       this.updateProviderQuota(quotaUpdate);
     }
     if (!notification.threadId) return;
+    const activeJobTurn = this.activeJobCodexTurns.get(notification.threadId);
+    if (activeJobTurn) {
+      if (notification.method === "item/agentMessage/delta") {
+        const delta = asString(notification.params.delta) ?? "";
+        if (delta) activeJobTurn.finalText += delta;
+      } else if (notification.method === "turn/completed") {
+        this.activeJobCodexTurns.delete(notification.threadId);
+        const turnStatus = asString(asRecord(notification.params.turn)?.status) ?? "completed";
+        const errMsg =
+          asString(asRecord(asRecord(notification.params.turn)?.error)?.message) ?? null;
+        activeJobTurn.resolve({
+          ok: turnStatus === "completed",
+          outputSummary: activeJobTurn.finalText.trim() || null,
+          errorMessage: errMsg,
+          cancelled: turnStatus === "interrupted",
+        });
+      }
+      return;
+    }
     if (notification.turnId) {
       const turnKey = `${notification.threadId}:${notification.turnId}`;
       if (this.cancelledCodexTurns.has(turnKey)) {
@@ -4089,6 +4497,15 @@ export class ConductorController {
             lane.pendingUsage,
             extracted,
           );
+          if (lane.pendingUsage) {
+            this.attachChatMessageUsage(messageId, {
+              provider: "codex",
+              model: lane.activeModel ?? this.chatModel ?? "codex",
+              tokens: lane.pendingUsage,
+              isLive: true,
+            });
+            this.scheduleBroadcast();
+          }
         }
         break;
       }
@@ -4103,11 +4520,20 @@ export class ConductorController {
           );
         }
         if (lane.pendingUsage) {
+          const resolvedModel = lane.activeModel ?? this.chatModel ?? "codex";
+          this.attachChatMessageUsage(messageId, {
+            provider: "codex",
+            model: resolvedModel,
+            tokens: lane.pendingUsage,
+            isLive: false,
+          });
           this.recordTurnUsage({
             source: "chat",
             provider: "codex",
-            model: lane.activeModel ?? this.chatModel ?? "codex",
+            model: resolvedModel,
             projectName: this.inferChatProjectName(messageId),
+            chatSessionId: this.findChatSessionIdForMessage(messageId),
+            messageId,
             tokens: lane.pendingUsage,
           });
           lane.pendingUsage = null;
@@ -4463,7 +4889,208 @@ export class ConductorController {
     };
   }
 
-  public syncTaskLandStatus(taskId: string): SyncTaskLandStatusResult {
+  private resolveRepoLockKey(projectPath: string): string {
+    return getGitRepoRoot(projectPath) ?? canonicalDirectory(projectPath) ?? path.resolve(projectPath);
+  }
+
+  private tryRetryErroredTaskLandSync(
+    taskId: string,
+    options: {
+      allowUnlanded?: boolean;
+      persistAndBroadcast?: boolean;
+      holdLockAlready?: boolean;
+      triggerSource: "done_guard" | "sync_land" | "sibling_land" | "background_reconcile";
+    },
+  ): {
+    attempted: boolean;
+    landed: boolean;
+    result: LandTaskResult | null;
+  } {
+    const task = this.tasks.find((t) => t.id === taskId);
+    if (
+      !task ||
+      !task.projectPath ||
+      (!task.worktreePath && !task.worktreeBranch) ||
+      task.status === "running" ||
+      this.hasActiveWorkerForTask(task) ||
+      !requiresLandBeforeDone(task)
+    ) {
+      return { attempted: false, landed: false, result: null };
+    }
+
+    const eligibleStatus =
+      task.landStatus === "error" || (options.allowUnlanded === true && task.landStatus === "unlanded");
+    if (!eligibleStatus) {
+      return { attempted: false, landed: false, result: null };
+    }
+
+    const effectiveMode = this.getEffectiveIntegrationModeForProject(task.projectId, task.projectPath);
+    if (effectiveMode !== "feature-branch" && effectiveMode !== "direct") {
+      return { attempted: false, landed: false, result: null };
+    }
+
+    const repoKey = this.resolveRepoLockKey(task.projectPath);
+    if (!options.holdLockAlready && this.repoLandLocks.has(repoKey)) {
+      return { attempted: false, landed: false, result: null };
+    }
+
+    const preEval = evaluateWorktreeLandState({
+      parentPath: task.projectPath,
+      worktreePath: task.worktreePath,
+      worktreeBranch: task.worktreeBranch,
+      baseBranch: task.baseBranch,
+      baseCommit: task.baseCommit,
+    });
+    if (!preEval.repoRoot || !preEval.parentCanLandCleanly) {
+      return { attempted: false, landed: false, result: null };
+    }
+
+    const result = landTaskWorktree({
+      parentPath: task.projectPath,
+      worktreePath: task.worktreePath ?? "",
+      worktreeBranch: task.worktreeBranch ?? "",
+      baseBranch: task.baseBranch,
+      baseCommit: task.baseCommit,
+      taskTitle: task.title,
+      taskSummary: task.summary,
+      taskNumber: task.taskNumber,
+      taskId: task.id,
+      mode: effectiveMode,
+      createPr: false,
+    });
+
+    const now = new Date().toISOString();
+    let mutated = false;
+
+    if (result.action === "landed" || result.action === "noop") {
+      mutated = true;
+      this.updateTask(taskId, (t) => {
+        t.landStatus = "landed";
+        t.landedBranch = result.targetBranch ?? null;
+        t.landedCommit = result.commitHash ?? null;
+        t.worktreePath = null;
+        t.worktreeBranch = null;
+        t.landError = null;
+        t.conflictFiles = undefined;
+        t.conflictParentHead = null;
+        t.conflictTargetBranch = null;
+        t.autoResolveConflictAttempts = undefined;
+        t.currentStep =
+          result.action === "noop"
+            ? "変更なし (Worktree 削除済み)"
+            : result.targetBranch
+              ? `Landed → ${result.targetBranch}`
+              : "Landed";
+        t.activities.push({
+          id: crypto.randomUUID(),
+          kind: "system",
+          title:
+            result.action === "noop"
+              ? "Auto-land retried (no changes)"
+              : `Auto-land retried & completed → ${result.targetBranch ?? "branch"}`,
+          detail: result.message,
+          timestamp: now,
+        });
+        t.updatedAt = now;
+      });
+      const refreshedBranch = getGitBranch(task.projectPath);
+      this.projects = this.projects.map((p) =>
+        p.path === task.projectPath || (task.projectId && p.id === task.projectId)
+          ? { ...p, gitBranch: refreshedBranch }
+          : p,
+      );
+    } else if (result.action === "conflict") {
+      mutated = true;
+      this.updateTask(taskId, (t) => {
+        t.landStatus = "conflict";
+        t.landError = result.message;
+        t.conflictFiles = result.conflictFiles ?? [];
+        t.conflictParentHead = result.parentHead ?? null;
+        t.conflictTargetBranch = result.targetBranch ?? null;
+        t.currentStep = "リベースコンフリクト";
+        t.activities.push({
+          id: crypto.randomUUID(),
+          kind: "error",
+          title: "Auto-land retry conflict (aborted cleanly)",
+          detail: result.message,
+          timestamp: now,
+        });
+        t.updatedAt = now;
+      });
+    } else if (result.message && result.message !== task.landError) {
+      mutated = true;
+      this.updateTask(taskId, (t) => {
+        t.landStatus = "error";
+        t.landError = result.message;
+        t.updatedAt = now;
+      });
+    }
+
+    if (mutated && options.persistAndBroadcast) {
+      this.persist();
+      this.broadcastSnapshot();
+    }
+
+    return {
+      attempted: true,
+      landed: result.action === "landed" || result.action === "noop",
+      result,
+    };
+  }
+
+  private reconcileAndRetryTaskBeforeDone(
+    taskId: string,
+    options: { force: boolean },
+  ): {
+    retriedConflictError: string | null;
+    landedOrReconciledProjectPath: string | null;
+  } {
+    const task = this.tasks.find((t) => t.id === taskId);
+    if (!task) {
+      return { retriedConflictError: null, landedOrReconciledProjectPath: null };
+    }
+    const reconciled = this.reconcileTaskLandStatusInternal(taskId, {
+      allowNoChanges: options.force || task.landStatus === "error",
+      allowMissingWorktree: true,
+      persistAndBroadcast: false,
+    });
+    if (reconciled.updated) {
+      return {
+        retriedConflictError: null,
+        landedOrReconciledProjectPath: null,
+      };
+    }
+
+    const latestTask = this.tasks.find((t) => t.id === taskId) ?? task;
+    if (!options.force && requiresLandBeforeDone(latestTask) && latestTask.landStatus === "error") {
+      const retry = this.tryRetryErroredTaskLandSync(taskId, {
+        allowUnlanded: false,
+        persistAndBroadcast: false,
+        triggerSource: "done_guard",
+      });
+      if (retry.landed) {
+        return {
+          retriedConflictError: null,
+          landedOrReconciledProjectPath: latestTask.projectPath ?? null,
+        };
+      }
+      if (retry.attempted && retry.result?.action === "conflict") {
+        this.persist();
+        this.broadcastSnapshot();
+        return {
+          retriedConflictError: retry.result.message,
+          landedOrReconciledProjectPath: null,
+        };
+      }
+    }
+
+    return { retriedConflictError: null, landedOrReconciledProjectPath: null };
+  }
+
+  public syncTaskLandStatus(
+    taskId: string,
+    options?: SyncTaskLandStatusOptions,
+  ): SyncTaskLandStatusResult {
     const task = this.tasks.find((t) => t.id === taskId);
     if (!task) {
       return {
@@ -4488,15 +5115,75 @@ export class ConductorController {
       persistAndBroadcast: true,
     });
     const latest = this.tasks.find((t) => t.id === taskId) ?? task;
+    if (outcome.updated) {
+      return {
+        ok: true,
+        updated: true,
+        landStatus: latest.landStatus,
+        reason: outcome.eval?.reason ?? "no_changes",
+        parentCanLandCleanly: true,
+        message: outcome.message,
+      };
+    }
+    if (outcome.alreadyLanded) {
+      return {
+        ok: true,
+        updated: false,
+        landStatus: latest.landStatus,
+        reason: "already_landed",
+        parentCanLandCleanly: true,
+        message: outcome.message,
+      };
+    }
+
+    const shouldRetryLand =
+      options?.retryLandIfClean === true
+        ? latest.landStatus === "error" || latest.landStatus === "unlanded"
+        : options?.retryLandIfClean !== false && latest.landStatus === "error";
+
+    if (shouldRetryLand) {
+      const retry = this.tryRetryErroredTaskLandSync(taskId, {
+        allowUnlanded: options?.retryLandIfClean === true,
+        persistAndBroadcast: true,
+        triggerSource: "sync_land",
+      });
+      const afterRetry = this.tasks.find((t) => t.id === taskId) ?? latest;
+      if (retry.landed) {
+        if (afterRetry.projectPath) {
+          void this.reconcileProjectUnlandedTasks(afterRetry.projectPath, {
+            excludeTaskId: taskId,
+            retryErroredAutoLand: true,
+          });
+        }
+        return {
+          ok: true,
+          updated: true,
+          landStatus: afterRetry.landStatus,
+          reason: "retried_land",
+          parentCanLandCleanly: true,
+          message:
+            retry.result?.message ??
+            "親リポジトリがクリーンになったため自動 Land を再試行し完了しました。",
+        };
+      }
+      if (retry.attempted && retry.result) {
+        return {
+          ok: true,
+          updated: retry.result.action === "conflict",
+          landStatus: afterRetry.landStatus,
+          reason: "unlanded",
+          parentCanLandCleanly: false,
+          message: retry.result.message,
+        };
+      }
+    }
+
     return {
       ok: true,
-      updated: outcome.updated,
+      updated: false,
       landStatus: latest.landStatus,
-      reason: outcome.updated
-        ? (outcome.eval?.reason ?? "no_changes")
-        : outcome.alreadyLanded
-          ? "already_landed"
-          : "unlanded",
+      reason: "unlanded",
+      parentCanLandCleanly: outcome.eval?.parentCanLandCleanly ?? false,
       message: outcome.message,
     };
   }
@@ -4513,7 +5200,7 @@ export class ConductorController {
         continue;
       }
       const outcome = this.reconcileTaskLandStatusInternal(task.id, {
-        allowNoChanges: Boolean(options?.allowNoChanges),
+        allowNoChanges: Boolean(options?.allowNoChanges) || task.landStatus === "error",
         allowMissingWorktree: true,
         persistAndBroadcast: false,
       });
@@ -4528,6 +5215,202 @@ export class ConductorController {
     return updatedCount;
   }
 
+  public async reconcileProjectUnlandedTasks(
+    projectPath: string,
+    options?: {
+      excludeTaskId?: string;
+      retryErroredAutoLand?: boolean;
+      allowNoChangesForErrored?: boolean;
+      allowUnlandedRetry?: boolean;
+      forceRetryAutoLand?: boolean;
+    },
+  ): Promise<{
+    reconciledCount: number;
+    retriedLandCount: number;
+    updatedTaskIds: string[];
+  }> {
+    if (this.isShuttingDown || !projectPath) {
+      return { reconciledCount: 0, retriedLandCount: 0, updatedTaskIds: [] };
+    }
+    const targetRepoKey = this.resolveRepoLockKey(projectPath);
+    if (this.activeProjectReconcileRepos.has(targetRepoKey)) {
+      return { reconciledCount: 0, retriedLandCount: 0, updatedTaskIds: [] };
+    }
+
+    this.activeProjectReconcileRepos.add(targetRepoKey);
+    let reconciledCount = 0;
+    let retriedLandCount = 0;
+    const updatedTaskIds: string[] = [];
+
+    try {
+      const candidates = [...this.tasks]
+        .filter((t) => {
+          if (t.id === options?.excludeTaskId) return false;
+          if (!t.projectPath) return false;
+          if (
+            t.status === "running" ||
+            t.status === "queued" ||
+            this.hasActiveWorkerForTask(t) ||
+            !requiresLandBeforeDone(t) ||
+            t.landStatus === "landing"
+          ) {
+            return false;
+          }
+          return this.resolveRepoLockKey(t.projectPath) === targetRepoKey;
+        })
+        .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+
+      const retryCandidates: AgentTask[] = [];
+
+      for (const task of candidates) {
+        if (this.isShuttingDown) break;
+        const outcome = this.reconcileTaskLandStatusInternal(task.id, {
+          allowNoChanges:
+            task.landStatus === "error" && options?.allowNoChangesForErrored !== false,
+          allowMissingWorktree: true,
+          persistAndBroadcast: false,
+        });
+        if (outcome.updated) {
+          reconciledCount += 1;
+          updatedTaskIds.push(task.id);
+          continue;
+        }
+        const latest = this.tasks.find((t) => t.id === task.id);
+        if (
+          latest &&
+          latest.status !== "done" &&
+          (latest.landStatus === "error" ||
+            (options?.allowUnlandedRetry === true && latest.landStatus === "unlanded"))
+        ) {
+          retryCandidates.push(latest);
+        }
+      }
+
+      const shouldRetry =
+        Boolean(options?.retryErroredAutoLand) &&
+        (this.autoLandOnComplete || Boolean(options?.forceRetryAutoLand));
+
+      if (shouldRetry && retryCandidates.length > 0 && !this.isShuttingDown) {
+        await this.withRepoLandLock(targetRepoKey, async () => {
+          for (const candidate of retryCandidates) {
+            if (this.isShuttingDown) break;
+            const latest = this.tasks.find((t) => t.id === candidate.id);
+            if (
+              !latest ||
+              latest.status === "running" ||
+              latest.status === "done" ||
+              this.hasActiveWorkerForTask(latest) ||
+              !requiresLandBeforeDone(latest)
+            ) {
+              continue;
+            }
+            const recheck = this.reconcileTaskLandStatusInternal(latest.id, {
+              allowNoChanges: latest.landStatus === "error",
+              allowMissingWorktree: true,
+              persistAndBroadcast: false,
+            });
+            if (recheck.updated) {
+              reconciledCount += 1;
+              updatedTaskIds.push(latest.id);
+              continue;
+            }
+            const retry = this.tryRetryErroredTaskLandSync(latest.id, {
+              allowUnlanded: options?.allowUnlandedRetry === true,
+              persistAndBroadcast: false,
+              holdLockAlready: true,
+              triggerSource: "sibling_land",
+            });
+            if (retry.landed) {
+              retriedLandCount += 1;
+              updatedTaskIds.push(latest.id);
+            } else if (retry.attempted && retry.result?.action === "conflict") {
+              updatedTaskIds.push(latest.id);
+            }
+          }
+        });
+      }
+
+      if (updatedTaskIds.length > 0) {
+        this.persist();
+        this.broadcastSnapshot();
+      }
+    } finally {
+      this.activeProjectReconcileRepos.delete(targetRepoKey);
+    }
+
+    return { reconciledCount, retriedLandCount, updatedTaskIds };
+  }
+
+  public async reconcileAllProjectsUnlandedTasks(options?: {
+    retryErroredAutoLand?: boolean;
+    allowUnlandedRetry?: boolean;
+    forceRetryAutoLand?: boolean;
+  }): Promise<{
+    reconciledCount: number;
+    retriedLandCount: number;
+    updatedTaskIds: string[];
+  }> {
+    if (this.isShuttingDown) {
+      return { reconciledCount: 0, retriedLandCount: 0, updatedTaskIds: [] };
+    }
+    const seenRepoKeys = new Set<string>();
+    const projectPaths: string[] = [];
+    for (const task of this.tasks) {
+      if (
+        !task.projectPath ||
+        task.status === "running" ||
+        task.status === "queued" ||
+        this.hasActiveWorkerForTask(task) ||
+        !requiresLandBeforeDone(task)
+      ) {
+        continue;
+      }
+      const key = this.resolveRepoLockKey(task.projectPath);
+      if (!seenRepoKeys.has(key)) {
+        seenRepoKeys.add(key);
+        projectPaths.push(task.projectPath);
+      }
+    }
+
+    let reconciledCount = 0;
+    let retriedLandCount = 0;
+    const updatedTaskIds: string[] = [];
+
+    for (const p of projectPaths) {
+      if (this.isShuttingDown) break;
+      const res = await this.reconcileProjectUnlandedTasks(p, {
+        retryErroredAutoLand: options?.retryErroredAutoLand,
+        allowUnlandedRetry: options?.allowUnlandedRetry,
+        forceRetryAutoLand: options?.forceRetryAutoLand,
+      });
+      reconciledCount += res.reconciledCount;
+      retriedLandCount += res.retriedLandCount;
+      updatedTaskIds.push(...res.updatedTaskIds);
+    }
+
+    return { reconciledCount, retriedLandCount, updatedTaskIds };
+  }
+
+  public reconcileStaleTasksOnFocus(): void {
+    if (this.isShuttingDown) return;
+    const nowMs = this.now();
+    if (nowMs - this.lastFocusReconcileAtMs < 5_000) {
+      return;
+    }
+    const hasCandidate = this.tasks.some(
+      (t) =>
+        t.status !== "running" &&
+        t.status !== "queued" &&
+        !this.hasActiveWorkerForTask(t) &&
+        requiresLandBeforeDone(t),
+    );
+    if (!hasCandidate) {
+      return;
+    }
+    this.lastFocusReconcileAtMs = nowMs;
+    void this.reconcileAllProjectsUnlandedTasks({ retryErroredAutoLand: true });
+  }
+
   public updateTaskStatus(
     taskId: string,
     status: AgentTaskStatus,
@@ -4539,6 +5422,8 @@ export class ConductorController {
     }
     const hasActiveWorker = this.hasActiveWorkerForTask(task);
     const force = Boolean(options?.force);
+    let retriedConflictError: string | null = null;
+    let landedOrReconciledProjectPath: string | null = null;
 
     if (
       status === "done" &&
@@ -4546,11 +5431,9 @@ export class ConductorController {
       !hasActiveWorker &&
       requiresLandBeforeDone(task)
     ) {
-      this.reconcileTaskLandStatusInternal(taskId, {
-        allowNoChanges: force,
-        allowMissingWorktree: true,
-        persistAndBroadcast: false,
-      });
+      const preDone = this.reconcileAndRetryTaskBeforeDone(taskId, { force });
+      retriedConflictError = preDone.retriedConflictError;
+      landedOrReconciledProjectPath = preDone.landedOrReconciledProjectPath;
     }
 
     const latestTask = this.tasks.find((t) => t.id === taskId) ?? task;
@@ -4566,7 +5449,7 @@ export class ConductorController {
     if (!validation.ok) {
       return {
         ok: false,
-        error: validation.error ?? RUNNING_TASK_DONE_BLOCKED_REASON,
+        error: retriedConflictError ?? validation.error ?? RUNNING_TASK_DONE_BLOCKED_REASON,
       };
     }
 
@@ -4575,9 +5458,15 @@ export class ConductorController {
     const now = new Date().toISOString();
 
     this.pendingAutoResumeTaskIds = this.pendingAutoResumeTaskIds.filter((id) => id !== taskId);
+    if (status !== "needs_input") {
+      this.pendingUserActionTaskIds.delete(taskId);
+    }
     this.updateTask(taskId, (t) => {
       t.status = status;
       t.autoResumeOnStartup = false;
+      if (status !== "needs_input") {
+        t.pendingUserAction = null;
+      }
       if (forcedWithUnlanded) {
         t.activities.push({
           id: crypto.randomUUID(),
@@ -4592,12 +5481,19 @@ export class ConductorController {
     });
     this.persist();
     this.broadcastSnapshot();
+    if (landedOrReconciledProjectPath) {
+      void this.reconcileProjectUnlandedTasks(landedOrReconciledProjectPath, {
+        excludeTaskId: taskId,
+        retryErroredAutoLand: true,
+      });
+    }
     return { ok: true };
   }
 
   public async stopTaskWorker(taskId: string): Promise<void> {
     this.pendingAutoResumeTaskIds = this.pendingAutoResumeTaskIds.filter((id) => id !== taskId);
     this.activeConflictResolveTaskIds.delete(taskId);
+    this.pendingUserActionTaskIds.delete(taskId);
     await this.subagentManager.cancelAllForTask(taskId, "親タスクがユーザーにより停止されました");
     this.cleanupWorkerClaudeMcpConfig(taskId);
     const cliWorker = this.activeCliWorkers.get(taskId);
@@ -4607,6 +5503,7 @@ export class ConductorController {
       cliWorker.cancel();
       this.updateTask(taskId, (t) => {
         t.status = "needs_review";
+        t.pendingUserAction = null;
         t.autoResumeOnStartup = false;
         t.currentStep = "ユーザーにより停止";
         t.activeTurnId = null;
@@ -4626,6 +5523,7 @@ export class ConductorController {
     }
     this.updateTask(taskId, (t) => {
       t.status = "needs_review";
+      t.pendingUserAction = null;
       t.autoResumeOnStartup = false;
       t.currentStep = "ユーザーにより停止";
       t.activeTurnId = null;
@@ -4867,8 +5765,8 @@ export class ConductorController {
       };
     }
 
-    const repoKey = initialTask.projectPath;
-    return this.withRepoLandLock(repoKey, async () => {
+    const repoKey = this.resolveRepoLockKey(initialTask.projectPath);
+    const result = await this.withRepoLandLock<LandTaskResult>(repoKey, async () => {
       const task = this.tasks.find((t) => t.id === taskId);
       if (!task || !task.projectPath || (!task.worktreePath && !task.worktreeBranch)) {
         return {
@@ -5000,6 +5898,21 @@ export class ConductorController {
       this.broadcastSnapshot();
       return result;
     });
+
+    if (
+      result.ok &&
+      (result.action === "landed" ||
+        result.action === "noop" ||
+        result.action === "pushed" ||
+        result.action === "pr_created")
+    ) {
+      await this.reconcileProjectUnlandedTasks(initialTask.projectPath, {
+        excludeTaskId: taskId,
+        retryErroredAutoLand: true,
+      });
+    }
+
+    return result;
   }
 
   private getUiLocale(): UiLocale {
@@ -5012,7 +5925,12 @@ export class ConductorController {
     return `**[${formatTaskCode(task.taskNumber)} · ${task.projectName}${providerLabel}] ${task.title}**`;
   }
 
-  private appendTaskEventMessage(task: AgentTask, statusLabel: string, body: string): void {
+  private appendTaskEventMessage(
+    task: AgentTask,
+    statusLabel: string,
+    body: string,
+    taskEventKind?: ChatTaskEventKind,
+  ): void {
     const now = new Date().toISOString();
     const banner: ChatMessage = {
       id: crypto.randomUUID(),
@@ -5022,10 +5940,147 @@ export class ConductorController {
       attachments: [],
       toolChips: [],
       relatedTaskId: task.id,
+      ...(taskEventKind ? { taskEventKind } : {}),
       isStreaming: false,
       createdAt: now,
     };
     this.appendMessagesToActiveChat([banner]);
+  }
+
+  public requestTaskUserAction(
+    taskId: string,
+    input: {
+      summary: string;
+      message: string;
+      kind?: TaskUserActionKind;
+      resumeHint?: string | null;
+    },
+  ): { ok: boolean; task?: AgentTask; error?: string } {
+    const task = this.tasks.find((t) => t.id === taskId);
+    if (!task) {
+      return { ok: false, error: "Task not found" };
+    }
+    const trimmedSummary = input.summary.trim();
+    const trimmedMessage = input.message.trim();
+    if (!trimmedSummary || !trimmedMessage) {
+      return { ok: false, error: "Both summary and message are required" };
+    }
+    const validKinds: ReadonlySet<TaskUserActionKind> = new Set([
+      "login",
+      "mfa",
+      "approval",
+      "decision",
+      "manual_step",
+      "other",
+    ]);
+    const kind: TaskUserActionKind =
+      input.kind && validKinds.has(input.kind) ? input.kind : "other";
+    const trimmedResumeHint = input.resumeHint?.trim() || null;
+    const now = new Date().toISOString();
+    const locale = this.getUiLocale();
+
+    const pendingUserAction: TaskPendingUserAction = {
+      summary: trimmedSummary,
+      details: trimmedMessage,
+      kind,
+      resumeHint: trimmedResumeHint,
+      requestedAt: now,
+    };
+
+    this.pendingUserActionTaskIds.add(taskId);
+    this.activeConflictResolveTaskIds.delete(taskId);
+
+    let updatedTask: AgentTask | undefined;
+    this.updateTask(taskId, (tTask) => {
+      tTask.status = "needs_input";
+      tTask.pendingUserAction = pendingUserAction;
+      tTask.autoResumeOnStartup = false;
+      tTask.currentStep = t(locale, "taskStep.needsInput", {
+        summary: trimmedSummary.slice(0, 60),
+      });
+      if (!tTask.previewURL) {
+        const localUrl = extractFirstLocalUrl(trimmedMessage);
+        if (localUrl) tTask.previewURL = localUrl;
+      }
+      tTask.activities.push({
+        id: crypto.randomUUID(),
+        kind: "system",
+        title: `${t(locale, "task.needsInputBadge")}: ${trimmedSummary}`,
+        detail: trimmedMessage.slice(0, 1200),
+        timestamp: now,
+      });
+      tTask.updatedAt = now;
+      updatedTask = tTask;
+    });
+
+    if (updatedTask) {
+      const kindPrefix =
+        kind !== "other" ? `[${formatTaskUserActionKindLabel(kind, locale)}] ` : "";
+      const resumeBlock = trimmedResumeHint
+        ? `\n\n> **${t(locale, "taskEvent.resumeHintLabel")}**: ${trimmedResumeHint}`
+        : "";
+      const body = `\n**${kindPrefix}${trimmedSummary}**\n\n${trimmedMessage}${resumeBlock}`;
+      this.appendTaskEventMessage(
+        updatedTask,
+        t(locale, "taskEvent.needsInput"),
+        body,
+        "needs_input",
+      );
+    }
+
+    this.persist();
+    this.broadcastSnapshot();
+    return { ok: true, task: updatedTask ?? task };
+  }
+
+  public postWorkerMessageToChat(
+    taskId: string,
+    input: {
+      message: string;
+      title?: string | null;
+    },
+  ): { ok: boolean; task?: AgentTask; error?: string } {
+    const task = this.tasks.find((t) => t.id === taskId);
+    if (!task) {
+      return { ok: false, error: "Task not found" };
+    }
+    const trimmedMessage = input.message.trim();
+    if (!trimmedMessage) {
+      return { ok: false, error: "Message is required" };
+    }
+    const trimmedTitle = input.title?.trim() || null;
+    const now = new Date().toISOString();
+    const locale = this.getUiLocale();
+
+    let updatedTask: AgentTask | undefined;
+    this.updateTask(taskId, (tTask) => {
+      if (!tTask.previewURL) {
+        const localUrl = extractFirstLocalUrl(trimmedMessage);
+        if (localUrl) tTask.previewURL = localUrl;
+      }
+      tTask.activities.push({
+        id: crypto.randomUUID(),
+        kind: "message",
+        title: trimmedTitle
+          ? `${t(locale, "taskEvent.workerMessage")}: ${trimmedTitle}`
+          : t(locale, "taskEvent.workerMessage"),
+        detail: trimmedMessage.slice(0, 1200),
+        timestamp: now,
+      });
+      tTask.updatedAt = now;
+      updatedTask = tTask;
+    });
+
+    if (updatedTask) {
+      const statusLabel = trimmedTitle
+        ? `${t(locale, "taskEvent.workerMessage")} · ${trimmedTitle}`
+        : t(locale, "taskEvent.workerMessage");
+      this.appendTaskEventMessage(updatedTask, statusLabel, `\n${trimmedMessage}`, "worker_message");
+    }
+
+    this.persist();
+    this.broadcastSnapshot();
+    return { ok: true, task: updatedTask ?? task };
   }
 
   private isTaskEligibleForAutoLand(task: AgentTask): boolean {
@@ -5282,6 +6337,10 @@ export class ConductorController {
       }
 
       const launchedAt = new Date().toISOString();
+      this.codexWorkerOutputTrackers.set(task.id, {
+        collector: new WorkerOutputCollector(),
+        activeItemId: null,
+      });
       this.updateTask(task.id, (t) => {
         t.provider = "codex";
         t.workerThreadId = threadId;
@@ -5289,6 +6348,8 @@ export class ConductorController {
         t.status = "running";
         t.autoResumeOnStartup = false;
         t.latestOutput = "";
+        t.finalReport = null;
+        t.progressMessages = [];
         t.currentStep = stepText;
         t.activities.push({
           id: crypto.randomUUID(),
@@ -5317,7 +6378,7 @@ export class ConductorController {
     const initialTask = this.tasks.find((t) => t.id === taskId);
     if (!initialTask || !initialTask.projectPath) return;
 
-    const repoKey = initialTask.projectPath;
+    const repoKey = this.resolveRepoLockKey(initialTask.projectPath);
     const lockedOutcome = await this.withRepoLandLock(repoKey, async () => {
       if (this.isShuttingDown) return null;
       const task = this.tasks.find((t) => t.id === taskId);
@@ -5391,6 +6452,7 @@ export class ConductorController {
           finishedTask,
           t(locale, "taskEvent.completedReview"),
           options.completionExcerpt || t(locale, "taskEvent.noOutput"),
+          "completed",
         );
       }
       this.persist();
@@ -5451,10 +6513,19 @@ export class ConductorController {
               ? t(locale, "taskEvent.autoLandResolved", { target: targetLabel })
               : t(locale, "taskEvent.autoLandSuccess", { target: targetLabel });
         const body = `${landSummaryLine}\n${options.completionExcerpt || t(locale, "taskEvent.noOutput")}`;
-        this.appendTaskEventMessage(updatedTask, t(locale, "taskEvent.completedReview"), body);
+        this.appendTaskEventMessage(
+          updatedTask,
+          t(locale, "taskEvent.completedReview"),
+          body,
+          "completed",
+        );
       }
       this.persist();
       this.broadcastSnapshot();
+      await this.reconcileProjectUnlandedTasks(initialTask.projectPath, {
+        excludeTaskId: taskId,
+        retryErroredAutoLand: true,
+      });
       return;
     }
 
@@ -5522,6 +6593,7 @@ export class ConductorController {
         updatedTask,
         t(locale, "taskEvent.completedReviewUnlanded"),
         body,
+        "completed",
       );
     }
     this.persist();
@@ -5587,9 +6659,18 @@ export class ConductorController {
     switch (notification.method) {
       case "turn/started":
         this.codexWorkerPendingUsage.delete(taskId);
+        this.pendingUserActionTaskIds.delete(taskId);
+        this.codexWorkerOutputTrackers.set(taskId, {
+          collector: new WorkerOutputCollector(),
+          activeItemId: null,
+        });
         this.updateTask(taskId, (t) => {
           t.status = "running";
+          t.pendingUserAction = null;
           t.activeTurnId = notification.turnId;
+          t.latestOutput = "";
+          t.finalReport = null;
+          t.progressMessages = [];
           t.currentStep = this.activeConflictResolveTaskIds.has(taskId)
             ? `コンフリクトを自力解消中... (${t.autoResolveConflictAttempts ?? 1}/${MAX_AUTO_CONFLICT_RESOLVE_ATTEMPTS})`
             : "作業中...";
@@ -5601,10 +6682,34 @@ export class ConductorController {
       case "item/agentMessage/delta": {
         const delta = asString(notification.params.delta);
         if (!delta) return;
+        const awaitingUserAction = this.pendingUserActionTaskIds.has(taskId);
+        const now = new Date().toISOString();
+        let tracker = this.codexWorkerOutputTrackers.get(taskId);
+        if (!tracker) {
+          tracker = {
+            collector: new WorkerOutputCollector(task.progressMessages),
+            activeItemId: null,
+          };
+          this.codexWorkerOutputTrackers.set(taskId, tracker);
+        }
+        const itemId = notification.itemId ?? null;
+        if (itemId && tracker.activeItemId && tracker.activeItemId !== itemId) {
+          tracker.collector.sealCurrentAsProgress(now, () => crypto.randomUUID());
+        }
+        if (itemId) {
+          tracker.activeItemId = itemId;
+        }
+        const liveText = tracker.collector.appendDelta(delta);
+        const progressSnapshot = tracker.collector.getProgressMessages();
         this.updateTask(taskId, (t) => {
-          t.latestOutput += delta;
-          t.currentStep = "報告を生成中...";
-          t.updatedAt = new Date().toISOString();
+          t.latestOutput = liveText;
+          if (progressSnapshot.length > 0) {
+            t.progressMessages = progressSnapshot;
+          }
+          if (!awaitingUserAction) {
+            t.currentStep = "報告を生成中...";
+          }
+          t.updatedAt = now;
         });
         this.scheduleBroadcast();
         break;
@@ -5616,12 +6721,24 @@ export class ConductorController {
         const item = asRecord(notification.params.item);
         const type = asString(item?.type);
         if (!item || !type) return;
+        const awaitingUserAction = this.pendingUserActionTaskIds.has(taskId);
 
         this.updateTask(taskId, (t) => {
           const now = new Date().toISOString();
           if (type === "commandExecution") {
+            const tracker = this.codexWorkerOutputTrackers.get(taskId);
+            if (tracker) {
+              const sealed = tracker.collector.sealCurrentAsProgress(now, () => crypto.randomUUID());
+              if (sealed) {
+                t.progressMessages = tracker.collector.getProgressMessages();
+                t.latestOutput = "";
+              }
+              tracker.activeItemId = null;
+            }
             const cmd = asString(item.command) ?? "command";
-            t.currentStep = completed ? `コマンド完了: ${cmd.slice(0, 40)}` : `実行中: ${cmd.slice(0, 40)}`;
+            if (!awaitingUserAction) {
+              t.currentStep = completed ? `コマンド完了: ${cmd.slice(0, 40)}` : `実行中: ${cmd.slice(0, 40)}`;
+            }
             if (completed) {
               const out = asString(item.aggregatedOutput);
               t.activities.push({
@@ -5633,13 +6750,24 @@ export class ConductorController {
               });
             }
           } else if (type === "fileChange") {
+            const tracker = this.codexWorkerOutputTrackers.get(taskId);
+            if (tracker) {
+              const sealed = tracker.collector.sealCurrentAsProgress(now, () => crypto.randomUUID());
+              if (sealed) {
+                t.progressMessages = tracker.collector.getProgressMessages();
+                t.latestOutput = "";
+              }
+              tracker.activeItemId = null;
+            }
             const changes = Array.isArray(item.changes) ? item.changes : [];
             const paths = changes
               .map((c) => asString(asRecord(c)?.path))
               .filter((p): p is string => Boolean(p))
               .slice(0, 5)
               .join(", ");
-            t.currentStep = `ファイル変更: ${paths}`;
+            if (!awaitingUserAction) {
+              t.currentStep = `ファイル変更: ${paths}`;
+            }
             if (completed) {
               t.activities.push({
                 id: crypto.randomUUID(),
@@ -5652,14 +6780,26 @@ export class ConductorController {
           } else if (type === "agentMessage" && completed) {
             const text = asString(item.text);
             if (text) {
+              let tracker = this.codexWorkerOutputTrackers.get(taskId);
+              if (!tracker) {
+                tracker = {
+                  collector: new WorkerOutputCollector(t.progressMessages),
+                  activeItemId: null,
+                };
+                this.codexWorkerOutputTrackers.set(taskId, tracker);
+              }
+              const itemId = notification.itemId ?? asString(item.id) ?? null;
+              if (itemId && tracker.activeItemId && tracker.activeItemId !== itemId) {
+                const sealed = tracker.collector.sealCurrentAsProgress(now, () => crypto.randomUUID());
+                if (sealed) {
+                  t.progressMessages = tracker.collector.getProgressMessages();
+                }
+              }
+              if (itemId) {
+                tracker.activeItemId = itemId;
+              }
+              tracker.collector.replaceActiveText(text);
               t.latestOutput = text;
-              t.activities.push({
-                id: crypto.randomUUID(),
-                kind: "message",
-                title: "Worker 報告",
-                detail: text.slice(0, 1200),
-                timestamp: now,
-              });
               if (!t.previewURL) {
                 const localUrl = extractFirstLocalUrl(text);
                 if (localUrl) t.previewURL = localUrl;
@@ -5711,13 +6851,62 @@ export class ConductorController {
         }
         const turnStatus = asString(asRecord(notification.params.turn)?.status) ?? "completed";
         const wasConflictResolveTurn = this.activeConflictResolveTaskIds.has(taskId);
+        const requestedUserAction = this.pendingUserActionTaskIds.has(taskId);
         this.activeConflictResolveTaskIds.delete(taskId);
+        this.pendingUserActionTaskIds.delete(taskId);
+        const outputTracker = this.codexWorkerOutputTrackers.get(taskId);
+        this.codexWorkerOutputTrackers.delete(taskId);
+        const finalizedCodexOutput = outputTracker
+          ? outputTracker.collector.finalize({
+              ok: turnStatus === "completed",
+              interrupted: turnStatus === "interrupted",
+              allowPromoteLastProgress: turnStatus === "completed" && !requestedUserAction,
+              idFactory: () => crypto.randomUUID(),
+            })
+          : null;
+        if (finalizedCodexOutput) {
+          this.updateTask(taskId, (tTask) => {
+            tTask.progressMessages = finalizedCodexOutput.progressMessages;
+            tTask.finalReport = finalizedCodexOutput.finalReport || null;
+            tTask.latestOutput = finalizedCodexOutput.finalReport;
+            if (!tTask.previewURL && finalizedCodexOutput.finalReport) {
+              const localUrl = extractFirstLocalUrl(finalizedCodexOutput.finalReport);
+              if (localUrl) tTask.previewURL = localUrl;
+            }
+          });
+        } else {
+          this.updateTask(taskId, (tTask) => {
+            if (tTask.finalReport === undefined && tTask.latestOutput.trim()) {
+              tTask.finalReport = tTask.latestOutput.trim();
+            }
+          });
+        }
         void this.subagentManager.cancelAllForTask(
           taskId,
           turnStatus === "completed"
             ? "親ワーカーのターンが完了しました"
             : "親ワーカーのターンが終了しました",
         );
+
+        if (requestedUserAction && turnStatus !== "failed") {
+          const locale = this.getUiLocale();
+          this.updateTask(taskId, (tTask) => {
+            tTask.activeTurnId = null;
+            tTask.autoResumeOnStartup = false;
+            tTask.status = "needs_input";
+            if (!tTask.currentStep) {
+              tTask.currentStep = tTask.pendingUserAction?.summary
+                ? t(locale, "taskStep.needsInput", {
+                    summary: tTask.pendingUserAction.summary.slice(0, 60),
+                  })
+                : t(locale, "taskStep.needsInputGeneric");
+            }
+            tTask.updatedAt = new Date().toISOString();
+          });
+          this.persist();
+          this.broadcastSnapshot();
+          break;
+        }
 
         if (turnStatus === "failed" || turnStatus === "interrupted") {
           if (wasConflictResolveTurn) {
@@ -5745,13 +6934,14 @@ export class ConductorController {
             updatedTask = tTask;
           });
           if (updatedTask) {
-            const excerpt = buildTaskCompletionExcerpt(updatedTask.latestOutput);
+            const excerpt = buildTaskCompletionExcerpt(resolveTaskFinalReport(updatedTask));
             this.appendTaskEventMessage(
               updatedTask,
               updatedTask.status === "failed"
                 ? t(locale, "taskEvent.failed")
                 : t(locale, "taskEvent.completedReview"),
               excerpt || t(locale, "taskEvent.noOutput"),
+              updatedTask.status === "failed" ? "failed" : "completed",
             );
           }
           this.persist();
@@ -5773,7 +6963,13 @@ export class ConductorController {
             tTask.landStatus = "landing";
             tTask.currentStep = t(locale, "taskStep.autoLanding");
             tTask.updatedAt = new Date().toISOString();
-            excerpt = buildTaskCompletionExcerpt(tTask.latestOutput);
+            const reportForExcerpt =
+              typeof tTask.finalReport === "string"
+                ? tTask.finalReport
+                : tTask.finalReport === null
+                  ? ""
+                  : tTask.latestOutput;
+            excerpt = buildTaskCompletionExcerpt(reportForExcerpt);
           });
           this.persist();
           this.broadcastSnapshot();
@@ -5803,11 +6999,12 @@ export class ConductorController {
         updatedTask = this.tasks.find((tTask) => tTask.id === taskId) ?? updatedTask;
 
         if (updatedTask) {
-          const excerpt = buildTaskCompletionExcerpt(updatedTask.latestOutput);
+          const excerpt = buildTaskCompletionExcerpt(resolveTaskFinalReport(updatedTask));
           this.appendTaskEventMessage(
             updatedTask,
             t(locale, "taskEvent.completedReview"),
             excerpt || t(locale, "taskEvent.noOutput"),
+            "completed",
           );
         }
         this.persist();
@@ -5929,7 +7126,14 @@ export class ConductorController {
         const projQuery = asString(args.project_name) ?? "General";
         const matched = this.findProject(projQuery);
         const rawStatus = asString(args.status) as AgentTaskStatus | null;
-        const validStatuses: AgentTaskStatus[] = ["queued", "running", "needs_review", "done", "failed"];
+        const validStatuses: AgentTaskStatus[] = [
+          "queued",
+          "running",
+          "needs_input",
+          "needs_review",
+          "done",
+          "failed",
+        ];
         const status: AgentTaskStatus = rawStatus && validStatuses.includes(rawStatus) ? rawStatus : "queued";
         const now = new Date().toISOString();
         const task: AgentTask = {
@@ -5969,11 +7173,20 @@ export class ConductorController {
           return { text: "Task not found", isError: true };
         }
         const taskId = targetTask.id;
-        const validStatuses: AgentTaskStatus[] = ["queued", "running", "needs_review", "done", "failed"];
+        const validStatuses: AgentTaskStatus[] = [
+          "queued",
+          "running",
+          "needs_input",
+          "needs_review",
+          "done",
+          "failed",
+        ];
         const requestedStatus =
           typeof args.status === "string" && validStatuses.includes(args.status as AgentTaskStatus)
             ? (args.status as AgentTaskStatus)
             : null;
+        let retriedConflictError: string | null = null;
+        let landedOrReconciledProjectPath: string | null = null;
         if (requestedStatus) {
           const hasActiveWorker = this.hasActiveWorkerForTask(targetTask);
           const force = args.force === true;
@@ -5983,11 +7196,9 @@ export class ConductorController {
             !hasActiveWorker &&
             requiresLandBeforeDone(targetTask)
           ) {
-            this.reconcileTaskLandStatusInternal(taskId, {
-              allowNoChanges: force,
-              allowMissingWorktree: true,
-              persistAndBroadcast: false,
-            });
+            const preDone = this.reconcileAndRetryTaskBeforeDone(taskId, { force });
+            retriedConflictError = preDone.retriedConflictError;
+            landedOrReconciledProjectPath = preDone.landedOrReconciledProjectPath;
           }
           const latestTarget = this.tasks.find((t) => t.id === taskId) ?? targetTask;
           const validation = validateManualTaskStatusTransition({
@@ -6001,7 +7212,7 @@ export class ConductorController {
           });
           if (!validation.ok) {
             return {
-              text: validation.error ?? RUNNING_TASK_DONE_BLOCKED_REASON,
+              text: retriedConflictError ?? validation.error ?? RUNNING_TASK_DONE_BLOCKED_REASON,
               isError: true,
             };
           }
@@ -6014,6 +7225,10 @@ export class ConductorController {
           if (requestedStatus) {
             t.status = requestedStatus;
             t.autoResumeOnStartup = false;
+            if (requestedStatus !== "needs_input") {
+              t.pendingUserAction = null;
+              this.pendingUserActionTaskIds.delete(taskId);
+            }
           }
           t.updatedAt = new Date().toISOString();
         });
@@ -6026,7 +7241,137 @@ export class ConductorController {
         );
         this.persist();
         this.broadcastSnapshot();
+        if (landedOrReconciledProjectPath) {
+          await this.reconcileProjectUnlandedTasks(landedOrReconciledProjectPath, {
+            excludeTaskId: taskId,
+            retryErroredAutoLand: true,
+          });
+        }
         return { text: JSON.stringify(this.taskSummary(updated), null, 2) };
+      }
+
+      case "sync_task_land_status": {
+        const taskRef = asString(args.task_id);
+        const retryLandArg = typeof args.retry_land === "boolean" ? args.retry_land : undefined;
+        if (taskRef) {
+          const targetTask = this.resolveTaskByIdOrCode(taskRef);
+          if (!targetTask) {
+            return { text: "Task not found", isError: true };
+          }
+          const syncRes = this.syncTaskLandStatus(
+            targetTask.id,
+            retryLandArg !== undefined ? { retryLandIfClean: retryLandArg } : undefined,
+          );
+          const latest = this.tasks.find((t) => t.id === targetTask.id) ?? targetTask;
+          this.recordMcpMentionAssociation(
+            "sync_task_land_status",
+            args,
+            createTaskMentionRef(latest, this.projects),
+            context,
+          );
+          return {
+            text: JSON.stringify(
+              {
+                ...syncRes,
+                task: this.taskSummary(latest),
+              },
+              null,
+              2,
+            ),
+            isError: !syncRes.ok,
+          };
+        }
+
+        const projQuery = asString(args.project_name) ?? asString(args.project_path);
+        if (projQuery) {
+          const matchedProject = this.findProject(projQuery);
+          const targetPath = matchedProject?.path ?? canonicalDirectory(projQuery);
+          if (!targetPath) {
+            return { text: `Project not found: ${projQuery}`, isError: true };
+          }
+          const batchRes = await this.reconcileProjectUnlandedTasks(targetPath, {
+            retryErroredAutoLand: retryLandArg !== false,
+            allowUnlandedRetry: retryLandArg === true,
+            forceRetryAutoLand: retryLandArg === true,
+          });
+          if (matchedProject) {
+            this.recordMcpMentionAssociation(
+              "sync_task_land_status",
+              args,
+              createProjectMentionRef(matchedProject),
+              context,
+            );
+          }
+          const updatedTasks = batchRes.updatedTaskIds
+            .map((id) => this.tasks.find((t) => t.id === id))
+            .filter((t): t is AgentTask => Boolean(t))
+            .map((t) => this.taskSummary(t));
+          return {
+            text: JSON.stringify(
+              {
+                ok: true,
+                scope: matchedProject?.name ?? targetPath,
+                reconciled_count: batchRes.reconciledCount,
+                retried_land_count: batchRes.retriedLandCount,
+                updated_tasks: updatedTasks,
+              },
+              null,
+              2,
+            ),
+          };
+        }
+
+        const allRes = await this.reconcileAllProjectsUnlandedTasks({
+          retryErroredAutoLand: retryLandArg !== false,
+          allowUnlandedRetry: retryLandArg === true,
+          forceRetryAutoLand: retryLandArg === true,
+        });
+        const updatedTasks = allRes.updatedTaskIds
+          .map((id) => this.tasks.find((t) => t.id === id))
+          .filter((t): t is AgentTask => Boolean(t))
+          .map((t) => this.taskSummary(t));
+        return {
+          text: JSON.stringify(
+            {
+              ok: true,
+              scope: "all",
+              reconciled_count: allRes.reconciledCount,
+              retried_land_count: allRes.retriedLandCount,
+              updated_tasks: updatedTasks,
+            },
+            null,
+            2,
+          ),
+        };
+      }
+
+      case "land_task": {
+        const taskRef = asString(args.task_id);
+        const targetTask = this.resolveTaskByIdOrCode(taskRef);
+        if (!targetTask) {
+          return { text: "Task not found", isError: true };
+        }
+        const landRes = await this.landTask(targetTask.id, {
+          createPr: args.create_pr === true,
+        });
+        const latest = this.tasks.find((t) => t.id === targetTask.id) ?? targetTask;
+        this.recordMcpMentionAssociation(
+          "land_task",
+          args,
+          createTaskMentionRef(latest, this.projects),
+          context,
+        );
+        return {
+          text: JSON.stringify(
+            {
+              ...landRes,
+              task: this.taskSummary(latest),
+            },
+            null,
+            2,
+          ),
+          isError: !landRes.ok,
+        };
       }
 
       case "start_worker": {
@@ -6100,12 +7445,14 @@ export class ConductorController {
           this.pendingAutoResumeTaskIds = this.pendingAutoResumeTaskIds.filter(
             (id) => id !== task!.id,
           );
+          this.pendingUserActionTaskIds.delete(task.id);
           this.updateTask(task.id, (t) => {
             t.projectId = project!.id;
             t.projectName = project!.name;
             t.projectPath = project!.path;
             t.provider = chosenProvider;
             t.status = "running";
+            t.pendingUserAction = null;
             t.autoResumeOnStartup = false;
             t.workerPrompt = prompt;
             t.lastWorkerPrompt = prompt;
@@ -6126,10 +7473,10 @@ export class ConductorController {
 
         const wt = this.provisionWorktreeForTask(task.id, project);
         const workerCwd = wt.cwd;
-        const canUseSubagents =
-          this.subagentGuardrails.enabled && Boolean(this.mcpServer?.getWorkerUrl());
+        const hasWorkerMcp = Boolean(this.mcpServer?.getWorkerUrl());
+        const canUseSubagents = this.subagentGuardrails.enabled && hasWorkerMcp;
         const codexWorkerToken =
-          chosenProvider === "codex" && canUseSubagents
+          chosenProvider === "codex" && hasWorkerMcp
             ? this.subagentManager.issueWorkerToken({
                 taskId: task.id,
                 generation: this.bumpCliWorkerGeneration(task.id),
@@ -6146,6 +7493,11 @@ export class ConductorController {
           projectPath: project.path,
           worktreeBranch: wt.worktreeBranch,
           preferredLanguage: this.preferredLanguage,
+          workerChatProtocol: {
+            enabled: true,
+            workerToken: codexWorkerToken,
+            provider: chosenProvider,
+          },
           ...(canUseSubagents
             ? {
                 subagentProtocol: {
@@ -6186,6 +7538,10 @@ export class ConductorController {
           effort: effectiveEffort,
         });
 
+        this.codexWorkerOutputTrackers.set(task.id, {
+          collector: new WorkerOutputCollector(),
+          activeItemId: null,
+        });
         this.updateTask(task.id, (t) => {
           t.workerThreadId = threadId;
           t.activeTurnId = turnId;
@@ -6193,6 +7549,8 @@ export class ConductorController {
           t.status = "running";
           t.autoResumeOnStartup = false;
           t.latestOutput = "";
+          t.finalReport = null;
+          t.progressMessages = [];
           t.currentStep = "作業中...";
           t.activities.push({
             id: crypto.randomUUID(),
@@ -6272,6 +7630,8 @@ export class ConductorController {
         const recentTranscriptExcerpt = transcriptPath
           ? readRecentAgyTranscriptExcerpt(transcriptPath)
           : null;
+        const resolvedFinalReport = resolveTaskFinalReport(task);
+        const progressEntries = getTaskProgressMessages(task);
         return {
           text: JSON.stringify(
             {
@@ -6280,7 +7640,12 @@ export class ConductorController {
               worker_prompt: truncateTaskText(task.workerPrompt, 2000),
               last_worker_prompt: truncateTaskText(task.lastWorkerPrompt, 2000),
               worktree_path: gitDir,
-              latest_output: task.latestOutput.slice(-4000),
+              latest_output: (resolvedFinalReport || task.latestOutput).slice(-4000),
+              final_report: resolvedFinalReport ? resolvedFinalReport.slice(-4000) : null,
+              progress_messages: progressEntries.slice(-15).map((p) => ({
+                text: p.text.slice(0, 600),
+                timestamp: p.timestamp,
+              })),
               git_status: gitDir ? getGitStatusSummary(gitDir) : null,
               git_diff_stat: gitDir ? getGitDiffStat(gitDir) : null,
               transcript_path: transcriptPath,
@@ -6400,9 +7765,967 @@ export class ConductorController {
         return { text: JSON.stringify(diag, null, 2) };
       }
 
+      case "upsert_inbox_item":
+      case "list_inbox_items":
+      case "update_inbox_item":
+      case "delete_inbox_item":
+        return this.handleInboxMCPToolCall(name, args, context?.jobId ?? null);
+
+      case "list_scheduled_jobs": {
+        return {
+          text: JSON.stringify(
+            {
+              ok: true,
+              total: this.scheduledJobs.length,
+              jobs: this.scheduledJobs.map((j) => ({
+                id: j.id,
+                name: j.name,
+                enabled: j.enabled,
+                schedule_kind: j.scheduleKind,
+                interval_minutes: j.intervalMinutes,
+                cron_expression: j.cronExpression,
+                project_id: j.projectId ?? null,
+                provider: j.provider ?? null,
+                last_status: j.lastStatus,
+                last_run_at: j.lastRunAt,
+                next_run_at: j.nextRunAt,
+                last_items_upserted: j.lastItemsUpserted,
+                last_error: j.lastError,
+              })),
+            },
+            null,
+            2,
+          ),
+        };
+      }
+
+      case "run_scheduled_job": {
+        const jobRef = asString(args.job_id);
+        if (!jobRef) {
+          return { text: JSON.stringify({ ok: false, error: "Missing job_id" }), isError: true };
+        }
+        const res = this.runScheduledJobNow(jobRef);
+        return {
+          text: JSON.stringify(res, null, 2),
+          isError: !res.ok,
+        };
+      }
+
       default:
         return { text: `Unknown tool: ${name}`, isError: true };
     }
+  }
+
+  // MARK: - Generic Inbox & Scheduled Agent Jobs
+
+  private handleInboxMCPToolCall(
+    name: string,
+    args: Record<string, unknown>,
+    contextJobId: string | null,
+  ): MCPToolResult {
+    switch (name) {
+      case "upsert_inbox_item": {
+        const sourceKey = asString(args.source_key)?.trim() ?? "";
+        const source = asString(args.source)?.trim() ?? "";
+        const title = asString(args.title)?.trim() ?? "";
+        if (!sourceKey || !source || !title) {
+          return {
+            text: JSON.stringify({
+              ok: false,
+              error: "`source_key`, `source`, and `title` are required for upsert_inbox_item.",
+            }),
+            isError: true,
+          };
+        }
+        const rawPriority = asString(args.priority);
+        const rawStatus = asString(args.status);
+        const suggestedProjRef = asString(args.suggested_project)?.trim() || null;
+        const matchedProj = suggestedProjRef
+          ? this.projects.find((p) => p.id === suggestedProjRef) ??
+            this.findProject(suggestedProjRef)
+          : null;
+        const scheduledJobId =
+          asString(args.scheduled_job_id)?.trim() || contextJobId || undefined;
+        const tags = Array.isArray(args.tags)
+          ? args.tags.filter((t): t is string => typeof t === "string")
+          : undefined;
+
+        const result = this.upsertInboxItem({
+          sourceKey,
+          source,
+          title,
+          ...(typeof args.summary === "string" ? { summary: args.summary } : {}),
+          ...(rawPriority && isValidInboxPriority(rawPriority) ? { priority: rawPriority } : {}),
+          ...(rawStatus && isValidInboxStatus(rawStatus) ? { status: rawStatus } : {}),
+          ...(args.reopen === true ? { reopen: true } : {}),
+          ...(args.sender !== undefined ? { sender: asString(args.sender) } : {}),
+          ...(args.channel !== undefined ? { channel: asString(args.channel) } : {}),
+          ...(args.due_at !== undefined ? { dueAt: asString(args.due_at) } : {}),
+          ...(args.source_url !== undefined ? { sourceUrl: asString(args.source_url) } : {}),
+          ...(args.suggested_prompt !== undefined
+            ? { suggestedPrompt: asString(args.suggested_prompt) }
+            : {}),
+          ...(suggestedProjRef !== null
+            ? {
+                suggestedProjectId: matchedProj?.id ?? null,
+                suggestedProjectName: matchedProj?.name ?? suggestedProjRef,
+              }
+            : {}),
+          ...(tags !== undefined ? { tags } : {}),
+          ...(args.related_task_id !== undefined
+            ? { relatedTaskId: asString(args.related_task_id) }
+            : {}),
+          ...(scheduledJobId ? { scheduledJobId } : {}),
+        });
+
+        if (result.ok && scheduledJobId && this.jobRunUpsertCounts.has(scheduledJobId)) {
+          this.jobRunUpsertCounts.set(
+            scheduledJobId,
+            (this.jobRunUpsertCounts.get(scheduledJobId) ?? 0) + 1,
+          );
+        }
+
+        return {
+          text: JSON.stringify(result, null, 2),
+          isError: !result.ok,
+        };
+      }
+
+      case "list_inbox_items": {
+        const rawStatus = asString(args.status);
+        const status: InboxItemStatus | "all" =
+          rawStatus === "all"
+            ? "all"
+            : rawStatus && isValidInboxStatus(rawStatus)
+              ? rawStatus
+              : "open";
+        const rawPriority = asString(args.priority);
+        const priority: InboxItemPriority | "all" =
+          rawPriority && isValidInboxPriority(rawPriority) ? rawPriority : "all";
+        const source = asString(args.source) ?? "all";
+        const query = asString(args.query) ?? "";
+        const limit =
+          typeof args.limit === "number" && Number.isFinite(args.limit)
+            ? Math.max(1, Math.min(200, Math.floor(args.limit)))
+            : 50;
+
+        const filtered = this.listInboxItems({ status, priority, source, query });
+        const summary = summarizeInboxItems(this.inboxItems);
+        return {
+          text: JSON.stringify(
+            {
+              ok: true,
+              summary,
+              matched: filtered.length,
+              items: filtered.slice(0, limit),
+            },
+            null,
+            2,
+          ),
+        };
+      }
+
+      case "update_inbox_item": {
+        const itemRef = asString(args.item_id)?.trim() ?? "";
+        if (!itemRef) {
+          return {
+            text: JSON.stringify({ ok: false, error: "Missing `item_id`." }),
+            isError: true,
+          };
+        }
+        const patch: UpdateInboxItemPatch = {};
+        if (typeof args.title === "string") patch.title = args.title;
+        if (typeof args.summary === "string") patch.summary = args.summary;
+        if (typeof args.source === "string") patch.source = args.source;
+        const rawPriority = asString(args.priority);
+        if (rawPriority && isValidInboxPriority(rawPriority)) patch.priority = rawPriority;
+        const rawStatus = asString(args.status);
+        if (rawStatus && isValidInboxStatus(rawStatus)) patch.status = rawStatus;
+        if (args.sender !== undefined) patch.sender = asString(args.sender);
+        if (args.channel !== undefined) patch.channel = asString(args.channel);
+        if (args.due_at !== undefined) patch.dueAt = asString(args.due_at);
+        if (args.source_url !== undefined) patch.sourceUrl = asString(args.source_url);
+        if (args.suggested_prompt !== undefined) {
+          patch.suggestedPrompt = asString(args.suggested_prompt);
+        }
+        if (args.suggested_project !== undefined) {
+          const ref = asString(args.suggested_project)?.trim() || null;
+          const matched = ref
+            ? this.projects.find((p) => p.id === ref) ?? this.findProject(ref)
+            : null;
+          patch.suggestedProjectId = matched?.id ?? null;
+          patch.suggestedProjectName = matched?.name ?? ref;
+        }
+        if (args.related_task_id !== undefined) {
+          patch.relatedTaskId = asString(args.related_task_id);
+        }
+        if (Array.isArray(args.tags)) {
+          patch.tags = args.tags.filter((t): t is string => typeof t === "string");
+        }
+        const result = this.updateInboxItem(itemRef, patch);
+        return {
+          text: JSON.stringify(result, null, 2),
+          isError: !result.ok,
+        };
+      }
+
+      case "delete_inbox_item": {
+        const itemRef = asString(args.item_id)?.trim() ?? "";
+        if (!itemRef) {
+          return {
+            text: JSON.stringify({ ok: false, error: "Missing `item_id`." }),
+            isError: true,
+          };
+        }
+        const result = this.deleteInboxItem(itemRef);
+        return {
+          text: JSON.stringify(result, null, 2),
+          isError: !result.ok,
+        };
+      }
+
+      default:
+        return { text: `Unknown inbox MCP tool: ${name}`, isError: true };
+    }
+  }
+
+  public listInboxItems(filter?: InboxFilterCriteria): InboxItem[] {
+    if (!filter) return sortInboxItems(this.inboxItems);
+    return filterInboxItems(this.inboxItems, filter);
+  }
+
+  public upsertInboxItem(input: UpsertInboxItemInput): UpsertInboxItemResult {
+    const sourceKey = input.sourceKey?.trim() ?? "";
+    const source = input.source?.trim() ?? "";
+    const title = input.title?.trim() ?? "";
+    if (!sourceKey) {
+      return { ok: false, created: false, updated: false, error: "sourceKey is required" };
+    }
+    if (!source) {
+      return { ok: false, created: false, updated: false, error: "source is required" };
+    }
+    if (!title) {
+      return { ok: false, created: false, updated: false, error: "title is required" };
+    }
+
+    const res = applyUpsertInboxItem(this.inboxItems, input, {
+      nowIso: new Date(this.now()).toISOString(),
+      generateId: () => crypto.randomUUID(),
+    });
+    this.inboxItems = res.items;
+    this.persist();
+    this.broadcastSnapshot();
+    return {
+      ok: true,
+      created: res.created,
+      updated: res.updated,
+      item: res.item,
+    };
+  }
+
+  public updateInboxItem(
+    itemIdOrSourceKey: string,
+    patch: UpdateInboxItemPatch,
+  ): UpsertInboxItemResult {
+    const ref = itemIdOrSourceKey.trim();
+    const idx = this.inboxItems.findIndex((it) => it.id === ref || it.sourceKey === ref);
+    if (idx < 0) {
+      return { ok: false, created: false, updated: false, error: "Inbox item not found" };
+    }
+    const existing = this.inboxItems[idx]!;
+    const nowIso = new Date(this.now()).toISOString();
+    const nextUrl =
+      patch.sourceUrl !== undefined
+        ? patch.sourceUrl && isSafeInboxExternalUrl(patch.sourceUrl)
+          ? patch.sourceUrl.trim()
+          : null
+        : existing.sourceUrl ?? null;
+
+    const updated: InboxItem = {
+      ...existing,
+      ...(patch.title !== undefined && patch.title.trim()
+        ? { title: patch.title.trim().slice(0, 240) }
+        : {}),
+      ...(patch.summary !== undefined ? { summary: patch.summary.trim().slice(0, 4000) } : {}),
+      ...(patch.source !== undefined && patch.source.trim()
+        ? { source: patch.source.trim().slice(0, 60) }
+        : {}),
+      ...(patch.priority && isValidInboxPriority(patch.priority)
+        ? { priority: patch.priority }
+        : {}),
+      ...(patch.status && isValidInboxStatus(patch.status) ? { status: patch.status } : {}),
+      ...(patch.sender !== undefined ? { sender: patch.sender?.trim().slice(0, 120) || null } : {}),
+      ...(patch.channel !== undefined
+        ? { channel: patch.channel?.trim().slice(0, 120) || null }
+        : {}),
+      ...(patch.dueAt !== undefined ? { dueAt: normalizeDueAt(patch.dueAt) } : {}),
+      sourceUrl: nextUrl,
+      ...(patch.suggestedPrompt !== undefined
+        ? { suggestedPrompt: patch.suggestedPrompt?.trim().slice(0, 6000) || null }
+        : {}),
+      ...(patch.suggestedProjectId !== undefined
+        ? { suggestedProjectId: patch.suggestedProjectId?.trim() || null }
+        : {}),
+      ...(patch.suggestedProjectName !== undefined
+        ? { suggestedProjectName: patch.suggestedProjectName?.trim().slice(0, 120) || null }
+        : {}),
+      ...(patch.tags !== undefined ? { tags: normalizeTags(patch.tags) } : {}),
+      ...(patch.relatedTaskId !== undefined
+        ? { relatedTaskId: patch.relatedTaskId?.trim() || null }
+        : {}),
+      updatedAt: nowIso,
+    };
+
+    const next = [...this.inboxItems];
+    next[idx] = updated;
+    this.inboxItems = sortInboxItems(next);
+    this.persist();
+    this.broadcastSnapshot();
+    return { ok: true, created: false, updated: true, item: updated };
+  }
+
+  public deleteInboxItem(itemIdOrSourceKey: string): { ok: boolean; error?: string } {
+    const ref = itemIdOrSourceKey.trim();
+    const before = this.inboxItems.length;
+    this.inboxItems = this.inboxItems.filter((it) => it.id !== ref && it.sourceKey !== ref);
+    if (this.inboxItems.length === before) {
+      return { ok: false, error: "Inbox item not found" };
+    }
+    this.persist();
+    this.broadcastSnapshot();
+    return { ok: true };
+  }
+
+  /**
+   * One-click conversion of an Inbox item into an AgentTask (and immediate background Worker run by default).
+   * Supports both a registered project (isolated git worktree) and a General/no-project workspace so
+   * non-code Inbox items (e.g. replying to external messages or drafting docs) can also be executed immediately.
+   */
+  public async convertInboxItemToTask(
+    itemId: string,
+    options?: ConvertInboxItemToTaskOptions,
+  ): Promise<ConvertInboxItemToTaskResult> {
+    const item = this.inboxItems.find((it) => it.id === itemId || it.sourceKey === itemId);
+    if (!item) {
+      return { ok: false, error: "Inbox item not found" };
+    }
+
+    const explicitProjId = options?.projectId === undefined ? undefined : options.projectId;
+    let project: Project | null = null;
+    if (explicitProjId) {
+      project = this.projects.find((p) => p.id === explicitProjId) ?? null;
+    } else if (explicitProjId === undefined) {
+      if (item.suggestedProjectId) {
+        project = this.projects.find((p) => p.id === item.suggestedProjectId) ?? null;
+      }
+      if (!project && item.suggestedProjectName) {
+        project = this.findProject(item.suggestedProjectName);
+      }
+    }
+
+    const prompt = buildInboxTaskWorkerPrompt(item, options?.prompt);
+    const shouldStartWorker = options?.startWorker !== false;
+    const nowIso = new Date(this.now()).toISOString();
+
+    if (!shouldStartWorker) {
+      const task: AgentTask = {
+        id: crypto.randomUUID(),
+        taskNumber: this.allocateTaskNumber(),
+        title: item.title,
+        summary: item.summary,
+        projectId: project?.id ?? null,
+        projectName: project?.name ?? "General",
+        projectPath: project?.path ?? null,
+        status: "queued",
+        workerPrompt: prompt,
+        lastWorkerPrompt: prompt,
+        currentStep: null,
+        workerThreadId: null,
+        activeTurnId: null,
+        previewURL: item.sourceUrl ?? null,
+        latestOutput: "",
+        activities: [],
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      };
+      this.tasks = [task, ...this.tasks];
+      const updated = this.updateInboxItem(item.id, {
+        status: "converted",
+        relatedTaskId: task.id,
+      });
+      return {
+        ok: true,
+        taskId: task.id,
+        taskNumber: task.taskNumber,
+        item: updated.item,
+      };
+    }
+
+    const chosenProvider: AgentProvider =
+      options?.provider === "codex" ||
+      options?.provider === "agy" ||
+      options?.provider === "claude"
+        ? options.provider
+        : this.workerProvider;
+
+    const effectiveModel =
+      options?.model ??
+      (chosenProvider === this.workerProvider
+        ? this.workerModel
+        : chosenProvider === "agy"
+          ? strongestAgyModel(this.providers.agy.models)
+          : this.providers[chosenProvider].models[0]?.model ?? null);
+    const effectiveEffort =
+      chosenProvider === this.workerProvider ? this.workerEffort : null;
+
+    const generalWorkspaceDir = path.join(this.store.baseDir, "inbox-workspace");
+    if (!project) {
+      fs.mkdirSync(generalWorkspaceDir, { recursive: true });
+    }
+    const targetProject: Project = project ?? {
+      id: "general-inbox",
+      name: "General",
+      path: generalWorkspaceDir,
+      colorHex: "#6366F1",
+      gitBranch: null,
+      addedAt: nowIso,
+    };
+
+    const task: AgentTask = {
+      id: crypto.randomUUID(),
+      taskNumber: this.allocateTaskNumber(),
+      title: item.title,
+      summary: item.summary,
+      projectId: project?.id ?? null,
+      projectName: targetProject.name,
+      projectPath: project?.path ?? null,
+      status: "running",
+      provider: chosenProvider,
+      autoResumeOnStartup: false,
+      workerPrompt: prompt,
+      lastWorkerPrompt: prompt,
+      workerModel: effectiveModel,
+      workerEffort: effectiveEffort,
+      currentStep: `${this.providers[chosenProvider].label} ワーカー起動中...`,
+      workerThreadId: null,
+      activeTurnId: null,
+      previewURL: item.sourceUrl ?? null,
+      latestOutput: "",
+      activities: [],
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+    this.tasks = [task, ...this.tasks];
+
+    const wt = project
+      ? this.provisionWorktreeForTask(task.id, project)
+      : { cwd: generalWorkspaceDir, worktreeBranch: null };
+    const workerCwd = wt.cwd;
+    const hasWorkerMcp = Boolean(this.mcpServer?.getWorkerUrl());
+    const canUseSubagents = this.subagentGuardrails.enabled && hasWorkerMcp;
+    const codexWorkerToken =
+      chosenProvider === "codex" && hasWorkerMcp
+        ? this.subagentManager.issueWorkerToken({
+            taskId: task.id,
+            generation: this.bumpCliWorkerGeneration(task.id),
+            cwd: workerCwd,
+            projectName: targetProject.name,
+            provider: "codex",
+            model: effectiveModel,
+            effort: effectiveEffort,
+          }).token
+        : null;
+    const workerInstructions = buildWorkerDeveloperInstructions({
+      projectName: targetProject.name,
+      cwd: workerCwd,
+      projectPath: project?.path ?? null,
+      worktreeBranch: wt.worktreeBranch,
+      preferredLanguage: this.preferredLanguage,
+      workerChatProtocol: {
+        enabled: true,
+        workerToken: codexWorkerToken,
+        provider: chosenProvider,
+      },
+      ...(canUseSubagents
+        ? {
+            subagentProtocol: {
+              enabled: true,
+              workerToken: codexWorkerToken,
+              provider: chosenProvider,
+            },
+          }
+        : {}),
+    });
+
+    try {
+      if (chosenProvider === "agy" || chosenProvider === "claude") {
+        this.launchCliProjectWorker({
+          taskId: task.id,
+          provider: chosenProvider,
+          project: targetProject,
+          cwd: workerCwd,
+          worktreeBranch: wt.worktreeBranch,
+          prompt,
+          workerInstructions,
+          model: effectiveModel,
+          effort: effectiveEffort,
+          resumeSessionId: null,
+        });
+      } else {
+        const threadId = await this.workerClient.startThread({
+          cwd: workerCwd,
+          model: effectiveModel,
+          developerInstructions: workerInstructions,
+        });
+        const turnId = await this.workerClient.startTurn({
+          threadId,
+          text: prompt,
+          model: effectiveModel,
+          effort: effectiveEffort,
+        });
+        this.updateTask(task.id, (tTask) => {
+          tTask.workerThreadId = threadId;
+          tTask.activeTurnId = turnId;
+          tTask.provider = "codex";
+          tTask.status = "running";
+          tTask.currentStep = "作業中...";
+          tTask.activities.push({
+            id: crypto.randomUUID(),
+            kind: "system",
+            title: `Codex worker started from Inbox (${item.source})`,
+            detail: item.title,
+            timestamp: new Date(this.now()).toISOString(),
+          });
+          tTask.updatedAt = new Date(this.now()).toISOString();
+        });
+      }
+    } catch (err) {
+      const errMsg = err instanceof Error ? err.message : String(err);
+      this.updateTask(task.id, (tTask) => {
+        tTask.status = "failed";
+        tTask.currentStep = errMsg;
+        tTask.updatedAt = new Date(this.now()).toISOString();
+      });
+      this.persist();
+      this.broadcastSnapshot();
+      return { ok: false, taskId: task.id, taskNumber: task.taskNumber, error: errMsg };
+    }
+
+    const updatedInbox = this.updateInboxItem(item.id, {
+      status: "converted",
+      relatedTaskId: task.id,
+    });
+    return {
+      ok: true,
+      taskId: task.id,
+      taskNumber: task.taskNumber,
+      item: updatedInbox.item,
+    };
+  }
+
+  public listScheduledJobs(): ScheduledJob[] {
+    return [...this.scheduledJobs];
+  }
+
+  public upsertScheduledJob(input: ScheduledJobUpsertInput): ScheduledJobMutationResult {
+    const name = input.name?.trim() ?? "";
+    const prompt = input.prompt?.trim() ?? "";
+    if (!name) return { ok: false, error: "Job name is required" };
+    if (!prompt) return { ok: false, error: "Execution prompt is required" };
+
+    const scheduleKind: ScheduledJobScheduleKind = isValidScheduleKind(input.scheduleKind)
+      ? input.scheduleKind
+      : "interval";
+    const intervalMinutes = clampJobIntervalMinutes(input.intervalMinutes);
+    const cronExpression = input.cronExpression?.trim() || DEFAULT_JOB_CRON_EXPRESSION;
+    if (scheduleKind === "cron") {
+      const validation = validateCronExpression(cronExpression);
+      if (!validation.ok) {
+        return { ok: false, error: validation.error ?? "Invalid cron expression" };
+      }
+    }
+
+    const enabled = input.enabled !== false;
+    const provider: AgentProvider | null =
+      input.provider === "codex" || input.provider === "agy" || input.provider === "claude"
+        ? input.provider
+        : null;
+    const projectId =
+      input.projectId && this.projects.some((p) => p.id === input.projectId)
+        ? input.projectId
+        : null;
+    const nowDate = new Date(this.now());
+    const nowIso = nowDate.toISOString();
+
+    const existingIdx = input.id ? this.scheduledJobs.findIndex((j) => j.id === input.id) : -1;
+    if (existingIdx >= 0) {
+      const existing = this.scheduledJobs[existingIdx]!;
+      const scheduleChanged =
+        existing.scheduleKind !== scheduleKind ||
+        existing.intervalMinutes !== intervalMinutes ||
+        existing.cronExpression !== cronExpression ||
+        existing.enabled !== enabled;
+      const nextRunAt = enabled
+        ? scheduleChanged || !existing.nextRunAt
+          ? computeNextJobRunAt(
+              { enabled, scheduleKind, intervalMinutes, cronExpression, lastRunAt: existing.lastRunAt },
+              nowDate,
+            )
+          : existing.nextRunAt
+        : null;
+
+      const updated: ScheduledJob = {
+        ...existing,
+        name: name.slice(0, 120),
+        description: input.description?.trim().slice(0, 300) || null,
+        enabled,
+        scheduleKind,
+        intervalMinutes,
+        cronExpression,
+        prompt: prompt.slice(0, 12_000),
+        projectId,
+        provider,
+        model: input.model?.trim().slice(0, 120) || null,
+        nextRunAt,
+        updatedAt: nowIso,
+      };
+      const next = [...this.scheduledJobs];
+      next[existingIdx] = updated;
+      this.scheduledJobs = next;
+      this.persist();
+      this.broadcastSnapshot();
+      return { ok: true, job: updated };
+    }
+
+    const nextRunAt = computeNextJobRunAt(
+      { enabled, scheduleKind, intervalMinutes, cronExpression, lastRunAt: null },
+      nowDate,
+    );
+    const created: ScheduledJob = {
+      id: crypto.randomUUID(),
+      name: name.slice(0, 120),
+      description: input.description?.trim().slice(0, 300) || null,
+      enabled,
+      scheduleKind,
+      intervalMinutes,
+      cronExpression,
+      prompt: prompt.slice(0, 12_000),
+      projectId,
+      provider,
+      model: input.model?.trim().slice(0, 120) || null,
+      lastRunAt: null,
+      nextRunAt,
+      lastStatus: "idle",
+      lastError: null,
+      lastOutputSummary: null,
+      lastItemsUpserted: 0,
+      runCount: 0,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+    this.scheduledJobs = [created, ...this.scheduledJobs];
+    this.persist();
+    this.broadcastSnapshot();
+    return { ok: true, job: created };
+  }
+
+  public deleteScheduledJob(jobId: string): { ok: boolean; error?: string } {
+    this.scheduledJobScheduler.cancelJob(jobId);
+    const before = this.scheduledJobs.length;
+    this.scheduledJobs = this.scheduledJobs.filter((j) => j.id !== jobId);
+    if (this.scheduledJobs.length === before) {
+      return { ok: false, error: "Scheduled job not found" };
+    }
+    this.persist();
+    this.broadcastSnapshot();
+    return { ok: true };
+  }
+
+  public toggleScheduledJob(jobId: string, enabled: boolean): ScheduledJobMutationResult {
+    const idx = this.scheduledJobs.findIndex((j) => j.id === jobId);
+    if (idx < 0) return { ok: false, error: "Scheduled job not found" };
+    const existing = this.scheduledJobs[idx]!;
+    const nowDate = new Date(this.now());
+    const updated: ScheduledJob = {
+      ...existing,
+      enabled,
+      nextRunAt: enabled
+        ? computeNextJobRunAt(
+            {
+              enabled: true,
+              scheduleKind: existing.scheduleKind,
+              intervalMinutes: existing.intervalMinutes,
+              cronExpression: existing.cronExpression,
+              lastRunAt: existing.lastRunAt,
+            },
+            nowDate,
+          )
+        : null,
+      updatedAt: nowDate.toISOString(),
+    };
+    const next = [...this.scheduledJobs];
+    next[idx] = updated;
+    this.scheduledJobs = next;
+    this.persist();
+    this.broadcastSnapshot();
+    return { ok: true, job: updated };
+  }
+
+  public runScheduledJobNow(jobIdOrName: string): ScheduledJobRunResult {
+    const ref = jobIdOrName.trim();
+    const job = this.scheduledJobs.find(
+      (j) => j.id === ref || j.name.toLowerCase() === ref.toLowerCase(),
+    );
+    if (!job) {
+      return { ok: false, error: "Scheduled job not found" };
+    }
+    const res = this.scheduledJobScheduler.runJobNow(job);
+    const latest = this.scheduledJobs.find((j) => j.id === job.id) ?? job;
+    if (!res.started) {
+      return { ok: false, started: false, job: latest, error: res.error };
+    }
+    return { ok: true, started: true, job: latest };
+  }
+
+  public cancelScheduledJob(jobId: string): { ok: boolean; error?: string } {
+    const cancelled = this.scheduledJobScheduler.cancelJob(jobId);
+    if (!cancelled) {
+      return { ok: false, error: "Scheduled job is not currently running" };
+    }
+    return { ok: true };
+  }
+
+  public tickScheduledJobs(): string[] {
+    return this.scheduledJobScheduler.tick();
+  }
+
+  private resolveScheduledJobCwd(job: ScheduledJob): string {
+    if (job.projectId) {
+      const proj = this.projects.find((p) => p.id === job.projectId);
+      if (proj?.path && fs.existsSync(proj.path)) {
+        return proj.path;
+      }
+    }
+    const dir = path.join(this.store.baseDir, "scheduled-jobs");
+    fs.mkdirSync(dir, { recursive: true });
+    return dir;
+  }
+
+  private cleanupJobClaudeMcpConfig(jobId: string): void {
+    const cfgPath = this.jobClaudeMcpConfigPaths.get(jobId);
+    if (!cfgPath) return;
+    this.jobClaudeMcpConfigPaths.delete(jobId);
+    removeWorkerClaudeMcpConfig(cfgPath);
+  }
+
+  private executeScheduledJobInternal(
+    job: ScheduledJob,
+    context: { systemInstructions: string; cwd: string; timeoutMs: number },
+  ): ScheduledJobExecutionHandle {
+    const chosenProvider: AgentProvider = job.provider ?? this.workerProvider;
+    const effectiveModel =
+      job.model ??
+      (chosenProvider === this.workerProvider
+        ? this.workerModel
+        : chosenProvider === "agy"
+          ? strongestAgyModel(this.providers.agy.models)
+          : this.providers[chosenProvider].models[0]?.model ?? null);
+    const effectiveEffort =
+      chosenProvider === this.workerProvider ? this.workerEffort : null;
+
+    const mcpUrl = this.mcpServer?.getUrl() ?? null;
+    const mcpToken = this.mcpServer?.bearerToken ?? null;
+    const jobScopedMcpUrl =
+      mcpUrl && mcpToken ? appendUrlQueryParam(mcpUrl, "jobId", job.id) : null;
+
+    if (chosenProvider === "claude") {
+      this.cleanupJobClaudeMcpConfig(job.id);
+      let mcpConfigPath: string | null = null;
+      if (jobScopedMcpUrl && mcpToken) {
+        mcpConfigPath = writeClaudeMcpConfig(
+          path.join(this.store.baseDir, "job-mcp"),
+          jobScopedMcpUrl,
+          mcpToken,
+          `job-${job.id.replace(/[^a-zA-Z0-9_-]/g, "_")}.json`,
+          "conductor",
+        );
+        this.jobClaudeMcpConfigPaths.set(job.id, mcpConfigPath);
+      }
+
+      let resolveOutcome!: (outcome: ScheduledJobExecutionOutcome) => void;
+      const promise = new Promise<ScheduledJobExecutionOutcome>((resolve) => {
+        resolveOutcome = resolve;
+      });
+      const turn = this.cliWorkerRunner.runClaudeTurn(
+        {
+          cwd: context.cwd,
+          prompt: job.prompt,
+          systemPrompt: context.systemInstructions,
+          model: effectiveModel,
+          effort: effectiveEffort,
+          mcpConfigPath,
+        },
+        {
+          onComplete: (outcome) => {
+            this.cleanupJobClaudeMcpConfig(job.id);
+            resolveOutcome({
+              ok: outcome.ok,
+              outputSummary: outcome.finalText?.trim() || null,
+              errorMessage: outcome.errorMessage ?? null,
+              cancelled: outcome.interrupted,
+            });
+          },
+        },
+      );
+      return {
+        cancel: () => {
+          this.cleanupJobClaudeMcpConfig(job.id);
+          turn.cancel();
+        },
+        promise,
+      };
+    }
+
+    if (chosenProvider === "agy") {
+      let cancelled = false;
+      let activeSessionId: string | null = null;
+      let fallbackTurn: RunningCliTurn | null = null;
+
+      const promise = (async (): Promise<ScheduledJobExecutionOutcome> => {
+        if (
+          !this.hasCustomAgyWorkerRunner &&
+          jobScopedMcpUrl &&
+          mcpToken &&
+          this.agyOrchestratorClient.isAvailable()
+        ) {
+          try {
+            await this.agyOrchestratorClient.connect();
+            if (cancelled) return { ok: false, cancelled: true };
+            const session = await this.agyOrchestratorClient.createSession({
+              cwd: context.cwd,
+              mcpServers: [
+                {
+                  name: "conductor",
+                  url: jobScopedMcpUrl,
+                  bearerToken: mcpToken,
+                },
+              ],
+              systemPromptAppend: context.systemInstructions,
+            });
+            activeSessionId = session.sessionId;
+            if (effectiveModel) {
+              await this.agyOrchestratorClient.setModel(session.sessionId, effectiveModel).catch(() => {});
+            }
+            const tracker = { jobId: job.id, accumulated: "" };
+            this.activeJobAgySessions.set(session.sessionId, tracker);
+            try {
+              await this.agyOrchestratorClient.prompt({
+                sessionId: session.sessionId,
+                text: job.prompt,
+              });
+              return {
+                ok: !cancelled,
+                outputSummary: tracker.accumulated.trim() || null,
+                cancelled,
+              };
+            } finally {
+              this.activeJobAgySessions.delete(session.sessionId);
+            }
+          } catch (err) {
+            if (cancelled) return { ok: false, cancelled: true };
+            const msg = err instanceof Error ? err.message : String(err);
+            return { ok: false, errorMessage: msg };
+          }
+        }
+
+        return await new Promise<ScheduledJobExecutionOutcome>((resolve) => {
+          fallbackTurn = this.cliWorkerRunner.runAgyTurn(
+            {
+              cwd: context.cwd,
+              prompt: `${context.systemInstructions}\n\n${job.prompt}`,
+              model: effectiveModel,
+              effort: effectiveEffort,
+            },
+            {
+              onComplete: (outcome) => {
+                resolve({
+                  ok: outcome.ok,
+                  outputSummary: outcome.finalText?.trim() || null,
+                  errorMessage: outcome.errorMessage ?? null,
+                  cancelled: outcome.interrupted,
+                });
+              },
+            },
+          );
+        });
+      })();
+
+      return {
+        cancel: () => {
+          cancelled = true;
+          if (activeSessionId) {
+            this.agyOrchestratorClient.cancelSession(activeSessionId);
+          }
+          fallbackTurn?.cancel();
+        },
+        promise,
+      };
+    }
+
+    // Default: Codex via orchestratorClient (already connected to Conductor's `/mcp` server)
+    let cancelled = false;
+    let activeThreadId: string | null = null;
+    let activeTurnId: string | null = null;
+    let resolveTurn!: (outcome: ScheduledJobExecutionOutcome) => void;
+    const promise = new Promise<ScheduledJobExecutionOutcome>((resolve) => {
+      resolveTurn = resolve;
+    });
+
+    void (async () => {
+      try {
+        const threadId = await this.orchestratorClient.startThread({
+          cwd: context.cwd,
+          model: effectiveModel,
+          developerInstructions: context.systemInstructions,
+        });
+        activeThreadId = threadId;
+        if (cancelled) {
+          resolveTurn({ ok: false, cancelled: true });
+          return;
+        }
+        const turnId = await this.orchestratorClient.startTurn({
+          threadId,
+          text: job.prompt,
+          model: effectiveModel,
+          effort: effectiveEffort,
+        });
+        activeTurnId = turnId;
+        this.activeJobCodexTurns.set(threadId, {
+          jobId: job.id,
+          threadId,
+          turnId,
+          finalText: "",
+          resolve: resolveTurn,
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        resolveTurn({ ok: false, errorMessage: msg });
+      }
+    })();
+
+    return {
+      cancel: () => {
+        cancelled = true;
+        if (activeThreadId) {
+          this.activeJobCodexTurns.delete(activeThreadId);
+          if (activeTurnId) {
+            void this.orchestratorClient.interruptTurn(activeThreadId, activeTurnId).catch(() => {});
+          }
+        }
+        resolveTurn({ ok: false, cancelled: true });
+      },
+      promise,
+    };
   }
 
   // MARK: - Helpers
@@ -6692,12 +9015,14 @@ export class ConductorController {
       project_path: t.projectPath,
       status: t.status,
       current_step: t.currentStep,
+      pending_user_action: t.pendingUserAction ?? null,
       preview_url: t.previewURL,
       has_worker: Boolean(t.workerThreadId),
       worktree_path: t.worktreePath ?? null,
       worktree_branch: t.worktreeBranch ?? null,
       base_branch: t.baseBranch ?? null,
       land_status: t.landStatus ?? null,
+      land_error: t.landError ?? null,
       landed_branch: t.landedBranch ?? null,
       pr_url: t.prUrl ?? null,
     };
@@ -6728,11 +9053,15 @@ export class ConductorController {
         mutate(copy);
         return copy;
       });
+      const compactUsage = toCompactChatSessionUsage(
+        summarizeChatSessionUsage(nextMessages, { maxRecentTurns: 0 }),
+      );
       return {
         ...session,
         messages: nextMessages,
         title: deriveChatSessionTitle(nextMessages),
         preview: deriveChatSessionPreview(nextMessages),
+        usageSummary: compactUsage.measuredTurnCount > 0 ? compactUsage : undefined,
       };
     });
   }
@@ -6866,12 +9195,40 @@ export class ConductorController {
       const effectiveEffort =
         task.workerEffort ?? (chosenProvider === this.workerProvider ? this.workerEffort : null);
 
+      const hasWorkerMcp = Boolean(this.mcpServer?.getWorkerUrl());
+      const canUseSubagents = this.subagentGuardrails.enabled && hasWorkerMcp;
+      const codexResumeWorkerToken =
+        chosenProvider === "codex" && hasWorkerMcp
+          ? this.subagentManager.issueWorkerToken({
+              taskId: task.id,
+              generation: this.bumpCliWorkerGeneration(task.id),
+              cwd: workerCwd,
+              projectName: project.name,
+              provider: "codex",
+              model: effectiveModel,
+              effort: effectiveEffort,
+            }).token
+          : null;
       const workerInstructions = buildWorkerDeveloperInstructions({
         projectName: project.name,
         cwd: workerCwd,
         projectPath: project.path,
         worktreeBranch: task.worktreeBranch,
         preferredLanguage: this.preferredLanguage,
+        workerChatProtocol: {
+          enabled: true,
+          workerToken: codexResumeWorkerToken,
+          provider: chosenProvider,
+        },
+        ...(canUseSubagents
+          ? {
+              subagentProtocol: {
+                enabled: true,
+                workerToken: codexResumeWorkerToken,
+                provider: chosenProvider,
+              },
+            }
+          : {}),
       });
 
       const sessionResumePrompt = buildSessionResumePrompt(task);
@@ -7149,9 +9506,11 @@ export class ConductorController {
             })
         : undefined;
 
+      this.pendingUserActionTaskIds.delete(latestTask.id);
       this.updateTask(latestTask.id, (t) => {
         if (!t.workerPrompt) t.workerPrompt = trimmedPrompt;
         t.lastWorkerPrompt = trimmedPrompt;
+        t.pendingUserAction = null;
         t.autoResumeOnStartup = false;
       });
 
@@ -7189,18 +9548,20 @@ export class ConductorController {
 
     const model = task.workerModel ?? this.workerModel;
     const effort = task.workerEffort ?? this.workerEffort;
-    const codexFollowUpText = `${trimmedPrompt}\n\n${buildWorkerLanguageInstruction(this.preferredLanguage)}`;
+    const codexFollowUpBaseText = `${trimmedPrompt}\n\n${buildWorkerLanguageInstruction(this.preferredLanguage)}`;
 
     if (task.status === "running" && task.activeTurnId) {
       try {
         const steeredTurnId = await this.workerClient.steerTurn({
           threadId: task.workerThreadId,
           expectedTurnId: task.activeTurnId,
-          text: codexFollowUpText,
+          text: codexFollowUpBaseText,
         });
         const now = new Date().toISOString();
+        this.pendingUserActionTaskIds.delete(task.id);
         this.updateTask(task.id, (t) => {
           t.status = "running";
+          t.pendingUserAction = null;
           t.autoResumeOnStartup = false;
           if (!t.workerPrompt) t.workerPrompt = trimmedPrompt;
           t.lastWorkerPrompt = trimmedPrompt;
@@ -7236,6 +9597,21 @@ export class ConductorController {
       }
     }
 
+    const codexFollowUpToken = this.mcpServer?.getWorkerUrl()
+      ? this.subagentManager.issueWorkerToken({
+          taskId: task.id,
+          generation: this.bumpCliWorkerGeneration(task.id),
+          cwd: resolveTaskWorkingDir(task) ?? task.projectPath ?? process.cwd(),
+          projectName: task.projectName,
+          provider: "codex",
+          model,
+          effort,
+        }).token
+      : null;
+    const codexFollowUpText = codexFollowUpToken
+      ? `${codexFollowUpBaseText}\n\n[Worker MCP Session Token]: ${codexFollowUpToken} (pass as \`worker_token\` when calling Conductor Worker MCP tools such as \`request_user_action\`, \`send_message_to_chat\`, or subagent tools)`
+      : codexFollowUpBaseText;
+
     const turnId = await this.workerClient.startTurn({
       threadId: task.workerThreadId,
       text: codexFollowUpText,
@@ -7243,13 +9619,21 @@ export class ConductorController {
       effort,
     });
     const now = new Date().toISOString();
+    this.pendingUserActionTaskIds.delete(task.id);
+    this.codexWorkerOutputTrackers.set(task.id, {
+      collector: new WorkerOutputCollector(),
+      activeItemId: null,
+    });
     this.updateTask(task.id, (t) => {
       t.status = "running";
+      t.pendingUserAction = null;
       t.autoResumeOnStartup = false;
       if (!t.workerPrompt) t.workerPrompt = trimmedPrompt;
       t.lastWorkerPrompt = trimmedPrompt;
       t.activeTurnId = turnId;
       t.latestOutput = "";
+      t.finalReport = null;
+      t.progressMessages = [];
       t.currentStep = "追加指示を実行中...";
       t.activities.push({
         id: crypto.randomUUID(),
@@ -7292,13 +9676,18 @@ export class ConductorController {
   }): void {
     const label = args.provider === "agy" ? "AGY" : "Claude";
     const generation = this.bumpCliWorkerGeneration(args.taskId);
+    const outputCollector = new WorkerOutputCollector();
     let sawOutput = false;
     let finishedSync = false;
+    this.pendingUserActionTaskIds.delete(args.taskId);
     this.updateTask(args.taskId, (t) => {
       t.provider = args.provider;
       t.status = "running";
+      t.pendingUserAction = null;
       t.autoResumeOnStartup = false;
       t.latestOutput = "";
+      t.finalReport = null;
+      t.progressMessages = [];
       t.currentStep = args.initialStep ?? `${label} で作業中...`;
       t.activities.push({
         id: crypto.randomUUID(),
@@ -7337,10 +9726,29 @@ export class ConductorController {
           return;
         }
         sawOutput = true;
+        const awaitingUserAction = this.pendingUserActionTaskIds.has(args.taskId);
+        const liveText = outputCollector.appendDelta(delta);
         this.updateTask(args.taskId, (t) => {
-          t.latestOutput += delta;
-          t.currentStep = `${label} が報告を生成中...`;
+          t.latestOutput = liveText;
+          if (!awaitingUserAction) {
+            t.currentStep = `${label} が報告を生成中...`;
+          }
           t.updatedAt = new Date().toISOString();
+        });
+        this.scheduleBroadcast();
+      },
+      onTurnBoundary: () => {
+        if (this.isShuttingDown || !this.isCurrentCliWorkerGeneration(args.taskId, generation)) {
+          return;
+        }
+        const now = new Date().toISOString();
+        const sealed = outputCollector.sealCurrentAsProgress(now, () => crypto.randomUUID());
+        if (!sealed) return;
+        const progressSnapshot = outputCollector.getProgressMessages();
+        this.updateTask(args.taskId, (t) => {
+          t.progressMessages = progressSnapshot;
+          t.latestOutput = "";
+          t.updatedAt = now;
         });
         this.scheduleBroadcast();
       },
@@ -7355,18 +9763,28 @@ export class ConductorController {
           return;
         }
         sawOutput = true;
+        const awaitingUserAction = this.pendingUserActionTaskIds.has(args.taskId);
+        const now = new Date().toISOString();
+        const sealed = outputCollector.sealCurrentAsProgress(now, () => crypto.randomUUID());
+        const progressSnapshot = sealed ? outputCollector.getProgressMessages() : null;
         this.updateTask(args.taskId, (t) => {
-          t.currentStep = ev.completed ? `完了: ${ev.name}` : `実行中: ${ev.name}`;
+          if (progressSnapshot) {
+            t.progressMessages = progressSnapshot;
+            t.latestOutput = "";
+          }
+          if (!awaitingUserAction) {
+            t.currentStep = ev.completed ? `完了: ${ev.name}` : `実行中: ${ev.name}`;
+          }
           if (ev.completed) {
             t.activities.push({
               id: crypto.randomUUID(),
               kind: ev.isError ? "error" : "command",
               title: ev.name,
               detail: ev.detail ?? null,
-              timestamp: new Date().toISOString(),
+              timestamp: now,
             });
           }
-          t.updatedAt = new Date().toISOString();
+          t.updatedAt = now;
         });
         this.broadcastSnapshot();
       },
@@ -7378,6 +9796,7 @@ export class ConductorController {
       onComplete: (outcome: {
         ok: boolean;
         finalText: string;
+        progressMessages?: string[];
         errorMessage?: string;
         interrupted?: boolean;
         usage?: CliTurnUsage;
@@ -7442,22 +9861,51 @@ export class ConductorController {
         }
 
         const wasConflictResolveTurn = this.activeConflictResolveTaskIds.has(args.taskId);
+        const requestedUserAction = this.pendingUserActionTaskIds.has(args.taskId);
         this.activeConflictResolveTaskIds.delete(args.taskId);
+        this.pendingUserActionTaskIds.delete(args.taskId);
+
+        const finalizedOutput = outputCollector.finalize({
+          ok: outcome.ok,
+          interrupted: outcome.interrupted,
+          allowPromoteLastProgress: outcome.ok && !outcome.interrupted && !requestedUserAction,
+          explicitFinalText: outcome.finalText,
+          explicitProgressMessages: outcome.progressMessages,
+          idFactory: () => crypto.randomUUID(),
+        });
 
         let preparedTask: AgentTask | undefined;
         this.updateTask(args.taskId, (t) => {
           t.activeTurnId = null;
           t.autoResumeOnStartup = false;
-          if (outcome.finalText && !t.latestOutput) {
-            t.latestOutput = outcome.finalText;
-          }
-          if (!t.previewURL) {
-            const localUrl = extractFirstLocalUrl(t.latestOutput);
+          t.progressMessages = finalizedOutput.progressMessages;
+          t.finalReport = finalizedOutput.finalReport || null;
+          t.latestOutput = finalizedOutput.finalReport;
+          if (!t.previewURL && finalizedOutput.finalReport) {
+            const localUrl = extractFirstLocalUrl(finalizedOutput.finalReport);
             if (localUrl) t.previewURL = localUrl;
           }
           t.updatedAt = new Date().toISOString();
           preparedTask = t;
         });
+
+        if (requestedUserAction && (outcome.ok || outcome.interrupted)) {
+          const locale = this.getUiLocale();
+          this.updateTask(args.taskId, (tTask) => {
+            tTask.status = "needs_input";
+            if (!tTask.currentStep) {
+              tTask.currentStep = tTask.pendingUserAction?.summary
+                ? t(locale, "taskStep.needsInput", {
+                    summary: tTask.pendingUserAction.summary.slice(0, 60),
+                  })
+                : t(locale, "taskStep.needsInputGeneric");
+            }
+            tTask.updatedAt = new Date().toISOString();
+          });
+          this.persist();
+          this.broadcastSnapshot();
+          return;
+        }
 
         if (outcome.interrupted || !outcome.ok) {
           if (wasConflictResolveTurn) {
@@ -7495,7 +9943,7 @@ export class ConductorController {
 
           if (finishedTask) {
             const excerpt = buildTaskCompletionExcerpt(
-              finishedTask.latestOutput || outcome.errorMessage || "",
+              resolveTaskFinalReport(finishedTask) || outcome.errorMessage || "",
             );
             this.appendTaskEventMessage(
               finishedTask,
@@ -7503,6 +9951,7 @@ export class ConductorController {
                 ? t(locale, "taskEvent.failed")
                 : t(locale, "taskEvent.completedReview"),
               excerpt || t(locale, "taskEvent.noOutput"),
+              finishedTask.status === "failed" ? "failed" : "completed",
             );
           }
           this.persist();
@@ -7517,9 +9966,7 @@ export class ConductorController {
 
         if (shouldAutoLand && preparedTask) {
           const locale = this.getUiLocale();
-          const excerpt = buildTaskCompletionExcerpt(
-            preparedTask.latestOutput || outcome.finalText || "",
-          );
+          const excerpt = buildTaskCompletionExcerpt(finalizedOutput.finalReport);
           this.updateTask(args.taskId, (tTask) => {
             tTask.status = "running";
             tTask.landStatus = "landing";
@@ -7553,12 +10000,13 @@ export class ConductorController {
 
         if (finishedTask) {
           const excerpt = buildTaskCompletionExcerpt(
-            finishedTask.latestOutput || outcome.errorMessage || "",
+            resolveTaskFinalReport(finishedTask) || outcome.errorMessage || "",
           );
           this.appendTaskEventMessage(
             finishedTask,
             t(locale, "taskEvent.completedReview"),
             excerpt || t(locale, "taskEvent.noOutput"),
+            "completed",
           );
         }
         this.persist();
@@ -7566,11 +10014,11 @@ export class ConductorController {
       },
     };
 
-    // Issue a per-task depth=0 Worker MCP token & wire per-provider MCP config when enabled
+    // Issue a per-task depth=0 Worker MCP token & wire per-provider MCP config whenever Worker MCP is available
     let workerClaudeMcpPath: string | null = null;
     let workerTokenInfo: WorkerSessionTokenInfo | null = null;
     let workerMcpUrlForTask: string | null = null;
-    if (this.subagentGuardrails.enabled && this.mcpServer?.getWorkerUrl()) {
+    if (this.mcpServer?.getWorkerUrl()) {
       workerTokenInfo = this.subagentManager.issueWorkerToken({
         taskId: args.taskId,
         generation,
@@ -7663,6 +10111,7 @@ export class ConductorController {
     callbacks: {
       onSessionId: (sid: string) => void;
       onTextDelta: (delta: string) => void;
+      onTurnBoundary?: () => void;
       onToolEvent: (ev: {
         id: string;
         name: string;
@@ -7673,6 +10122,7 @@ export class ConductorController {
       onComplete: (outcome: {
         ok: boolean;
         finalText: string;
+        progressMessages?: string[];
         errorMessage?: string;
         interrupted?: boolean;
         usage?: CliTurnUsage;
@@ -7682,7 +10132,7 @@ export class ConductorController {
     let cancelled = false;
     let activeSessionId: string | null = null;
     let fallbackTurn: RunningCliTurn | null = null;
-    let accumulated = "";
+    const acpCollector = new WorkerOutputCollector();
     let resolveDone!: () => void;
     const donePromise = new Promise<void>((resolve) => {
       resolveDone = resolve;
@@ -7739,10 +10189,16 @@ export class ConductorController {
           taskId: args.taskId,
           generation: args.generation,
           onTextDelta: (delta) => {
-            accumulated += delta;
+            acpCollector.appendDelta(delta);
             args.callbacks.onTextDelta(delta);
           },
-          onToolEvent: args.callbacks.onToolEvent,
+          onToolEvent: (ev) => {
+            const sealed = acpCollector.sealCurrentAsProgress();
+            if (sealed) {
+              args.callbacks.onTurnBoundary?.();
+            }
+            args.callbacks.onToolEvent(ev);
+          },
         });
 
         const promptRes = await this.agyWorkerClient.prompt({
@@ -7754,10 +10210,16 @@ export class ConductorController {
         const normalizedUsage = promptRes.usage
           ? normalizeRawTokenUsage(promptRes.usage, "agy")
           : null;
+        const ok = stopReason !== "cancelled" && !cancelled;
+        const interrupted = cancelled || stopReason === "cancelled";
+        const finalized = acpCollector.finalize({ ok, interrupted });
         args.callbacks.onComplete({
-          ok: stopReason !== "cancelled" && !cancelled,
-          finalText: accumulated,
-          interrupted: cancelled || stopReason === "cancelled",
+          ok,
+          finalText: finalized.finalReport,
+          ...(finalized.progressMessages.length > 0
+            ? { progressMessages: finalized.progressMessages.map((p) => p.text) }
+            : {}),
+          interrupted,
           ...(normalizedUsage ? { usage: normalizedUsage } : {}),
         });
         resolveDone();
@@ -7766,7 +10228,15 @@ export class ConductorController {
           this.activeAgyWorkerSessions.delete(activeSessionId);
         }
         if (cancelled) {
-          args.callbacks.onComplete({ ok: false, finalText: accumulated, interrupted: true });
+          const finalized = acpCollector.finalize({ ok: false, interrupted: true });
+          args.callbacks.onComplete({
+            ok: false,
+            finalText: finalized.finalReport,
+            ...(finalized.progressMessages.length > 0
+              ? { progressMessages: finalized.progressMessages.map((p) => p.text) }
+              : {}),
+            interrupted: true,
+          });
           resolveDone();
           return;
         }
@@ -7834,6 +10304,91 @@ export class ConductorController {
     auth: WorkerSessionTokenInfo,
   ): Promise<MCPToolResult> {
     switch (name) {
+      case "request_user_action": {
+        const summary = asString(args.summary) ?? "";
+        const message = asString(args.message) ?? "";
+        if (!summary || !message) {
+          return {
+            text: JSON.stringify({
+              ok: false,
+              error: "Both `summary` and `message` are required for request_user_action.",
+            }),
+            isError: true,
+          };
+        }
+        const rawKind = asString(args.kind);
+        const kind: TaskUserActionKind =
+          rawKind === "login" ||
+          rawKind === "mfa" ||
+          rawKind === "approval" ||
+          rawKind === "decision" ||
+          rawKind === "manual_step" ||
+          rawKind === "other"
+            ? rawKind
+            : "other";
+        const resumeHint = asString(args.resume_hint) ?? null;
+        const result = this.requestTaskUserAction(auth.taskId, {
+          summary,
+          message,
+          kind,
+          resumeHint,
+        });
+        if (!result.ok) {
+          return {
+            text: JSON.stringify({ ok: false, error: result.error ?? "Failed to request user action" }),
+            isError: true,
+          };
+        }
+        return {
+          text: JSON.stringify(
+            {
+              ok: true,
+              status: "needs_input",
+              task_id: auth.taskId,
+              instruction:
+                "Main Chat has been notified and this task is now marked `needs_input` (Auto-Land skipped). End your current turn promptly and wait for the user to resume you via `send_to_worker`.",
+            },
+            null,
+            2,
+          ),
+        };
+      }
+
+      case "send_message_to_chat": {
+        const message = asString(args.message) ?? "";
+        if (!message) {
+          return {
+            text: JSON.stringify({
+              ok: false,
+              error: "`message` is required for send_message_to_chat.",
+            }),
+            isError: true,
+          };
+        }
+        const title = asString(args.title) ?? null;
+        const result = this.postWorkerMessageToChat(auth.taskId, {
+          message,
+          title,
+        });
+        if (!result.ok) {
+          return {
+            text: JSON.stringify({ ok: false, error: result.error ?? "Failed to post message to chat" }),
+            isError: true,
+          };
+        }
+        return {
+          text: JSON.stringify(
+            {
+              ok: true,
+              task_id: auth.taskId,
+              delivered: true,
+            },
+            null,
+            2,
+          ),
+        };
+      }
+
       case "spawn_subagents": {
         const rawList = Array.isArray(args.subagents) ? args.subagents : [];
         const specs: SpawnSubagentSpec[] = rawList
@@ -7855,10 +10410,6 @@ export class ConductorController {
               rec.model_tier === "balanced" ||
               rec.model_tier === "fast"
                 ? rec.model_tier
-                : undefined,
-            timeout_sec:
-              typeof rec.timeout_sec === "number" && Number.isFinite(rec.timeout_sec)
-                ? rec.timeout_sec
                 : undefined,
           }));
         const result = this.subagentManager.spawnSubagents(auth, specs);
@@ -7916,6 +10467,12 @@ export class ConductorController {
           isError: !result.ok,
         };
       }
+
+      case "upsert_inbox_item":
+      case "list_inbox_items":
+      case "update_inbox_item":
+      case "delete_inbox_item":
+        return this.handleInboxMCPToolCall(name, args, null);
 
       default:
         return {
@@ -8162,9 +10719,14 @@ export class ConductorController {
       typeof saved.remoteAccessToken === "string" && saved.remoteAccessToken.trim().length >= 16
         ? saved.remoteAccessToken.trim()
         : generateRemoteAccessToken();
+    this.tailnetNodes = normalizePersistedTailnetNodes(saved.tailnetNodes);
     this.usageRecords = normalizeUsageRecords(saved.usageRecords);
     this.usageBudgets = normalizeUsageBudgetSettings(saved.usageBudgets);
     this.subagentGuardrails = normalizeSubagentGuardrailConfig(saved.subagentGuardrails);
+    this.inboxItems = normalizePersistedInboxItems(saved.inboxItems);
+    this.scheduledJobs = normalizePersistedScheduledJobs(saved.scheduledJobs, {
+      resetRunningToIdle: true,
+    });
     this.browser.restore(saved.browserTabs, saved.activeBrowserTabId);
     if (normalized.changed || normalizedChats.changed || resumePrep.changed) {
       this.persist();
@@ -8202,9 +10764,12 @@ export class ConductorController {
       remoteAccessEnabled: this.remoteAccessEnabled,
       remoteAccessPort: this.remoteAccessPort,
       remoteAccessToken: this.remoteAccessToken,
+      tailnetNodes: this.tailnetNodes,
       usageRecords: this.usageRecords,
       usageBudgets: this.usageBudgets,
       subagentGuardrails: this.subagentGuardrails,
+      inboxItems: this.inboxItems,
+      scheduledJobs: this.scheduledJobs,
     };
   }
 
@@ -8224,9 +10789,13 @@ export class ConductorController {
     this.activeChatSessionId = normalizedChats.activeChatSessionId;
     const activeChat = this.chatSessions.find((s) => s.id === this.activeChatSessionId);
     this.messages = activeChat ? activeChat.messages : [];
+    this.tailnetNodes = normalizePersistedTailnetNodes(merged.tailnetNodes);
+    this.tailnetManager?.setNodes(this.tailnetNodes);
     this.usageRecords = normalizeUsageRecords(merged.usageRecords);
     this.subagentGuardrails = normalizeSubagentGuardrailConfig(merged.subagentGuardrails);
     this.subagentManager?.updateConfig(this.subagentGuardrails);
+    this.inboxItems = normalizePersistedInboxItems(merged.inboxItems);
+    this.scheduledJobs = normalizePersistedScheduledJobs(merged.scheduledJobs);
   }
 
   /**
@@ -8272,8 +10841,9 @@ export class ConductorController {
       this.snapshotTimer = null;
     }
     this.snapshotVersion += 1;
-    const snapshot = this.getSnapshot();
-    this.emitSnapshot(snapshot);
-    this.remoteServer?.publishSnapshot(snapshot);
+    const localSnapshot = this.getSnapshot();
+    const desktopSnapshot = this.tailnetManager.composeSnapshot(localSnapshot);
+    this.emitSnapshot(desktopSnapshot);
+    this.remoteServer?.publishSnapshot(localSnapshot);
   }
 }

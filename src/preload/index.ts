@@ -7,16 +7,22 @@ import type {
   BrowserBounds,
   ChatAttachment,
   ConductorAPI,
+  ConvertInboxItemToTaskOptions,
+  InboxFilterCriteria,
   IntegrationMode,
   MarkdownWatchEvent,
   PreferredLanguage,
+  ScheduledJobUpsertInput,
   SendMessagePayload,
   SubagentGuardrailConfig,
   SubagentRealtimeEvent,
+  TailnetNodeUpsertInput,
   TaskStatusUpdateOptions,
   TerminalCreateOptions,
   TerminalDataEvent,
   TerminalExitEvent,
+  UpdateInboxItemPatch,
+  UpsertInboxItemInput,
   UsageBudgetSettings,
   VoiceSpeakRequest,
 } from "../shared/types.js";
@@ -84,6 +90,20 @@ const api: ConductorAPI = {
     ipcRenderer.invoke("conductor:regenerateRemoteAccessToken"),
   refreshRemoteAccessStatus: () =>
     ipcRenderer.invoke("conductor:refreshRemoteAccessStatus"),
+  getTailnetState: () =>
+    ipcRenderer.invoke("conductor:getTailnetState"),
+  upsertTailnetNode: (input: TailnetNodeUpsertInput) =>
+    ipcRenderer.invoke("conductor:upsertTailnetNode", input),
+  removeTailnetNode: (nodeId: string) =>
+    ipcRenderer.invoke("conductor:removeTailnetNode", nodeId),
+  selectTailnetNode: (nodeId: string) =>
+    ipcRenderer.invoke("conductor:selectTailnetNode", nodeId),
+  checkTailnetNodeHealth: (nodeId: string) =>
+    ipcRenderer.invoke("conductor:checkTailnetNodeHealth", nodeId),
+  checkAllTailnetNodesHealth: () =>
+    ipcRenderer.invoke("conductor:checkAllTailnetNodesHealth"),
+  discoverTailnetPeers: () =>
+    ipcRenderer.invoke("conductor:discoverTailnetPeers"),
   clearUsageRecords: () => ipcRenderer.invoke("conductor:clearUsageRecords"),
   setUsageBudgets: (budgets: UsageBudgetSettings) =>
     ipcRenderer.invoke("conductor:setUsageBudgets", budgets),
@@ -102,7 +122,8 @@ const api: ConductorAPI = {
   getTaskGitStatus: (taskId) => ipcRenderer.invoke("conductor:getTaskGitStatus", taskId),
   getTaskWorktreeStatus: (taskId) => ipcRenderer.invoke("conductor:getTaskWorktreeStatus", taskId),
   landTask: (taskId, options) => ipcRenderer.invoke("conductor:landTask", taskId, options),
-  syncTaskLandStatus: (taskId) => ipcRenderer.invoke("conductor:syncTaskLandStatus", taskId),
+  syncTaskLandStatus: (taskId, options) =>
+    ipcRenderer.invoke("conductor:syncTaskLandStatus", taskId, options),
   resolveTaskConflictWithAI: (taskId) =>
     ipcRenderer.invoke("conductor:resolveTaskConflictWithAI", taskId),
   cleanupTaskWorktree: (taskId) => ipcRenderer.invoke("conductor:cleanupTaskWorktree", taskId),
@@ -116,6 +137,25 @@ const api: ConductorAPI = {
     ipcRenderer.on("conductor:subagentEvent", handler);
     return () => ipcRenderer.off("conductor:subagentEvent", handler);
   },
+
+  openExternalUrl: (url: string) => ipcRenderer.invoke("conductor:openExternalUrl", url),
+  listInboxItems: (filter?: InboxFilterCriteria) =>
+    ipcRenderer.invoke("conductor:listInboxItems", filter),
+  upsertInboxItem: (input: UpsertInboxItemInput) =>
+    ipcRenderer.invoke("conductor:upsertInboxItem", input),
+  updateInboxItem: (itemId: string, patch: UpdateInboxItemPatch) =>
+    ipcRenderer.invoke("conductor:updateInboxItem", itemId, patch),
+  deleteInboxItem: (itemId: string) => ipcRenderer.invoke("conductor:deleteInboxItem", itemId),
+  convertInboxItemToTask: (itemId: string, options?: ConvertInboxItemToTaskOptions) =>
+    ipcRenderer.invoke("conductor:convertInboxItemToTask", itemId, options),
+  listScheduledJobs: () => ipcRenderer.invoke("conductor:listScheduledJobs"),
+  upsertScheduledJob: (input: ScheduledJobUpsertInput) =>
+    ipcRenderer.invoke("conductor:upsertScheduledJob", input),
+  deleteScheduledJob: (jobId: string) => ipcRenderer.invoke("conductor:deleteScheduledJob", jobId),
+  toggleScheduledJob: (jobId: string, enabled: boolean) =>
+    ipcRenderer.invoke("conductor:toggleScheduledJob", jobId, enabled),
+  runScheduledJobNow: (jobId: string) => ipcRenderer.invoke("conductor:runScheduledJobNow", jobId),
+  cancelScheduledJob: (jobId: string) => ipcRenderer.invoke("conductor:cancelScheduledJob", jobId),
 
   browserSetBounds: (bounds: BrowserBounds) => ipcRenderer.invoke("browser:setBounds", bounds),
   browserNavigate: (url, newTab, projectId) =>

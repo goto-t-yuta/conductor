@@ -927,6 +927,96 @@ describe("Unlanded worktree Done guard across TaskSidebar, TaskInspectorModal, a
     });
     expect(onUpdateTaskStatus).toHaveBeenCalledWith(pushedTask.id, "done");
   });
+
+  it("allows clicking Done on non-running landStatus=error tasks to trigger backend re-evaluation while keeping conflict/unlanded disabled", () => {
+    const erroredTask = makeTask({
+      id: "wt-ui-error-recheck",
+      taskNumber: 36,
+      title: "Auto-land errored task",
+      status: "needs_review",
+      worktreePath: "/tmp/wt/error-36",
+      worktreeBranch: "conductor/task-36",
+      landStatus: "error",
+      landError: "親リポジトリに未コミットの変更があります",
+    });
+
+    const onCardStatus = vi.fn();
+    const cardEl = TaskCard({
+      task: erroredTask,
+      colorHex: "#3B82F6",
+      isSelected: false,
+      onSelect: vi.fn(),
+      onOpenPreview: vi.fn(),
+      onMention: vi.fn(),
+      onUpdateStatus: onCardStatus,
+      onStop: vi.fn(),
+      onDelete: vi.fn(),
+      onLand: vi.fn(),
+    });
+    const cardDoneBtn = findElementByTestId(cardEl, "task-quick-done");
+    expect(cardDoneBtn).not.toBeNull();
+    expect(cardDoneBtn!.props.disabled).toBe(false);
+    (cardDoneBtn!.props.onClick as (e: { stopPropagation: () => void }) => void)({
+      stopPropagation: vi.fn(),
+    });
+    expect(onCardStatus).toHaveBeenCalledWith("done");
+
+    const onInspectorQuickStatus = vi.fn();
+    const inspectorDoneBtn = findElementByTestId(
+      TaskInspectorQuickStatusButton({
+        task: erroredTask,
+        onUpdateStatus: onInspectorQuickStatus,
+      }),
+      "inspector-quick-done",
+    );
+    expect(inspectorDoneBtn).not.toBeNull();
+    expect(inspectorDoneBtn!.props.disabled).toBe(false);
+    (inspectorDoneBtn!.props.onClick as (e: { stopPropagation: () => void }) => void)({
+      stopPropagation: vi.fn(),
+    });
+    expect(onInspectorQuickStatus).toHaveBeenCalledWith("done");
+
+    const onSelectStatus = vi.fn();
+    const selectEl = findElementByTestId(
+      TaskStatusSelect({
+        status: erroredTask.status,
+        worktreePath: erroredTask.worktreePath,
+        worktreeBranch: erroredTask.worktreeBranch,
+        landStatus: erroredTask.landStatus,
+        onUpdateStatus: onSelectStatus,
+      }),
+      "inspector-status-select",
+    );
+    expect(selectEl).not.toBeNull();
+    (selectEl!.props.onChange as (e: { target: { value: string } }) => void)({
+      target: { value: "done" },
+    });
+    expect(onSelectStatus).toHaveBeenCalledWith("done");
+
+    const onEventStatus = vi.fn();
+    const eventMsg = makeTaskEventMessage({
+      id: "ev-wt-36",
+      relatedTaskId: erroredTask.id,
+      text: "**[T36 · agent_terminal_2] Auto-land errored task** — 完了（未Land）",
+    });
+    const eventEl = TaskEventCard({
+      message: eventMsg,
+      tasks: [erroredTask],
+      projects: SAMPLE_PROJECTS,
+      onOpenUrl: vi.fn(),
+      onOpenMarkdownFile: vi.fn(),
+      onOpenTask: vi.fn(),
+      onUpdateTaskStatus: onEventStatus,
+      onLandTask: vi.fn(),
+    });
+    const eventDoneBtn = findElementByTestId(eventEl, "task-event-quick-done");
+    expect(eventDoneBtn).not.toBeNull();
+    expect(eventDoneBtn!.props.disabled).toBe(false);
+    (eventDoneBtn!.props.onClick as (e: { stopPropagation: () => void }) => void)({
+      stopPropagation: vi.fn(),
+    });
+    expect(onEventStatus).toHaveBeenCalledWith(erroredTask.id, "done");
+  });
 });
 
 describe("TaskInspectorModal auto-close on Done & error handling", () => {

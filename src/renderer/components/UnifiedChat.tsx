@@ -14,12 +14,18 @@ import {
   FolderOpen,
   GitMerge,
   GitPullRequest,
+  Hand,
   Image as ImageIcon,
+  Inbox,
+  Laptop,
   Loader2,
+  MessageSquare,
+  Network,
   PanelLeft,
   PanelRight,
   RefreshCw,
   RotateCcw,
+  Server,
   Settings,
   Sparkles,
   Square,
@@ -43,6 +49,7 @@ import type {
   Project,
   ProviderStatus,
   RightPaneMode,
+  TailnetStateSnapshot,
   ToolActivityChip,
   UsageBudgetSettings,
   UsageRecord,
@@ -54,6 +61,7 @@ import {
   type MentionChipRemovalTarget,
 } from "../../shared/mentions.js";
 import {
+  canRecheckAndMarkDoneFromUi,
   getLocalizedMarkTaskDoneBlockedReason,
   requiresLandBeforeDone,
   validateManualTaskStatusTransition,
@@ -64,6 +72,7 @@ import {
   formatUsdCost,
   normalizeUsageBudgetSettings,
   summarizeAllUsagePeriods,
+  summarizeChatSessionUsage,
 } from "../../shared/usage.js";
 import { resolveUiLocale, t, type UiLocale } from "../../shared/i18n.js";
 import { getEffectiveProjectMode } from "../lib/integration-mode.js";
@@ -161,6 +170,7 @@ interface UnifiedChatProps {
   ) => void;
   onOpenMarkdownImage?: (image: MarkdownOpenedImage, context?: { message?: ChatMessage }) => void;
   onOpenTask: (taskId: string) => void;
+  onMentionTask?: (task: AgentTask) => void;
   onUpdateTaskStatus?: (taskId: string, status: AgentTaskStatus) => void;
   onLandTask?: (taskId: string, options?: { createPr?: boolean }) => void;
   onToggleElementPicker: () => void;
@@ -175,8 +185,12 @@ interface UnifiedChatProps {
   onSetWorkerProvider: (provider: AgentProvider) => void;
   onSetChatModel: (model: string, effort?: string) => void;
   onSetWorkerModel: (model: string, effort?: string) => void;
+  onOpenInbox?: () => void;
   onOpenUsage?: () => void;
   onOpenSettings?: () => void;
+  onOpenTailnetSettings?: () => void;
+  onSelectTailnetNode?: (nodeId: string) => void;
+  onCheckAllTailnetNodesHealth?: () => void;
   voiceReadbackEnabled?: boolean;
   isSpeaking?: boolean;
   voiceAutoSend?: boolean;
@@ -225,6 +239,7 @@ export const UnifiedChat: React.FC<UnifiedChatProps> = React.memo(({
   onOpenImageAttachment,
   onOpenMarkdownImage,
   onOpenTask,
+  onMentionTask,
   onUpdateTaskStatus,
   onLandTask,
   onToggleElementPicker,
@@ -239,8 +254,12 @@ export const UnifiedChat: React.FC<UnifiedChatProps> = React.memo(({
   onSetWorkerProvider,
   onSetChatModel,
   onSetWorkerModel,
+  onOpenInbox,
   onOpenUsage,
   onOpenSettings,
+  onOpenTailnetSettings,
+  onSelectTailnetNode,
+  onCheckAllTailnetNodesHealth,
   voiceReadbackEnabled = Boolean(snapshot.voiceReadbackEnabled),
   isSpeaking = false,
   voiceAutoSend = false,
@@ -600,6 +619,11 @@ export const UnifiedChat: React.FC<UnifiedChatProps> = React.memo(({
     [snapshot.projects],
   );
 
+  const activeChatUsage = useMemo(
+    () => snapshot.activeChatUsage ?? summarizeChatSessionUsage(snapshot.messages),
+    [snapshot.activeChatUsage, snapshot.messages],
+  );
+
   return (
     <section className="@container flex flex-col h-full min-w-0 bg-white dark:bg-[#0f1115]">
       {/* Top Bar (memoized so typing, scrolling, and message streaming never re-render the header) */}
@@ -627,6 +651,15 @@ export const UnifiedChat: React.FC<UnifiedChatProps> = React.memo(({
         voiceReadbackEnabled={voiceReadbackEnabled}
         isSpeaking={isSpeaking}
         appUpdate={appUpdate}
+        tailnet={snapshot.tailnet}
+        inboxOpenCount={(snapshot.inboxItems ?? []).filter((i) => i.status === "open").length}
+        inboxHighOpenCount={
+          (snapshot.inboxItems ?? []).filter((i) => i.status === "open" && i.priority === "high")
+            .length
+        }
+        runningJobCount={
+          (snapshot.scheduledJobs ?? []).filter((j) => j.lastStatus === "running").length
+        }
         onToggleSidebar={onToggleSidebar}
         onReconnect={onReconnect}
         onStopAll={onStopAll}
@@ -635,9 +668,13 @@ export const UnifiedChat: React.FC<UnifiedChatProps> = React.memo(({
         onSetWorkerProvider={onSetWorkerProvider}
         onSetChatModel={onSetChatModel}
         onSetWorkerModel={onSetWorkerModel}
+        onOpenInbox={onOpenInbox}
         onOpenUsage={onOpenUsage}
         onToggleVoiceReadback={onToggleVoiceReadback}
         onOpenSettings={onOpenSettings}
+        onOpenTailnetSettings={onOpenTailnetSettings}
+        onSelectTailnetNode={onSelectTailnetNode}
+        onCheckAllTailnetNodesHealth={onCheckAllTailnetNodesHealth}
         onSelectChatSession={onSelectChatSession}
         onNewChat={onNewChat}
         onDeleteChatSession={onDeleteChatSession}
@@ -804,6 +841,74 @@ export const UnifiedChat: React.FC<UnifiedChatProps> = React.memo(({
           </div>
         )}
 
+      {/* Remote Tailnet Target Banner */}
+      {snapshot.tailnet?.isRemote && (
+        <div
+          data-testid="tailnet-remote-banner"
+          className={`flex items-center gap-2 px-4 py-1.5 text-[11.5px] border-b shrink-0 ${
+            snapshot.tailnet.connectionState === "auth_error" ||
+            snapshot.tailnet.connectionState === "error"
+              ? "bg-amber-500/10 text-amber-800 dark:text-amber-200 border-amber-500/25"
+              : "bg-indigo-500/10 text-indigo-800 dark:text-indigo-200 border-indigo-500/25"
+          }`}
+        >
+          <span
+            className={`w-2 h-2 rounded-full shrink-0 ${
+              snapshot.tailnet.connectionState === "connected"
+                ? "bg-emerald-500"
+                : snapshot.tailnet.connectionState === "connecting" ||
+                    snapshot.tailnet.connectionState === "reconnecting"
+                  ? "bg-indigo-500 animate-pulse"
+                  : "bg-amber-500"
+            }`}
+          />
+          <span className="font-semibold truncate">
+            {t(activeLocale, "tailnet.remoteBannerTitle", {
+              label: snapshot.tailnet.activeNodeLabel,
+            })}
+          </span>
+          {snapshot.tailnet.activeNodeUrl && (
+            <span className="font-mono text-[10.5px] opacity-75 truncate hidden @[560px]:inline">
+              {snapshot.tailnet.activeNodeUrl}
+            </span>
+          )}
+          <div className="ml-auto flex items-center gap-1.5 shrink-0">
+            {snapshot.tailnet.connectionState !== "connected" && (
+              <button
+                type="button"
+                data-testid="tailnet-banner-reconnect-btn"
+                onClick={onReconnect}
+                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-medium bg-white/80 dark:bg-zinc-900/80 border border-current/20 hover:opacity-90 cursor-pointer"
+              >
+                <RefreshCw className="w-3 h-3" />
+                <span>{t(activeLocale, "tailnet.reconnectBtn")}</span>
+              </button>
+            )}
+            {onOpenTailnetSettings && (
+              <button
+                type="button"
+                data-testid="tailnet-banner-manage-btn"
+                onClick={onOpenTailnetSettings}
+                className="px-2 py-0.5 rounded-md text-[11px] font-medium hover:bg-indigo-500/15 cursor-pointer"
+              >
+                {t(activeLocale, "settings.tailnetTabTitle")}
+              </button>
+            )}
+            {onSelectTailnetNode && (
+              <button
+                type="button"
+                data-testid="tailnet-banner-local-btn"
+                onClick={() => onSelectTailnetNode("local")}
+                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-semibold bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-900 hover:opacity-90 cursor-pointer"
+              >
+                <Laptop className="w-3 h-3" />
+                <span>{t(activeLocale, "tailnet.switchToLocalBtn")}</span>
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
       {/* Error banner */}
       {snapshot.lastErrorBanner && (
         <div className="flex items-center gap-2 px-4 py-2 text-[12px] bg-rose-500/10 text-rose-600 dark:text-rose-400 border-b border-rose-500/20 min-w-0 shrink-0">
@@ -853,6 +958,7 @@ export const UnifiedChat: React.FC<UnifiedChatProps> = React.memo(({
                 onOpenImageAttachment={onOpenImageAttachment}
                 onOpenMarkdownImage={onOpenMarkdownImage}
                 onOpenTask={onOpenTask}
+                onMentionTask={onMentionTask}
                 onUpdateTaskStatus={onUpdateTaskStatus}
                 onLandTask={onLandTask}
                 onStopMessage={onStopMessage}
@@ -882,6 +988,8 @@ export const UnifiedChat: React.FC<UnifiedChatProps> = React.memo(({
         isPickingElement={snapshot.isPickingElement}
         browserErrorCount={browserErrorCount}
         voiceAutoSend={voiceAutoSend}
+        chatUsage={activeChatUsage}
+        onOpenUsage={onOpenUsage}
         composerHandleRef={composerHandleRef}
         onAddMention={onAddMention}
         onRemoveMention={onRemoveMention}
@@ -925,6 +1033,10 @@ interface UnifiedChatHeaderProps {
   voiceReadbackEnabled: boolean;
   isSpeaking: boolean;
   appUpdate: AppUpdateState | null;
+  tailnet?: TailnetStateSnapshot;
+  inboxOpenCount?: number;
+  inboxHighOpenCount?: number;
+  runningJobCount?: number;
   onToggleSidebar: () => void;
   onReconnect: () => void;
   onStopAll: () => void;
@@ -933,9 +1045,13 @@ interface UnifiedChatHeaderProps {
   onSetWorkerProvider: (provider: AgentProvider) => void;
   onSetChatModel: (model: string, effort?: string) => void;
   onSetWorkerModel: (model: string, effort?: string) => void;
+  onOpenInbox?: () => void;
   onOpenUsage?: () => void;
   onToggleVoiceReadback?: () => void;
   onOpenSettings?: () => void;
+  onOpenTailnetSettings?: () => void;
+  onSelectTailnetNode?: (nodeId: string) => void;
+  onCheckAllTailnetNodesHealth?: () => void;
   onSelectChatSession: (sessionId: string) => void;
   onNewChat: () => void;
   onDeleteChatSession: (sessionId: string) => void;
@@ -967,6 +1083,10 @@ const UnifiedChatHeader: React.FC<UnifiedChatHeaderProps> = React.memo(({
   voiceReadbackEnabled,
   isSpeaking,
   appUpdate,
+  tailnet,
+  inboxOpenCount = 0,
+  inboxHighOpenCount = 0,
+  runningJobCount = 0,
   onToggleSidebar,
   onReconnect,
   onStopAll,
@@ -975,9 +1095,13 @@ const UnifiedChatHeader: React.FC<UnifiedChatHeaderProps> = React.memo(({
   onSetWorkerProvider,
   onSetChatModel,
   onSetWorkerModel,
+  onOpenInbox,
   onOpenUsage,
   onToggleVoiceReadback,
   onOpenSettings,
+  onOpenTailnetSettings,
+  onSelectTailnetNode,
+  onCheckAllTailnetNodesHealth,
   onSelectChatSession,
   onNewChat,
   onDeleteChatSession,
@@ -985,6 +1109,7 @@ const UnifiedChatHeader: React.FC<UnifiedChatHeaderProps> = React.memo(({
   onToggleBrowser,
 }) => {
   const [showModelMenu, setShowModelMenu] = useState(false);
+  const [showNodeMenu, setShowNodeMenu] = useState(false);
 
   const chatProviderInfo = providers[chatProvider];
   const workerProviderInfo = providers[workerProvider];
@@ -1119,6 +1244,183 @@ const UnifiedChatHeader: React.FC<UnifiedChatHeaderProps> = React.memo(({
               <Square className="w-2.5 h-2.5 fill-current shrink-0" />
               <span className="whitespace-nowrap">{t(locale, "voice.stopSpeaking")}</span>
             </button>
+          )}
+
+          {/* Tailnet Target Device Switcher */}
+          {tailnet && (
+            <div className="relative min-w-0 shrink-0">
+              <button
+                type="button"
+                data-testid="tailnet-node-switcher-btn"
+                onClick={() => {
+                  setShowModelMenu(false);
+                  setShowNodeMenu((v) => !v);
+                }}
+                aria-label={t(locale, "tailnet.switcherAria")}
+                title={
+                  tailnet.isRemote
+                    ? `${tailnet.activeNodeLabel}${tailnet.activeNodeUrl ? ` (${tailnet.activeNodeUrl})` : ""}`
+                    : `${t(locale, "tailnet.localBadge")} · ${tailnet.localHostname}`
+                }
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11.5px] font-medium transition-colors cursor-pointer whitespace-nowrap shrink-0 max-w-[180px] ${
+                  tailnet.isRemote
+                    ? tailnet.connectionState === "auth_error" ||
+                      tailnet.connectionState === "error"
+                      ? "bg-amber-500/15 text-amber-700 dark:text-amber-300 border border-amber-500/35 hover:bg-amber-500/20"
+                      : "bg-indigo-500/15 text-indigo-700 dark:text-indigo-300 border border-indigo-500/35 hover:bg-indigo-500/20"
+                    : "bg-zinc-100 dark:bg-zinc-800/90 hover:bg-zinc-200/80 dark:hover:bg-zinc-800 text-zinc-700 dark:text-zinc-200"
+                }`}
+              >
+                <span
+                  className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                    !tailnet.isRemote || tailnet.connectionState === "connected"
+                      ? "bg-emerald-500"
+                      : tailnet.connectionState === "connecting" ||
+                          tailnet.connectionState === "reconnecting"
+                        ? "bg-indigo-500 animate-pulse"
+                        : "bg-amber-500"
+                  }`}
+                />
+                {tailnet.isRemote ? (
+                  <Server className="w-3 h-3 shrink-0" />
+                ) : (
+                  <Network className="w-3 h-3 text-indigo-500 shrink-0" />
+                )}
+                <span className="truncate">
+                  {tailnet.isRemote ? tailnet.activeNodeLabel : t(locale, "tailnet.localBadge")}
+                </span>
+                {tailnet.nodes.length > 0 && !tailnet.isRemote && (
+                  <span className="text-[10px] text-zinc-400 tabular-nums shrink-0">
+                    ({tailnet.nodes.length})
+                  </span>
+                )}
+                <ChevronDown className="w-3 h-3 opacity-60 shrink-0" />
+              </button>
+
+              {showNodeMenu && (
+                <>
+                  <div
+                    className="fixed inset-0 z-30"
+                    onClick={() => setShowNodeMenu(false)}
+                  />
+                  <div
+                    data-testid="tailnet-node-switcher-menu"
+                    className="absolute left-0 @[840px]:left-auto @[840px]:right-0 mt-1.5 z-40 w-[min(19rem,calc(100vw-24px))] rounded-xl bg-white dark:bg-[#191d26] border border-zinc-200 dark:border-zinc-700 shadow-xl p-2 space-y-1.5"
+                  >
+                    <div className="flex items-center justify-between px-2 pt-1">
+                      <span className="text-[10.5px] font-semibold text-zinc-400 uppercase tracking-wider">
+                        {t(locale, "tailnet.registeredNodesTitle")}
+                      </span>
+                      {tailnet.nodes.length > 0 && onCheckAllTailnetNodesHealth && (
+                        <button
+                          type="button"
+                          onClick={() => onCheckAllTailnetNodesHealth()}
+                          className="inline-flex items-center gap-1 text-[10.5px] text-indigo-500 hover:underline cursor-pointer"
+                        >
+                          <RefreshCw className="w-2.5 h-2.5" />
+                          <span>{t(locale, "tailnet.checkAllBtn")}</span>
+                        </button>
+                      )}
+                    </div>
+
+                    <div className="max-h-64 overflow-y-auto space-y-1">
+                      {/* Local Target */}
+                      <button
+                        type="button"
+                        data-testid="tailnet-switcher-item-local"
+                        onClick={() => {
+                          setShowNodeMenu(false);
+                          onSelectTailnetNode?.("local");
+                        }}
+                        className={`w-full flex items-center gap-2 px-2.5 py-2 rounded-lg text-left transition-colors cursor-pointer ${
+                          !tailnet.isRemote
+                            ? "bg-emerald-500/12 text-emerald-800 dark:text-emerald-200"
+                            : "hover:bg-zinc-100 dark:hover:bg-zinc-800/80"
+                        }`}
+                      >
+                        <span className="w-2 h-2 rounded-full bg-emerald-500 shrink-0" />
+                        <div className="min-w-0 flex-1">
+                          <div className="text-[12px] font-medium truncate">
+                            {t(locale, "tailnet.localNodeLabel")}
+                          </div>
+                          <div className="text-[10.5px] text-zinc-500 dark:text-zinc-400 truncate font-mono">
+                            {tailnet.localMagicDnsName || tailnet.localTailscaleIp || tailnet.localHostname}
+                          </div>
+                        </div>
+                        {!tailnet.isRemote && <Check className="w-3.5 h-3.5 text-emerald-500 shrink-0" />}
+                      </button>
+
+                      {/* Remote Tailnet Targets */}
+                      {tailnet.nodes.map((node) => {
+                        const active = tailnet.activeNodeId === node.id;
+                        const dotColor =
+                          node.health.state === "online"
+                            ? "bg-emerald-500"
+                            : node.health.state === "checking"
+                              ? "bg-indigo-500 animate-pulse"
+                              : node.health.state === "auth_error"
+                                ? "bg-amber-500"
+                                : node.health.state === "offline"
+                                  ? "bg-rose-500"
+                                  : "bg-zinc-400";
+                        return (
+                          <button
+                            key={node.id}
+                            type="button"
+                            data-testid={`tailnet-switcher-item-${node.id}`}
+                            onClick={() => {
+                              setShowNodeMenu(false);
+                              onSelectTailnetNode?.(node.id);
+                            }}
+                            className={`w-full flex items-center gap-2 px-2.5 py-2 rounded-lg text-left transition-colors cursor-pointer ${
+                              active
+                                ? "bg-indigo-500/15 text-indigo-800 dark:text-indigo-200"
+                                : "hover:bg-zinc-100 dark:hover:bg-zinc-800/80"
+                            }`}
+                          >
+                            <span className={`w-2 h-2 rounded-full shrink-0 ${dotColor}`} />
+                            <div className="min-w-0 flex-1">
+                              <div className="flex items-center gap-1.5">
+                                <span className="text-[12px] font-medium truncate">
+                                  {node.label}
+                                </span>
+                                {node.health.latencyMs !== null &&
+                                  node.health.state === "online" && (
+                                    <span className="text-[10px] text-zinc-400 tabular-nums shrink-0">
+                                      {node.health.latencyMs}ms
+                                    </span>
+                                  )}
+                              </div>
+                              <div className="text-[10.5px] text-zinc-500 dark:text-zinc-400 truncate font-mono">
+                                {node.host}:{node.port}
+                              </div>
+                            </div>
+                            {active && <Check className="w-3.5 h-3.5 text-indigo-500 shrink-0" />}
+                          </button>
+                        );
+                      })}
+                    </div>
+
+                    {onOpenTailnetSettings && (
+                      <div className="pt-1 border-t border-zinc-200 dark:border-zinc-800">
+                        <button
+                          type="button"
+                          data-testid="tailnet-switcher-manage-btn"
+                          onClick={() => {
+                            setShowNodeMenu(false);
+                            onOpenTailnetSettings();
+                          }}
+                          className="w-full flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-lg text-[11.5px] font-medium text-indigo-600 dark:text-indigo-400 hover:bg-indigo-500/10 transition-colors cursor-pointer"
+                        >
+                          <Network className="w-3.5 h-3.5" />
+                          <span>{t(locale, "tailnet.switcherManageBtn")}</span>
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                </>
+              )}
+            </div>
           )}
 
           {/* Provider & Model Split Menu (Codex / AGY / Claude) */}
@@ -1279,6 +1581,45 @@ const UnifiedChatHeader: React.FC<UnifiedChatHeaderProps> = React.memo(({
               </>
             )}
           </div>
+
+          {onOpenInbox && (
+            <button
+              type="button"
+              data-testid="open-inbox-btn"
+              onClick={onOpenInbox}
+              title={t(locale, "inbox.headerPillTitle")}
+              className={`inline-flex items-center gap-1 px-2 py-1 rounded-full text-[11px] font-medium transition-colors cursor-pointer tabular-nums whitespace-nowrap shrink-0 ${
+                inboxHighOpenCount > 0
+                  ? "bg-rose-500/12 text-rose-700 dark:text-rose-300 border border-rose-500/25 hover:bg-rose-500/20"
+                  : inboxOpenCount > 0
+                    ? "bg-indigo-500/12 text-indigo-700 dark:text-indigo-300 border border-indigo-500/25 hover:bg-indigo-500/20"
+                    : "text-zinc-600 dark:text-zinc-300 bg-zinc-100/80 dark:bg-zinc-800/70 hover:bg-zinc-200/80 dark:hover:bg-zinc-800 hover:text-zinc-900 dark:hover:text-zinc-100"
+              }`}
+            >
+              {runningJobCount > 0 ? (
+                <Loader2 className="w-3 h-3 shrink-0 animate-spin text-indigo-500" />
+              ) : (
+                <Inbox
+                  className={`w-3 h-3 shrink-0 ${
+                    inboxHighOpenCount > 0 ? "text-rose-500" : "text-indigo-500"
+                  }`}
+                />
+              )}
+              <span className="hidden @[420px]:inline">{t(locale, "inbox.headerPillLabel")}</span>
+              {inboxOpenCount > 0 && (
+                <span
+                  data-testid="inbox-open-count-badge"
+                  className={`px-1.5 py-0.2 rounded-full text-[10px] font-semibold leading-4 ${
+                    inboxHighOpenCount > 0
+                      ? "bg-rose-500 text-white"
+                      : "bg-indigo-500/20 text-indigo-700 dark:text-indigo-200"
+                  }`}
+                >
+                  {inboxOpenCount}
+                </span>
+              )}
+            </button>
+          )}
 
           {onOpenUsage && (
             <button
@@ -1506,6 +1847,7 @@ const ChatMessageItem: React.FC<{
   ) => void;
   onOpenMarkdownImage?: (image: MarkdownOpenedImage, context?: { message?: ChatMessage }) => void;
   onOpenTask: (taskId: string) => void;
+  onMentionTask?: (task: AgentTask) => void;
   onUpdateTaskStatus?: (taskId: string, status: AgentTaskStatus) => void;
   onLandTask?: (taskId: string, options?: { createPr?: boolean }) => void;
   onStopMessage: (id: string) => void;
@@ -1524,6 +1866,7 @@ const ChatMessageItem: React.FC<{
   onOpenImageAttachment,
   onOpenMarkdownImage,
   onOpenTask,
+  onMentionTask,
   onUpdateTaskStatus,
   onLandTask,
   onStopMessage,
@@ -1583,6 +1926,7 @@ const ChatMessageItem: React.FC<{
         onOpenImageAttachment={onOpenImageAttachment ? handleOpenImage : undefined}
         onOpenMarkdownImage={onOpenMarkdownImage ? handleOpenMarkdownImg : undefined}
         onOpenTask={onOpenTask}
+        onMentionTask={onMentionTask}
         onUpdateTaskStatus={onUpdateTaskStatus}
         onLandTask={onLandTask}
         onStop={handleStop}
@@ -1616,6 +1960,7 @@ const ChatMessageList: React.FC<{
   ) => void;
   onOpenMarkdownImage?: (image: MarkdownOpenedImage, context?: { message?: ChatMessage }) => void;
   onOpenTask: (taskId: string) => void;
+  onMentionTask?: (task: AgentTask) => void;
   onUpdateTaskStatus?: (taskId: string, status: AgentTaskStatus) => void;
   onLandTask?: (taskId: string, options?: { createPr?: boolean }) => void;
   onStopMessage: (id: string) => void;
@@ -1633,6 +1978,7 @@ const ChatMessageList: React.FC<{
   onOpenImageAttachment,
   onOpenMarkdownImage,
   onOpenTask,
+  onMentionTask,
   onUpdateTaskStatus,
   onLandTask,
   onStopMessage,
@@ -1662,6 +2008,7 @@ const ChatMessageList: React.FC<{
               onOpenImageAttachment={onOpenImageAttachment}
               onOpenMarkdownImage={onOpenMarkdownImage}
               onOpenTask={onOpenTask}
+              onMentionTask={onMentionTask}
               onUpdateTaskStatus={onUpdateTaskStatus}
               onLandTask={onLandTask}
               onStopMessage={onStopMessage}
@@ -1690,6 +2037,7 @@ const ChatMessageList: React.FC<{
             onOpenImageAttachment={onOpenImageAttachment}
             onOpenMarkdownImage={onOpenMarkdownImage}
             onOpenTask={onOpenTask}
+            onMentionTask={onMentionTask}
             onUpdateTaskStatus={onUpdateTaskStatus}
             onLandTask={onLandTask}
             onStopMessage={onStopMessage}
@@ -1829,6 +2177,7 @@ export interface TaskEventCardProps {
   onOpenMarkdownFile: (target: string, baseFilePath?: string) => void;
   onOpenImage?: (image: MarkdownOpenedImage) => void;
   onOpenTask: (taskId: string) => void;
+  onMentionTask?: (task: AgentTask) => void;
   onUpdateTaskStatus?: (taskId: string, status: AgentTaskStatus) => void;
   onLandTask?: (taskId: string, options?: { createPr?: boolean }) => void;
   imageCache?: MarkdownImageCache;
@@ -1847,6 +2196,7 @@ export const TaskEventCard: React.FC<TaskEventCardProps> = ({
   onOpenMarkdownFile,
   onOpenImage,
   onOpenTask,
+  onMentionTask,
   onUpdateTaskStatus,
   onLandTask,
   imageCache,
@@ -1861,12 +2211,20 @@ export const TaskEventCard: React.FC<TaskEventCardProps> = ({
   const quickTransition = resolvedTask ? getQuickStatusTransition(resolvedTask.status, locale) : null;
   const isDone = resolvedTask?.status === "done";
   const isRunning = resolvedTask?.status === "running";
+  const isNeedsInputTask = resolvedTask?.status === "needs_input";
+  const isNeedsInputEvent = message.taskEventKind === "needs_input";
+  const isWorkerMessageEvent = message.taskEventKind === "worker_message";
+  const isNeedsInputHighlight = isNeedsInputTask || (isNeedsInputEvent && !isDone && !isRunning);
+  const isWorkerMessageHighlight = isWorkerMessageEvent && !isNeedsInputHighlight && !isDone;
   const needsLand = resolvedTask ? requiresLandBeforeDone(resolvedTask) : false;
   const doneBlockedReason =
     resolvedTask && quickTransition?.action === "done"
       ? getLocalizedMarkTaskDoneBlockedReason(resolvedTask, locale)
       : null;
-  const isQuickDoneBlocked = Boolean(doneBlockedReason);
+  const canAutoRecheckOnDone = Boolean(
+    resolvedTask && quickTransition?.action === "done" && canRecheckAndMarkDoneFromUi(resolvedTask),
+  );
+  const isQuickDoneBlocked = Boolean(doneBlockedReason) && !canAutoRecheckOnDone;
   const hasActiveWorktree = Boolean(
     resolvedTask?.worktreePath?.trim() || resolvedTask?.worktreeBranch?.trim(),
   );
@@ -1876,6 +2234,7 @@ export const TaskEventCard: React.FC<TaskEventCardProps> = ({
       onLandTask &&
       (hasActiveWorktree || needsLand) &&
       !isRunning &&
+      !isNeedsInputTask &&
       resolvedTask.landStatus !== "landed",
   );
   const resolvedProject =
@@ -1890,10 +2249,15 @@ export const TaskEventCard: React.FC<TaskEventCardProps> = ({
   return (
     <div
       data-testid="task-event-card"
+      data-task-event-kind={message.taskEventKind ?? undefined}
       className={`rounded-xl p-3.5 border transition-colors ${
-        isDone
-          ? "border-emerald-500/25 bg-emerald-500/[0.04]"
-          : "border-indigo-500/25 bg-indigo-500/[0.06]"
+        isNeedsInputHighlight
+          ? "border-orange-500/45 bg-orange-500/[0.08]"
+          : isWorkerMessageHighlight
+            ? "border-sky-500/35 bg-sky-500/[0.06]"
+            : isDone
+              ? "border-emerald-500/25 bg-emerald-500/[0.04]"
+              : "border-indigo-500/25 bg-indigo-500/[0.06]"
       }`}
     >
       {resolvedTask ? (
@@ -1901,23 +2265,50 @@ export const TaskEventCard: React.FC<TaskEventCardProps> = ({
           <div
             data-testid="task-event-header"
             className={`flex flex-wrap items-center justify-between gap-x-2 gap-y-1.5 pb-2 border-b ${
-              isDone
-                ? "border-emerald-500/15 dark:border-emerald-400/15"
-                : "border-indigo-500/15 dark:border-indigo-400/15"
+              isNeedsInputHighlight
+                ? "border-orange-500/25 dark:border-orange-400/25"
+                : isWorkerMessageHighlight
+                  ? "border-sky-500/20 dark:border-sky-400/20"
+                  : isDone
+                    ? "border-emerald-500/15 dark:border-emerald-400/15"
+                    : "border-indigo-500/15 dark:border-indigo-400/15"
             }`}
           >
             <div className="flex items-center gap-1.5 min-w-0 flex-1">
-              <Bell
-                className={`w-3.5 h-3.5 shrink-0 ${
-                  isDone ? "text-emerald-500" : "text-indigo-500"
-                }`}
-              />
+              {isNeedsInputHighlight ? (
+                <Hand className="w-3.5 h-3.5 shrink-0 text-orange-500" />
+              ) : isWorkerMessageHighlight ? (
+                <MessageSquare className="w-3.5 h-3.5 shrink-0 text-sky-500" />
+              ) : (
+                <Bell
+                  className={`w-3.5 h-3.5 shrink-0 ${
+                    isDone ? "text-emerald-500" : "text-indigo-500"
+                  }`}
+                />
+              )}
               <span className="px-1.5 py-0.5 rounded font-mono text-[10px] font-semibold bg-indigo-500/12 text-indigo-600 dark:text-indigo-300 border border-indigo-500/20 shrink-0 whitespace-nowrap">
                 {formatTaskCode(resolvedTask.taskNumber)}
               </span>
               <span className="text-[11.5px] font-medium text-zinc-700 dark:text-zinc-200 truncate">
                 {resolvedTask.title}
               </span>
+              {isNeedsInputHighlight && (
+                <span
+                  data-testid="task-event-needs-input-badge"
+                  className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full text-[10px] font-semibold bg-orange-500/18 text-orange-700 dark:text-orange-200 border border-orange-500/35 shrink-0 whitespace-nowrap"
+                >
+                  <Hand className="w-2.5 h-2.5 shrink-0" />
+                  <span>{t(locale, "task.needsInputBadge")}</span>
+                </span>
+              )}
+              {isWorkerMessageHighlight && (
+                <span
+                  data-testid="task-event-worker-message-badge"
+                  className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full text-[10px] font-semibold bg-sky-500/15 text-sky-700 dark:text-sky-300 border border-sky-500/30 shrink-0 whitespace-nowrap"
+                >
+                  <span>{t(locale, "task.workerMessageBadge")}</span>
+                </span>
+              )}
               {isDone && (
                 <span
                   data-testid="task-event-done-badge"
@@ -1936,7 +2327,7 @@ export const TaskEventCard: React.FC<TaskEventCardProps> = ({
                   <span>{t(locale, "task.runningBadge")}</span>
                 </span>
               )}
-              {needsLand && !isRunning && (
+              {needsLand && !isRunning && !isNeedsInputTask && (
                 <span
                   data-testid="task-event-unlanded-badge"
                   title={doneBlockedReason ?? undefined}
@@ -1948,6 +2339,22 @@ export const TaskEventCard: React.FC<TaskEventCardProps> = ({
             </div>
 
             <div className="flex items-center gap-1.5 shrink-0 ml-auto">
+              {isNeedsInputTask && onMentionTask && (
+                <button
+                  type="button"
+                  data-testid="task-event-quick-reply"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onMentionTask(resolvedTask);
+                  }}
+                  title={t(locale, "task.replyToResumeTitle")}
+                  aria-label={`${resolvedTask.title}: ${t(locale, "task.replyToResume")}`}
+                  className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-md text-[11px] font-semibold border bg-orange-500 hover:bg-orange-600 border-orange-500 text-white transition-colors shrink-0 whitespace-nowrap cursor-pointer"
+                >
+                  <MessageSquare className="w-3 h-3 shrink-0" />
+                  <span>{t(locale, "task.replyToResume")}</span>
+                </button>
+              )}
               {canQuickLand && (
                 <button
                   type="button"
@@ -1993,6 +2400,7 @@ export const TaskEventCard: React.FC<TaskEventCardProps> = ({
                   onClick={(e) => {
                     e.stopPropagation();
                     if (
+                      !canAutoRecheckOnDone &&
                       !validateManualTaskStatusTransition({
                         currentStatus: resolvedTask.status,
                         nextStatus: quickTransition.nextStatus,
@@ -2005,7 +2413,11 @@ export const TaskEventCard: React.FC<TaskEventCardProps> = ({
                     }
                     onUpdateTaskStatus(resolvedTask.id, quickTransition.nextStatus);
                   }}
-                  title={doneBlockedReason ?? quickTransition.title}
+                  title={
+                    canAutoRecheckOnDone
+                      ? t(locale, "task.doneRecheckErrorTitle")
+                      : (doneBlockedReason ?? quickTransition.title)
+                  }
                   aria-label={`${resolvedTask.title}: ${quickTransition.label}`}
                   className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-medium border transition-colors shrink-0 whitespace-nowrap ${
                     isQuickDoneBlocked
@@ -2105,6 +2517,7 @@ const MessageRow: React.FC<{
   onOpenImageAttachment?: (attachment: ChatAttachment) => void;
   onOpenMarkdownImage?: (image: MarkdownOpenedImage) => void;
   onOpenTask: (taskId: string) => void;
+  onMentionTask?: (task: AgentTask) => void;
   onUpdateTaskStatus?: (taskId: string, status: AgentTaskStatus) => void;
   onLandTask?: (taskId: string, options?: { createPr?: boolean }) => void;
   onStop: () => void;
@@ -2121,6 +2534,7 @@ const MessageRow: React.FC<{
   onOpenImageAttachment,
   onOpenMarkdownImage,
   onOpenTask,
+  onMentionTask,
   onUpdateTaskStatus,
   onLandTask,
   onStop,
@@ -2246,6 +2660,7 @@ const MessageRow: React.FC<{
         onOpenMarkdownFile={onOpenMarkdownFile}
         onOpenImage={onOpenMarkdownImage}
         onOpenTask={onOpenTask}
+        onMentionTask={onMentionTask}
         onUpdateTaskStatus={onUpdateTaskStatus}
         onLandTask={onLandTask}
       />

@@ -39,6 +39,15 @@ import dev.conductor.mobile.model.MentionAutocomplete
 import dev.conductor.mobile.model.PendingImageAttachment
 import dev.conductor.mobile.model.SnapshotSyncGuard
 import dev.conductor.mobile.model.StreamTransportState
+import dev.conductor.mobile.model.TailnetEndpointLogic
+import dev.conductor.mobile.model.TailnetNode
+import dev.conductor.mobile.model.TailnetNodeHealth
+import dev.conductor.mobile.model.TailnetNodeHealthState
+import dev.conductor.mobile.model.TailnetNodeMutationResult
+import dev.conductor.mobile.model.TailnetNodeRegistryLogic
+import dev.conductor.mobile.model.TailnetNodeUpsertInput
+import dev.conductor.mobile.model.TailnetParseErrorCode
+import dev.conductor.mobile.model.TailnetPersistedState
 import dev.conductor.mobile.model.TaskDetailRefreshPlan
 import dev.conductor.mobile.model.TaskDetailResponse
 import dev.conductor.mobile.model.TaskDetailSync
@@ -53,6 +62,9 @@ import dev.conductor.mobile.ui.screens.TerminalAuxKey
 import dev.conductor.mobile.ui.screens.TerminalAuxKeyKind
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -63,6 +75,8 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 
@@ -77,6 +91,11 @@ data class UiBanner(
 data class ConductorUiState(
     val isLoaded: Boolean = false,
     val config: ConnectionConfig = ConnectionConfig(),
+    val tailnetNodes: List<TailnetNode> = emptyList(),
+    val activeNodeId: String? = null,
+    val nodeHealthById: Map<String, TailnetNodeHealth> = emptyMap(),
+    val isCheckingAllNodes: Boolean = false,
+    val switchingNodeId: String? = null,
     val themeMode: ThemeMode = ThemeMode.SYSTEM,
     val groupTasksByProject: Boolean = false,
     val transportState: StreamTransportState = StreamTransportState.DISCONNECTED,
@@ -99,7 +118,13 @@ data class ConductorUiState(
     val banner: UiBanner? = null,
     val appUpdate: AppUpdateState = AppUpdateState(),
     val browserPreview: BrowserPreviewState = BrowserPreviewState(),
-)
+) {
+    val activeNode: TailnetNode?
+        get() = activeNodeId?.let { id -> tailnetNodes.firstOrNull { it.id == id } }
+
+    fun healthFor(nodeId: String): TailnetNodeHealth =
+        nodeHealthById[nodeId] ?: TailnetNodeHealth()
+}
 
 class ConductorViewModel(application: Application) : AndroidViewModel(application) {
     private val appContext = application.applicationContext
@@ -150,6 +175,7 @@ class ConductorViewModel(application: Application) : AndroidViewModel(applicatio
     private val terminalReconnectSignal = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
     private var updateCheckJob: Job? = null
     private var updateDownloadJob: Job? = null
+    private var healthCheckAllJob: Job? = null
     private var activeSyncConfig: ConnectionConfig? = null
     private var lastSnapshotReceivedAtMs: Long = 0L
     private var nextBannerId: Long = 1L
@@ -171,29 +197,50 @@ class ConductorViewModel(application: Application) : AndroidViewModel(applicatio
                 }
         }
         viewModelScope.launch {
-            store.configFlow
+            store.tailnetStateFlow
                 .distinctUntilChanged()
-                .collect { saved ->
-                    val prev = _uiState.value.config
-                    _uiState.update { it.copy(isLoaded = true, config = saved) }
-                    if (saved.isConfigured) {
-                        if (saved != prev || streamJob?.isActive != true) {
-                            startRealtimeSync(saved)
-                        }
-                        if (saved != prev && terminalAutoConnectActive) {
-                            activeTerminalSessionId = null
-                            lastTerminalSeq = -1L
-                            terminalOutputBuffer.clear()
-                            startTerminalConnection(saved)
+                .collect { persisted ->
+                    val prevState = _uiState.value
+                    val prevConfig = prevState.config
+                    val prevActiveId = prevState.activeNodeId
+                    val nextConfig = persisted.activeConnectionConfig
+                    val nextActiveId = persisted.activeNode?.id
+                    val validNodeIds = persisted.nodes.mapTo(HashSet()) { it.id }
+                    val targetChanged = nextActiveId != prevActiveId || nextConfig != prevConfig
+
+                    _uiState.update { state ->
+                        val prunedHealth = state.nodeHealthById.filterKeys { it in validNodeIds }
+                        state.copy(
+                            isLoaded = true,
+                            config = nextConfig,
+                            tailnetNodes = persisted.nodes,
+                            activeNodeId = nextActiveId,
+                            nodeHealthById = prunedHealth,
+                            switchingNodeId = if (state.switchingNodeId == nextActiveId) null else state.switchingNodeId,
+                        )
+                    }
+
+                    if (nextConfig.isConfigured && nextActiveId != null) {
+                        if (targetChanged) {
+                            resetSessionStateForTargetSwitch(keepTerminalAutoConnect = true)
+                            startRealtimeSync(nextConfig)
+                            if (terminalAutoConnectActive) {
+                                startTerminalConnection(nextConfig)
+                            }
+                            if (_uiState.value.healthFor(nextActiveId).state == TailnetNodeHealthState.UNKNOWN) {
+                                checkTailnetNodeHealth(nextActiveId, silent = true)
+                            }
+                        } else if (streamJob?.isActive != true) {
+                            startRealtimeSync(nextConfig)
                         }
                     } else {
-                        stopRealtimeSync()
-                        stopTerminalConnection(resetState = true)
+                        resetSessionStateForTargetSwitch(keepTerminalAutoConnect = false)
                         _uiState.update {
                             it.copy(
                                 transportState = StreamTransportState.DISCONNECTED,
-                                transportDetail = "未接続",
+                                transportDetail = if (persisted.nodes.isNotEmpty()) "切断済み" else "未接続",
                                 snapshot = null,
+                                switchingNodeId = null,
                             )
                         }
                     }
@@ -203,6 +250,42 @@ class ConductorViewModel(application: Application) : AndroidViewModel(applicatio
         viewModelScope.launch {
             delay(1_200L)
             checkForUpdates(silent = true)
+        }
+    }
+
+    private fun currentPersistedState(): TailnetPersistedState {
+        val s = _uiState.value
+        return TailnetPersistedState(
+            nodes = s.tailnetNodes,
+            activeNodeId = s.activeNodeId,
+        )
+    }
+
+    private fun resetSessionStateForTargetSwitch(keepTerminalAutoConnect: Boolean) {
+        stopRealtimeSync()
+        stopOpenTaskDetailSync()
+        val shouldKeepAutoConnect = keepTerminalAutoConnect && terminalAutoConnectActive
+        stopTerminalConnection(resetState = true)
+        terminalAutoConnectActive = shouldKeepAutoConnect
+        attachmentImageCache.clear()
+        imageLoader.clear()
+        videoPlaybackCoordinator.pauseAllInline()
+        videoPreviewCache.clear()
+        lastSnapshotReceivedAtMs = 0L
+        _uiState.update {
+            it.copy(
+                snapshot = null,
+                selectedTaskId = null,
+                selectedTaskDetail = null,
+                isLoadingTaskDetail = false,
+                taskDetailError = null,
+                updatingTaskIds = emptySet(),
+                landingTaskIds = emptySet(),
+                selectedMentions = emptyList(),
+                pendingAttachments = emptyList(),
+                isProcessingImages = false,
+                browserPreview = BrowserPreviewState(),
+            )
         }
     }
 
@@ -222,23 +305,53 @@ class ConductorViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     fun handleIncomingConnectUri(rawUri: String): Boolean {
-        val parsed = ConnectUriParser.parse(rawUri) ?: run {
-            showBanner("無効なリンク形式です（Step 2 の QR または接続 URI を使用してください）")
+        val preCheck = TailnetEndpointLogic.parseEndpointInput(
+            TailnetNodeUpsertInput(connectUri = rawUri, allowNonTailnet = false),
+        )
+        if (preCheck is dev.conductor.mobile.model.TailnetParseResult.Error) {
+            val fallbackConfig = ConnectUriParser.parse(rawUri)
+            if (preCheck.code == TailnetParseErrorCode.OUTSIDE_TAILNET && fallbackConfig != null) {
+                _uiState.update { it.copy(pendingDeepLinkConfig = fallbackConfig) }
+                showBanner(preCheck.message)
+            } else {
+                showBanner(preCheck.message)
+            }
             return false
         }
+
         viewModelScope.launch {
-            val sameConfig = parsed == _uiState.value.config
-            store.save(parsed)
+            var prevActiveId: String? = null
+            val result = store.mutateTailnetState { persisted ->
+                prevActiveId = persisted.activeNodeId
+                val mutation = TailnetNodeRegistryLogic.upsertFromConnectUri(
+                    currentState = persisted,
+                    rawUri = rawUri,
+                    allowNonTailnet = false,
+                )
+                (if (mutation.ok) mutation.state else persisted) to mutation
+            }
+            val savedNode = result.node
+            if (!result.ok || savedNode == null) {
+                showBanner(result.error ?: "無効なリンク形式です（Step 2 の QR または接続 URI を使用してください）")
+                return@launch
+            }
+            val sameActiveEndpoint = prevActiveId == savedNode.id && !result.endpointChanged
             _uiState.update {
                 it.copy(
-                    pendingDeepLinkConfig = parsed,
+                    pendingDeepLinkConfig = savedNode.toConnectionConfig(),
                     lastTestResult = null,
                 )
             }
-            showBanner("デスクトップとリンクしました (${parsed.serverUrl})")
-            if (sameConfig) {
-                startRealtimeSync(parsed)
+            val msg = if (result.wasExistingEndpoint) {
+                "${savedNode.label} の接続情報を更新して接続しました"
+            } else {
+                "${savedNode.label} を追加して接続しました (${savedNode.baseUrl})"
             }
+            showBanner(msg)
+            if (sameActiveEndpoint) {
+                startRealtimeSync(savedNode.toConnectionConfig())
+            }
+            checkTailnetNodeHealth(savedNode.id, silent = true, nodeOverride = savedNode)
         }
         return true
     }
@@ -277,10 +390,38 @@ class ConductorViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
-    fun testConnection(serverUrl: String, bearerToken: String) {
+    fun clearLastTestResult() {
+        _uiState.update { it.copy(lastTestResult = null) }
+    }
+
+    fun testConnection(
+        serverUrl: String,
+        bearerToken: String,
+        allowNonTailnet: Boolean = false,
+    ) {
+        val parsed = TailnetEndpointLogic.parseEndpointInput(
+            TailnetNodeUpsertInput(
+                host = serverUrl,
+                token = bearerToken,
+                allowNonTailnet = allowNonTailnet,
+            ),
+        )
+        if (parsed is dev.conductor.mobile.model.TailnetParseResult.Error) {
+            _uiState.update {
+                it.copy(
+                    isTestingConnection = false,
+                    lastTestResult = ConnectionTestResult(
+                        ok = false,
+                        message = parsed.message,
+                    ),
+                )
+            }
+            return
+        }
+        val endpoint = (parsed as dev.conductor.mobile.model.TailnetParseResult.Ok).value
         val normalized = ConnectionConfig(
-            serverUrl = ConnectUriParser.normalizeServerUrl(serverUrl),
-            bearerToken = bearerToken.trim(),
+            serverUrl = TailnetEndpointLogic.buildBaseUrl(endpoint.scheme, endpoint.host, endpoint.port),
+            bearerToken = endpoint.token,
         )
         viewModelScope.launch {
             _uiState.update { it.copy(isTestingConnection = true, lastTestResult = null) }
@@ -294,22 +435,246 @@ class ConductorViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
-    fun saveAndConnect(serverUrl: String, bearerToken: String) {
-        val normalized = ConnectionConfig(
-            serverUrl = ConnectUriParser.normalizeServerUrl(serverUrl),
-            bearerToken = bearerToken.trim(),
+    fun saveAndConnect(
+        serverUrl: String,
+        bearerToken: String,
+        label: String = "",
+        allowNonTailnet: Boolean = false,
+    ) {
+        val current = currentPersistedState()
+        val parsedCheck = TailnetEndpointLogic.parseEndpointInput(
+            TailnetNodeUpsertInput(
+                label = label.takeIf { it.isNotBlank() },
+                host = serverUrl,
+                token = bearerToken,
+                allowNonTailnet = allowNonTailnet,
+            ),
         )
-        if (!normalized.isConfigured) {
-            showBanner("URL と Bearer Token を入力してください")
+        if (parsedCheck is dev.conductor.mobile.model.TailnetParseResult.Error) {
+            showBanner(parsedCheck.message)
             return
         }
+        val parsedEndpoint = (parsedCheck as dev.conductor.mobile.model.TailnetParseResult.Ok).value
+        val matchingExisting = current.nodes.firstOrNull {
+            it.scheme == parsedEndpoint.scheme &&
+                it.host.equals(parsedEndpoint.host, ignoreCase = true) &&
+                it.port == parsedEndpoint.port
+        }
+        val result = upsertTailnetNode(
+            input = TailnetNodeUpsertInput(
+                id = matchingExisting?.id,
+                label = label.takeIf { it.isNotBlank() } ?: matchingExisting?.label,
+                scheme = parsedEndpoint.scheme,
+                host = parsedEndpoint.host,
+                port = parsedEndpoint.port,
+                token = parsedEndpoint.token,
+                allowNonTailnet = allowNonTailnet,
+                tailscaleIp = parsedEndpoint.tailscaleIp ?: matchingExisting?.tailscaleIp,
+                magicDnsName = parsedEndpoint.magicDnsName ?: matchingExisting?.magicDnsName,
+                hostname = matchingExisting?.hostname,
+                os = matchingExisting?.os,
+            ),
+            activateAfterSave = true,
+        )
+        if (!result.ok) {
+            showBanner(result.error ?: "接続設定の保存に失敗しました")
+        }
+    }
+
+    // --- Tailnet Multi-Node Management ---
+
+    fun upsertTailnetNode(
+        input: TailnetNodeUpsertInput,
+        activateAfterSave: Boolean = false,
+    ): TailnetNodeMutationResult {
+        val current = currentPersistedState()
+        val validation = TailnetNodeRegistryLogic.upsertNode(
+            currentState = current,
+            input = input,
+            activateAfterSave = activateAfterSave,
+        )
+        if (!validation.ok || validation.node == null) {
+            return validation
+        }
+        val isEditing = !input.id.isNullOrBlank()
+
         viewModelScope.launch {
-            val sameConfig = normalized == _uiState.value.config
-            store.save(normalized)
+            var prevActiveId: String? = null
+            val committed = store.mutateTailnetState { persisted ->
+                prevActiveId = persisted.activeNodeId
+                val mutation = TailnetNodeRegistryLogic.upsertNode(
+                    currentState = persisted,
+                    input = input,
+                    activateAfterSave = activateAfterSave,
+                )
+                (if (mutation.ok) mutation.state else persisted) to mutation
+            }
+            val savedNode = committed.node ?: return@launch
+            val wasAlreadyActiveSameEndpoint =
+                activateAfterSave && prevActiveId == savedNode.id && !committed.endpointChanged
             _uiState.update { it.copy(lastTestResult = null) }
-            showBanner("接続設定を保存しました")
-            if (sameConfig) {
-                startRealtimeSync(normalized)
+            val feedback = when {
+                activateAfterSave && isEditing -> "${savedNode.label} を更新して接続しました"
+                activateAfterSave -> "${savedNode.label} を保存して接続しました"
+                isEditing -> "${savedNode.label} を更新しました"
+                else -> "${savedNode.label} を追加しました"
+            }
+            showBanner(feedback)
+            if (wasAlreadyActiveSameEndpoint) {
+                startRealtimeSync(savedNode.toConnectionConfig())
+            }
+            checkTailnetNodeHealth(savedNode.id, silent = true, nodeOverride = savedNode)
+        }
+        return validation
+    }
+
+    fun selectTailnetNode(nodeId: String) {
+        val cleanId = nodeId.trim()
+        if (_uiState.value.activeNodeId == cleanId && _uiState.value.config.isConfigured) {
+            reconnect()
+            return
+        }
+        _uiState.update { it.copy(switchingNodeId = cleanId) }
+        viewModelScope.launch {
+            val result = store.mutateTailnetState { persisted ->
+                val mutation = TailnetNodeRegistryLogic.selectNode(persisted, cleanId)
+                (if (mutation.ok) mutation.state else persisted) to mutation
+            }
+            val target = result.node
+            if (!result.ok || target == null) {
+                _uiState.update { it.copy(switchingNodeId = null) }
+                showBanner(result.error ?: "接続先端末の切替に失敗しました")
+                return@launch
+            }
+            showBanner("${target.label} に接続を切り替えました")
+            checkTailnetNodeHealth(target.id, silent = true, nodeOverride = target)
+        }
+    }
+
+    fun removeTailnetNode(nodeId: String) {
+        val cleanId = nodeId.trim()
+        viewModelScope.launch {
+            var wasActive = false
+            val result = store.mutateTailnetState { persisted ->
+                wasActive = persisted.activeNodeId == cleanId
+                val mutation = TailnetNodeRegistryLogic.removeNode(persisted, cleanId)
+                (if (mutation.ok) mutation.state else persisted) to mutation
+            }
+            val removed = result.node
+            if (!result.ok || removed == null) {
+                showBanner(result.error ?: "端末の削除に失敗しました")
+                return@launch
+            }
+            val fallbackNode = result.state.activeNode
+            val msg = when {
+                wasActive && fallbackNode != null ->
+                    "${removed.label} を削除し、${fallbackNode.label} に切り替えました"
+                else ->
+                    "${removed.label} を削除しました"
+            }
+            showBanner(msg)
+        }
+    }
+
+    fun checkTailnetNodeHealth(
+        nodeId: String,
+        silent: Boolean = false,
+        nodeOverride: TailnetNode? = null,
+    ) {
+        val cleanId = nodeId.trim()
+        val target = nodeOverride ?: _uiState.value.tailnetNodes.firstOrNull { it.id == cleanId } ?: return
+        _uiState.update { state ->
+            val currentHealth = state.healthFor(cleanId)
+            state.copy(
+                nodeHealthById = state.nodeHealthById + (
+                    cleanId to currentHealth.copy(
+                        state = TailnetNodeHealthState.CHECKING,
+                        error = null,
+                    )
+                ),
+            )
+        }
+        viewModelScope.launch {
+            val health = api.checkNodeHealth(target)
+            applyNodeHealthResult(cleanId, health)
+            if (!silent) {
+                val summary = when (health.state) {
+                    TailnetNodeHealthState.ONLINE -> {
+                        val ms = health.latencyMs?.let { " (${it}ms)" }.orEmpty()
+                        "${target.label}: オンライン$ms"
+                    }
+                    TailnetNodeHealthState.AUTH_ERROR ->
+                        "${target.label}: 認証エラー（トークンを確認してください）"
+                    else ->
+                        "${target.label}: ${health.error ?: "オフライン"}"
+                }
+                showBanner(summary)
+            }
+        }
+    }
+
+    fun checkAllTailnetNodesHealth(silent: Boolean = false) {
+        val nodes = _uiState.value.tailnetNodes
+        if (nodes.isEmpty()) return
+        if (healthCheckAllJob?.isActive == true) return
+        healthCheckAllJob = viewModelScope.launch {
+            _uiState.update { state ->
+                val marking = nodes.associate { node ->
+                    node.id to state.healthFor(node.id).copy(
+                        state = TailnetNodeHealthState.CHECKING,
+                        error = null,
+                    )
+                }
+                state.copy(
+                    isCheckingAllNodes = true,
+                    nodeHealthById = state.nodeHealthById + marking,
+                )
+            }
+            try {
+                val semaphore = Semaphore(permits = 4)
+                val results = coroutineScope {
+                    nodes.map { node ->
+                        async {
+                            semaphore.withPermit {
+                                val health = api.checkNodeHealth(node)
+                                applyNodeHealthResult(node.id, health)
+                                node.id to health
+                            }
+                        }
+                    }.awaitAll()
+                }
+                if (!silent) {
+                    val onlineCount = results.count { it.second.state == TailnetNodeHealthState.ONLINE }
+                    showBanner("疎通確認完了: $onlineCount/${results.size} 台オンライン")
+                }
+            } finally {
+                _uiState.update { it.copy(isCheckingAllNodes = false) }
+            }
+        }
+    }
+
+    private suspend fun applyNodeHealthResult(nodeId: String, health: TailnetNodeHealth) {
+        _uiState.update { state ->
+            if (state.tailnetNodes.none { it.id == nodeId }) return@update state
+            state.copy(
+                nodeHealthById = state.nodeHealthById + (nodeId to health),
+            )
+        }
+        store.mutateTailnetState { persisted ->
+            val idx = persisted.nodes.indexOfFirst { it.id == nodeId }
+            if (idx < 0) {
+                persisted to false
+            } else {
+                val (enriched, metaChanged) = TailnetNodeRegistryLogic.mergeHealthMetadata(
+                    node = persisted.nodes[idx],
+                    health = health,
+                )
+                if (!metaChanged) {
+                    persisted to false
+                } else {
+                    val nextNodes = persisted.nodes.mapIndexed { i, n -> if (i == idx) enriched else n }
+                    persisted.copy(nodes = nextNodes) to true
+                }
             }
         }
     }
@@ -320,6 +685,10 @@ class ConductorViewModel(application: Application) : AndroidViewModel(applicatio
         startRealtimeSync(cfg)
         if (terminalAutoConnectActive) {
             startTerminalConnection(cfg)
+        }
+        val activeId = _uiState.value.activeNodeId
+        if (activeId != null) {
+            checkTailnetNodeHealth(activeId, silent = true)
         }
         showBanner("再接続しています...")
     }
@@ -333,7 +702,7 @@ class ConductorViewModel(application: Application) : AndroidViewModel(applicatio
         if (transport != StreamTransportState.CONNECTED_SSE || staleMs > 5_000L) {
             viewModelScope.launch {
                 api.fetchSnapshot(cfg).onSuccess { snap ->
-                    applyIncomingSnapshot(snap, fromSse = false)
+                    applyIncomingSnapshot(snap, fromSse = false, expectedConfig = cfg)
                 }
             }
             if (transport != StreamTransportState.CONNECTED_SSE) {
@@ -351,32 +720,26 @@ class ConductorViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     fun disconnect() {
-        stopRealtimeSync()
-        stopOpenTaskDetailSync()
-        stopTerminalConnection(resetState = true)
-        attachmentImageCache.clear()
-        imageLoader.clear()
-        videoPlaybackCoordinator.pauseAllInline()
-        videoPreviewCache.clear()
+        resetSessionStateForTargetSwitch(keepTerminalAutoConnect = false)
         viewModelScope.launch {
-            store.clear()
+            val nextState = store.mutateTailnetState { persisted ->
+                val disconnected = TailnetNodeRegistryLogic.disconnectActive(persisted)
+                disconnected to disconnected
+            }
             _uiState.update {
                 it.copy(
-                    snapshot = null,
-                    selectedTaskId = null,
-                    selectedTaskDetail = null,
-                    taskDetailError = null,
-                    updatingTaskIds = emptySet(),
-                    landingTaskIds = emptySet(),
-                    selectedMentions = emptyList(),
-                    pendingAttachments = emptyList(),
-                    isProcessingImages = false,
+                    activeNodeId = null,
+                    config = ConnectionConfig(),
                     transportState = StreamTransportState.DISCONNECTED,
                     transportDetail = "切断済み",
-                    browserPreview = BrowserPreviewState(),
                 )
             }
-            showBanner("接続を解除しました")
+            val msg = if (nextState.nodes.isNotEmpty()) {
+                "接続を解除しました（登録済み端末は保持されています）"
+            } else {
+                "接続を解除しました"
+            }
+            showBanner(msg)
         }
     }
 
@@ -455,12 +818,22 @@ class ConductorViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
-    private fun applyIncomingSnapshot(snap: AppSnapshot, fromSse: Boolean) {
+    private fun applyIncomingSnapshot(
+        snap: AppSnapshot,
+        fromSse: Boolean,
+        expectedConfig: ConnectionConfig? = null,
+    ) {
+        if (expectedConfig != null && activeSyncConfig != expectedConfig) {
+            return
+        }
         var accepted = false
         var previousSnapshot: AppSnapshot? = null
         var openTaskId: String? = null
         var openTaskDetail: TaskDetailResponse? = null
         _uiState.update { state ->
+            if (expectedConfig != null && state.config != expectedConfig) {
+                return@update state
+            }
             if (!SnapshotSyncGuard.shouldAccept(state.snapshot, snap, fromSse)) {
                 return@update state
             }
@@ -468,8 +841,26 @@ class ConductorViewModel(application: Application) : AndroidViewModel(applicatio
             previousSnapshot = state.snapshot
             openTaskId = state.selectedTaskId
             openTaskDetail = state.selectedTaskDetail
+            val activeId = state.activeNodeId
+            val updatedHealthMap = if (activeId != null) {
+                val existingHealth = state.healthFor(activeId)
+                if (existingHealth.state != TailnetNodeHealthState.ONLINE) {
+                    state.nodeHealthById + (
+                        activeId to existingHealth.copy(
+                            state = TailnetNodeHealthState.ONLINE,
+                            authenticated = true,
+                            error = null,
+                        )
+                    )
+                } else {
+                    state.nodeHealthById
+                }
+            } else {
+                state.nodeHealthById
+            }
             state.copy(
                 snapshot = snap,
+                nodeHealthById = updatedHealthMap,
                 transportState = if (fromSse) StreamTransportState.CONNECTED_SSE else state.transportState,
                 transportDetail = if (fromSse) "SSE リアルタイム接続中" else state.transportDetail,
             )
@@ -521,8 +912,9 @@ class ConductorViewModel(application: Application) : AndroidViewModel(applicatio
     private fun ensureStreamingSync(config: ConnectionConfig) {
         if (streamingSyncJob?.isActive == true) return
         streamingSyncJob = viewModelScope.launch {
-            while (isActive) {
+            while (isActive && activeSyncConfig == config) {
                 delay(1_500L)
+                if (activeSyncConfig != config) break
                 val current = _uiState.value.snapshot
                 val stillActive = current == null ||
                     current.activeResponderCount > 0 ||
@@ -534,7 +926,7 @@ class ConductorViewModel(application: Application) : AndroidViewModel(applicatio
                 val sseConnected = _uiState.value.transportState == StreamTransportState.CONNECTED_SSE
                 if (!sseConnected || sinceLastMs >= 2_500L) {
                     api.fetchSnapshot(config).onSuccess { snap ->
-                        applyIncomingSnapshot(snap, fromSse = false)
+                        applyIncomingSnapshot(snap, fromSse = false, expectedConfig = config)
                     }
                 }
             }
@@ -547,7 +939,7 @@ class ConductorViewModel(application: Application) : AndroidViewModel(applicatio
         activeSyncConfig = config
         streamJob = viewModelScope.launch {
             var backoffMs = 1_000L
-            while (isActive) {
+            while (isActive && activeSyncConfig == config) {
                 _uiState.update {
                     it.copy(
                         transportState = StreamTransportState.CONNECTING,
@@ -560,6 +952,7 @@ class ConductorViewModel(application: Application) : AndroidViewModel(applicatio
                 // Server immediately pushes the initial snapshot on SSE connect,
                 // avoiding a duplicate full /api/snapshot transfer before opening SSE.
                 api.openSnapshotSse(config).collect { event ->
+                    if (activeSyncConfig != config) return@collect
                     when (event) {
                         is SseEvent.Opened -> {
                             backoffMs = 1_000L
@@ -574,13 +967,26 @@ class ConductorViewModel(application: Application) : AndroidViewModel(applicatio
                         is SseEvent.SnapshotReceived -> {
                             backoffMs = 1_000L
                             receivedSnapshotInSession = true
-                            applyIncomingSnapshot(event.snapshot, fromSse = true)
+                            applyIncomingSnapshot(event.snapshot, fromSse = true, expectedConfig = config)
                         }
 
                         is SseEvent.Disconnected -> {
                             unauthorized = event.unauthorized
-                            _uiState.update {
-                                it.copy(
+                            _uiState.update { state ->
+                                val activeId = state.activeNodeId
+                                val nextHealthMap = if (unauthorized && activeId != null) {
+                                    state.nodeHealthById + (
+                                        activeId to state.healthFor(activeId).copy(
+                                            state = TailnetNodeHealthState.AUTH_ERROR,
+                                            authenticated = false,
+                                            error = event.reason,
+                                        )
+                                    )
+                                } else {
+                                    state.nodeHealthById
+                                }
+                                state.copy(
+                                    nodeHealthById = nextHealthMap,
                                     transportState = if (unauthorized) {
                                         StreamTransportState.ERROR
                                     } else {
@@ -593,6 +999,8 @@ class ConductorViewModel(application: Application) : AndroidViewModel(applicatio
                     }
                 }
 
+                if (activeSyncConfig != config) break
+
                 if (unauthorized) {
                     // Do not spin-retry on invalid Bearer token
                     break
@@ -601,7 +1009,8 @@ class ConductorViewModel(application: Application) : AndroidViewModel(applicatio
                 // Fallback poll once before retrying SSE
                 api.fetchSnapshot(config)
                     .onSuccess { snap ->
-                        applyIncomingSnapshot(snap, fromSse = false)
+                        if (activeSyncConfig != config) return@onSuccess
+                        applyIncomingSnapshot(snap, fromSse = false, expectedConfig = config)
                         _uiState.update {
                             it.copy(
                                 transportState = StreamTransportState.CONNECTED_POLLING,
@@ -610,6 +1019,7 @@ class ConductorViewModel(application: Application) : AndroidViewModel(applicatio
                         }
                     }
                     .onFailure { err ->
+                        if (activeSyncConfig != config) return@onFailure
                         _uiState.update {
                             it.copy(
                                 transportState = StreamTransportState.ERROR,
@@ -1983,6 +2393,7 @@ class ConductorViewModel(application: Application) : AndroidViewModel(applicatio
     override fun onCleared() {
         stopRealtimeSync()
         stopTerminalConnection(resetState = false)
+        healthCheckAllJob?.cancel()
         terminalWsClient.close()
         updateCheckJob?.cancel()
         updateDownloadJob?.cancel()

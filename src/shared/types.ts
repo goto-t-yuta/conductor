@@ -18,6 +18,10 @@ import type {
   TerminalWriteResult,
 } from "./terminal.js";
 import type {
+  ChatMessageUsage,
+  ChatSessionUsageCompact,
+  ChatSessionUsageSummary,
+  ChatTurnUsageEntry,
   ProviderQuotaCredits,
   ProviderQuotaSnapshot,
   ProviderQuotasMap,
@@ -48,6 +52,61 @@ import type {
   AppUpdateState,
   AppUpdateStatus,
 } from "./updater.js";
+import type {
+  TailnetConnectionState,
+  TailnetDiscoveredPeer,
+  TailnetEndpointScheme,
+  TailnetHealthCheckResult,
+  TailnetHostKind,
+  TailnetNodeCapabilities,
+  TailnetNodeConfig,
+  TailnetNodeHealthState,
+  TailnetNodeMutationResult,
+  TailnetNodeRuntimeHealth,
+  TailnetNodeUpsertInput,
+  TailnetNodeView,
+  TailnetStateSnapshot,
+  TailnetSwitchResult,
+} from "./tailnet.js";
+import type {
+  ConvertInboxItemToTaskOptions,
+  ConvertInboxItemToTaskResult,
+  InboxFilterCriteria,
+  InboxItem,
+  InboxItemPriority,
+  InboxItemStatus,
+  InboxSummaryCounts,
+  ScheduledJob,
+  ScheduledJobMutationResult,
+  ScheduledJobRunResult,
+  ScheduledJobRunStatus,
+  ScheduledJobScheduleKind,
+  ScheduledJobTemplate,
+  ScheduledJobUpsertInput,
+  UpdateInboxItemPatch,
+  UpsertInboxItemInput,
+  UpsertInboxItemResult,
+} from "./inbox.js";
+
+export type {
+  ConvertInboxItemToTaskOptions,
+  ConvertInboxItemToTaskResult,
+  InboxFilterCriteria,
+  InboxItem,
+  InboxItemPriority,
+  InboxItemStatus,
+  InboxSummaryCounts,
+  ScheduledJob,
+  ScheduledJobMutationResult,
+  ScheduledJobRunResult,
+  ScheduledJobRunStatus,
+  ScheduledJobScheduleKind,
+  ScheduledJobTemplate,
+  ScheduledJobUpsertInput,
+  UpdateInboxItemPatch,
+  UpsertInboxItemInput,
+  UpsertInboxItemResult,
+} from "./inbox.js";
 
 export type {
   AppUpdateDownloadProgress,
@@ -57,6 +116,22 @@ export type {
   AppUpdateState,
   AppUpdateStatus,
 } from "./updater.js";
+export type {
+  TailnetConnectionState,
+  TailnetDiscoveredPeer,
+  TailnetEndpointScheme,
+  TailnetHealthCheckResult,
+  TailnetHostKind,
+  TailnetNodeCapabilities,
+  TailnetNodeConfig,
+  TailnetNodeHealthState,
+  TailnetNodeMutationResult,
+  TailnetNodeRuntimeHealth,
+  TailnetNodeUpsertInput,
+  TailnetNodeView,
+  TailnetStateSnapshot,
+  TailnetSwitchResult,
+} from "./tailnet.js";
 
 export type {
   ListDirectoryResult,
@@ -78,6 +153,10 @@ export type {
   TerminalWriteResult,
 } from "./terminal.js";
 export type {
+  ChatMessageUsage,
+  ChatSessionUsageCompact,
+  ChatSessionUsageSummary,
+  ChatTurnUsageEntry,
   ProviderQuotaCredits,
   ProviderQuotaSnapshot,
   ProviderQuotasMap,
@@ -147,7 +226,41 @@ export const PROJECT_PALETTE = [
   "#84CC16", // Lime
 ] as const;
 
-export type AgentTaskStatus = "queued" | "running" | "needs_review" | "done" | "failed";
+export type AgentTaskStatus =
+  | "queued"
+  | "running"
+  | "needs_input"
+  | "needs_review"
+  | "done"
+  | "failed";
+
+export type TaskUserActionKind =
+  | "login"
+  | "mfa"
+  | "approval"
+  | "decision"
+  | "manual_step"
+  | "other";
+
+export interface TaskPendingUserAction {
+  /** Concise one-line summary of the action/decision needed from the user. */
+  summary: string;
+  /** Optional detailed instructions, choices, or context. */
+  details?: string | null;
+  /** Category hint for UI badges/icons. */
+  kind?: TaskUserActionKind;
+  /** Optional guidance on how to resume after completing the action. */
+  resumeHint?: string | null;
+  /** ISO-8601 timestamp when the worker requested user action. */
+  requestedAt: string;
+}
+
+export type ChatTaskEventKind =
+  | "completed"
+  | "failed"
+  | "needs_input"
+  | "worker_message"
+  | "info";
 
 export type TaskSubagentStatus =
   | "queued"
@@ -232,11 +345,7 @@ export interface SubagentGuardrailConfig {
   maxTotalSpawnsPerTask: number | null;
   /** Strictly fixed to 1 (no recursive subagent spawning). */
   maxNestingDepth: 1;
-  /** Default execution timeout per subagent in ms (default: 600_000 = 10 min). */
-  defaultTimeoutMs: number;
-  /** Hard ceiling for per-subagent timeout in ms (default: 1_200_000 = 20 min). */
-  maxTimeoutMs: number;
-  /** Inactivity watchdog timeout in ms (default: 300_000 = 5 min). */
+  /** Inactivity watchdog timeout in ms (default: 300_000 = 5 min). Resets on every progress event (text/step/activity); no fixed overall execution timeout. */
   inactivityTimeoutMs: number;
   /** Soft budget warning threshold per task in USD. null = unlimited (default). */
   taskBudgetSoftWarnUsd: number | null;
@@ -268,6 +377,12 @@ export interface WorkerActivityEntry {
   subagentLabel?: string;
 }
 
+export interface WorkerProgressEntry {
+  id: string;
+  text: string;
+  timestamp: string;
+}
+
 export interface AgentTask {
   id: string;
   taskNumber: number;
@@ -284,10 +399,27 @@ export interface AgentTask {
   workerModel?: string | null;
   workerEffort?: string | null;
   currentStep: string | null;
+  /** Populated when a worker explicitly requested user action/input (status === "needs_input"). */
+  pendingUserAction?: TaskPendingUserAction | null;
   workerThreadId: string | null;
   activeTurnId: string | null;
   previewURL: string | null;
+  /**
+   * Canonical output field kept for backwards compatibility:
+   * - While running: active model turn's live streaming text.
+   * - When finished: clean final report ONLY (without intermediate progress concatenated).
+   */
   latestOutput: string;
+  /**
+   * Authoritative final completion report (null while running or when failed without a report;
+   * undefined on legacy persisted tasks which fall back to `latestOutput`).
+   */
+  finalReport?: string | null;
+  /**
+   * Intermediate progress / commentary messages emitted before tool calls or subsequent turns
+   * in chronological order. Never concatenated into `finalReport` or completed `latestOutput`.
+   */
+  progressMessages?: WorkerProgressEntry[];
   activities: WorkerActivityEntry[];
   subagents?: TaskSubagentRun[];
   subagentSummary?: TaskSubagentSummaryCounts;
@@ -340,6 +472,10 @@ export interface TaskStatusUpdateOptions {
   force?: boolean;
 }
 
+export interface SyncTaskLandStatusOptions {
+  retryLandIfClean?: boolean;
+}
+
 export interface SyncTaskLandStatusResult {
   ok: boolean;
   updated: boolean;
@@ -349,9 +485,11 @@ export interface SyncTaskLandStatusResult {
     | "merged_into_base"
     | "no_changes"
     | "worktree_removed"
+    | "retried_land"
     | "already_landed"
     | "unlanded"
     | "error";
+  parentCanLandCleanly?: boolean;
   message: string;
 }
 
@@ -409,10 +547,12 @@ export interface ChatMessage {
   inferredMentions?: ChatMessageMentionRef[];
   toolChips: ToolActivityChip[];
   relatedTaskId?: string;
+  taskEventKind?: ChatTaskEventKind;
   replyToMessageId?: string;
   replyToSnippet?: string;
   responderThreadId?: string;
   responderTurnId?: string;
+  usage?: ChatMessageUsage;
   isStreaming: boolean;
   createdAt: string;
 }
@@ -432,6 +572,7 @@ export interface ChatSession {
   updatedAt: string;
   provider?: AgentProvider;
   backendSessionIds?: ChatSessionBackendIds;
+  usageSummary?: ChatSessionUsageCompact;
 }
 
 export interface ChatSessionSummary {
@@ -442,6 +583,7 @@ export interface ChatSessionSummary {
   createdAt: string;
   updatedAt: string;
   provider?: AgentProvider;
+  usageSummary?: ChatSessionUsageCompact;
 }
 
 export interface BrowserConsoleEntry {
@@ -570,6 +712,7 @@ export interface AppSnapshot {
   tasks: AgentTask[];
   messages: ChatMessage[];
   activeChatSessionId: string;
+  activeChatUsage?: ChatSessionUsageSummary;
   chatSessions: ChatSessionSummary[];
   browserTabs: BrowserTab[];
   activeBrowserTabId: string | null;
@@ -595,10 +738,13 @@ export interface AppSnapshot {
   remoteAccessPort?: number;
   remoteAccessToken?: string;
   remoteAccess?: RemoteAccessStatus;
+  tailnet?: TailnetStateSnapshot;
   usageRecords?: UsageRecord[];
   usageBudgets?: UsageBudgetSettings;
   providerQuotas?: ProviderQuotasMap;
   subagentGuardrails?: SubagentGuardrailConfig;
+  inboxItems?: InboxItem[];
+  scheduledJobs?: ScheduledJob[];
   lastErrorBanner: string | null;
 }
 
@@ -630,9 +776,12 @@ export interface PersistedState {
   remoteAccessEnabled?: boolean;
   remoteAccessPort?: number;
   remoteAccessToken?: string;
+  tailnetNodes?: TailnetNodeConfig[];
   usageRecords?: UsageRecord[];
   usageBudgets?: UsageBudgetSettings;
   subagentGuardrails?: SubagentGuardrailConfig;
+  inboxItems?: InboxItem[];
+  scheduledJobs?: ScheduledJob[];
 }
 
 export interface TaskStatusUpdateResult {
@@ -711,6 +860,13 @@ export interface ConductorAPI {
   setRemoteAccessPort(port: number): Promise<RemoteAccessStatus>;
   regenerateRemoteAccessToken(): Promise<RemoteAccessStatus>;
   refreshRemoteAccessStatus(): Promise<RemoteAccessStatus>;
+  getTailnetState(): Promise<TailnetStateSnapshot>;
+  upsertTailnetNode(input: TailnetNodeUpsertInput): Promise<TailnetNodeMutationResult>;
+  removeTailnetNode(nodeId: string): Promise<TailnetNodeMutationResult>;
+  selectTailnetNode(nodeId: string): Promise<TailnetSwitchResult>;
+  checkTailnetNodeHealth(nodeId: string): Promise<TailnetHealthCheckResult>;
+  checkAllTailnetNodesHealth(): Promise<TailnetStateSnapshot>;
+  discoverTailnetPeers(): Promise<TailnetStateSnapshot>;
   clearUsageRecords(): Promise<void>;
   setUsageBudgets(budgets: UsageBudgetSettings): Promise<void>;
   refreshProviderQuotas(): Promise<ProviderQuotasMap>;
@@ -734,7 +890,10 @@ export interface ConductorAPI {
   getTaskGitStatus(taskId: string): Promise<string | null>;
   getTaskWorktreeStatus(taskId: string): Promise<TaskWorktreeStatus | null>;
   landTask(taskId: string, options?: { createPr?: boolean }): Promise<LandTaskResult>;
-  syncTaskLandStatus(taskId: string): Promise<SyncTaskLandStatusResult>;
+  syncTaskLandStatus(
+    taskId: string,
+    options?: SyncTaskLandStatusOptions,
+  ): Promise<SyncTaskLandStatusResult>;
   resolveTaskConflictWithAI(taskId: string): Promise<{ ok: boolean; error?: string }>;
   cleanupTaskWorktree(taskId: string): Promise<{ ok: boolean; error?: string }>;
   getSubagentDetail(taskId: string, subagentId: string): Promise<TaskSubagentDetail | null>;
@@ -744,6 +903,23 @@ export interface ConductorAPI {
     reason?: string,
   ): Promise<{ ok: boolean; error?: string }>;
   onSubagentEvent(listener: (event: SubagentRealtimeEvent) => void): () => void;
+
+  // Generic Inbox & Scheduled Agent Jobs
+  openExternalUrl(url: string): Promise<{ ok: boolean; error?: string }>;
+  listInboxItems(filter?: InboxFilterCriteria): Promise<InboxItem[]>;
+  upsertInboxItem(input: UpsertInboxItemInput): Promise<UpsertInboxItemResult>;
+  updateInboxItem(itemId: string, patch: UpdateInboxItemPatch): Promise<UpsertInboxItemResult>;
+  deleteInboxItem(itemId: string): Promise<{ ok: boolean; error?: string }>;
+  convertInboxItemToTask(
+    itemId: string,
+    options?: ConvertInboxItemToTaskOptions,
+  ): Promise<ConvertInboxItemToTaskResult>;
+  listScheduledJobs(): Promise<ScheduledJob[]>;
+  upsertScheduledJob(input: ScheduledJobUpsertInput): Promise<ScheduledJobMutationResult>;
+  deleteScheduledJob(jobId: string): Promise<{ ok: boolean; error?: string }>;
+  toggleScheduledJob(jobId: string, enabled: boolean): Promise<ScheduledJobMutationResult>;
+  runScheduledJobNow(jobId: string): Promise<ScheduledJobRunResult>;
+  cancelScheduledJob(jobId: string): Promise<{ ok: boolean; error?: string }>;
 
   // In-App Chromium Browser (WebContentsView + CDP)
   browserSetBounds(bounds: BrowserBounds): Promise<void>;

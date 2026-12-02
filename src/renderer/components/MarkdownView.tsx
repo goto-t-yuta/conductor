@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { createContext, useContext, useEffect, useMemo, useRef, useState } from "react";
 import ReactMarkdown, { defaultUrlTransform } from "react-markdown";
 import rehypeKatex from "rehype-katex";
 import rehypeRaw from "rehype-raw";
@@ -957,6 +957,361 @@ const CodeBlock = React.memo(function CodeBlock({
   );
 });
 
+interface MarkdownRenderHandlers {
+  onOpenUrl: (url: string) => void;
+  onOpenMarkdownFile?: (target: string, baseFilePath?: string) => void;
+  onOpenImage?: (image: MarkdownOpenedImage) => void;
+  onScrollToHeading?: (id: string) => void;
+  loadLocalImage?: LocalMarkdownImageLoader;
+  loadLocalVideo?: LocalMarkdownVideoLoader;
+  onOpenTask?: (taskId: string) => void;
+}
+
+interface MarkdownRenderContextValue {
+  locale: UiLocale;
+  isUserBubble: boolean;
+  baseFilePath?: string;
+  headingIdPrefix: string;
+  imageReloadVersion: number;
+  imageCache: MarkdownImageCache;
+  videoCache: MarkdownVideoCache;
+  hasOnOpenMarkdownFile: boolean;
+  hasOnOpenImage: boolean;
+  hasMentionContext: boolean;
+  handlersRef: React.RefObject<MarkdownRenderHandlers>;
+  slugCountsRef: React.RefObject<Map<string, number>>;
+  stableOnOpenImage?: (image: MarkdownOpenedImage) => void;
+  stableLoadLocalImage?: LocalMarkdownImageLoader;
+  stableLoadLocalVideo?: LocalMarkdownVideoLoader;
+}
+
+const DEFAULT_MARKDOWN_RENDER_CONTEXT: MarkdownRenderContextValue = {
+  locale: "ja",
+  isUserBubble: false,
+  baseFilePath: undefined,
+  headingIdPrefix: "",
+  imageReloadVersion: 0,
+  imageCache: defaultMarkdownImageCache,
+  videoCache: defaultMarkdownVideoCache,
+  hasOnOpenMarkdownFile: false,
+  hasOnOpenImage: false,
+  hasMentionContext: false,
+  handlersRef: { current: { onOpenUrl: () => {} } },
+  slugCountsRef: { current: new Map<string, number>() },
+  stableOnOpenImage: undefined,
+  stableLoadLocalImage: undefined,
+  stableLoadLocalVideo: undefined,
+};
+
+const MarkdownRenderContext = createContext<MarkdownRenderContextValue>(
+  DEFAULT_MARKDOWN_RENDER_CONTEXT,
+);
+
+function createStableHeadingComponent(Tag: "h1" | "h2" | "h3" | "h4" | "h5" | "h6") {
+  const MarkdownHeading: React.FC<{ children?: React.ReactNode }> = ({ children }) => {
+    const ctx = useContext(MarkdownRenderContext);
+    const slug = uniqueSlug(extractNodeText(children), ctx.slugCountsRef.current);
+    const id = ctx.headingIdPrefix ? `${ctx.headingIdPrefix}${slug}` : undefined;
+    return <Tag id={id}>{children}</Tag>;
+  };
+  MarkdownHeading.displayName = `MarkdownHeading(${Tag})`;
+  return MarkdownHeading;
+}
+
+const StableMarkdownImg: React.FC<React.ImgHTMLAttributes<HTMLImageElement>> = ({
+  src,
+  alt,
+  title,
+  width,
+  height,
+  className,
+  style,
+}) => {
+  const ctx = useContext(MarkdownRenderContext);
+  const normalizedSrc = typeof src === "string" ? src : undefined;
+  if (isVideoPathOrUrl(normalizedSrc)) {
+    return (
+      <MarkdownVideo
+        src={normalizedSrc}
+        alt={alt}
+        title={title}
+        width={width}
+        height={height}
+        className={className}
+        style={style}
+        baseFilePath={ctx.baseFilePath}
+        imageReloadVersion={ctx.imageReloadVersion}
+        videoCache={ctx.videoCache}
+        loadLocalVideo={ctx.stableLoadLocalVideo}
+        locale={ctx.locale}
+      />
+    );
+  }
+  return (
+    <MarkdownImage
+      src={normalizedSrc}
+      alt={alt}
+      title={title}
+      width={width}
+      height={height}
+      className={className}
+      style={style}
+      baseFilePath={ctx.baseFilePath}
+      onOpenImage={ctx.stableOnOpenImage}
+      imageReloadVersion={ctx.imageReloadVersion}
+      imageCache={ctx.imageCache}
+      loadLocalImage={ctx.stableLoadLocalImage}
+      locale={ctx.locale}
+    />
+  );
+};
+
+const StableMarkdownVideo: React.FC<React.VideoHTMLAttributes<HTMLVideoElement>> = ({
+  src,
+  title,
+  poster,
+  loop,
+  muted,
+  width,
+  height,
+  className,
+  style,
+  children,
+}) => {
+  const ctx = useContext(MarkdownRenderContext);
+  const resolvedSrc =
+    (typeof src === "string" && src.trim() ? src : undefined) ??
+    extractVideoSourceFromChildren(children);
+  return (
+    <MarkdownVideo
+      src={resolvedSrc}
+      alt={title}
+      title={title}
+      poster={poster}
+      loop={loop}
+      muted={muted}
+      width={width}
+      height={height}
+      className={className}
+      style={style}
+      baseFilePath={ctx.baseFilePath}
+      imageReloadVersion={ctx.imageReloadVersion}
+      videoCache={ctx.videoCache}
+      loadLocalVideo={ctx.stableLoadLocalVideo}
+      locale={ctx.locale}
+    />
+  );
+};
+
+const StableMarkdownSource: React.FC<React.SourceHTMLAttributes<HTMLSourceElement>> = ({
+  srcSet,
+  media,
+  type,
+  sizes,
+}) => {
+  const ctx = useContext(MarkdownRenderContext);
+  return (
+    <MarkdownPictureSource
+      srcSet={srcSet}
+      media={media}
+      type={type}
+      sizes={sizes}
+      baseFilePath={ctx.baseFilePath}
+      imageReloadVersion={ctx.imageReloadVersion}
+      imageCache={ctx.imageCache}
+      loadLocalImage={ctx.stableLoadLocalImage}
+    />
+  );
+};
+
+const StableMarkdownSpan: React.FC<
+  React.HTMLAttributes<HTMLSpanElement> & {
+    node?: unknown;
+    "data-conductor-mention-kind"?: string;
+    "data-conductor-task-id"?: string;
+    "data-conductor-project-color"?: string;
+    "data-conductor-mention-title"?: string;
+  }
+> = (rawProps) => {
+  const ctx = useContext(MarkdownRenderContext);
+  const mentionKind = rawProps["data-conductor-mention-kind"];
+  if (mentionKind === "task" && ctx.hasMentionContext) {
+    const taskId = rawProps["data-conductor-task-id"] ?? "";
+    const title = rawProps["data-conductor-mention-title"];
+    return (
+      <button
+        type="button"
+        onClick={() => ctx.handlersRef.current.onOpenTask?.(taskId)}
+        title={title}
+        className="inline-flex items-center px-1.5 py-0.2 mx-0.2 rounded-md font-mono text-[12.5px] font-semibold bg-indigo-500/20 text-indigo-700 dark:text-indigo-200 hover:bg-indigo-500/30 transition-colors cursor-pointer align-baseline"
+      >
+        {rawProps.children}
+      </button>
+    );
+  }
+  if (mentionKind === "project") {
+    const colorHex = rawProps["data-conductor-project-color"];
+    const title = rawProps["data-conductor-mention-title"];
+    return (
+      <span
+        title={title}
+        className="inline-flex items-center px-1.5 py-0.2 mx-0.2 rounded-md font-medium text-[13px] align-baseline"
+        style={
+          colorHex
+            ? {
+                backgroundColor: `${colorHex}24`,
+                color: colorHex,
+              }
+            : undefined
+        }
+      >
+        {rawProps.children}
+      </span>
+    );
+  }
+  if (mentionKind === "unresolved") {
+    return (
+      <span className="inline-flex items-center px-1.5 py-0.2 mx-0.2 rounded-md font-mono text-[12.5px] bg-zinc-500/15 text-zinc-700 dark:text-zinc-300 align-baseline">
+        {rawProps.children}
+      </span>
+    );
+  }
+  const { node: _node, ...rest } = rawProps;
+  return <span {...rest} />;
+};
+
+const StableMarkdownAnchor: React.FC<{ href?: string; children?: React.ReactNode }> = ({
+  href,
+  children,
+}) => {
+  const ctx = useContext(MarkdownRenderContext);
+  const classified = classifyLinkHref(href, ctx.baseFilePath);
+  const isLocalMd = classified.kind === "markdown" && ctx.hasOnOpenMarkdownFile;
+  const isLocalHtml = classified.kind === "localHtml";
+  const isLocalImage = classified.kind === "image" && ctx.hasOnOpenImage;
+  const linkTitle = isLocalMd
+    ? t(ctx.locale, "markdown.openInViewerTitle")
+    : isLocalHtml
+      ? t(ctx.locale, "markdown.openHtmlInBrowserTitle")
+      : isLocalImage
+        ? t(ctx.locale, "markdown.imageZoomTitle")
+        : undefined;
+
+  return (
+    <a
+      href={href}
+      title={linkTitle}
+      onClick={(e) => {
+        const handlers = ctx.handlersRef.current;
+        handleMarkdownLinkClick(e, {
+          href,
+          baseFilePath: ctx.baseFilePath,
+          linkText: extractNodeText(children),
+          headingIdPrefix: ctx.headingIdPrefix,
+          onOpenUrl: handlers.onOpenUrl,
+          onOpenMarkdownFile: handlers.onOpenMarkdownFile,
+          onOpenImage: handlers.onOpenImage,
+          onScrollToHeading: handlers.onScrollToHeading,
+          imageCache: ctx.imageCache,
+        });
+      }}
+    >
+      {isLocalMd && (
+        <FileText
+          className={`inline-block w-3.5 h-3.5 mr-1 -mt-0.5 align-middle ${
+            ctx.isUserBubble ? "text-current" : "text-indigo-500"
+          }`}
+        />
+      )}
+      {isLocalHtml && (
+        <Globe
+          className={`inline-block w-3.5 h-3.5 mr-1 -mt-0.5 align-middle ${
+            ctx.isUserBubble ? "text-current" : "text-indigo-500"
+          }`}
+        />
+      )}
+      {isLocalImage && (
+        <ImageIcon
+          className={`inline-block w-3.5 h-3.5 mr-1 -mt-0.5 align-middle ${
+            ctx.isUserBubble ? "text-current" : "text-indigo-500"
+          }`}
+        />
+      )}
+      {children}
+    </a>
+  );
+};
+
+const StableMarkdownTable: React.FC<{ children?: React.ReactNode }> = ({ children }) => (
+  <div className="conductor-md-table-wrap">
+    <table>{children}</table>
+  </div>
+);
+
+const StableMarkdownPre: React.FC<{ children?: React.ReactNode }> = ({ children }) => {
+  const ctx = useContext(MarkdownRenderContext);
+  const childArray = React.Children.toArray(children);
+  const firstChild =
+    childArray.length === 1 &&
+    React.isValidElement<{
+      className?: string;
+      children?: React.ReactNode;
+    }>(childArray[0])
+      ? childArray[0]
+      : null;
+
+  if (!firstChild || firstChild.type !== "code") {
+    return (
+      <pre
+        className={`${
+          ctx.isUserBubble
+            ? "my-2 border-indigo-500/20 dark:border-indigo-400/25 bg-white/85 dark:bg-[#121520]/90 text-zinc-900 dark:text-zinc-100"
+            : "my-2.5 border-zinc-200/80 dark:border-zinc-800 bg-zinc-50 dark:bg-[#14171f]"
+        } overflow-x-auto p-3 rounded-lg border text-[12.5px] leading-relaxed font-mono select-text`}
+      >
+        {children}
+      </pre>
+    );
+  }
+
+  const className = firstChild.props?.className ?? "";
+  const match = /language-([^\s]+)/.exec(className);
+  const language = match?.[1] ?? "";
+  const code = extractNodeText(firstChild.props?.children).replace(/\n$/, "");
+
+  if (isMermaidLanguage(language)) {
+    return <MermaidBlock code={code} locale={ctx.locale} />;
+  }
+
+  return <CodeBlock language={language} code={code} isUserBubble={ctx.isUserBubble} />;
+};
+
+/**
+ * Module-scoped stable component map passed to `ReactMarkdown`.
+ * Keeping element component references invariant across renders guarantees React
+ * never unmounts/remounts `<CodeBlock>`, `<pre>`, `.conductor-md-table-wrap`,
+ * `<MermaidBlock>`, or media nodes (preserving horizontal `scrollLeft`, text selection,
+ * and local widget state) when parent callbacks or unrelated snapshot fields change,
+ * or while streaming appends new blocks.
+ */
+export const STABLE_MARKDOWN_COMPONENTS: NonNullable<
+  React.ComponentProps<typeof ReactMarkdown>["components"]
+> = {
+  h1: createStableHeadingComponent("h1"),
+  h2: createStableHeadingComponent("h2"),
+  h3: createStableHeadingComponent("h3"),
+  h4: createStableHeadingComponent("h4"),
+  h5: createStableHeadingComponent("h5"),
+  h6: createStableHeadingComponent("h6"),
+  img: StableMarkdownImg,
+  video: StableMarkdownVideo,
+  source: StableMarkdownSource,
+  span: StableMarkdownSpan,
+  a: StableMarkdownAnchor,
+  table: StableMarkdownTable,
+  pre: StableMarkdownPre,
+};
+
 export const MarkdownView: React.FC<MarkdownViewProps> = React.memo(({
   content,
   locale = "ja",
@@ -979,6 +1334,57 @@ export const MarkdownView: React.FC<MarkdownViewProps> = React.memo(({
   const enableSingleLineBreaks = preserveSingleLineBreaks ?? isUserBubble;
   const slugCountsRef = useRef<Map<string, number>>(new Map());
   slugCountsRef.current = new Map();
+
+  const handlersRef = useRef<MarkdownRenderHandlers>({
+    onOpenUrl,
+    onOpenMarkdownFile,
+    onOpenImage,
+    onScrollToHeading,
+    loadLocalImage,
+    loadLocalVideo,
+    onOpenTask: mentionContext?.onOpenTask,
+  });
+  handlersRef.current = {
+    onOpenUrl,
+    onOpenMarkdownFile,
+    onOpenImage,
+    onScrollToHeading,
+    loadLocalImage,
+    loadLocalVideo,
+    onOpenTask: mentionContext?.onOpenTask,
+  };
+
+  const hasOnOpenMarkdownFile = Boolean(onOpenMarkdownFile);
+  const hasOnOpenImage = Boolean(onOpenImage);
+  const hasLoadLocalImage = Boolean(loadLocalImage);
+  const hasLoadLocalVideo = Boolean(loadLocalVideo);
+  const hasMentionContext = Boolean(mentionContext);
+
+  const stableOnOpenImage = useMemo(
+    () =>
+      hasOnOpenImage
+        ? (image: MarkdownOpenedImage) => {
+            handlersRef.current.onOpenImage?.(image);
+          }
+        : undefined,
+    [hasOnOpenImage],
+  );
+
+  const stableLoadLocalImage = useMemo<LocalMarkdownImageLoader | undefined>(
+    () =>
+      hasLoadLocalImage
+        ? (target, base) => handlersRef.current.loadLocalImage!(target, base)
+        : undefined,
+    [hasLoadLocalImage],
+  );
+
+  const stableLoadLocalVideo = useMemo<LocalMarkdownVideoLoader | undefined>(
+    () =>
+      hasLoadLocalVideo
+        ? (target, base) => handlersRef.current.loadLocalVideo!(target, base)
+        : undefined,
+    [hasLoadLocalVideo],
+  );
 
   const remarkPlugins = useMemo(
     () =>
@@ -1004,308 +1410,40 @@ export const MarkdownView: React.FC<MarkdownViewProps> = React.memo(({
     return plugins;
   }, [isUserBubble, mentionContext]);
 
-  const renderImage = useCallback(
-    ({
-      src,
-      alt,
-      title,
-      width,
-      height,
-      className,
-      style,
-    }: React.ImgHTMLAttributes<HTMLImageElement>) => {
-      const normalizedSrc = typeof src === "string" ? src : undefined;
-      if (isVideoPathOrUrl(normalizedSrc)) {
-        return (
-          <MarkdownVideo
-            src={normalizedSrc}
-            alt={alt}
-            title={title}
-            width={width}
-            height={height}
-            className={className}
-            style={style}
-            baseFilePath={baseFilePath}
-            imageReloadVersion={imageReloadVersion}
-            videoCache={videoCache}
-            loadLocalVideo={loadLocalVideo}
-            locale={locale}
-          />
-        );
-      }
-      return (
-        <MarkdownImage
-          src={normalizedSrc}
-          alt={alt}
-          title={title}
-          width={width}
-          height={height}
-          className={className}
-          style={style}
-          baseFilePath={baseFilePath}
-          onOpenImage={onOpenImage}
-          imageReloadVersion={imageReloadVersion}
-          imageCache={imageCache}
-          loadLocalImage={loadLocalImage}
-          locale={locale}
-        />
-      );
-    },
-    [
+  const contextValue = useMemo<MarkdownRenderContextValue>(
+    () => ({
+      locale,
+      isUserBubble,
       baseFilePath,
-      onOpenImage,
+      headingIdPrefix,
       imageReloadVersion,
       imageCache,
-      loadLocalImage,
       videoCache,
-      loadLocalVideo,
+      hasOnOpenMarkdownFile,
+      hasOnOpenImage,
+      hasMentionContext,
+      handlersRef,
+      slugCountsRef,
+      stableOnOpenImage,
+      stableLoadLocalImage,
+      stableLoadLocalVideo,
+    }),
+    [
       locale,
+      isUserBubble,
+      baseFilePath,
+      headingIdPrefix,
+      imageReloadVersion,
+      imageCache,
+      videoCache,
+      hasOnOpenMarkdownFile,
+      hasOnOpenImage,
+      hasMentionContext,
+      stableOnOpenImage,
+      stableLoadLocalImage,
+      stableLoadLocalVideo,
     ],
   );
-
-  const renderVideo = useCallback(
-    ({
-      src,
-      title,
-      poster,
-      loop,
-      muted,
-      width,
-      height,
-      className,
-      style,
-      children,
-    }: React.VideoHTMLAttributes<HTMLVideoElement>) => {
-      const resolvedSrc =
-        (typeof src === "string" && src.trim() ? src : undefined) ??
-        extractVideoSourceFromChildren(children);
-      return (
-        <MarkdownVideo
-          src={resolvedSrc}
-          alt={title}
-          title={title}
-          poster={poster}
-          loop={loop}
-          muted={muted}
-          width={width}
-          height={height}
-          className={className}
-          style={style}
-          baseFilePath={baseFilePath}
-          imageReloadVersion={imageReloadVersion}
-          videoCache={videoCache}
-          loadLocalVideo={loadLocalVideo}
-          locale={locale}
-        />
-      );
-    },
-    [baseFilePath, imageReloadVersion, videoCache, loadLocalVideo, locale],
-  );
-
-  const renderSource = useCallback(
-    ({ srcSet, media, type, sizes }: React.SourceHTMLAttributes<HTMLSourceElement>) => (
-      <MarkdownPictureSource
-        srcSet={srcSet}
-        media={media}
-        type={type}
-        sizes={sizes}
-        baseFilePath={baseFilePath}
-        imageReloadVersion={imageReloadVersion}
-        imageCache={imageCache}
-        loadLocalImage={loadLocalImage}
-      />
-    ),
-    [baseFilePath, imageReloadVersion, imageCache, loadLocalImage],
-  );
-
-  const markdownComponents = useMemo<
-    NonNullable<React.ComponentProps<typeof ReactMarkdown>["components"]>
-  >(() => {
-    const makeHeading = (Tag: "h1" | "h2" | "h3" | "h4" | "h5" | "h6") => {
-      return ({ children }: { children?: React.ReactNode }) => {
-        const slug = uniqueSlug(extractNodeText(children), slugCountsRef.current);
-        const id = headingIdPrefix ? `${headingIdPrefix}${slug}` : undefined;
-        return <Tag id={id}>{children}</Tag>;
-      };
-    };
-
-    return {
-      h1: makeHeading("h1"),
-      h2: makeHeading("h2"),
-      h3: makeHeading("h3"),
-      h4: makeHeading("h4"),
-      h5: makeHeading("h5"),
-      h6: makeHeading("h6"),
-      img: renderImage,
-      video: renderVideo,
-      source: renderSource,
-      span(props) {
-        const rawProps = props as React.HTMLAttributes<HTMLSpanElement> & {
-          node?: unknown;
-          "data-conductor-mention-kind"?: string;
-          "data-conductor-task-id"?: string;
-          "data-conductor-project-color"?: string;
-          "data-conductor-mention-title"?: string;
-        };
-        const mentionKind = rawProps["data-conductor-mention-kind"];
-        if (mentionKind === "task" && mentionContext) {
-          const taskId = rawProps["data-conductor-task-id"] ?? "";
-          const title = rawProps["data-conductor-mention-title"];
-          return (
-            <button
-              type="button"
-              onClick={() => mentionContext.onOpenTask(taskId)}
-              title={title}
-              className="inline-flex items-center px-1.5 py-0.2 mx-0.2 rounded-md font-mono text-[12.5px] font-semibold bg-indigo-500/20 text-indigo-700 dark:text-indigo-200 hover:bg-indigo-500/30 transition-colors cursor-pointer align-baseline"
-            >
-              {props.children}
-            </button>
-          );
-        }
-        if (mentionKind === "project") {
-          const colorHex = rawProps["data-conductor-project-color"];
-          const title = rawProps["data-conductor-mention-title"];
-          return (
-            <span
-              title={title}
-              className="inline-flex items-center px-1.5 py-0.2 mx-0.2 rounded-md font-medium text-[13px] align-baseline"
-              style={
-                colorHex
-                  ? {
-                      backgroundColor: `${colorHex}24`,
-                      color: colorHex,
-                    }
-                  : undefined
-              }
-            >
-              {props.children}
-            </span>
-          );
-        }
-        if (mentionKind === "unresolved") {
-          return (
-            <span className="inline-flex items-center px-1.5 py-0.2 mx-0.2 rounded-md font-mono text-[12.5px] bg-zinc-500/15 text-zinc-700 dark:text-zinc-300 align-baseline">
-              {props.children}
-            </span>
-          );
-        }
-        const { node: _node, ...rest } = rawProps;
-        return <span {...rest} />;
-      },
-      a({ href, children }) {
-        const classified = classifyLinkHref(href, baseFilePath);
-        const isLocalMd = classified.kind === "markdown" && Boolean(onOpenMarkdownFile);
-        const isLocalHtml = classified.kind === "localHtml";
-        const isLocalImage = classified.kind === "image" && Boolean(onOpenImage);
-        const linkTitle = isLocalMd
-          ? t(locale, "markdown.openInViewerTitle")
-          : isLocalHtml
-            ? t(locale, "markdown.openHtmlInBrowserTitle")
-            : isLocalImage
-              ? t(locale, "markdown.imageZoomTitle")
-              : undefined;
-
-        return (
-          <a
-            href={href}
-            title={linkTitle}
-            onClick={(e) => {
-              handleMarkdownLinkClick(e, {
-                href,
-                baseFilePath,
-                linkText: extractNodeText(children),
-                headingIdPrefix,
-                onOpenUrl,
-                onOpenMarkdownFile,
-                onOpenImage,
-                onScrollToHeading,
-                imageCache,
-              });
-            }}
-          >
-            {isLocalMd && (
-              <FileText
-                className={`inline-block w-3.5 h-3.5 mr-1 -mt-0.5 align-middle ${
-                  isUserBubble ? "text-current" : "text-indigo-500"
-                }`}
-              />
-            )}
-            {isLocalHtml && (
-              <Globe
-                className={`inline-block w-3.5 h-3.5 mr-1 -mt-0.5 align-middle ${
-                  isUserBubble ? "text-current" : "text-indigo-500"
-                }`}
-              />
-            )}
-            {isLocalImage && (
-              <ImageIcon
-                className={`inline-block w-3.5 h-3.5 mr-1 -mt-0.5 align-middle ${
-                  isUserBubble ? "text-current" : "text-indigo-500"
-                }`}
-              />
-            )}
-            {children}
-          </a>
-        );
-      },
-      table({ children }) {
-        return (
-          <div className="conductor-md-table-wrap">
-            <table>{children}</table>
-          </div>
-        );
-      },
-      pre({ children }) {
-        const childArray = React.Children.toArray(children);
-        const firstChild =
-          childArray.length === 1 && React.isValidElement<{
-            className?: string;
-            children?: React.ReactNode;
-          }>(childArray[0])
-            ? childArray[0]
-            : null;
-
-        if (!firstChild || firstChild.type !== "code") {
-          return (
-            <pre
-              className={`${
-                isUserBubble
-                  ? "my-2 border-indigo-500/20 dark:border-indigo-400/25 bg-white/85 dark:bg-[#121520]/90 text-zinc-900 dark:text-zinc-100"
-                  : "my-2.5 border-zinc-200/80 dark:border-zinc-800 bg-zinc-50 dark:bg-[#14171f]"
-              } overflow-x-auto p-3 rounded-lg border text-[12.5px] leading-relaxed font-mono select-text`}
-            >
-              {children}
-            </pre>
-          );
-        }
-
-        const className = firstChild.props?.className ?? "";
-        const match = /language-([^\s]+)/.exec(className);
-        const language = match?.[1] ?? "";
-        const code = extractNodeText(firstChild.props?.children).replace(/\n$/, "");
-
-        if (isMermaidLanguage(language)) {
-          return <MermaidBlock code={code} locale={locale} />;
-        }
-
-        return <CodeBlock language={language} code={code} isUserBubble={isUserBubble} />;
-      },
-    };
-  }, [
-    headingIdPrefix,
-    renderImage,
-    renderVideo,
-    renderSource,
-    mentionContext,
-    baseFilePath,
-    onOpenMarkdownFile,
-    onOpenImage,
-    imageCache,
-    locale,
-    onOpenUrl,
-    onScrollToHeading,
-    isUserBubble,
-  ]);
 
   const variantClass =
     variant === "document"
@@ -1319,20 +1457,29 @@ export const MarkdownView: React.FC<MarkdownViewProps> = React.memo(({
     [content, isUserBubble],
   );
 
+  const renderedMarkdown = useMemo(
+    () => (
+      <ReactMarkdown
+        remarkPlugins={remarkPlugins}
+        rehypePlugins={rehypePlugins}
+        urlTransform={conductorUrlTransform}
+        components={STABLE_MARKDOWN_COMPONENTS}
+      >
+        {normalizedContent}
+      </ReactMarkdown>
+    ),
+    [normalizedContent, remarkPlugins, rehypePlugins, headingIdPrefix],
+  );
+
   return (
     <div
       className={`conductor-markdown ${variantClass} select-text ${
         isUserBubble ? "text-zinc-900 dark:text-zinc-100" : "text-zinc-800 dark:text-zinc-100"
       }`}
     >
-      <ReactMarkdown
-        remarkPlugins={remarkPlugins}
-        rehypePlugins={rehypePlugins}
-        urlTransform={conductorUrlTransform}
-        components={markdownComponents}
-      >
-        {normalizedContent}
-      </ReactMarkdown>
+      <MarkdownRenderContext.Provider value={contextValue}>
+        {renderedMarkdown}
+      </MarkdownRenderContext.Provider>
     </div>
   );
 });

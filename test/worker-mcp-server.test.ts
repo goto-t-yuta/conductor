@@ -127,15 +127,28 @@ describe("LocalMCPServer /mcp vs /mcp/worker isolation and Worker MCP E2E", () =
       { jsonrpc: "2.0", id: 2, method: "tools/list" },
     );
     expect(workerList.status).toBe(200);
-    const workerToolNames = (
-      (workerList.body.result as { tools: Array<{ name: string }> }).tools
-    ).map((t) => t.name);
+    const workerTools = (
+      workerList.body.result as {
+        tools: Array<{
+          name: string;
+          inputSchema: {
+            properties?: Record<string, { items?: { properties?: Record<string, unknown> } }>;
+          };
+        }>;
+      }
+    ).tools;
+    const workerToolNames = workerTools.map((t) => t.name);
     expect(workerToolNames.sort()).toEqual([
       "cancel_subagent",
       "get_subagent_status",
       "spawn_subagents",
       "wait_subagents",
     ]);
+    const spawnTool = workerTools.find((t) => t.name === "spawn_subagents")!;
+    const spawnItemProps = spawnTool.inputSchema.properties?.subagents?.items?.properties ?? {};
+    expect("timeout_sec" in spawnItemProps).toBe(false);
+    const waitTool = workerTools.find((t) => t.name === "wait_subagents")!;
+    expect("timeout_sec" in (waitTool.inputSchema.properties ?? {})).toBe(true);
 
     // 3. Invalid or wrong-generation worker token on /mcp/worker returns HTTP 403
     const badGenUrl = server.getWorkerUrl({

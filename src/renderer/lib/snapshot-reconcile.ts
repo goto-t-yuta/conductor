@@ -6,20 +6,31 @@ import type {
   ChatAttachment,
   ChatMessage,
   ChatMessageMentionRef,
+  ChatMessageUsage,
   ChatSessionSummary,
+  ChatSessionUsageCompact,
+  ChatSessionUsageSummary,
+  ChatTurnUsageEntry,
+  InboxItem,
   ModelOption,
   Project,
   ProviderQuotaSnapshot,
   ProviderQuotasMap,
   ProviderStatus,
   RemoteAccessStatus,
+  ScheduledJob,
   SubagentGuardrailConfig,
+  TailnetDiscoveredPeer,
+  TailnetNodeView,
+  TailnetStateSnapshot,
+  TaskPendingUserAction,
   TaskSubagentRun,
   TaskSubagentSummaryCounts,
   ToolActivityChip,
   UsageBudgetSettings,
   UsageRecord,
   WorkerActivityEntry,
+  WorkerProgressEntry,
 } from "../../shared/types.js";
 
 function areStringArraysEqual(
@@ -115,6 +126,108 @@ function areMentionRefsEqual(
   return true;
 }
 
+function areChatMessageUsageEqual(
+  a: ChatMessageUsage | undefined,
+  b: ChatMessageUsage | undefined,
+): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return (
+    a.model === b.model &&
+    a.inputTokens === b.inputTokens &&
+    a.cachedInputTokens === b.cachedInputTokens &&
+    a.cacheCreationInputTokens === b.cacheCreationInputTokens &&
+    a.outputTokens === b.outputTokens &&
+    a.reasoningTokens === b.reasoningTokens &&
+    a.totalInputTokens === b.totalInputTokens &&
+    a.totalTokens === b.totalTokens &&
+    a.cacheHitRate === b.cacheHitRate &&
+    a.costUsd === b.costUsd &&
+    a.isEstimated === b.isEstimated &&
+    a.isLive === b.isLive
+  );
+}
+
+function areChatSessionUsageCompactEqual(
+  a: ChatSessionUsageCompact | undefined,
+  b: ChatSessionUsageCompact | undefined,
+): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return (
+    a.measuredTurnCount === b.measuredTurnCount &&
+    a.totalAssistantTurnCount === b.totalAssistantTurnCount &&
+    a.totalInputTokens === b.totalInputTokens &&
+    a.cachedInputTokens === b.cachedInputTokens &&
+    a.outputTokens === b.outputTokens &&
+    a.totalTokens === b.totalTokens &&
+    a.cacheHitRate === b.cacheHitRate &&
+    a.hasLiveUsage === b.hasLiveUsage
+  );
+}
+
+function areChatTurnUsageEntriesEqual(
+  a: readonly ChatTurnUsageEntry[],
+  b: readonly ChatTurnUsageEntry[],
+): boolean {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    const x = a[i];
+    const y = b[i];
+    if (x === y) continue;
+    if (
+      x.messageId !== y.messageId ||
+      x.turnIndex !== y.turnIndex ||
+      x.createdAt !== y.createdAt ||
+      x.provider !== y.provider ||
+      x.model !== y.model ||
+      x.inputTokens !== y.inputTokens ||
+      x.cachedInputTokens !== y.cachedInputTokens ||
+      x.cacheCreationInputTokens !== y.cacheCreationInputTokens ||
+      x.uncachedInputTokens !== y.uncachedInputTokens ||
+      x.totalInputTokens !== y.totalInputTokens ||
+      x.outputTokens !== y.outputTokens ||
+      x.reasoningTokens !== y.reasoningTokens ||
+      x.totalTokens !== y.totalTokens ||
+      x.cacheHitRate !== y.cacheHitRate ||
+      x.costUsd !== y.costUsd ||
+      x.isEstimated !== y.isEstimated ||
+      x.isLive !== y.isLive
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function areChatSessionUsageSummariesEqual(
+  a: ChatSessionUsageSummary | undefined,
+  b: ChatSessionUsageSummary | undefined,
+): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return (
+    a.measuredTurnCount === b.measuredTurnCount &&
+    a.totalAssistantTurnCount === b.totalAssistantTurnCount &&
+    a.unmeasuredTurnCount === b.unmeasuredTurnCount &&
+    a.inputTokens === b.inputTokens &&
+    a.cachedInputTokens === b.cachedInputTokens &&
+    a.cacheCreationInputTokens === b.cacheCreationInputTokens &&
+    a.uncachedInputTokens === b.uncachedInputTokens &&
+    a.totalInputTokens === b.totalInputTokens &&
+    a.outputTokens === b.outputTokens &&
+    a.reasoningTokens === b.reasoningTokens &&
+    a.totalTokens === b.totalTokens &&
+    a.cacheHitRate === b.cacheHitRate &&
+    a.costUsd === b.costUsd &&
+    a.hasEstimatedCost === b.hasEstimatedCost &&
+    a.hasExactCost === b.hasExactCost &&
+    a.hasLiveUsage === b.hasLiveUsage &&
+    areChatTurnUsageEntriesEqual(a.recentTurns, b.recentTurns)
+  );
+}
+
 export function areChatMessagesEqual(a: ChatMessage, b: ChatMessage): boolean {
   if (a === b) return true;
   return (
@@ -124,12 +237,14 @@ export function areChatMessagesEqual(a: ChatMessage, b: ChatMessage): boolean {
     a.text === b.text &&
     a.reasoningSummary === b.reasoningSummary &&
     a.relatedTaskId === b.relatedTaskId &&
+    a.taskEventKind === b.taskEventKind &&
     a.replyToMessageId === b.replyToMessageId &&
     a.replyToSnippet === b.replyToSnippet &&
     a.responderThreadId === b.responderThreadId &&
     a.responderTurnId === b.responderTurnId &&
     a.isStreaming === b.isStreaming &&
     a.createdAt === b.createdAt &&
+    areChatMessageUsageEqual(a.usage, b.usage) &&
     areToolChipsEqual(a.toolChips, b.toolChips) &&
     areAttachmentsEqual(a.attachments, b.attachments) &&
     areMentionRefsEqual(a.mentions, b.mentions) &&
@@ -246,14 +361,44 @@ function areSubagentGuardrailsEqual(
     a.maxConcurrentGlobal === b.maxConcurrentGlobal &&
     a.maxTotalSpawnsPerTask === b.maxTotalSpawnsPerTask &&
     a.maxNestingDepth === b.maxNestingDepth &&
-    a.defaultTimeoutMs === b.defaultTimeoutMs &&
-    a.maxTimeoutMs === b.maxTimeoutMs &&
     a.inactivityTimeoutMs === b.inactivityTimeoutMs &&
     a.taskBudgetSoftWarnUsd === b.taskBudgetSoftWarnUsd &&
     a.taskBudgetHardCapUsd === b.taskBudgetHardCapUsd &&
     a.taskTokenHardCap === b.taskTokenHardCap &&
     a.defaultModelTier === b.defaultModelTier
   );
+}
+
+function arePendingUserActionsEqual(
+  a: TaskPendingUserAction | null | undefined,
+  b: TaskPendingUserAction | null | undefined,
+): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return (
+    a.summary === b.summary &&
+    a.details === b.details &&
+    a.kind === b.kind &&
+    a.resumeHint === b.resumeHint &&
+    a.requestedAt === b.requestedAt
+  );
+}
+
+function areProgressMessagesEqual(
+  a: readonly WorkerProgressEntry[] | undefined,
+  b: readonly WorkerProgressEntry[] | undefined,
+): boolean {
+  if (a === b) return true;
+  if (!a || !b) return (a?.length ?? 0) === (b?.length ?? 0);
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    const x = a[i];
+    const y = b[i];
+    if (x.id !== y.id || x.text !== y.text || x.timestamp !== y.timestamp) {
+      return false;
+    }
+  }
+  return true;
 }
 
 export function areAgentTasksEqual(a: AgentTask, b: AgentTask): boolean {
@@ -278,6 +423,7 @@ export function areAgentTasksEqual(a: AgentTask, b: AgentTask): boolean {
     a.activeTurnId === b.activeTurnId &&
     a.previewURL === b.previewURL &&
     a.latestOutput === b.latestOutput &&
+    a.finalReport === b.finalReport &&
     a.worktreePath === b.worktreePath &&
     a.worktreeBranch === b.worktreeBranch &&
     a.baseBranch === b.baseBranch &&
@@ -293,9 +439,11 @@ export function areAgentTasksEqual(a: AgentTask, b: AgentTask): boolean {
     a.createdAt === b.createdAt &&
     a.updatedAt === b.updatedAt &&
     areStringArraysEqual(a.conflictFiles, b.conflictFiles) &&
+    areProgressMessagesEqual(a.progressMessages, b.progressMessages) &&
     areActivitiesEqual(a.activities, b.activities) &&
     areSubagentsEqual(a.subagents, b.subagents) &&
-    areSubagentSummaryEqual(a.subagentSummary, b.subagentSummary)
+    areSubagentSummaryEqual(a.subagentSummary, b.subagentSummary) &&
+    arePendingUserActionsEqual(a.pendingUserAction, b.pendingUserAction)
   );
 }
 
@@ -338,7 +486,8 @@ function areChatSessionSummariesEqual(a: ChatSessionSummary, b: ChatSessionSumma
     a.messageCount === b.messageCount &&
     a.createdAt === b.createdAt &&
     a.updatedAt === b.updatedAt &&
-    a.provider === b.provider
+    a.provider === b.provider &&
+    areChatSessionUsageCompactEqual(a.usageSummary, b.usageSummary)
   );
 }
 
@@ -366,6 +515,8 @@ function areUsageRecordsEqual(a: UsageRecord, b: UsageRecord): boolean {
     a.projectName === b.projectName &&
     a.taskId === b.taskId &&
     a.subagentId === b.subagentId &&
+    a.chatSessionId === b.chatSessionId &&
+    a.messageId === b.messageId &&
     a.inputTokens === b.inputTokens &&
     a.cachedInputTokens === b.cachedInputTokens &&
     a.cacheCreationInputTokens === b.cacheCreationInputTokens &&
@@ -473,6 +624,90 @@ function areRemoteAccessEqual(
   );
 }
 
+function areTailnetNodeViewsEqual(a: TailnetNodeView, b: TailnetNodeView): boolean {
+  if (a === b) return true;
+  return (
+    a.id === b.id &&
+    a.label === b.label &&
+    a.host === b.host &&
+    a.port === b.port &&
+    a.scheme === b.scheme &&
+    a.baseUrl === b.baseUrl &&
+    a.hostKind === b.hostKind &&
+    a.isTailnetBoundary === b.isTailnetBoundary &&
+    a.allowNonTailnet === b.allowNonTailnet &&
+    a.hasToken === b.hasToken &&
+    a.tokenMasked === b.tokenMasked &&
+    a.tailscaleIp === b.tailscaleIp &&
+    a.magicDnsName === b.magicDnsName &&
+    a.hostname === b.hostname &&
+    a.os === b.os &&
+    a.addedAt === b.addedAt &&
+    a.updatedAt === b.updatedAt &&
+    a.lastConnectedAt === b.lastConnectedAt &&
+    a.health.state === b.health.state &&
+    a.health.checkedAt === b.health.checkedAt &&
+    a.health.latencyMs === b.health.latencyMs &&
+    a.health.service === b.health.service &&
+    a.health.version === b.health.version &&
+    a.health.hostname === b.health.hostname &&
+    a.health.tailscaleIp === b.health.tailscaleIp &&
+    a.health.magicDnsName === b.health.magicDnsName &&
+    a.health.authenticated === b.health.authenticated &&
+    a.health.error === b.health.error &&
+    a.health.capabilities?.terminalWs === b.health.capabilities?.terminalWs &&
+    a.health.capabilities?.browserProxy === b.health.capabilities?.browserProxy
+  );
+}
+
+function areTailnetPeersEqual(a: TailnetDiscoveredPeer, b: TailnetDiscoveredPeer): boolean {
+  if (a === b) return true;
+  return (
+    a.id === b.id &&
+    a.hostName === b.hostName &&
+    a.dnsName === b.dnsName &&
+    a.tailscaleIp === b.tailscaleIp &&
+    a.tailscaleIpv6 === b.tailscaleIpv6 &&
+    a.os === b.os &&
+    a.online === b.online &&
+    a.active === b.active &&
+    a.relay === b.relay &&
+    a.alreadyRegistered === b.alreadyRegistered &&
+    a.registeredNodeId === b.registeredNodeId
+  );
+}
+
+function areTailnetStateEqual(
+  a: TailnetStateSnapshot | undefined,
+  b: TailnetStateSnapshot | undefined,
+): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  if (
+    a.activeNodeId !== b.activeNodeId ||
+    a.activeNodeLabel !== b.activeNodeLabel ||
+    a.activeNodeUrl !== b.activeNodeUrl ||
+    a.isRemote !== b.isRemote ||
+    a.connectionState !== b.connectionState ||
+    a.connectionError !== b.connectionError ||
+    a.localHostname !== b.localHostname ||
+    a.localTailscaleIp !== b.localTailscaleIp ||
+    a.localMagicDnsName !== b.localMagicDnsName ||
+    a.lastDiscoveryAt !== b.lastDiscoveryAt ||
+    a.nodes.length !== b.nodes.length ||
+    a.discoveredPeers.length !== b.discoveredPeers.length
+  ) {
+    return false;
+  }
+  for (let i = 0; i < a.nodes.length; i += 1) {
+    if (!areTailnetNodeViewsEqual(a.nodes[i], b.nodes[i])) return false;
+  }
+  for (let i = 0; i < a.discoveredPeers.length; i += 1) {
+    if (!areTailnetPeersEqual(a.discoveredPeers[i], b.discoveredPeers[i])) return false;
+  }
+  return true;
+}
+
 function reconcileKeyedArray<T extends { id: string }>(
   prev: T[],
   next: T[],
@@ -561,6 +796,58 @@ function reconcileProviders(
  * top-level arrays preserve referential identity (preventing unnecessary React
  * re-renders and Markdown/Mermaid re-parsing across untouched history items).
  */
+function areInboxItemsEqual(a: InboxItem, b: InboxItem): boolean {
+  if (a === b) return true;
+  return (
+    a.id === b.id &&
+    a.sourceKey === b.sourceKey &&
+    a.source === b.source &&
+    a.title === b.title &&
+    a.summary === b.summary &&
+    a.priority === b.priority &&
+    a.status === b.status &&
+    a.sender === b.sender &&
+    a.channel === b.channel &&
+    a.dueAt === b.dueAt &&
+    a.sourceUrl === b.sourceUrl &&
+    a.suggestedPrompt === b.suggestedPrompt &&
+    a.suggestedProjectId === b.suggestedProjectId &&
+    a.suggestedProjectName === b.suggestedProjectName &&
+    a.relatedTaskId === b.relatedTaskId &&
+    a.scheduledJobId === b.scheduledJobId &&
+    a.createdAt === b.createdAt &&
+    a.updatedAt === b.updatedAt &&
+    a.lastSeenAt === b.lastSeenAt &&
+    areStringArraysEqual(a.tags, b.tags)
+  );
+}
+
+function areScheduledJobsEqual(a: ScheduledJob, b: ScheduledJob): boolean {
+  if (a === b) return true;
+  return (
+    a.id === b.id &&
+    a.name === b.name &&
+    a.description === b.description &&
+    a.enabled === b.enabled &&
+    a.scheduleKind === b.scheduleKind &&
+    a.intervalMinutes === b.intervalMinutes &&
+    a.cronExpression === b.cronExpression &&
+    a.prompt === b.prompt &&
+    a.projectId === b.projectId &&
+    a.provider === b.provider &&
+    a.model === b.model &&
+    a.lastRunAt === b.lastRunAt &&
+    a.nextRunAt === b.nextRunAt &&
+    a.lastStatus === b.lastStatus &&
+    a.lastError === b.lastError &&
+    a.lastOutputSummary === b.lastOutputSummary &&
+    a.lastItemsUpserted === b.lastItemsUpserted &&
+    a.runCount === b.runCount &&
+    a.createdAt === b.createdAt &&
+    a.updatedAt === b.updatedAt
+  );
+}
+
 export function reconcileAppSnapshot(
   prev: AppSnapshot | null,
   next: AppSnapshot,
@@ -587,6 +874,12 @@ export function reconcileAppSnapshot(
     : next.scanRoots;
   const tasks = reconcileKeyedArray(prev.tasks, next.tasks, areAgentTasksEqual);
   const messages = reconcileKeyedArray(prev.messages, next.messages, areChatMessagesEqual);
+  const activeChatUsage = areChatSessionUsageSummariesEqual(
+    prev.activeChatUsage,
+    next.activeChatUsage,
+  )
+    ? prev.activeChatUsage
+    : next.activeChatUsage;
   const chatSessions = reconcileKeyedArray(
     prev.chatSessions,
     next.chatSessions,
@@ -602,6 +895,9 @@ export function reconcileAppSnapshot(
   const remoteAccess = areRemoteAccessEqual(prev.remoteAccess, next.remoteAccess)
     ? prev.remoteAccess
     : next.remoteAccess;
+  const tailnet = areTailnetStateEqual(prev.tailnet, next.tailnet)
+    ? prev.tailnet
+    : next.tailnet;
   const usageRecords =
     prev.usageRecords && next.usageRecords
       ? reconcileKeyedArray(prev.usageRecords, next.usageRecords, areUsageRecordsEqual)
@@ -620,6 +916,18 @@ export function reconcileAppSnapshot(
   )
     ? prev.subagentGuardrails
     : next.subagentGuardrails;
+  const inboxItems =
+    prev.inboxItems && next.inboxItems
+      ? reconcileKeyedArray(prev.inboxItems, next.inboxItems, areInboxItemsEqual)
+      : prev.inboxItems === next.inboxItems
+        ? prev.inboxItems
+        : next.inboxItems;
+  const scheduledJobs =
+    prev.scheduledJobs && next.scheduledJobs
+      ? reconcileKeyedArray(prev.scheduledJobs, next.scheduledJobs, areScheduledJobsEqual)
+      : prev.scheduledJobs === next.scheduledJobs
+        ? prev.scheduledJobs
+        : next.scheduledJobs;
 
   const unchanged =
     prev.snapshotEpoch === next.snapshotEpoch &&
@@ -628,6 +936,7 @@ export function reconcileAppSnapshot(
     tasks === prev.tasks &&
     messages === prev.messages &&
     prev.activeChatSessionId === next.activeChatSessionId &&
+    activeChatUsage === prev.activeChatUsage &&
     chatSessions === prev.chatSessions &&
     browserTabs === prev.browserTabs &&
     prev.activeBrowserTabId === next.activeBrowserTabId &&
@@ -653,10 +962,13 @@ export function reconcileAppSnapshot(
     prev.remoteAccessPort === next.remoteAccessPort &&
     prev.remoteAccessToken === next.remoteAccessToken &&
     remoteAccess === prev.remoteAccess &&
+    tailnet === prev.tailnet &&
     usageRecords === prev.usageRecords &&
     usageBudgets === prev.usageBudgets &&
     providerQuotas === prev.providerQuotas &&
     subagentGuardrails === prev.subagentGuardrails &&
+    inboxItems === prev.inboxItems &&
+    scheduledJobs === prev.scheduledJobs &&
     prev.lastErrorBanner === next.lastErrorBanner;
 
   if (unchanged) {
@@ -669,14 +981,18 @@ export function reconcileAppSnapshot(
     scanRoots,
     tasks,
     messages,
+    activeChatUsage,
     chatSessions,
     browserTabs,
     providers,
     models,
     remoteAccess,
+    tailnet,
     usageRecords,
     usageBudgets,
     providerQuotas,
     subagentGuardrails,
+    inboxItems,
+    scheduledJobs,
   };
 }

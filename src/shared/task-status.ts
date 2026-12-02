@@ -68,6 +68,20 @@ export function requiresLandBeforeDone(
 }
 
 /**
+ * Returns true when a non-running task is in `landStatus === "error"`, meaning
+ * clicking Done from the UI should invoke backend re-evaluation (auto-syncing
+ * already-merged/no-diff worktrees or retrying local Land if the parent repo
+ * is now clean) instead of staying statically disabled.
+ */
+export function canRecheckAndMarkDoneFromUi(
+  task?: MarkTaskDoneGuardInput | null,
+): boolean {
+  if (!task) return false;
+  if (task.status === "running" || task.hasActiveWorker) return false;
+  return task.landStatus === "error";
+}
+
+/**
  * Returns the user-facing reason why the task cannot currently be marked `done`,
  * or `null` if transitioning to `done` is allowed.
  *

@@ -14,7 +14,7 @@ export function getQuickStatusTransition(
   status: AgentTaskStatus,
   locale: UiLocale = "ja",
 ): QuickStatusTransition | null {
-  if (status === "running") {
+  if (status === "running" || status === "needs_input") {
     return null;
   }
   if (status === "done") {
@@ -99,6 +99,9 @@ export function formatCompletedCountBadge(
 }
 
 export function getTaskCardSubtitle(task: AgentTask): string | null {
+  if (task.status === "needs_input") {
+    return task.pendingUserAction?.summary || task.currentStep || task.summary || null;
+  }
   if (task.status === "done") {
     return task.summary || task.currentStep || null;
   }
@@ -114,7 +117,36 @@ export const DEFAULT_TASK_GROUP_BY_PROJECT = true;
 export const COLLAPSED_PROJECT_GROUPS_STORAGE_KEY = "conductor:taskSidebarCollapsedProjectGroups";
 export const UNASSIGNED_PROJECT_GROUP_KEY = "__unassigned__";
 
+export const MAX_QUICK_FILTER_PROJECTS = 3;
+export const MAX_QUICK_FILTER_PROJECTS_WITHOUT_OVERFLOW = 4;
+export const MAX_QUICK_FILTER_PROJECTS_WITH_NEEDS_INPUT = 2;
+export const MAX_QUICK_FILTER_PROJECTS_WITH_NEEDS_INPUT_WITHOUT_OVERFLOW = 3;
+
 export type TaskSidebarSection = "active" | "completed";
+
+export interface ProjectFilterEntry {
+  project: Project;
+  activeCount: number;
+  needsInputCount: number;
+  runningCount: number;
+  needsReviewCount: number;
+  doneCount: number;
+  totalCount: number;
+  latestTaskUpdatedAtMs: number;
+  lastActiveAtMs: number;
+}
+
+export interface ProjectFilterCatalog {
+  withTasks: ProjectFilterEntry[];
+  withoutTasks: ProjectFilterEntry[];
+}
+
+export interface QuickFilterPartition {
+  visible: ProjectFilterEntry[];
+  overflow: ProjectFilterEntry[];
+  overflowCount: number;
+  selectedEntry: ProjectFilterEntry | null;
+}
 
 export interface TaskProjectGroup {
   groupKey: string;
@@ -122,6 +154,7 @@ export interface TaskProjectGroup {
   projectId: string | null;
   colorHex: string;
   tasks: AgentTask[];
+  needsInputCount: number;
   runningCount: number;
   needsReviewCount: number;
   queuedCount: number;
@@ -180,6 +213,7 @@ function parseTaskTimestampMs(task: AgentTask): number {
 }
 
 function getProjectGroupPriorityTier(group: TaskProjectGroup): number {
+  if (group.needsInputCount > 0) return 4;
   if (group.runningCount > 0) return 3;
   if (group.needsReviewCount > 0) return 2;
   if (group.queuedCount > 0 || group.failedCount > 0) return 1;
@@ -192,6 +226,9 @@ export function compareTaskProjectGroups(a: TaskProjectGroup, b: TaskProjectGrou
 
   const updatedDiff = b.latestUpdatedAtMs - a.latestUpdatedAtMs;
   if (updatedDiff !== 0) return updatedDiff;
+
+  const needsInputDiff = b.needsInputCount - a.needsInputCount;
+  if (needsInputDiff !== 0) return needsInputDiff;
 
   const runningDiff = b.runningCount - a.runningCount;
   if (runningDiff !== 0) return runningDiff;
@@ -236,6 +273,7 @@ export function groupTasksByProject(
         projectId: matchedProject?.id ?? task.projectId ?? null,
         colorHex,
         tasks: [],
+        needsInputCount: 0,
         runningCount: 0,
         needsReviewCount: 0,
         queuedCount: 0,
@@ -258,6 +296,9 @@ export function groupTasksByProject(
 
     group.tasks.push(task);
     switch (task.status) {
+      case "needs_input":
+        group.needsInputCount += 1;
+        break;
       case "running":
         group.runningCount += 1;
         break;
@@ -294,6 +335,210 @@ export function countTasksByProjectGroup(
     counts.set(key, (counts.get(key) ?? 0) + 1);
   }
   return counts;
+}
+
+function parseIsoTimestampMs(raw: string | null | undefined): number {
+  if (!raw) return 0;
+  const ms = Date.parse(raw);
+  return Number.isFinite(ms) ? ms : 0;
+}
+
+function getProjectFilterPriorityTier(entry: ProjectFilterEntry): number {
+  if (entry.needsInputCount > 0) return 5;
+  if (entry.runningCount > 0) return 4;
+  if (entry.needsReviewCount > 0) return 3;
+  if (entry.activeCount > 0) return 2;
+  if (entry.doneCount > 0) return 1;
+  return 0;
+}
+
+export function compareProjectFilterEntries(a: ProjectFilterEntry, b: ProjectFilterEntry): number {
+  const tierDiff = getProjectFilterPriorityTier(b) - getProjectFilterPriorityTier(a);
+  if (tierDiff !== 0) return tierDiff;
+
+  const updatedDiff = b.latestTaskUpdatedAtMs - a.latestTaskUpdatedAtMs;
+  if (updatedDiff !== 0) return updatedDiff;
+
+  const activeDiff = b.activeCount - a.activeCount;
+  if (activeDiff !== 0) return activeDiff;
+
+  const totalDiff = b.totalCount - a.totalCount;
+  if (totalDiff !== 0) return totalDiff;
+
+  const lastActiveDiff = b.lastActiveAtMs - a.lastActiveAtMs;
+  if (lastActiveDiff !== 0) return lastActiveDiff;
+
+  return a.project.name.localeCompare(b.project.name, undefined, { sensitivity: "base" });
+}
+
+/**
+ * Aggregates task counts and recency per project and splits projects into:
+ * - withTasks: projects that currently have >=1 task (or match selectedProjectId),
+ *   ranked by active status tier and latest task activity
+ * - withoutTasks: remaining projects ranked by recent activity then name
+ */
+export function buildProjectFilterEntries(
+  projects: readonly Project[],
+  tasks: readonly AgentTask[],
+  selectedProjectId: string | null = null,
+): ProjectFilterCatalog {
+  const statsByProjectId = new Map<
+    string,
+    {
+      activeCount: number;
+      needsInputCount: number;
+      runningCount: number;
+      needsReviewCount: number;
+      doneCount: number;
+      totalCount: number;
+      latestTaskUpdatedAtMs: number;
+    }
+  >();
+
+  for (const task of tasks) {
+    if (!task.projectId) continue;
+    let stat = statsByProjectId.get(task.projectId);
+    if (!stat) {
+      stat = {
+        activeCount: 0,
+        needsInputCount: 0,
+        runningCount: 0,
+        needsReviewCount: 0,
+        doneCount: 0,
+        totalCount: 0,
+        latestTaskUpdatedAtMs: 0,
+      };
+      statsByProjectId.set(task.projectId, stat);
+    }
+
+    stat.totalCount += 1;
+    if (task.status === "done") {
+      stat.doneCount += 1;
+    } else {
+      stat.activeCount += 1;
+      if (task.status === "needs_input") stat.needsInputCount += 1;
+      else if (task.status === "running") stat.runningCount += 1;
+      else if (task.status === "needs_review") stat.needsReviewCount += 1;
+    }
+
+    const updatedMs = parseTaskTimestampMs(task);
+    if (updatedMs > stat.latestTaskUpdatedAtMs) {
+      stat.latestTaskUpdatedAtMs = updatedMs;
+    }
+  }
+
+  const withTasks: ProjectFilterEntry[] = [];
+  const withoutTasks: ProjectFilterEntry[] = [];
+
+  for (const project of projects) {
+    const stat = statsByProjectId.get(project.id);
+    const entry: ProjectFilterEntry = {
+      project,
+      activeCount: stat?.activeCount ?? 0,
+      needsInputCount: stat?.needsInputCount ?? 0,
+      runningCount: stat?.runningCount ?? 0,
+      needsReviewCount: stat?.needsReviewCount ?? 0,
+      doneCount: stat?.doneCount ?? 0,
+      totalCount: stat?.totalCount ?? 0,
+      latestTaskUpdatedAtMs: stat?.latestTaskUpdatedAtMs ?? 0,
+      lastActiveAtMs:
+        parseIsoTimestampMs(project.lastActiveAt) || parseIsoTimestampMs(project.addedAt),
+    };
+
+    if (entry.totalCount > 0 || (selectedProjectId !== null && project.id === selectedProjectId)) {
+      withTasks.push(entry);
+    } else {
+      withoutTasks.push(entry);
+    }
+  }
+
+  withTasks.sort(compareProjectFilterEntries);
+  withoutTasks.sort(compareProjectFilterEntries);
+
+  return { withTasks, withoutTasks };
+}
+
+/**
+ * Caps visible quick-filter project pills so the sidebar filter bar stays within
+ * 1-2 compact rows even when 70+ projects have tasks, while always pinning the
+ * active selectedProjectId into the visible strip.
+ */
+export function partitionQuickFilterProjects(
+  entriesWithTasks: readonly ProjectFilterEntry[],
+  selectedProjectId: string | null,
+  options?: {
+    hasNeedsInputPill?: boolean;
+    maxVisible?: number;
+  },
+): QuickFilterPartition {
+  if (entriesWithTasks.length === 0) {
+    return { visible: [], overflow: [], overflowCount: 0, selectedEntry: null };
+  }
+
+  const hasNeedsInput = Boolean(options?.hasNeedsInputPill);
+  const noOverflowLimit = hasNeedsInput
+    ? MAX_QUICK_FILTER_PROJECTS_WITH_NEEDS_INPUT_WITHOUT_OVERFLOW
+    : MAX_QUICK_FILTER_PROJECTS_WITHOUT_OVERFLOW;
+  const withOverflowLimit = hasNeedsInput
+    ? MAX_QUICK_FILTER_PROJECTS_WITH_NEEDS_INPUT
+    : MAX_QUICK_FILTER_PROJECTS;
+
+  const visibleCap =
+    options?.maxVisible !== undefined
+      ? Math.max(1, Math.floor(options.maxVisible))
+      : entriesWithTasks.length <= noOverflowLimit
+        ? entriesWithTasks.length
+        : withOverflowLimit;
+
+  const selectedEntry = selectedProjectId
+    ? (entriesWithTasks.find((entry) => entry.project.id === selectedProjectId) ?? null)
+    : null;
+
+  let visible: ProjectFilterEntry[];
+  let overflow: ProjectFilterEntry[];
+
+  if (selectedEntry) {
+    const others = entriesWithTasks.filter((entry) => entry.project.id !== selectedEntry.project.id);
+    visible = [selectedEntry, ...others.slice(0, Math.max(0, visibleCap - 1))];
+    overflow = others.slice(Math.max(0, visibleCap - 1));
+  } else {
+    visible = entriesWithTasks.slice(0, visibleCap);
+    overflow = entriesWithTasks.slice(visibleCap);
+  }
+
+  return {
+    visible,
+    overflow,
+    overflowCount: overflow.length,
+    selectedEntry,
+  };
+}
+
+/**
+ * Filters project filter entries by whitespace-separated AND tokens across name and path.
+ */
+export function filterProjectFilterEntries(
+  withTasks: readonly ProjectFilterEntry[],
+  withoutTasks: readonly ProjectFilterEntry[],
+  query: string,
+): ProjectFilterCatalog {
+  const tokens = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
+  if (tokens.length === 0) {
+    return {
+      withTasks: [...withTasks],
+      withoutTasks: [...withoutTasks],
+    };
+  }
+
+  const matches = (entry: ProjectFilterEntry) => {
+    const haystack = `${entry.project.name}\n${entry.project.path}`.toLowerCase();
+    return tokens.every((token) => haystack.includes(token));
+  };
+
+  return {
+    withTasks: withTasks.filter(matches),
+    withoutTasks: withoutTasks.filter(matches),
+  };
 }
 
 export function parseTaskGroupByProject(raw: string | null | undefined): boolean {

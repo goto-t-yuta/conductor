@@ -5,6 +5,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -17,51 +18,41 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.CheckCircle
-import androidx.compose.material.icons.filled.ContentPaste
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Contrast
-import androidx.compose.material.icons.filled.Error
+import androidx.compose.material.icons.filled.Hub
 import androidx.compose.material.icons.filled.QrCodeScanner
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Settings
-import androidx.compose.material.icons.filled.Visibility
-import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.saveable.rememberSaveable
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.input.PasswordVisualTransformation
-import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import dev.conductor.mobile.data.ConnectionTestResult
 import dev.conductor.mobile.model.AppSnapshot
 import dev.conductor.mobile.model.AppUpdateState
-import dev.conductor.mobile.model.ConnectUriParser
 import dev.conductor.mobile.model.ConnectionConfig
 import dev.conductor.mobile.model.StreamTransportState
+import dev.conductor.mobile.model.TailnetNode
+import dev.conductor.mobile.model.TailnetNodeHealth
+import dev.conductor.mobile.model.TailnetNodeHealthState
 import dev.conductor.mobile.model.ThemeMode
 import dev.conductor.mobile.ui.components.AppUpdateCard
 import dev.conductor.mobile.ui.components.ConductorCard
+import dev.conductor.mobile.ui.components.TailnetNodeCard
 import dev.conductor.mobile.ui.components.ThemeModeSelector
 import dev.conductor.mobile.ui.components.transportStatusColor
 import dev.conductor.mobile.ui.theme.ConductorTheme
@@ -69,12 +60,15 @@ import dev.conductor.mobile.ui.theme.ConductorTheme
 @Composable
 fun SettingsScreen(
     config: ConnectionConfig,
+    tailnetNodes: List<TailnetNode>,
+    activeNodeId: String?,
+    nodeHealthById: Map<String, TailnetNodeHealth>,
+    isCheckingAllNodes: Boolean,
+    switchingNodeId: String?,
     themeMode: ThemeMode,
     transportState: StreamTransportState,
     transportDetail: String,
     snapshot: AppSnapshot?,
-    isTesting: Boolean,
-    lastTestResult: ConnectionTestResult?,
     appUpdate: AppUpdateState,
     onSelectThemeMode: (ThemeMode) -> Unit,
     onCheckForUpdates: () -> Unit,
@@ -84,33 +78,18 @@ fun SettingsScreen(
     onOpenUnknownSourcesSettings: () -> Unit,
     onOpenReleasePage: (String?) -> Unit,
     onOpenQrScanner: () -> Unit,
+    onOpenAddNode: () -> Unit,
+    onOpenEditNode: (TailnetNode) -> Unit,
+    onRequestDeleteNode: (TailnetNode) -> Unit,
+    onSelectNode: (String) -> Unit,
+    onCheckNodeHealth: (String) -> Unit,
+    onCheckAllNodesHealth: () -> Unit,
     onReconnect: () -> Unit,
-    onTestConnection: (url: String, token: String) -> Unit,
-    onSaveConfig: (url: String, token: String) -> Unit,
     onDisconnect: () -> Unit,
 ) {
     val colors = ConductorTheme.colors
-    val clipboard = LocalClipboardManager.current
-    var serverUrl by rememberSaveable { mutableStateOf(config.serverUrl) }
-    var bearerToken by rememberSaveable { mutableStateOf(config.bearerToken) }
-    var showToken by rememberSaveable { mutableStateOf(false) }
-
-    LaunchedEffect(config) {
-        serverUrl = config.serverUrl
-        bearerToken = config.bearerToken
-    }
-
-    val fieldColors = OutlinedTextFieldDefaults.colors(
-        focusedBorderColor = colors.indigo,
-        unfocusedBorderColor = colors.border,
-        focusedContainerColor = colors.surfaceSecondary,
-        unfocusedContainerColor = colors.surfaceSecondary,
-        focusedTextColor = colors.textPrimary,
-        unfocusedTextColor = colors.textPrimary,
-        focusedLabelColor = colors.indigoText,
-        unfocusedLabelColor = colors.textMuted,
-        cursorColor = colors.indigo,
-    )
+    val activeNode = activeNodeId?.let { id -> tailnetNodes.firstOrNull { it.id == id } }
+    val onlineCount = tailnetNodes.count { nodeHealthById[it.id]?.state == TailnetNodeHealthState.ONLINE }
 
     Column(
         modifier = Modifier
@@ -149,59 +128,7 @@ fun SettingsScreen(
                 .padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
-            // Appearance / Theme Switcher Card
-            ConductorCard(
-                modifier = Modifier.fillMaxWidth(),
-                cornerRadius = 14.dp,
-            ) {
-                Column(
-                    modifier = Modifier.padding(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(7.dp),
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.Contrast,
-                            contentDescription = null,
-                            tint = colors.indigo,
-                            modifier = Modifier.size(16.dp),
-                        )
-                        Text(
-                            text = "テーマ・外観",
-                            fontSize = 13.5.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = colors.textPrimary,
-                        )
-                    }
-
-                    Text(
-                        text = "デスクトップ版 Conductor と統一された配色を System / Light / Dark から選択できます。",
-                        fontSize = 12.sp,
-                        lineHeight = 17.sp,
-                        color = colors.textMuted,
-                    )
-
-                    ThemeModeSelector(
-                        selectedMode = themeMode,
-                        onSelectMode = onSelectThemeMode,
-                    )
-                }
-            }
-
-            // App Update Card (GitHub Releases standalone check + in-app APK download/install)
-            AppUpdateCard(
-                appUpdate = appUpdate,
-                onCheckForUpdates = onCheckForUpdates,
-                onDownloadAndInstall = onDownloadAndInstallUpdate,
-                onCancelDownload = onCancelUpdateDownload,
-                onInstallDownloaded = onInstallDownloadedApk,
-                onOpenUnknownSourcesSettings = onOpenUnknownSourcesSettings,
-                onOpenReleasePage = onOpenReleasePage,
-            )
-
-            // Connection Status Card
+            // Active Connection Status Card
             ConductorCard(
                 modifier = Modifier.fillMaxWidth(),
                 cornerRadius = 14.dp,
@@ -222,10 +149,12 @@ fun SettingsScreen(
                                 .background(transportStatusColor(transportState)),
                         )
                         Text(
-                            text = "接続ステータス",
-                            fontSize = 13.5.sp,
+                            text = activeNode?.label ?: "接続ステータス",
+                            fontSize = 14.sp,
                             fontWeight = FontWeight.SemiBold,
                             color = colors.textPrimary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.weight(1f),
                         )
                         val (statusText, statusBg, statusFg) = when (transportState) {
@@ -249,9 +178,45 @@ fun SettingsScreen(
                         }
                     }
 
+                    if (activeNode != null) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Text(
+                                text = activeNode.baseUrl,
+                                fontSize = 11.5.sp,
+                                fontFamily = FontFamily.Monospace,
+                                color = colors.textMuted,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f, fill = false),
+                            )
+                            Surface(
+                                color = colors.surfaceSubtle,
+                                shape = RoundedCornerShape(5.dp),
+                            ) {
+                                Text(
+                                    text = activeNode.hostKind.displayLabel,
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    color = colors.textMuted,
+                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp),
+                                )
+                            }
+                        }
+                    } else if (config.serverUrl.isNotBlank()) {
+                        Text(
+                            text = config.serverUrl,
+                            fontSize = 11.5.sp,
+                            fontFamily = FontFamily.Monospace,
+                            color = colors.textMuted,
+                        )
+                    }
+
                     Text(
                         text = transportDetail,
-                        fontSize = 13.sp,
+                        fontSize = 12.5.sp,
                         color = colors.textSecondary,
                     )
 
@@ -296,7 +261,7 @@ fun SettingsScreen(
                 }
             }
 
-            // Edit Server / Token Card
+            // Tailnet Multi-Node Management Card
             ConductorCard(
                 modifier = Modifier.fillMaxWidth(),
                 cornerRadius = 14.dp,
@@ -308,165 +273,178 @@ fun SettingsScreen(
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                    ) {
-                        Text(
-                            text = "サーバー URL / Token",
-                            fontSize = 13.5.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = colors.textPrimary,
-                        )
-                        OutlinedButton(
-                            onClick = {
-                                val clip = clipboard.getText()?.text.orEmpty()
-                                val parsed = ConnectUriParser.parse(clip)
-                                if (parsed != null) {
-                                    serverUrl = parsed.serverUrl
-                                    bearerToken = parsed.bearerToken
-                                }
-                            },
-                            shape = RoundedCornerShape(8.dp),
-                            border = BorderStroke(1.dp, colors.borderStrong),
-                        ) {
-                            Icon(
-                                Icons.Default.ContentPaste,
-                                contentDescription = null,
-                                modifier = Modifier.size(14.dp),
-                            )
-                            Spacer(modifier = Modifier.width(5.dp))
-                            Text("URI 貼付", fontSize = 11.5.sp)
-                        }
-                    }
-
-                    OutlinedButton(
-                        onClick = onOpenQrScanner,
-                        shape = RoundedCornerShape(10.dp),
-                        border = BorderStroke(1.dp, colors.indigoBorder),
-                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(7.dp),
                     ) {
                         Icon(
-                            Icons.Default.QrCodeScanner,
+                            imageVector = Icons.Default.Hub,
                             contentDescription = null,
-                            tint = colors.indigoText,
+                            tint = colors.indigo,
                             modifier = Modifier.size(17.dp),
                         )
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text(
-                            text = "QRコードをスキャンしてリンク",
-                            fontSize = 12.5.sp,
-                            color = colors.indigoText,
-                        )
-                    }
-
-                    OutlinedTextField(
-                        value = serverUrl,
-                        onValueChange = { serverUrl = it },
-                        modifier = Modifier.fillMaxWidth(),
-                        singleLine = true,
-                        shape = RoundedCornerShape(10.dp),
-                        colors = fieldColors,
-                        label = { Text("サーバー URL", fontSize = 12.sp) },
-                    )
-
-                    OutlinedTextField(
-                        value = bearerToken,
-                        onValueChange = { bearerToken = it },
-                        modifier = Modifier.fillMaxWidth(),
-                        singleLine = true,
-                        shape = RoundedCornerShape(10.dp),
-                        colors = fieldColors,
-                        label = { Text("Bearer Token", fontSize = 12.sp) },
-                        visualTransformation = if (showToken) {
-                            VisualTransformation.None
-                        } else {
-                            PasswordVisualTransformation()
-                        },
-                        trailingIcon = {
-                            IconButton(onClick = { showToken = !showToken }) {
-                                Icon(
-                                    imageVector = if (showToken) {
-                                        Icons.Default.VisibilityOff
-                                    } else {
-                                        Icons.Default.Visibility
-                                    },
-                                    contentDescription = null,
-                                    tint = colors.textMuted,
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Tailnet 接続先端末",
+                                fontSize = 13.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = colors.textPrimary,
+                            )
+                            if (tailnetNodes.isNotEmpty()) {
+                                Text(
+                                    text = "$onlineCount/${tailnetNodes.size} 台オンライン",
+                                    fontSize = 11.sp,
+                                    color = colors.textMuted,
                                 )
                             }
-                        },
-                    )
-
-                    if (lastTestResult != null) {
-                        Surface(
-                            color = if (lastTestResult.ok) colors.emeraldBg else colors.roseBg,
-                            shape = RoundedCornerShape(10.dp),
-                            border = BorderStroke(
-                                1.dp,
-                                if (lastTestResult.ok) colors.emeraldBorder else colors.roseBorder,
-                            ),
-                            modifier = Modifier.fillMaxWidth(),
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        }
+                        if (tailnetNodes.isNotEmpty()) {
+                            OutlinedButton(
+                                onClick = onCheckAllNodesHealth,
+                                enabled = !isCheckingAllNodes,
+                                shape = RoundedCornerShape(8.dp),
+                                border = BorderStroke(1.dp, colors.borderStrong),
+                                contentPadding = PaddingValues(horizontal = 9.dp, vertical = 5.dp),
                             ) {
-                                Icon(
-                                    imageVector = if (lastTestResult.ok) {
-                                        Icons.Default.CheckCircle
-                                    } else {
-                                        Icons.Default.Error
-                                    },
-                                    contentDescription = null,
-                                    tint = if (lastTestResult.ok) colors.emerald else colors.rose,
-                                    modifier = Modifier.size(16.dp),
-                                )
-                                Text(
-                                    text = lastTestResult.message,
-                                    fontSize = 12.sp,
-                                    color = if (lastTestResult.ok) colors.emeraldText else colors.roseText,
-                                )
+                                if (isCheckingAllNodes) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(12.dp),
+                                        strokeWidth = 1.8.dp,
+                                        color = colors.indigo,
+                                    )
+                                } else {
+                                    Icon(
+                                        imageVector = Icons.Default.Refresh,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(13.dp),
+                                    )
+                                }
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text("すべて確認", fontSize = 11.sp)
                             }
                         }
                     }
 
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         OutlinedButton(
-                            onClick = { onTestConnection(serverUrl, bearerToken) },
-                            enabled = !isTesting && serverUrl.isNotBlank() && bearerToken.isNotBlank(),
+                            onClick = onOpenQrScanner,
                             shape = RoundedCornerShape(10.dp),
-                            border = BorderStroke(1.dp, colors.borderStrong),
+                            border = BorderStroke(1.dp, colors.indigoBorder),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
                             modifier = Modifier.weight(1f),
                         ) {
-                            if (isTesting) {
-                                CircularProgressIndicator(
-                                    modifier = Modifier.size(15.dp),
-                                    strokeWidth = 2.dp,
-                                    color = colors.indigo,
-                                )
-                            } else {
-                                Text("接続テスト", fontSize = 12.5.sp)
-                            }
+                            Icon(
+                                Icons.Default.QrCodeScanner,
+                                contentDescription = null,
+                                tint = colors.indigoText,
+                                modifier = Modifier.size(15.dp),
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = "QR で追加",
+                                fontSize = 12.sp,
+                                color = colors.indigoText,
+                            )
                         }
 
                         Button(
-                            onClick = { onSaveConfig(serverUrl, bearerToken) },
-                            enabled = serverUrl.isNotBlank() && bearerToken.isNotBlank(),
+                            onClick = onOpenAddNode,
                             shape = RoundedCornerShape(10.dp),
                             colors = ButtonDefaults.buttonColors(
                                 containerColor = colors.indigoAction,
                                 contentColor = Color.White,
                             ),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
                             modifier = Modifier.weight(1f),
                         ) {
-                            Text("保存して再接続", fontSize = 12.5.sp)
+                            Icon(
+                                Icons.Default.Add,
+                                contentDescription = null,
+                                modifier = Modifier.size(15.dp),
+                            )
+                            Spacer(modifier = Modifier.width(5.dp))
+                            Text("端末を追加", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                        }
+                    }
+
+                    if (tailnetNodes.isEmpty()) {
+                        Surface(
+                            color = colors.surfaceSecondary,
+                            shape = RoundedCornerShape(10.dp),
+                            border = BorderStroke(1.dp, colors.borderSubtle),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text(
+                                text = "登録済みの端末がありません。QR スキャンまたは「端末を追加」から登録できます。",
+                                fontSize = 12.sp,
+                                color = colors.textMuted,
+                                modifier = Modifier.padding(12.dp),
+                            )
+                        }
+                    } else {
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            tailnetNodes.forEach { node ->
+                                TailnetNodeCard(
+                                    node = node,
+                                    health = nodeHealthById[node.id] ?: TailnetNodeHealth(),
+                                    isActive = node.id == activeNodeId,
+                                    isSwitching = switchingNodeId == node.id,
+                                    onConnect = { onSelectNode(node.id) },
+                                    onCheckHealth = { onCheckNodeHealth(node.id) },
+                                    onEdit = { onOpenEditNode(node) },
+                                    onDelete = { onRequestDeleteNode(node) },
+                                )
+                            }
                         }
                     }
                 }
             }
+
+            // Appearance / Theme Switcher Card
+            ConductorCard(
+                modifier = Modifier.fillMaxWidth(),
+                cornerRadius = 14.dp,
+            ) {
+                Column(
+                    modifier = Modifier.padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(7.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Contrast,
+                            contentDescription = null,
+                            tint = colors.indigo,
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Text(
+                            text = "テーマ・外観",
+                            fontSize = 13.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = colors.textPrimary,
+                        )
+                    }
+
+                    ThemeModeSelector(
+                        selectedMode = themeMode,
+                        onSelectMode = onSelectThemeMode,
+                    )
+                }
+            }
+
+            // App Update Card (GitHub Releases standalone check + in-app APK download/install)
+            AppUpdateCard(
+                appUpdate = appUpdate,
+                onCheckForUpdates = onCheckForUpdates,
+                onDownloadAndInstall = onDownloadAndInstallUpdate,
+                onCancelDownload = onCancelUpdateDownload,
+                onInstallDownloaded = onInstallDownloadedApk,
+                onOpenUnknownSourcesSettings = onOpenUnknownSourcesSettings,
+                onOpenReleasePage = onOpenReleasePage,
+            )
         }
     }
 }

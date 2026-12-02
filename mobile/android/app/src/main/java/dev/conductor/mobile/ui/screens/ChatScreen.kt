@@ -127,6 +127,7 @@ import dev.conductor.mobile.model.MentionSuggestion
 import dev.conductor.mobile.model.PendingImageAttachment
 import dev.conductor.mobile.model.Project
 import dev.conductor.mobile.model.StreamTransportState
+import dev.conductor.mobile.model.TailnetNode
 import dev.conductor.mobile.model.ToolActivityChip
 import dev.conductor.mobile.ui.components.ConductorCard
 import dev.conductor.mobile.ui.components.ConductorMarkdown
@@ -134,6 +135,7 @@ import dev.conductor.mobile.ui.components.CopyTextButton
 import dev.conductor.mobile.ui.components.MarkdownVariant
 import dev.conductor.mobile.ui.components.MentionBadgeChip
 import dev.conductor.mobile.ui.components.ProjectPill
+import dev.conductor.mobile.ui.components.TailnetNodeSwitcherPill
 import dev.conductor.mobile.ui.components.TaskCodeBadge
 import dev.conductor.mobile.ui.components.TaskStatusBadge
 import dev.conductor.mobile.ui.components.TaskStatusIcon
@@ -158,12 +160,15 @@ private data class ChatScrollObservation(
 @Composable
 fun ChatScreen(
     snapshot: AppSnapshot?,
+    activeNode: TailnetNode? = null,
+    nodeCount: Int = 0,
     transportState: StreamTransportState,
     composerText: String,
     selectedMentions: List<ExplicitMentionTarget>,
     pendingAttachments: List<PendingImageAttachment>,
     isProcessingImages: Boolean,
     isSending: Boolean,
+    onOpenNodeSwitcher: () -> Unit = {},
     onComposerTextChange: (String) -> Unit,
     onAddMention: (ExplicitMentionTarget) -> Unit,
     onRemoveMention: (ExplicitMentionTarget) -> Unit,
@@ -444,8 +449,11 @@ fun ChatScreen(
         // Desktop-aligned flat header: status dot + Conductor brand + provider pill + actions
         ChatHeaderBar(
             snapshot = snapshot,
+            activeNode = activeNode,
+            nodeCount = nodeCount,
             transportState = transportState,
             activeResponders = activeResponders,
+            onOpenNodeSwitcher = onOpenNodeSwitcher,
             onStopAll = onStopAll,
             onNewChat = onNewChat,
         )
@@ -615,8 +623,11 @@ fun ChatScreen(
 @Composable
 private fun ChatHeaderBar(
     snapshot: AppSnapshot?,
+    activeNode: TailnetNode?,
+    nodeCount: Int,
     transportState: StreamTransportState,
     activeResponders: Int,
+    onOpenNodeSwitcher: () -> Unit,
     onStopAll: () -> Unit,
     onNewChat: () -> Unit,
 ) {
@@ -625,24 +636,32 @@ private fun ChatHeaderBar(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 10.dp),
+                .padding(horizontal = 14.dp, vertical = 10.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            horizontalArrangement = Arrangement.spacedBy(7.dp),
         ) {
-            Box(
-                modifier = Modifier
-                    .size(8.dp)
-                    .clip(CircleShape)
-                    .background(transportStatusColor(transportState)),
-            )
-
-            Text(
-                text = "Conductor",
-                fontSize = 15.sp,
-                fontWeight = FontWeight.SemiBold,
-                color = colors.textPrimary,
-                maxLines = 1,
-            )
+            if (activeNode != null || nodeCount > 0) {
+                TailnetNodeSwitcherPill(
+                    activeNode = activeNode,
+                    nodeCount = nodeCount,
+                    transportState = transportState,
+                    onClick = onOpenNodeSwitcher,
+                )
+            } else {
+                Box(
+                    modifier = Modifier
+                        .size(8.dp)
+                        .clip(CircleShape)
+                        .background(transportStatusColor(transportState)),
+                )
+                Text(
+                    text = "Conductor",
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = colors.textPrimary,
+                    maxLines = 1,
+                )
+            }
 
             // Provider & transport status pill
             val transportLabel = when (transportState) {
@@ -659,7 +678,7 @@ private fun ChatHeaderBar(
                 border = BorderStroke(1.dp, colors.borderSubtle),
             ) {
                 Row(
-                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(4.dp),
                 ) {

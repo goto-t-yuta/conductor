@@ -103,10 +103,112 @@ export interface UsageRecord extends TokenUsage {
   projectName?: string | null;
   taskId?: string | null;
   subagentId?: string | null;
+  chatSessionId?: string | null;
+  messageId?: string | null;
   costUsd: number;
   isEstimated: boolean;
   /** Number of turns represented by this record (defaults to 1; >1 when compacted). */
   turnCount?: number;
+}
+
+export interface ChatMessageUsage extends TokenUsage {
+  /** Resolved model ID for this turn when available. */
+  model?: string;
+  /** Total input tokens = inputTokens + cachedInputTokens + cacheCreationInputTokens. */
+  totalInputTokens: number;
+  /** Total tokens = totalInputTokens + outputTokens. */
+  totalTokens: number;
+  /** Cache hit rate percentage (0..100) = cachedInputTokens / totalInputTokens * 100, or null if totalInputTokens === 0. */
+  cacheHitRate: number | null;
+  /** Optional USD cost for this turn (exact or estimated). */
+  costUsd?: number;
+  isEstimated?: boolean;
+  /** True while streaming partial mid-turn usage prior to turn completion. */
+  isLive?: boolean;
+}
+
+export interface ChatTurnUsageEntry {
+  messageId: string;
+  /** 1-based index among assistant turns in this chat session. */
+  turnIndex: number;
+  createdAt: string;
+  provider?: AgentProvider;
+  model?: string;
+  /** Non-cached fresh input tokens (excludes cache creation). */
+  inputTokens: number;
+  /** Cached input tokens read from prompt cache. */
+  cachedInputTokens: number;
+  /** Input tokens written to prompt cache (e.g. Anthropic cache creation). */
+  cacheCreationInputTokens: number;
+  /** Uncached input tokens = inputTokens + cacheCreationInputTokens. */
+  uncachedInputTokens: number;
+  /** Total input tokens = inputTokens + cachedInputTokens + cacheCreationInputTokens. */
+  totalInputTokens: number;
+  /** Output tokens (including reasoning/thought tokens). */
+  outputTokens: number;
+  /** Reasoning/thought tokens (informational subset of outputTokens). */
+  reasoningTokens: number;
+  /** Total tokens = totalInputTokens + outputTokens. */
+  totalTokens: number;
+  /** Cache hit rate percentage (0..100), or null when totalInputTokens === 0. */
+  cacheHitRate: number | null;
+  costUsd?: number;
+  isEstimated?: boolean;
+  isLive?: boolean;
+}
+
+export interface ChatSessionUsageCompact {
+  measuredTurnCount: number;
+  totalAssistantTurnCount: number;
+  totalInputTokens: number;
+  cachedInputTokens: number;
+  outputTokens: number;
+  totalTokens: number;
+  cacheHitRate: number | null;
+  hasLiveUsage?: boolean;
+}
+
+export interface ChatSessionUsageSummary {
+  /** Number of assistant turns with measured token usage. */
+  measuredTurnCount: number;
+  /** Total number of assistant messages in this chat session. */
+  totalAssistantTurnCount: number;
+  /** Number of assistant turns lacking usage telemetry (e.g., legacy or unsupported provider). */
+  unmeasuredTurnCount: number;
+  /** Non-cached fresh input tokens (excludes cache creation). */
+  inputTokens: number;
+  /** Cached input tokens read from prompt cache. */
+  cachedInputTokens: number;
+  /** Input tokens written to prompt cache. */
+  cacheCreationInputTokens: number;
+  /** Uncached input tokens = inputTokens + cacheCreationInputTokens. */
+  uncachedInputTokens: number;
+  /** Total input tokens = inputTokens + cachedInputTokens + cacheCreationInputTokens. */
+  totalInputTokens: number;
+  /** Output tokens (including reasoning/thought tokens). */
+  outputTokens: number;
+  /** Reasoning/thought tokens (subset of outputTokens). */
+  reasoningTokens: number;
+  /** Total tokens = totalInputTokens + outputTokens. */
+  totalTokens: number;
+  /** Cache hit rate percentage (0..100), or null when totalInputTokens === 0. */
+  cacheHitRate: number | null;
+  /** Total USD cost across measured turns. */
+  costUsd: number;
+  hasEstimatedCost: boolean;
+  hasExactCost: boolean;
+  /** True when at least one turn has live in-progress streaming usage. */
+  hasLiveUsage: boolean;
+  /** Most recent measured turns (newest first, capped). */
+  recentTurns: ChatTurnUsageEntry[];
+}
+
+export interface ChatMessageUsageSource {
+  id: string;
+  role: "user" | "assistant" | "taskEvent" | "system";
+  provider?: AgentProvider;
+  createdAt: string;
+  usage?: ChatMessageUsage;
 }
 
 export interface NormalizedRawUsage extends TokenUsage {
@@ -409,6 +511,8 @@ export function normalizeRawTokenUsage(
       "cached_input_tokens",
       "cachedReadTokens",
       "cached_read_tokens",
+      "cacheReadTokens",
+      "cache_read_tokens",
       "cacheReadInputTokens",
       "cache_read_input_tokens",
       "cachedContentTokenCount",
@@ -416,15 +520,26 @@ export function normalizeRawTokenUsage(
       "cachedTokens",
       "cached_tokens",
     ]) ??
-    (inputDetails ? pickFirstInt(inputDetails, ["cached_tokens", "cachedTokens"]) : null) ??
+    (inputDetails
+      ? pickFirstInt(inputDetails, [
+          "cached_tokens",
+          "cachedTokens",
+          "cache_read_tokens",
+          "cacheReadTokens",
+        ])
+      : null) ??
     0;
 
   const rawCacheCreate =
     pickFirstInt(rec, [
       "cacheCreationInputTokens",
       "cache_creation_input_tokens",
+      "cacheCreationTokens",
+      "cache_creation_tokens",
       "cachedWriteTokens",
       "cached_write_tokens",
+      "cacheWriteTokens",
+      "cache_write_tokens",
       "cacheWriteInputTokens",
       "cache_write_input_tokens",
     ]) ?? 0;
@@ -570,6 +685,8 @@ export function createUsageRecord(input: {
   projectName?: string | null;
   taskId?: string | null;
   subagentId?: string | null;
+  chatSessionId?: string | null;
+  messageId?: string | null;
   tokens: TokenUsage;
   exactCostUsd?: number | null;
 }): UsageRecord | null {
@@ -607,6 +724,14 @@ export function createUsageRecord(input: {
     typeof input.projectName === "string" && input.projectName.trim()
       ? input.projectName.trim()
       : null;
+  const normalizedChatSessionId =
+    typeof input.chatSessionId === "string" && input.chatSessionId.trim()
+      ? input.chatSessionId.trim()
+      : null;
+  const normalizedMessageId =
+    typeof input.messageId === "string" && input.messageId.trim()
+      ? input.messageId.trim()
+      : null;
 
   return {
     id:
@@ -621,6 +746,8 @@ export function createUsageRecord(input: {
     projectName: normalizedProject,
     taskId: input.taskId ?? null,
     ...(input.subagentId ? { subagentId: input.subagentId } : {}),
+    ...(normalizedChatSessionId ? { chatSessionId: normalizedChatSessionId } : {}),
+    ...(normalizedMessageId ? { messageId: normalizedMessageId } : {}),
     inputTokens,
     cachedInputTokens,
     ...(cacheCreationInputTokens > 0 ? { cacheCreationInputTokens } : {}),
@@ -675,6 +802,12 @@ export function normalizeUsageRecords(raw: unknown): UsageRecord[] {
     const taskId = typeof rec.taskId === "string" && rec.taskId.trim() ? rec.taskId.trim() : null;
     const subagentId =
       typeof rec.subagentId === "string" && rec.subagentId.trim() ? rec.subagentId.trim() : null;
+    const chatSessionId =
+      typeof rec.chatSessionId === "string" && rec.chatSessionId.trim()
+        ? rec.chatSessionId.trim()
+        : null;
+    const messageId =
+      typeof rec.messageId === "string" && rec.messageId.trim() ? rec.messageId.trim() : null;
 
     valid.push({
       id: typeof rec.id === "string" && rec.id ? rec.id : `usage-${valid.length}`,
@@ -685,6 +818,8 @@ export function normalizeUsageRecords(raw: unknown): UsageRecord[] {
       projectName,
       taskId,
       ...(subagentId ? { subagentId } : {}),
+      ...(chatSessionId ? { chatSessionId } : {}),
+      ...(messageId ? { messageId } : {}),
       inputTokens,
       cachedInputTokens,
       ...(cacheCreationInputTokens > 0 ? { cacheCreationInputTokens } : {}),
@@ -1294,4 +1429,305 @@ export function summarizeTaskUsage(
     }
   }
   return { totalCostUsd, totalTokens, subagentCostUsd, subagentTokens };
+}
+
+export const DEFAULT_CHAT_USAGE_RECENT_TURNS = 10;
+
+export function getUsageTotalInputTokens(
+  usage: Pick<TokenUsage, "inputTokens" | "cachedInputTokens" | "cacheCreationInputTokens">,
+): number {
+  const fresh = Math.max(0, Number.isFinite(usage.inputTokens) ? Math.round(usage.inputTokens) : 0);
+  const cached = Math.max(
+    0,
+    Number.isFinite(usage.cachedInputTokens) ? Math.round(usage.cachedInputTokens) : 0,
+  );
+  const cacheCreate = Math.max(
+    0,
+    Number.isFinite(usage.cacheCreationInputTokens ?? 0)
+      ? Math.round(usage.cacheCreationInputTokens ?? 0)
+      : 0,
+  );
+  return fresh + cached + cacheCreate;
+}
+
+/**
+ * Computes cache hit rate as a percentage (0..100): `cachedInput / totalInput * 100`.
+ * Returns `null` when `totalInputTokens <= 0` or inputs are non-finite (zero-denominator guard).
+ */
+export function calculateCacheHitRate(
+  cachedInputTokens: number,
+  totalInputTokens: number,
+): number | null {
+  if (!Number.isFinite(totalInputTokens) || totalInputTokens <= 0) {
+    return null;
+  }
+  const safeCached =
+    Number.isFinite(cachedInputTokens) && cachedInputTokens > 0 ? cachedInputTokens : 0;
+  const pct = (safeCached / totalInputTokens) * 100;
+  if (!Number.isFinite(pct)) return null;
+  return Math.min(100, Math.max(0, pct));
+}
+
+export function formatCacheHitRate(
+  rate: number | null | undefined,
+  options?: { compact?: boolean },
+): string {
+  if (typeof rate !== "number" || !Number.isFinite(rate)) {
+    return "—";
+  }
+  const safe = Math.min(100, Math.max(0, rate));
+  if (safe === 0) return "0%";
+  if (safe >= 100) return "100%";
+  if (options?.compact) {
+    return `${Math.round(safe)}%`;
+  }
+  if (safe < 1) {
+    return `${safe.toFixed(1)}%`;
+  }
+  const rounded1 = Math.round(safe * 10) / 10;
+  return Number.isInteger(rounded1) ? `${rounded1}%` : `${rounded1.toFixed(1)}%`;
+}
+
+export function formatExactTokenCount(tokens: number): string {
+  const safe = Math.max(0, Math.round(Number.isFinite(tokens) ? tokens : 0));
+  return safe.toLocaleString("en-US");
+}
+
+export function buildChatMessageUsage(input: {
+  provider?: AgentProvider;
+  model?: string | null;
+  tokens: TokenUsage;
+  exactCostUsd?: number | null;
+  isLive?: boolean;
+}): ChatMessageUsage | null {
+  const inputTokens = Math.max(
+    0,
+    Number.isFinite(input.tokens.inputTokens) ? Math.round(input.tokens.inputTokens) : 0,
+  );
+  const cachedInputTokens = Math.max(
+    0,
+    Number.isFinite(input.tokens.cachedInputTokens) ? Math.round(input.tokens.cachedInputTokens) : 0,
+  );
+  const cacheCreationInputTokens = Math.max(
+    0,
+    Number.isFinite(input.tokens.cacheCreationInputTokens ?? 0)
+      ? Math.round(input.tokens.cacheCreationInputTokens ?? 0)
+      : 0,
+  );
+  const outputTokens = Math.max(
+    0,
+    Number.isFinite(input.tokens.outputTokens) ? Math.round(input.tokens.outputTokens) : 0,
+  );
+  const reasoningTokens = Math.max(
+    0,
+    Number.isFinite(input.tokens.reasoningTokens ?? 0)
+      ? Math.round(input.tokens.reasoningTokens ?? 0)
+      : 0,
+  );
+  const totalInputTokens = inputTokens + cachedInputTokens + cacheCreationInputTokens;
+  const totalTokens = totalInputTokens + outputTokens;
+
+  const hasExactCost =
+    typeof input.exactCostUsd === "number" &&
+    Number.isFinite(input.exactCostUsd) &&
+    input.exactCostUsd > 0;
+
+  if (totalTokens === 0 && !hasExactCost) {
+    return null;
+  }
+
+  const normalizedModel =
+    typeof input.model === "string" && input.model.trim() ? input.model.trim() : undefined;
+  const cacheHitRate = calculateCacheHitRate(cachedInputTokens, totalInputTokens);
+
+  let costUsd: number | undefined;
+  let isEstimated: boolean | undefined;
+  if (hasExactCost) {
+    costUsd = input.exactCostUsd!;
+    isEstimated = false;
+  } else if (input.provider) {
+    costUsd = estimateUsageCostUsd(input.provider, normalizedModel, {
+      inputTokens,
+      cachedInputTokens,
+      cacheCreationInputTokens,
+      outputTokens,
+      reasoningTokens,
+    });
+    isEstimated = true;
+  }
+
+  return {
+    ...(normalizedModel ? { model: normalizedModel } : {}),
+    inputTokens,
+    cachedInputTokens,
+    ...(cacheCreationInputTokens > 0 ? { cacheCreationInputTokens } : {}),
+    outputTokens,
+    ...(reasoningTokens > 0 ? { reasoningTokens } : {}),
+    totalInputTokens,
+    totalTokens,
+    cacheHitRate,
+    ...(costUsd !== undefined ? { costUsd } : {}),
+    ...(isEstimated !== undefined ? { isEstimated } : {}),
+    ...(input.isLive ? { isLive: true } : {}),
+  };
+}
+
+export function normalizeChatMessageUsage(
+  raw: unknown,
+  options?: { preserveLive?: boolean },
+): ChatMessageUsage | undefined {
+  const rec = asRecord(raw);
+  if (!rec) return undefined;
+
+  const inputTokens = asNonNegInt(rec.inputTokens) ?? 0;
+  const cachedInputTokens = asNonNegInt(rec.cachedInputTokens) ?? 0;
+  const cacheCreationInputTokens = asNonNegInt(rec.cacheCreationInputTokens) ?? 0;
+  const outputTokens = asNonNegInt(rec.outputTokens) ?? 0;
+  const reasoningTokens = asNonNegInt(rec.reasoningTokens) ?? 0;
+  const totalInputTokens = inputTokens + cachedInputTokens + cacheCreationInputTokens;
+  const totalTokens = totalInputTokens + outputTokens;
+  const costUsd = asNonNegNumber(rec.costUsd);
+
+  if (totalTokens === 0 && (costUsd === null || costUsd === 0)) {
+    return undefined;
+  }
+
+  const model = typeof rec.model === "string" && rec.model.trim() ? rec.model.trim() : undefined;
+  const isEstimated = typeof rec.isEstimated === "boolean" ? rec.isEstimated : undefined;
+  const isLive = options?.preserveLive && rec.isLive === true ? true : undefined;
+
+  return {
+    ...(model ? { model } : {}),
+    inputTokens,
+    cachedInputTokens,
+    ...(cacheCreationInputTokens > 0 ? { cacheCreationInputTokens } : {}),
+    outputTokens,
+    ...(reasoningTokens > 0 ? { reasoningTokens } : {}),
+    totalInputTokens,
+    totalTokens,
+    cacheHitRate: calculateCacheHitRate(cachedInputTokens, totalInputTokens),
+    ...(costUsd !== null ? { costUsd } : {}),
+    ...(isEstimated !== undefined ? { isEstimated } : {}),
+    ...(isLive ? { isLive: true } : {}),
+  };
+}
+
+export function summarizeChatSessionUsage(
+  messages: readonly ChatMessageUsageSource[],
+  options?: { maxRecentTurns?: number },
+): ChatSessionUsageSummary {
+  const maxRecentTurns = Math.max(
+    0,
+    Math.round(options?.maxRecentTurns ?? DEFAULT_CHAT_USAGE_RECENT_TURNS),
+  );
+
+  let measuredTurnCount = 0;
+  let totalAssistantTurnCount = 0;
+  let inputTokens = 0;
+  let cachedInputTokens = 0;
+  let cacheCreationInputTokens = 0;
+  let outputTokens = 0;
+  let reasoningTokens = 0;
+  let costUsd = 0;
+  let hasEstimatedCost = false;
+  let hasExactCost = false;
+  let hasLiveUsage = false;
+
+  const measuredEntries: ChatTurnUsageEntry[] = [];
+
+  for (const msg of messages) {
+    if (!msg || msg.role !== "assistant") continue;
+    totalAssistantTurnCount += 1;
+    const turnIndex = totalAssistantTurnCount;
+
+    const normalized = normalizeChatMessageUsage(msg.usage, { preserveLive: true });
+    if (!normalized) continue;
+
+    measuredTurnCount += 1;
+    const cacheCreate = normalized.cacheCreationInputTokens ?? 0;
+    const reasoning = normalized.reasoningTokens ?? 0;
+    const uncachedInput = normalized.inputTokens + cacheCreate;
+    const totalInput = normalized.totalInputTokens;
+    const total = normalized.totalTokens;
+
+    inputTokens += normalized.inputTokens;
+    cachedInputTokens += normalized.cachedInputTokens;
+    cacheCreationInputTokens += cacheCreate;
+    outputTokens += normalized.outputTokens;
+    reasoningTokens += reasoning;
+
+    if (typeof normalized.costUsd === "number" && Number.isFinite(normalized.costUsd)) {
+      costUsd += normalized.costUsd;
+      if (normalized.isEstimated === false) {
+        hasExactCost = true;
+      } else {
+        hasEstimatedCost = true;
+      }
+    }
+    if (normalized.isLive) {
+      hasLiveUsage = true;
+    }
+
+    measuredEntries.push({
+      messageId: msg.id,
+      turnIndex,
+      createdAt: msg.createdAt,
+      ...(msg.provider ? { provider: msg.provider } : {}),
+      ...(normalized.model ? { model: normalized.model } : {}),
+      inputTokens: normalized.inputTokens,
+      cachedInputTokens: normalized.cachedInputTokens,
+      cacheCreationInputTokens: cacheCreate,
+      uncachedInputTokens: uncachedInput,
+      totalInputTokens: totalInput,
+      outputTokens: normalized.outputTokens,
+      reasoningTokens: reasoning,
+      totalTokens: total,
+      cacheHitRate: normalized.cacheHitRate,
+      ...(normalized.costUsd !== undefined ? { costUsd: normalized.costUsd } : {}),
+      ...(normalized.isEstimated !== undefined ? { isEstimated: normalized.isEstimated } : {}),
+      ...(normalized.isLive ? { isLive: true } : {}),
+    });
+  }
+
+  const uncachedInputTokens = inputTokens + cacheCreationInputTokens;
+  const totalInputTokens = inputTokens + cachedInputTokens + cacheCreationInputTokens;
+  const totalTokens = totalInputTokens + outputTokens;
+  const cacheHitRate = calculateCacheHitRate(cachedInputTokens, totalInputTokens);
+  const recentTurns =
+    maxRecentTurns > 0 ? measuredEntries.slice(-maxRecentTurns).reverse() : [];
+
+  return {
+    measuredTurnCount,
+    totalAssistantTurnCount,
+    unmeasuredTurnCount: Math.max(0, totalAssistantTurnCount - measuredTurnCount),
+    inputTokens,
+    cachedInputTokens,
+    cacheCreationInputTokens,
+    uncachedInputTokens,
+    totalInputTokens,
+    outputTokens,
+    reasoningTokens,
+    totalTokens,
+    cacheHitRate,
+    costUsd,
+    hasEstimatedCost,
+    hasExactCost,
+    hasLiveUsage,
+    recentTurns,
+  };
+}
+
+export function toCompactChatSessionUsage(
+  summary: ChatSessionUsageSummary,
+): ChatSessionUsageCompact {
+  return {
+    measuredTurnCount: summary.measuredTurnCount,
+    totalAssistantTurnCount: summary.totalAssistantTurnCount,
+    totalInputTokens: summary.totalInputTokens,
+    cachedInputTokens: summary.cachedInputTokens,
+    outputTokens: summary.outputTokens,
+    totalTokens: summary.totalTokens,
+    cacheHitRate: summary.cacheHitRate,
+    ...(summary.hasLiveUsage ? { hasLiveUsage: true } : {}),
+  };
 }
