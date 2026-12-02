@@ -287,7 +287,12 @@ export const InAppBrowserPane: React.FC<InAppBrowserPaneProps> = React.memo(({
       )}
 
       {/* Chromium WebContentsView Mount Canvas */}
-      <div ref={canvasRef} className="flex-1 relative bg-white dark:bg-[#0f1115] overflow-hidden">
+      <div
+        ref={canvasRef}
+        data-testid="in-app-browser-canvas"
+        data-native-view-visible={!hideNativeView && Boolean(activeTab?.url) ? "true" : "false"}
+        className="flex-1 relative bg-white dark:bg-[#0f1115] overflow-hidden"
+      >
         {!activeTab?.url && (
           <div className="h-full flex flex-col items-center justify-center p-6 text-center space-y-4">
             <div className="w-12 h-12 rounded-2xl bg-zinc-100 dark:bg-zinc-800/80 flex items-center justify-center">

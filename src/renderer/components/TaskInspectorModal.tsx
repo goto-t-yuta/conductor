@@ -71,6 +71,7 @@ import type { MarkdownImageCache } from "../lib/markdown-image-cache.js";
 import type { MarkdownVideoCache } from "../lib/markdown-video-cache.js";
 import { buildTaskMarkdownBasePath } from "../lib/task-event.js";
 import { getQuickStatusTransition } from "../lib/task-sidebar.js";
+import { handleExternalLinkContextMenu, useLinkContextMenu } from "./LinkContextMenu.js";
 import { MarkdownView, type MarkdownOpenedImage } from "./MarkdownView.js";
 
 export type TaskInspectorStatusUpdateResult =
@@ -291,6 +292,7 @@ export interface TaskInspectorModalProps {
   onClose: () => void;
   onUpdateStatus: (status: AgentTaskStatus) => TaskInspectorStatusUpdateResult;
   onOpenPreviewUrl: (url: string) => void;
+  onOpenPreviewUrlNewTab?: (url: string) => void;
   onOpenMarkdownFile?: (target: string, baseFilePath?: string) => void;
   onOpenImage?: (image: MarkdownOpenedImage) => void;
   onMentionInChat: () => void;
@@ -317,6 +319,7 @@ export const TaskInspectorModal: React.FC<TaskInspectorModalProps> = React.memo(
   onClose,
   onUpdateStatus,
   onOpenPreviewUrl,
+  onOpenPreviewUrlNewTab,
   onOpenMarkdownFile,
   onOpenImage,
   onMentionInChat,
@@ -561,12 +564,35 @@ export const TaskInspectorModal: React.FC<TaskInspectorModalProps> = React.memo(
     [task.worktreePath, task.projectPath],
   );
 
+  const linkMenuCtx = useLinkContextMenu();
+
   const handleOpenLatestOutputUrl = useCallback(
     (url: string) => {
       onOpenPreviewUrl(url);
       onClose();
     },
     [onOpenPreviewUrl, onClose],
+  );
+
+  const handleOpenLatestOutputUrlNewTab = useCallback(
+    (url: string) => {
+      (onOpenPreviewUrlNewTab ?? onOpenPreviewUrl)(url);
+      onClose();
+    },
+    [onOpenPreviewUrlNewTab, onOpenPreviewUrl, onClose],
+  );
+
+  const handleInspectorUrlButtonContextMenu = useCallback(
+    (e: React.MouseEvent<HTMLElement>, url: string) => {
+      if (!linkMenuCtx) return;
+      handleExternalLinkContextMenu(e, {
+        href: url,
+        onLinkContextMenu: linkMenuCtx.openLinkContextMenu,
+        onOpenInAppBrowser: handleOpenLatestOutputUrl,
+        onOpenInAppBrowserNewTab: handleOpenLatestOutputUrlNewTab,
+      });
+    },
+    [linkMenuCtx, handleOpenLatestOutputUrl, handleOpenLatestOutputUrlNewTab],
   );
 
   const handleOpenLatestOutputMarkdownFile = useMemo(
@@ -696,6 +722,17 @@ export const TaskInspectorModal: React.FC<TaskInspectorModalProps> = React.memo(
                       locale={locale}
                       baseFilePath={taskMarkdownBasePath}
                       onOpenUrl={onOpenPreviewUrl}
+                      onOpenUrlNewTab={handleOpenLatestOutputUrlNewTab}
+                      onLinkContextMenu={
+                        linkMenuCtx
+                          ? (req) =>
+                              linkMenuCtx.openLinkContextMenu({
+                                ...req,
+                                onOpenInAppBrowser: handleOpenLatestOutputUrl,
+                                onOpenInAppBrowserNewTab: handleOpenLatestOutputUrlNewTab,
+                              })
+                          : undefined
+                      }
                       onOpenMarkdownFile={onOpenMarkdownFile}
                       onOpenImage={onOpenImage}
                       imageCache={imageCache}
@@ -818,10 +855,12 @@ export const TaskInspectorModal: React.FC<TaskInspectorModalProps> = React.memo(
                 <div className="flex items-center gap-2">
                   <button
                     type="button"
+                    data-testid="inspector-pr-url-btn"
                     onClick={() => {
                       onOpenPreviewUrl(task.prUrl!);
                       onClose();
                     }}
+                    onContextMenu={(e) => handleInspectorUrlButtonContextMenu(e, task.prUrl!)}
                     className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11.5px] font-medium bg-indigo-500/15 text-indigo-600 dark:text-indigo-300 hover:bg-indigo-500/25 transition-colors cursor-pointer"
                   >
                     <ExternalLink className="w-3 h-3" />
@@ -1080,6 +1119,7 @@ export const TaskInspectorModal: React.FC<TaskInspectorModalProps> = React.memo(
                         imageCache={imageCache}
                         videoCache={videoCache}
                         onOpenUrl={handleOpenLatestOutputUrl}
+                        onOpenUrlNewTab={handleOpenLatestOutputUrlNewTab}
                         onOpenMarkdownFile={handleOpenLatestOutputMarkdownFile}
                         onOpenImage={onOpenImage}
                       />
@@ -1104,6 +1144,7 @@ export const TaskInspectorModal: React.FC<TaskInspectorModalProps> = React.memo(
                     imageCache={imageCache}
                     videoCache={videoCache}
                     onOpenUrl={handleOpenLatestOutputUrl}
+                    onOpenUrlNewTab={handleOpenLatestOutputUrlNewTab}
                     onOpenMarkdownFile={handleOpenLatestOutputMarkdownFile}
                     onOpenImage={onOpenImage}
                   />
@@ -1125,6 +1166,7 @@ export const TaskInspectorModal: React.FC<TaskInspectorModalProps> = React.memo(
                   imageCache={imageCache}
                   videoCache={videoCache}
                   onOpenUrl={handleOpenLatestOutputUrl}
+                  onOpenUrlNewTab={handleOpenLatestOutputUrlNewTab}
                   onOpenMarkdownFile={handleOpenLatestOutputMarkdownFile}
                   onOpenImage={onOpenImage}
                 />
@@ -1186,6 +1228,7 @@ export const TaskInspectorModal: React.FC<TaskInspectorModalProps> = React.memo(
                         imageCache={imageCache}
                         videoCache={videoCache}
                         onOpenUrl={handleOpenLatestOutputUrl}
+                        onOpenUrlNewTab={handleOpenLatestOutputUrlNewTab}
                         onOpenMarkdownFile={handleOpenLatestOutputMarkdownFile}
                         onOpenImage={onOpenImage}
                       />
@@ -1338,10 +1381,12 @@ export const TaskInspectorModal: React.FC<TaskInspectorModalProps> = React.memo(
           {task.previewURL && (
             <button
               type="button"
+              data-testid="inspector-preview-url-btn"
               onClick={() => {
                 onOpenPreviewUrl(task.previewURL!);
                 onClose();
               }}
+              onContextMenu={(e) => handleInspectorUrlButtonContextMenu(e, task.previewURL!)}
               className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-[12px] font-medium bg-indigo-500 text-white hover:bg-indigo-600 transition-colors cursor-pointer"
             >
               <Globe className="w-3.5 h-3.5" />

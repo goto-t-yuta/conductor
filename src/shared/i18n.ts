@@ -468,6 +468,14 @@ export const UI_STRINGS = {
     "markdown.openInViewerTitle": "Markdown Viewer で開く",
     "markdown.openHtmlInBrowserTitle": "右ペインの In-App Browser で開く",
     "markdown.imageZoomTitle": "クリックで拡大表示",
+
+    // External link context menu
+    "linkMenu.ariaLabel": "リンクの操作メニュー",
+    "linkMenu.openInAppBrowser": "右ペイン（内蔵ブラウザ）で開く",
+    "linkMenu.openInNewTab": "右ペインの新規タブで開く",
+    "linkMenu.openInDefaultBrowser": "デフォルトブラウザで開く",
+    "linkMenu.copyUrl": "リンクの URL をコピー",
+    "linkMenu.copiedToast": "リンクの URL をコピーしました",
     "markdown.imageLoadFailed": "画像を読み込めませんでした",
     "markdown.imageRenderFailed": "画像データの表示に失敗しました。",
     "markdown.imageLoading": "{name} を読み込み中...",
@@ -1488,6 +1496,14 @@ export const UI_STRINGS = {
     "markdown.openInViewerTitle": "Open in Markdown Viewer",
     "markdown.openHtmlInBrowserTitle": "Open in In-App Browser",
     "markdown.imageZoomTitle": "Click to enlarge",
+
+    // External link context menu
+    "linkMenu.ariaLabel": "Link actions menu",
+    "linkMenu.openInAppBrowser": "Open in In-App Browser",
+    "linkMenu.openInNewTab": "Open in New Browser Tab",
+    "linkMenu.openInDefaultBrowser": "Open in Default Browser",
+    "linkMenu.copyUrl": "Copy Link URL",
+    "linkMenu.copiedToast": "Link URL copied",
     "markdown.imageLoadFailed": "Failed to load image",
     "markdown.imageRenderFailed": "Failed to display image data.",
     "markdown.imageLoading": "Loading {name}...",

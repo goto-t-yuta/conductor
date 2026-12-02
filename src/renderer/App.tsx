@@ -28,6 +28,7 @@ import {
 import { speakTextWithFallback, stopAllVoicePlayback } from "./lib/voice-client.js";
 import { ImageLightboxModal } from "./components/ImageLightboxModal.js";
 import { InboxModal, type InboxModalTab } from "./components/InboxModal.js";
+import { LinkContextMenuProvider } from "./components/LinkContextMenu.js";
 import type { MarkdownOpenedImage } from "./components/MarkdownView.js";
 import type { MarkdownViewerTab } from "./components/MarkdownViewerPane.js";
 import { SettingsModal, type SettingsModalTab } from "./components/SettingsModal.js";
@@ -2176,6 +2177,21 @@ export const App: React.FC = () => {
     [handleOpenUrlInBrowser],
   );
 
+  const handleOpenChatUrlNewTab = useCallback(
+    (url: string, ctx?: { message?: ChatMessage }) => {
+      void handleOpenUrlInBrowser(url, { message: ctx?.message, newTab: true });
+    },
+    [handleOpenUrlInBrowser],
+  );
+
+  const handleOpenExternalUrl = useCallback((url: string) => {
+    if (window.conductor?.openExternalUrl) {
+      void window.conductor.openExternalUrl(url);
+    } else if (typeof window !== "undefined") {
+      window.open(url, "_blank", "noopener,noreferrer");
+    }
+  }, []);
+
   const handleCaptureScreenshotClick = useCallback(() => {
     void captureScreenshot();
   }, [captureScreenshot]);
@@ -2358,6 +2374,13 @@ export const App: React.FC = () => {
     [handleOpenUrlInBrowser],
   );
 
+  const handleOpenRightPaneUrlNewTab = useCallback(
+    (url: string) => {
+      void handleOpenUrlInBrowser(url, { newTab: true });
+    },
+    [handleOpenUrlInBrowser],
+  );
+
   const handleRevealInFinder = useCallback((fp: string) => {
     void window.conductor.openPathInFinder(fp);
   }, []);
@@ -2452,6 +2475,15 @@ export const App: React.FC = () => {
       const task = selectedTaskRef.current;
       if (!task) return;
       void handleOpenUrlInBrowser(url, { task });
+    },
+    [handleOpenUrlInBrowser],
+  );
+
+  const handleInspectorOpenPreviewUrlNewTab = useCallback(
+    (url: string) => {
+      const task = selectedTaskRef.current;
+      if (!task) return;
+      void handleOpenUrlInBrowser(url, { task, newTab: true });
     },
     [handleOpenUrlInBrowser],
   );
@@ -2564,11 +2596,17 @@ export const App: React.FC = () => {
   };
 
   return (
-    <div
-      onDragOver={handleWindowDragOver}
-      onDrop={handleWindowDrop}
-      className="flex h-screen w-screen overflow-hidden"
+    <LinkContextMenuProvider
+      locale={uiLocale}
+      onOpenInAppBrowser={handleOpenRightPaneUrl}
+      onOpenInAppBrowserNewTab={handleOpenRightPaneUrlNewTab}
+      onOpenExternalUrl={handleOpenExternalUrl}
     >
+      <div
+        onDragOver={handleWindowDragOver}
+        onDrop={handleWindowDrop}
+        className="flex h-screen w-screen overflow-hidden"
+      >
       {/* Left Pane: Agent Tasks */}
       {snapshot.showTaskSidebar && (
         <>
@@ -2633,6 +2671,7 @@ export const App: React.FC = () => {
           onToggleMarkdownViewer={handleToggleMarkdownViewer}
           onAddProject={handleAddProjectDialog}
           onOpenUrl={handleOpenChatUrl}
+          onOpenUrlNewTab={handleOpenChatUrlNewTab}
           onOpenMarkdownFile={handleOpenMarkdownFile}
           onOpenImageAttachment={handleOpenImageAttachment}
           onOpenMarkdownImage={handleOpenMarkdownImage}
@@ -2742,6 +2781,7 @@ export const App: React.FC = () => {
               onSelectTab={handleSelectUnifiedTab}
               onCloseTab={handleCloseUnifiedTab}
               onOpenUrl={handleOpenRightPaneUrl}
+              onOpenUrlNewTab={handleOpenRightPaneUrlNewTab}
               onRevealInFinder={handleRevealInFinder}
             />
           </div>
@@ -2759,6 +2799,7 @@ export const App: React.FC = () => {
           onClose={handleCloseTaskInspector}
           onUpdateStatus={handleInspectorUpdateStatus}
           onOpenPreviewUrl={handleInspectorOpenPreviewUrl}
+          onOpenPreviewUrlNewTab={handleInspectorOpenPreviewUrlNewTab}
           onOpenMarkdownFile={handleInspectorOpenMarkdownFile}
           onOpenImage={handleInspectorOpenImage}
           onMentionInChat={handleInspectorMentionInChat}
@@ -2893,6 +2934,7 @@ export const App: React.FC = () => {
           onRevealInFinder={handleRevealInFinder}
         />
       )}
-    </div>
+      </div>
+    </LinkContextMenuProvider>
   );
 };
