@@ -46,6 +46,7 @@ import {
   t,
   type UiLocale,
 } from "../../shared/i18n.js";
+import { BranchTooltip } from "./BranchTooltip.js";
 import { ProjectBranchBadge } from "./ProjectBranchBadge.js";
 
 const SYNC_REASON_I18N_KEY: Record<
@@ -812,6 +813,7 @@ export const TaskInspectorModal: React.FC<TaskInspectorModalProps> = React.memo(
                   size="sm"
                   maxWidthClass="max-w-[200px]"
                   testId="inspector-current-project-branch"
+                  focusable
                 />
               )}
             </div>
@@ -854,15 +856,58 @@ export const TaskInspectorModal: React.FC<TaskInspectorModalProps> = React.memo(
 
               <div className="flex flex-wrap items-center gap-1.5 text-[11.5px]">
                 {task.worktreeBranch && (
-                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md font-mono bg-zinc-200/70 dark:bg-zinc-800 text-zinc-700 dark:text-zinc-200">
+                  <BranchTooltip
+                    roleLabel={t(locale, "branch.tooltip.worktreeRole")}
+                    branchName={task.worktreeBranch}
+                    statusTag={
+                      task.landStatus === "conflict"
+                        ? t(locale, "branch.tooltip.worktreeConflictTag")
+                        : task.landStatus === "error"
+                          ? t(locale, "branch.tooltip.worktreeErrorTag")
+                          : null
+                    }
+                    detail={
+                      currentProjectBranch
+                        ? effectiveMode === "per-task-pr"
+                          ? t(locale, "branch.tooltip.worktreeBaseDetail", {
+                              branch: currentProjectBranch,
+                            })
+                          : t(locale, "branch.tooltip.worktreeLandTargetDetail", {
+                              branch: currentProjectBranch,
+                            })
+                        : null
+                    }
+                    tone={
+                      task.landStatus === "conflict" || task.landStatus === "error"
+                        ? "rose"
+                        : "indigo"
+                    }
+                    focusable
+                    testId="inspector-worktree-badge"
+                    tooltipTestId="inspector-worktree-badge-tooltip"
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md font-mono bg-zinc-200/70 dark:bg-zinc-800 text-zinc-700 dark:text-zinc-200"
+                  >
                     <GitBranch className="w-3 h-3 text-zinc-400 shrink-0" />
                     <span>{task.worktreeBranch}</span>
-                  </span>
+                  </BranchTooltip>
                 )}
 
                 {task.landStatus === "landed" && task.landedBranch ? (
-                  <span
-                    data-testid="inspector-landed-badge"
+                  <BranchTooltip
+                    roleLabel={t(locale, "branch.tooltip.landedRole")}
+                    branchName={task.landedBranch}
+                    detail={
+                      task.worktreeBranch &&
+                      task.worktreeBranch.trim() !== task.landedBranch.trim()
+                        ? t(locale, "branch.tooltip.landedSourceDetail", {
+                            branch: task.worktreeBranch.trim(),
+                          })
+                        : null
+                    }
+                    tone="emerald"
+                    focusable
+                    testId="inspector-landed-badge"
+                    tooltipTestId="inspector-landed-badge-tooltip"
                     className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md font-mono font-medium bg-emerald-500/15 text-emerald-700 dark:text-emerald-300"
                   >
                     <CheckCircle2 className="w-3 h-3 shrink-0" />
@@ -870,11 +915,20 @@ export const TaskInspectorModal: React.FC<TaskInspectorModalProps> = React.memo(
                     {task.landedCommit && (
                       <span className="opacity-70">({task.landedCommit.slice(0, 7)})</span>
                     )}
-                  </span>
+                  </BranchTooltip>
                 ) : (
                   targetBranchDisplay && (
-                    <span
-                      data-testid="inspector-target-badge"
+                    <BranchTooltip
+                      roleLabel={
+                        effectiveMode === "per-task-pr"
+                          ? t(locale, "branch.tooltip.prTargetRole")
+                          : t(locale, "branch.tooltip.targetRole")
+                      }
+                      branchName={targetBranchDisplay}
+                      tone="indigo"
+                      focusable
+                      testId="inspector-target-badge"
+                      tooltipTestId="inspector-target-badge-tooltip"
                       className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md font-mono bg-indigo-500/10 text-indigo-700 dark:text-indigo-300 border border-indigo-500/20"
                     >
                       <GitMerge className="w-3 h-3 shrink-0" />
@@ -883,7 +937,7 @@ export const TaskInspectorModal: React.FC<TaskInspectorModalProps> = React.memo(
                           ? `Branch: ${targetBranchDisplay}`
                           : `Target: ${targetBranchDisplay}`}
                       </span>
-                    </span>
+                    </BranchTooltip>
                   )
                 )}
 

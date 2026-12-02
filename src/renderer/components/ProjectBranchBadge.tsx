@@ -2,6 +2,7 @@ import React from "react";
 import { GitBranch } from "lucide-react";
 import { isNonDefaultWorkingBranch } from "../../shared/git-branch.js";
 import { t, type UiLocale } from "../../shared/i18n.js";
+import { BranchTooltip } from "./BranchTooltip.js";
 
 export interface ProjectBranchBadgeProps {
   branch: string | null | undefined;
@@ -11,6 +12,8 @@ export interface ProjectBranchBadgeProps {
   inverted?: boolean;
   maxWidthClass?: string;
   testId?: string;
+  /** Enable keyboard focus (tabIndex={0}) and touch toggle. Keep false inside <button>. */
+  focusable?: boolean;
   className?: string;
 }
 
@@ -30,6 +33,7 @@ export const ProjectBranchBadge: React.FC<ProjectBranchBadgeProps> = ({
   inverted = false,
   maxWidthClass = "max-w-[92px]",
   testId,
+  focusable = false,
   className = "",
 }) => {
   const trimmed = branch?.trim();
@@ -56,15 +60,26 @@ export const ProjectBranchBadge: React.FC<ProjectBranchBadgeProps> = ({
   }
 
   return (
-    <span
-      data-testid={testId}
-      data-branch={trimmed}
-      data-non-default-branch={isWorkingBranch ? "true" : "false"}
-      title={getProjectBranchTitle(trimmed, locale)}
+    <BranchTooltip
+      roleLabel={t(locale, "branch.tooltip.projectCurrentRole")}
+      branchName={trimmed}
+      statusTag={isWorkingBranch ? t(locale, "branch.tooltip.projectWorkingTag") : null}
+      detail={
+        isWorkingBranch
+          ? t(locale, "branch.tooltip.projectWorkingDetail")
+          : t(locale, "branch.tooltip.projectCurrentDetail")
+      }
+      tone={isWorkingBranch ? "amber" : "default"}
+      focusable={focusable}
+      ariaLabel={getProjectBranchTitle(trimmed, locale)}
+      testId={testId}
+      dataBranch={trimmed}
+      dataNonDefaultBranch={isWorkingBranch ? "true" : "false"}
+      tooltipTestId={testId ? `${testId}-tooltip` : "project-branch-tooltip"}
       className={`inline-flex items-center rounded font-mono leading-tight shrink-0 truncate ${sizeClass} ${colorClass} ${maxWidthClass} ${className}`}
     >
       <GitBranch className={iconClass} />
       <span className="truncate">{trimmed}</span>
-    </span>
+    </BranchTooltip>
   );
 };

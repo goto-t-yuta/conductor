@@ -72,6 +72,7 @@ import {
   type TaskProjectGroup,
   type TaskSidebarSection,
 } from "../lib/task-sidebar.js";
+import { BranchTooltip } from "./BranchTooltip.js";
 import { ProjectBranchBadge, getProjectBranchTitle } from "./ProjectBranchBadge.js";
 
 export interface TaskSidebarProps {
@@ -1845,58 +1846,106 @@ export const TaskCard: React.FC<TaskCardProps> = ({
               size="xs"
               maxWidthClass="max-w-full"
               testId="task-card-current-branch"
+              focusable
             />
           )}
           {task.landStatus === "landed" && task.landedBranch ? (
-            <span
-              data-testid="task-landed-badge"
+            <BranchTooltip
+              roleLabel={t(locale, "branch.tooltip.landedRole")}
+              branchName={task.landedBranch}
+              detail={
+                task.worktreeBranch && task.worktreeBranch.trim() !== task.landedBranch.trim()
+                  ? t(locale, "branch.tooltip.landedSourceDetail", {
+                      branch: task.worktreeBranch.trim(),
+                    })
+                  : null
+              }
+              tone="emerald"
+              focusable
+              testId="task-landed-badge"
+              tooltipTestId="task-landed-badge-tooltip"
               className="inline-flex items-center gap-1 px-1.5 py-0.25 rounded text-[9.5px] font-mono font-medium leading-tight bg-emerald-500/12 text-emerald-700 dark:text-emerald-300 max-w-full truncate"
-              title={`Landed → ${task.landedBranch}`}
             >
               <GitMerge className="w-2.5 h-2.5 shrink-0" />
               <span className="truncate">Landed → {task.landedBranch}</span>
-            </span>
+            </BranchTooltip>
           ) : task.landStatus === "pr_created" ? (
-            <span
-              data-testid="task-pr-badge"
+            <BranchTooltip
+              roleLabel={t(locale, "branch.tooltip.prRole")}
+              branchName={task.worktreeBranch ?? "PR Created"}
+              detail={
+                task.prUrl ??
+                (parentBranch
+                  ? t(locale, "branch.tooltip.worktreeBaseDetail", { branch: parentBranch })
+                  : null)
+              }
+              tone="indigo"
+              focusable
+              testId="task-pr-badge"
+              tooltipTestId="task-pr-badge-tooltip"
               className="inline-flex items-center gap-1 px-1.5 py-0.25 rounded text-[9.5px] font-mono font-medium leading-tight bg-indigo-500/12 text-indigo-600 dark:text-indigo-300 max-w-full truncate"
-              title={task.prUrl ?? task.worktreeBranch ?? "PR Created"}
             >
               <GitPullRequest className="w-2.5 h-2.5 shrink-0" />
               <span className="truncate">PR · {task.worktreeBranch}</span>
-            </span>
+            </BranchTooltip>
           ) : task.landStatus === "pushed" ? (
-            <span
-              data-testid="task-pushed-badge"
+            <BranchTooltip
+              roleLabel={t(locale, "branch.tooltip.pushedRole")}
+              branchName={task.worktreeBranch ?? ""}
+              detail={
+                parentBranch
+                  ? t(locale, "branch.tooltip.worktreeBaseDetail", { branch: parentBranch })
+                  : null
+              }
+              tone="sky"
+              focusable
+              testId="task-pushed-badge"
+              tooltipTestId="task-pushed-badge-tooltip"
               className="inline-flex items-center gap-1 px-1.5 py-0.25 rounded text-[9.5px] font-mono font-medium leading-tight bg-sky-500/12 text-sky-700 dark:text-sky-300 max-w-full truncate"
-              title={`Pushed: ${task.worktreeBranch}`}
             >
               <GitPullRequest className="w-2.5 h-2.5 shrink-0" />
               <span className="truncate">Pushed · {task.worktreeBranch}</span>
-            </span>
+            </BranchTooltip>
           ) : (
             task.worktreeBranch && (
               <>
                 {showWorktreeBranchBadge && (
-                  <span
-                    data-testid="task-worktree-badge"
+                  <BranchTooltip
+                    roleLabel={t(locale, "branch.tooltip.worktreeRole")}
+                    branchName={task.worktreeBranch}
+                    statusTag={
+                      task.landStatus === "conflict"
+                        ? t(locale, "branch.tooltip.worktreeConflictTag")
+                        : task.landStatus === "error"
+                          ? t(locale, "branch.tooltip.worktreeErrorTag")
+                          : null
+                    }
+                    detail={
+                      parentBranch
+                        ? isPrMode
+                          ? t(locale, "branch.tooltip.worktreeBaseDetail", { branch: parentBranch })
+                          : t(locale, "branch.tooltip.worktreeLandTargetDetail", {
+                              branch: parentBranch,
+                            })
+                        : null
+                    }
+                    tone={
+                      task.landStatus === "conflict" || task.landStatus === "error"
+                        ? "rose"
+                        : "indigo"
+                    }
+                    focusable
+                    testId="task-worktree-badge"
+                    tooltipTestId="task-worktree-badge-tooltip"
                     className={`inline-flex items-center gap-1 px-1.5 py-0.25 rounded text-[9.5px] font-mono leading-tight max-w-full truncate ${
                       task.landStatus === "conflict" || task.landStatus === "error"
                         ? "bg-rose-500/12 text-rose-600 dark:text-rose-400 border border-rose-500/25"
                         : "bg-zinc-100/80 dark:bg-zinc-800/50 text-zinc-500 dark:text-zinc-400 border border-dashed border-zinc-300/80 dark:border-zinc-700/80"
                     }`}
-                    title={
-                      parentBranch
-                        ? t(locale, "sidebar.worktreeTitleParent", {
-                            branch: task.worktreeBranch,
-                            parent: parentBranch,
-                          })
-                        : t(locale, "sidebar.worktreeTitle", { branch: task.worktreeBranch })
-                    }
                   >
                     <GitBranch className="w-2.5 h-2.5 shrink-0" />
                     <span className="truncate">{task.worktreeBranch}</span>
-                  </span>
+                  </BranchTooltip>
                 )}
                 {needsLand && task.status !== "running" && !isNeedsInput && (
                   <span
