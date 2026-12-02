@@ -666,9 +666,14 @@ describe("AgyAcpClient live smoke test", () => {
       ]);
       expect(s1.availableModels.length).toBeGreaterThan(0);
 
+      const smokeModel =
+        s1.availableModels.find((m) => /flash/i.test(m.id))?.id ??
+        s1.availableModels.find((m) => m.isDefault)?.id ??
+        s1.availableModels[0]!.id;
+
       await Promise.all([
-        client.setModel(s1.sessionId, "gemini-3.8-flash-low"),
-        client.setModel(s2.sessionId, "gemini-3.8-flash-low"),
+        client.setModel(s1.sessionId, smokeModel),
+        client.setModel(s2.sessionId, smokeModel),
       ]);
 
       const [r1, r2] = await Promise.all([

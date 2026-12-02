@@ -253,13 +253,17 @@ describe("Conductor core", () => {
     if (!agyPath) return;
     const models = await listAgyModels();
     expect(models.length).toBeGreaterThan(0);
+    const smokeModel =
+      models.find((m) => /flash/i.test(m.id))?.id ??
+      models.find((m) => m.isDefault)?.id ??
+      models[0]!.id;
 
     const outcome = await new Promise<{ ok: boolean; finalText: string }>((resolve) => {
       runAgyTurn(
         {
           cwd: os.tmpdir(),
           prompt: "Reply with just the single word OK.",
-          model: "gemini-3.8-flash-low",
+          model: smokeModel,
         },
         {
           onComplete: (res) => resolve({ ok: res.ok, finalText: res.finalText }),

@@ -65,7 +65,7 @@ describe("Renderer cross-platform layout & Windows path handling", () => {
     expect(isMacDesktopPlatform()).toBe(false);
 
     const winHtml = renderSidebar();
-    expect(winHtml).not.toContain("pl-[78px]");
+    expect(winHtml).not.toContain("pl-[74px]");
     expect(winHtml).toContain("pl-3");
 
     (globalThis as Record<string, unknown>).window = {
@@ -74,7 +74,7 @@ describe("Renderer cross-platform layout & Windows path handling", () => {
     expect(isMacDesktopPlatform()).toBe(false);
 
     const linuxHtml = renderSidebar();
-    expect(linuxHtml).not.toContain("pl-[78px]");
+    expect(linuxHtml).not.toContain("pl-[74px]");
     expect(linuxHtml).toContain("pl-3");
 
     (globalThis as Record<string, unknown>).window = {
@@ -83,7 +83,7 @@ describe("Renderer cross-platform layout & Windows path handling", () => {
     expect(isMacDesktopPlatform()).toBe(true);
 
     const macHtml = renderSidebar();
-    expect(macHtml).toContain("pl-[78px]");
+    expect(macHtml).toContain("pl-[74px]");
   });
 
   it("ignores Node.js built-in host navigator in SSR tests regardless of CI runner OS", () => {
@@ -92,7 +92,7 @@ describe("Renderer cross-platform layout & Windows path handling", () => {
     vi.stubGlobal("navigator", { platform: "Linux x86_64", userAgent: "Node.js/22" });
     expect(getDesktopPlatform()).toBe("darwin");
     expect(isMacDesktopPlatform()).toBe(true);
-    expect(renderSidebar()).toContain("pl-[78px]");
+    expect(renderSidebar()).toContain("pl-[74px]");
 
     vi.stubGlobal("navigator", { platform: "Win32", userAgent: "Node.js/22" });
     expect(getDesktopPlatform()).toBe("darwin");
@@ -104,7 +104,7 @@ describe("Renderer cross-platform layout & Windows path handling", () => {
     };
     expect(getDesktopPlatform()).toBe("linux");
     expect(isMacDesktopPlatform()).toBe(false);
-    expect(renderSidebar()).not.toContain("pl-[78px]");
+    expect(renderSidebar()).not.toContain("pl-[74px]");
 
     (globalThis as Record<string, unknown>).window = {
       navigator: { platform: "Win32", userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64)" },
