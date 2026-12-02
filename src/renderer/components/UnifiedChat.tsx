@@ -72,6 +72,7 @@ import {
   formatUsdCost,
   normalizeUsageBudgetSettings,
   summarizeAllUsagePeriods,
+  summarizeChatSessionUsage,
 } from "../../shared/usage.js";
 import { resolveUiLocale, t, type UiLocale } from "../../shared/i18n.js";
 import { getEffectiveProjectMode } from "../lib/integration-mode.js";
@@ -618,6 +619,11 @@ export const UnifiedChat: React.FC<UnifiedChatProps> = React.memo(({
     [snapshot.projects],
   );
 
+  const activeChatUsage = useMemo(
+    () => snapshot.activeChatUsage ?? summarizeChatSessionUsage(snapshot.messages),
+    [snapshot.activeChatUsage, snapshot.messages],
+  );
+
   return (
     <section className="@container flex flex-col h-full min-w-0 bg-white dark:bg-[#0f1115]">
       {/* Top Bar (memoized so typing, scrolling, and message streaming never re-render the header) */}
@@ -982,6 +988,8 @@ export const UnifiedChat: React.FC<UnifiedChatProps> = React.memo(({
         isPickingElement={snapshot.isPickingElement}
         browserErrorCount={browserErrorCount}
         voiceAutoSend={voiceAutoSend}
+        chatUsage={activeChatUsage}
+        onOpenUsage={onOpenUsage}
         composerHandleRef={composerHandleRef}
         onAddMention={onAddMention}
         onRemoveMention={onRemoveMention}

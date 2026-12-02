@@ -85,12 +85,16 @@ import {
 import { PROJECT_PALETTE } from "../shared/types.js";
 import {
   appendUsageRecord,
+  buildChatMessageUsage,
   createUsageRecord,
   mergeProviderQuotaSnapshot,
   normalizeRawTokenUsage,
   normalizeUsageBudgetSettings,
   normalizeUsageRecords,
+  summarizeChatSessionUsage,
   summarizeTaskUsage,
+  toCompactChatSessionUsage,
+  type ChatSessionUsageSummary,
   type NormalizedRawUsage,
 } from "../shared/usage.js";
 import {
@@ -889,6 +893,8 @@ export class ConductorController {
   private tailnetNodes: TailnetNodeConfig[] = [];
   private usageRecords: UsageRecord[] = [];
   private usageBudgets: UsageBudgetSettings = normalizeUsageBudgetSettings(undefined);
+  private cachedActiveChatUsageMessages: readonly ChatMessage[] | null = null;
+  private cachedActiveChatUsage: ChatSessionUsageSummary | null = null;
   private subagentGuardrails: SubagentGuardrailConfig = { ...DEFAULT_SUBAGENT_GUARDRAIL_CONFIG };
   private inboxItems: InboxItem[] = [];
   private scheduledJobs: ScheduledJob[] = [];
@@ -1229,6 +1235,7 @@ export class ConductorController {
       tasks: this.tasks,
       messages: this.messages,
       activeChatSessionId: this.activeChatSessionId,
+      activeChatUsage: this.getActiveChatUsageSummary(),
       chatSessions: this.chatSessions.map((s) => toChatSessionSummary(s)),
       browserTabs: this.browser.getTabs(),
       activeBrowserTabId: this.browser.getActiveTabId(),
@@ -2082,6 +2089,49 @@ export class ConductorController {
     return null;
   }
 
+  private getActiveChatUsageSummary(): ChatSessionUsageSummary {
+    if (
+      this.cachedActiveChatUsage &&
+      this.cachedActiveChatUsageMessages === this.messages
+    ) {
+      return this.cachedActiveChatUsage;
+    }
+    const summary = summarizeChatSessionUsage(this.messages);
+    this.cachedActiveChatUsageMessages = this.messages;
+    this.cachedActiveChatUsage = summary;
+    return summary;
+  }
+
+  private findChatSessionIdForMessage(messageId: string | null): string | null {
+    if (!messageId) return this.activeChatSessionId || null;
+    if (this.messages.some((m) => m.id === messageId)) {
+      return this.activeChatSessionId || null;
+    }
+    for (const session of this.chatSessions) {
+      if (session.messages.some((m) => m.id === messageId)) {
+        return session.id;
+      }
+    }
+    return this.activeChatSessionId || null;
+  }
+
+  private attachChatMessageUsage(
+    messageId: string,
+    input: {
+      provider: AgentProvider;
+      model?: string | null;
+      tokens: TokenUsage;
+      exactCostUsd?: number | null;
+      isLive?: boolean;
+    },
+  ): void {
+    const built = buildChatMessageUsage(input);
+    if (!built) return;
+    this.updateMessage(messageId, (m) => {
+      m.usage = built;
+    });
+  }
+
   private recordTurnUsage(input: {
     source: UsageSource;
     provider: AgentProvider;
@@ -2089,6 +2139,8 @@ export class ConductorController {
     projectName?: string | null;
     taskId?: string | null;
     subagentId?: string | null;
+    chatSessionId?: string | null;
+    messageId?: string | null;
     tokens: TokenUsage;
     exactCostUsd?: number | null;
   }): void {
@@ -2312,6 +2364,9 @@ export class ConductorController {
       this.messages = cappedMessages;
     }
     const nextUpdatedAt = touchUpdatedAt ? new Date().toISOString() : active.updatedAt;
+    const compactUsage = toCompactChatSessionUsage(
+      summarizeChatSessionUsage(cappedMessages, { maxRecentTurns: 0 }),
+    );
     const updated: ChatSession = {
       ...active,
       title: deriveChatSessionTitle(cappedMessages),
@@ -2323,6 +2378,7 @@ export class ConductorController {
           ? active.provider ?? this.chatProvider
           : this.chatProvider,
       backendSessionIds: { ...(active.backendSessionIds ?? {}) },
+      usageSummary: compactUsage.measuredTurnCount > 0 ? compactUsage : undefined,
     };
     const nextSessions = this.chatSessions.map((s) => (s.id === active.id ? updated : s));
     this.chatSessions = capChatSessionsPreservingActive(
@@ -3187,6 +3243,17 @@ export class ConductorController {
       onRateLimit: (window: ProviderQuotaWindow) => {
         this.recordClaudeRateLimitWindow(window);
       },
+      onUsageUpdate: (liveUsage: CliTurnUsage) => {
+        if (isStaleClaudeCallback()) return;
+        this.attachChatMessageUsage(args.assistantMessageId, {
+          provider: "claude",
+          model: liveUsage.model ?? this.chatModel ?? "claude",
+          tokens: liveUsage,
+          exactCostUsd: liveUsage.costUsd,
+          isLive: true,
+        });
+        this.scheduleBroadcast();
+      },
       onComplete: (outcome: {
         ok: boolean;
         finalText: string;
@@ -3222,11 +3289,21 @@ export class ConductorController {
           this.rebindContextNeeded.delete(rebindKey);
         }
         if (outcome.usage) {
+          const resolvedModel = outcome.usage.model ?? this.chatModel ?? "claude";
+          this.attachChatMessageUsage(args.assistantMessageId, {
+            provider: "claude",
+            model: resolvedModel,
+            tokens: outcome.usage,
+            exactCostUsd: outcome.usage.costUsd,
+            isLive: false,
+          });
           this.recordTurnUsage({
             source: "chat",
             provider: "claude",
-            model: outcome.usage.model ?? this.chatModel ?? "claude",
+            model: resolvedModel,
             projectName: this.inferChatProjectName(args.assistantMessageId),
+            chatSessionId: args.chatSessionId,
+            messageId: args.assistantMessageId,
             tokens: outcome.usage,
             exactCostUsd: outcome.usage.costUsd,
           });
@@ -3715,11 +3792,22 @@ export class ConductorController {
           null;
         lane.pendingUsage = null;
         if (agyUsage) {
+          const resolvedModel =
+            agyUsage.model ?? lane.currentModel ?? args.model ?? this.chatModel ?? "agy";
+          this.attachChatMessageUsage(args.assistantMessageId, {
+            provider: "agy",
+            model: resolvedModel,
+            tokens: agyUsage,
+            exactCostUsd: agyUsage.costUsd,
+            isLive: false,
+          });
           this.recordTurnUsage({
             source: "chat",
             provider: "agy",
-            model: agyUsage.model ?? lane.currentModel ?? args.model ?? this.chatModel ?? "agy",
+            model: resolvedModel,
             projectName: this.inferChatProjectName(args.assistantMessageId),
+            chatSessionId: args.chatSessionId,
+            messageId: args.assistantMessageId,
             tokens: agyUsage,
             exactCostUsd: agyUsage.costUsd,
           });
@@ -3833,6 +3921,14 @@ export class ConductorController {
 
       case "usageUpdate":
         lane.pendingUsage = parsed.usage;
+        this.attachChatMessageUsage(messageId, {
+          provider: "agy",
+          model: parsed.usage.model ?? lane.currentModel ?? this.chatModel ?? "agy",
+          tokens: parsed.usage,
+          exactCostUsd: parsed.usage.costUsd,
+          isLive: true,
+        });
+        this.scheduleBroadcast();
         break;
 
       default:
@@ -4104,6 +4200,10 @@ export class ConductorController {
     this.updateMessage(messageId, (m) => {
       m.isStreaming = false;
       m.responderTurnId = undefined;
+      if (m.usage?.isLive) {
+        const { isLive: _live, ...settledUsage } = m.usage;
+        m.usage = settledUsage;
+      }
       if (!m.text.trim()) {
         if (m.toolChips.length > 0) {
           m.text = "操作を完了しました。";
@@ -4385,6 +4485,15 @@ export class ConductorController {
             lane.pendingUsage,
             extracted,
           );
+          if (lane.pendingUsage) {
+            this.attachChatMessageUsage(messageId, {
+              provider: "codex",
+              model: lane.activeModel ?? this.chatModel ?? "codex",
+              tokens: lane.pendingUsage,
+              isLive: true,
+            });
+            this.scheduleBroadcast();
+          }
         }
         break;
       }
@@ -4399,11 +4508,20 @@ export class ConductorController {
           );
         }
         if (lane.pendingUsage) {
+          const resolvedModel = lane.activeModel ?? this.chatModel ?? "codex";
+          this.attachChatMessageUsage(messageId, {
+            provider: "codex",
+            model: resolvedModel,
+            tokens: lane.pendingUsage,
+            isLive: false,
+          });
           this.recordTurnUsage({
             source: "chat",
             provider: "codex",
-            model: lane.activeModel ?? this.chatModel ?? "codex",
+            model: resolvedModel,
             projectName: this.inferChatProjectName(messageId),
+            chatSessionId: this.findChatSessionIdForMessage(messageId),
+            messageId,
             tokens: lane.pendingUsage,
           });
           lane.pendingUsage = null;
@@ -8813,11 +8931,15 @@ export class ConductorController {
         mutate(copy);
         return copy;
       });
+      const compactUsage = toCompactChatSessionUsage(
+        summarizeChatSessionUsage(nextMessages, { maxRecentTurns: 0 }),
+      );
       return {
         ...session,
         messages: nextMessages,
         title: deriveChatSessionTitle(nextMessages),
         preview: deriveChatSessionPreview(nextMessages),
+        usageSummary: compactUsage.measuredTurnCount > 0 ? compactUsage : undefined,
       };
     });
   }

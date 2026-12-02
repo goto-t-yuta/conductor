@@ -33,6 +33,8 @@ import {
   DEFAULT_USAGE_BUDGETS,
   normalizeUsageBudgetSettings,
   normalizeUsageRecords,
+  summarizeChatSessionUsage,
+  toCompactChatSessionUsage,
 } from "../shared/usage.js";
 import { DEFAULT_VOICE_READBACK_ENABLED } from "../shared/voice.js";
 import { defaultIsProcessAlive } from "./instance-lock.js";
@@ -301,6 +303,11 @@ function pickPreferredChatMessage(
   if (diskExtras !== incomingExtras) {
     return diskExtras > incomingExtras ? diskMsg : incomingMsg;
   }
+  const diskUsageTokens = diskMsg.usage?.totalTokens ?? 0;
+  const incomingUsageTokens = incomingMsg.usage?.totalTokens ?? 0;
+  if (diskUsageTokens !== incomingUsageTokens) {
+    return diskUsageTokens > incomingUsageTokens ? diskMsg : incomingMsg;
+  }
   return preferDiskOnTie ? diskMsg : incomingMsg;
 }
 
@@ -391,6 +398,10 @@ function mergeChatSessionPair(
     ),
   );
 
+  const compactUsage = toCompactChatSessionUsage(
+    summarizeChatSessionUsage(mergedMessages, { maxRecentTurns: 0 }),
+  );
+
   return {
     id: diskSession.id,
     title: deriveChatSessionTitle(mergedMessages),
@@ -402,6 +413,7 @@ function mergeChatSessionPair(
       ? diskSession.provider ?? incomingSession.provider
       : incomingSession.provider ?? diskSession.provider,
     backendSessionIds: mergedBackend,
+    ...(compactUsage.measuredTurnCount > 0 ? { usageSummary: compactUsage } : {}),
   };
 }
 

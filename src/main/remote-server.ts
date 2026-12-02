@@ -810,6 +810,7 @@ export function buildRemoteSnapshot(snapshot: AppSnapshot): Record<string, unkno
     ...(m.relatedTaskId ? { relatedTaskId: m.relatedTaskId } : {}),
     ...(m.replyToMessageId ? { replyToMessageId: m.replyToMessageId } : {}),
     ...(m.replyToSnippet ? { replyToSnippet: m.replyToSnippet } : {}),
+    ...(m.usage ? { usage: m.usage } : {}),
     isStreaming: m.isStreaming,
     createdAt: m.createdAt,
   }));
@@ -831,6 +832,7 @@ export function buildRemoteSnapshot(snapshot: AppSnapshot): Record<string, unkno
     tasks,
     messages,
     activeChatSessionId: snapshot.activeChatSessionId,
+    ...(snapshot.activeChatUsage ? { activeChatUsage: snapshot.activeChatUsage } : {}),
     chatSessions: snapshot.chatSessions ?? [],
     browserTabs,
     activeBrowserTabId: snapshot.activeBrowserTabId ?? null,
@@ -867,8 +869,12 @@ function computeSnapshotPriorityKey(snapshot: AppSnapshot): string {
   const browserSig = (snapshot.browserTabs ?? [])
     .map((tab) => `${tab.id}:${tab.title ?? ""}:${tab.url ?? ""}`)
     .join("|");
+  const activeUsageSig = snapshot.activeChatUsage
+    ? `${snapshot.activeChatUsage.measuredTurnCount}:${snapshot.activeChatUsage.totalTokens}:${snapshot.activeChatUsage.cachedInputTokens}:${snapshot.activeChatUsage.hasLiveUsage ? "1" : "0"}`
+    : "";
   return [
     snapshot.activeChatSessionId ?? "",
+    activeUsageSig,
     String(msgs.length),
     lastMsg ? `${lastMsg.id}:${lastMsg.isStreaming ? "1" : "0"}` : "",
     String(snapshot.activeResponderCount ?? 0),

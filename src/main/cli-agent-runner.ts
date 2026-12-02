@@ -17,6 +17,7 @@ export interface CliTurnCallbacks {
   onTextDelta?: (delta: string) => void;
   onReasoningDelta?: (delta: string) => void;
   onRateLimit?: (window: ProviderQuotaWindow) => void;
+  onUsageUpdate?: (usage: CliTurnUsage) => void;
   onToolEvent?: (event: {
     id: string;
     name: string;
@@ -672,7 +673,10 @@ export function runAgyTurn(
 
     if (eventType === "usage" || eventType === "token_usage") {
       const parsedUsage = extractAgyStreamJsonUsage(parsed);
-      if (parsedUsage) latestUsage = parsedUsage;
+      if (parsedUsage) {
+        latestUsage = parsedUsage;
+        callbacks.onUsageUpdate?.(parsedUsage);
+      }
       return;
     }
 
@@ -792,6 +796,35 @@ export function runClaudeTurn(
     resolveExit = resolve;
   });
   const activeToolIds = new Set<string>();
+  const assistantStepUsages = new Map<string, NormalizedRawUsage>();
+  let anonymousAssistantStepSeq = 0;
+
+  const aggregateAssistantStepUsage = (): CliTurnUsage | undefined => {
+    if (assistantStepUsages.size === 0) return undefined;
+    let inputTokens = 0;
+    let cachedInputTokens = 0;
+    let cacheCreationInputTokens = 0;
+    let outputTokens = 0;
+    let reasoningTokens = 0;
+    for (const u of assistantStepUsages.values()) {
+      inputTokens += u.inputTokens;
+      cachedInputTokens += u.cachedInputTokens;
+      cacheCreationInputTokens += u.cacheCreationInputTokens;
+      outputTokens += u.outputTokens;
+      reasoningTokens += u.reasoningTokens;
+    }
+    if (inputTokens + cachedInputTokens + cacheCreationInputTokens + outputTokens === 0) {
+      return undefined;
+    }
+    return {
+      inputTokens,
+      cachedInputTokens,
+      cacheCreationInputTokens,
+      outputTokens,
+      reasoningTokens,
+      ...(observedModel ? { model: observedModel } : {}),
+    };
+  };
 
   const markExited = () => {
     if (exited) return;
@@ -841,15 +874,26 @@ export function runClaudeTurn(
     markExited();
     if (stdoutBuf.trim()) handleClaudeLine(stdoutBuf.trim());
     if (!completed) {
+      const fallbackUsage = aggregateAssistantStepUsage();
       if (cancelled) {
-        finish({ ok: false, finalText: accumulatedText, interrupted: true });
+        finish({
+          ok: false,
+          finalText: accumulatedText,
+          interrupted: true,
+          ...(fallbackUsage ? { usage: fallbackUsage } : {}),
+        });
       } else if (code === 0) {
-        finish({ ok: true, finalText: accumulatedText });
+        finish({
+          ok: true,
+          finalText: accumulatedText,
+          ...(fallbackUsage ? { usage: fallbackUsage } : {}),
+        });
       } else {
         finish({
           ok: false,
           finalText: accumulatedText,
           errorMessage: stderrBuf.trim() || `claude exited with code ${code ?? "null"}`,
+          ...(fallbackUsage ? { usage: fallbackUsage } : {}),
         });
       }
     }
@@ -900,6 +944,27 @@ export function runClaudeTurn(
       const message = asRecord(parsed.message);
       const msgModel = asString(message?.model);
       if (msgModel) observedModel = msgModel;
+      const stepUsage = normalizeRawTokenUsage(message?.usage, "claude");
+      if (stepUsage) {
+        const stepKey = asString(message?.id) ?? `anon-${(anonymousAssistantStepSeq += 1)}`;
+        const prevStep = assistantStepUsages.get(stepKey);
+        const prevTotal = prevStep
+          ? prevStep.inputTokens +
+            prevStep.cachedInputTokens +
+            prevStep.cacheCreationInputTokens +
+            prevStep.outputTokens
+          : -1;
+        const nextTotal =
+          stepUsage.inputTokens +
+          stepUsage.cachedInputTokens +
+          stepUsage.cacheCreationInputTokens +
+          stepUsage.outputTokens;
+        if (nextTotal >= prevTotal) {
+          assistantStepUsages.set(stepKey, stepUsage);
+          const liveAgg = aggregateAssistantStepUsage();
+          if (liveAgg) callbacks.onUsageUpdate?.(liveAgg);
+        }
+      }
       const content = Array.isArray(message?.content) ? message.content : [];
       for (const rawBlock of content) {
         const block = asRecord(rawBlock);

@@ -95,7 +95,9 @@ export function extractAgyPromptUsage(
     asRecord(res.usage_metadata) ??
     asRecord(meta?.usage) ??
     asRecord(meta?.tokenUsage) ??
-    asRecord(meta?.token_usage);
+    asRecord(meta?.token_usage) ??
+    asRecord(meta?.usageMetadata) ??
+    asRecord(meta?.usage_metadata);
 
   if (!rawUsage) return null;
 
@@ -675,7 +677,11 @@ export class AgyAcpClient {
       asRecord(res?.usage) ??
       asRecord(res?.tokenUsage) ??
       asRecord(res?.token_usage) ??
+      asRecord(res?.usageMetadata) ??
+      asRecord(res?.usage_metadata) ??
       asRecord(asRecord(res?._meta)?.usage) ??
+      asRecord(asRecord(res?._meta)?.usageMetadata) ??
+      asRecord(asRecord(res?._meta)?.usage_metadata) ??
       undefined;
     const normalizedUsage = extractAgyPromptUsage(res) ?? undefined;
 

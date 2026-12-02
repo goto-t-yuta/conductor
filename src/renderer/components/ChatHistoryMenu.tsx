@@ -10,6 +10,7 @@ import {
 } from "lucide-react";
 import type { AgentProvider, ChatSessionSummary } from "../../shared/types.js";
 import { t, type UiLocale } from "../../shared/i18n.js";
+import { formatCacheHitRate, formatTokenCount } from "../../shared/usage.js";
 
 export interface ChatSessionControlsProps {
   sessions: ChatSessionSummary[];
@@ -307,7 +308,7 @@ export const ChatSessionControls: React.FC<ChatSessionControlsProps> = React.mem
                             </p>
                           )}
 
-                          <div className="flex items-center gap-2 mt-1 text-[10.5px] text-zinc-400">
+                          <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 mt-1 text-[10.5px] text-zinc-400">
                             <span>{formatRelativeSessionTime(session.updatedAt, Date.now(), locale)}</span>
                             <span>·</span>
                             <span>{t(locale, "history.messageCount", { count: session.messageCount })}</span>
@@ -316,6 +317,20 @@ export const ChatSessionControls: React.FC<ChatSessionControlsProps> = React.mem
                                 <span>·</span>
                                 <span className="text-zinc-500 dark:text-zinc-400 font-medium">
                                   {provLabel}
+                                </span>
+                              </>
+                            )}
+                            {session.usageSummary && session.usageSummary.measuredTurnCount > 0 && (
+                              <>
+                                <span>·</span>
+                                <span
+                                  data-testid={`chat-history-usage-${session.id}`}
+                                  className="tabular-nums text-zinc-500 dark:text-zinc-400"
+                                >
+                                  {formatTokenCount(session.usageSummary.totalTokens)} tok
+                                  {session.usageSummary.cacheHitRate !== null
+                                    ? ` · ${formatCacheHitRate(session.usageSummary.cacheHitRate, { compact: true })}`
+                                    : ""}
                                 </span>
                               </>
                             )}

@@ -6,7 +6,11 @@ import type {
   ChatAttachment,
   ChatMessage,
   ChatMessageMentionRef,
+  ChatMessageUsage,
   ChatSessionSummary,
+  ChatSessionUsageCompact,
+  ChatSessionUsageSummary,
+  ChatTurnUsageEntry,
   InboxItem,
   ModelOption,
   Project,
@@ -121,6 +125,108 @@ function areMentionRefsEqual(
   return true;
 }
 
+function areChatMessageUsageEqual(
+  a: ChatMessageUsage | undefined,
+  b: ChatMessageUsage | undefined,
+): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return (
+    a.model === b.model &&
+    a.inputTokens === b.inputTokens &&
+    a.cachedInputTokens === b.cachedInputTokens &&
+    a.cacheCreationInputTokens === b.cacheCreationInputTokens &&
+    a.outputTokens === b.outputTokens &&
+    a.reasoningTokens === b.reasoningTokens &&
+    a.totalInputTokens === b.totalInputTokens &&
+    a.totalTokens === b.totalTokens &&
+    a.cacheHitRate === b.cacheHitRate &&
+    a.costUsd === b.costUsd &&
+    a.isEstimated === b.isEstimated &&
+    a.isLive === b.isLive
+  );
+}
+
+function areChatSessionUsageCompactEqual(
+  a: ChatSessionUsageCompact | undefined,
+  b: ChatSessionUsageCompact | undefined,
+): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return (
+    a.measuredTurnCount === b.measuredTurnCount &&
+    a.totalAssistantTurnCount === b.totalAssistantTurnCount &&
+    a.totalInputTokens === b.totalInputTokens &&
+    a.cachedInputTokens === b.cachedInputTokens &&
+    a.outputTokens === b.outputTokens &&
+    a.totalTokens === b.totalTokens &&
+    a.cacheHitRate === b.cacheHitRate &&
+    a.hasLiveUsage === b.hasLiveUsage
+  );
+}
+
+function areChatTurnUsageEntriesEqual(
+  a: readonly ChatTurnUsageEntry[],
+  b: readonly ChatTurnUsageEntry[],
+): boolean {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    const x = a[i];
+    const y = b[i];
+    if (x === y) continue;
+    if (
+      x.messageId !== y.messageId ||
+      x.turnIndex !== y.turnIndex ||
+      x.createdAt !== y.createdAt ||
+      x.provider !== y.provider ||
+      x.model !== y.model ||
+      x.inputTokens !== y.inputTokens ||
+      x.cachedInputTokens !== y.cachedInputTokens ||
+      x.cacheCreationInputTokens !== y.cacheCreationInputTokens ||
+      x.uncachedInputTokens !== y.uncachedInputTokens ||
+      x.totalInputTokens !== y.totalInputTokens ||
+      x.outputTokens !== y.outputTokens ||
+      x.reasoningTokens !== y.reasoningTokens ||
+      x.totalTokens !== y.totalTokens ||
+      x.cacheHitRate !== y.cacheHitRate ||
+      x.costUsd !== y.costUsd ||
+      x.isEstimated !== y.isEstimated ||
+      x.isLive !== y.isLive
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function areChatSessionUsageSummariesEqual(
+  a: ChatSessionUsageSummary | undefined,
+  b: ChatSessionUsageSummary | undefined,
+): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return (
+    a.measuredTurnCount === b.measuredTurnCount &&
+    a.totalAssistantTurnCount === b.totalAssistantTurnCount &&
+    a.unmeasuredTurnCount === b.unmeasuredTurnCount &&
+    a.inputTokens === b.inputTokens &&
+    a.cachedInputTokens === b.cachedInputTokens &&
+    a.cacheCreationInputTokens === b.cacheCreationInputTokens &&
+    a.uncachedInputTokens === b.uncachedInputTokens &&
+    a.totalInputTokens === b.totalInputTokens &&
+    a.outputTokens === b.outputTokens &&
+    a.reasoningTokens === b.reasoningTokens &&
+    a.totalTokens === b.totalTokens &&
+    a.cacheHitRate === b.cacheHitRate &&
+    a.costUsd === b.costUsd &&
+    a.hasEstimatedCost === b.hasEstimatedCost &&
+    a.hasExactCost === b.hasExactCost &&
+    a.hasLiveUsage === b.hasLiveUsage &&
+    areChatTurnUsageEntriesEqual(a.recentTurns, b.recentTurns)
+  );
+}
+
 export function areChatMessagesEqual(a: ChatMessage, b: ChatMessage): boolean {
   if (a === b) return true;
   return (
@@ -137,6 +243,7 @@ export function areChatMessagesEqual(a: ChatMessage, b: ChatMessage): boolean {
     a.responderTurnId === b.responderTurnId &&
     a.isStreaming === b.isStreaming &&
     a.createdAt === b.createdAt &&
+    areChatMessageUsageEqual(a.usage, b.usage) &&
     areToolChipsEqual(a.toolChips, b.toolChips) &&
     areAttachmentsEqual(a.attachments, b.attachments) &&
     areMentionRefsEqual(a.mentions, b.mentions) &&
@@ -359,7 +466,8 @@ function areChatSessionSummariesEqual(a: ChatSessionSummary, b: ChatSessionSumma
     a.messageCount === b.messageCount &&
     a.createdAt === b.createdAt &&
     a.updatedAt === b.updatedAt &&
-    a.provider === b.provider
+    a.provider === b.provider &&
+    areChatSessionUsageCompactEqual(a.usageSummary, b.usageSummary)
   );
 }
 
@@ -387,6 +495,8 @@ function areUsageRecordsEqual(a: UsageRecord, b: UsageRecord): boolean {
     a.projectName === b.projectName &&
     a.taskId === b.taskId &&
     a.subagentId === b.subagentId &&
+    a.chatSessionId === b.chatSessionId &&
+    a.messageId === b.messageId &&
     a.inputTokens === b.inputTokens &&
     a.cachedInputTokens === b.cachedInputTokens &&
     a.cacheCreationInputTokens === b.cacheCreationInputTokens &&
@@ -744,6 +854,12 @@ export function reconcileAppSnapshot(
     : next.scanRoots;
   const tasks = reconcileKeyedArray(prev.tasks, next.tasks, areAgentTasksEqual);
   const messages = reconcileKeyedArray(prev.messages, next.messages, areChatMessagesEqual);
+  const activeChatUsage = areChatSessionUsageSummariesEqual(
+    prev.activeChatUsage,
+    next.activeChatUsage,
+  )
+    ? prev.activeChatUsage
+    : next.activeChatUsage;
   const chatSessions = reconcileKeyedArray(
     prev.chatSessions,
     next.chatSessions,
@@ -800,6 +916,7 @@ export function reconcileAppSnapshot(
     tasks === prev.tasks &&
     messages === prev.messages &&
     prev.activeChatSessionId === next.activeChatSessionId &&
+    activeChatUsage === prev.activeChatUsage &&
     chatSessions === prev.chatSessions &&
     browserTabs === prev.browserTabs &&
     prev.activeBrowserTabId === next.activeBrowserTabId &&
@@ -844,6 +961,7 @@ export function reconcileAppSnapshot(
     scanRoots,
     tasks,
     messages,
+    activeChatUsage,
     chatSessions,
     browserTabs,
     providers,

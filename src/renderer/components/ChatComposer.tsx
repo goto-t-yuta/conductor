@@ -15,6 +15,7 @@ import type {
   AgentTask,
   ChatAttachment,
   ChatMessage,
+  ChatSessionUsageSummary,
   ExplicitMentionTarget,
   PreferredLanguage,
   Project,
@@ -48,6 +49,7 @@ import {
   getSpeechRecognitionConstructor,
   type BrowserSpeechRecognition,
 } from "../lib/voice-client.js";
+import { ChatUsageIndicator } from "./ChatUsageIndicator.js";
 import { DraftMentionContextBar } from "./MentionChips.js";
 import { MentionPopover } from "./MentionPopover.js";
 
@@ -76,6 +78,8 @@ export interface ChatComposerProps {
   isPickingElement: boolean;
   browserErrorCount: number;
   voiceAutoSend: boolean;
+  chatUsage?: ChatSessionUsageSummary;
+  onOpenUsage?: () => void;
   composerHandleRef?: React.MutableRefObject<ChatComposerHandle | null>;
   onAddMention?: (target: ExplicitMentionTarget) => void;
   onRemoveMention?: (target: MentionChipRemovalTarget) => void;
@@ -112,6 +116,8 @@ export const ChatComposer: React.FC<ChatComposerProps> = React.memo(({
   isPickingElement,
   browserErrorCount,
   voiceAutoSend,
+  chatUsage,
+  onOpenUsage,
   composerHandleRef,
   onAddMention,
   onRemoveMention,
@@ -1011,6 +1017,14 @@ export const ChatComposer: React.FC<ChatComposerProps> = React.memo(({
           </div>
 
           <div className="flex items-center gap-1.5 shrink-0 ml-auto">
+            {chatUsage && (
+              <ChatUsageIndicator
+                usage={chatUsage}
+                locale={locale}
+                onOpenUsage={onOpenUsage}
+              />
+            )}
+
             {onToggleVoiceAutoSend && (
               <button
                 type="button"

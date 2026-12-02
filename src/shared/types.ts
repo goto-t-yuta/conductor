@@ -18,6 +18,10 @@ import type {
   TerminalWriteResult,
 } from "./terminal.js";
 import type {
+  ChatMessageUsage,
+  ChatSessionUsageCompact,
+  ChatSessionUsageSummary,
+  ChatTurnUsageEntry,
   ProviderQuotaCredits,
   ProviderQuotaSnapshot,
   ProviderQuotasMap,
@@ -149,6 +153,10 @@ export type {
   TerminalWriteResult,
 } from "./terminal.js";
 export type {
+  ChatMessageUsage,
+  ChatSessionUsageCompact,
+  ChatSessionUsageSummary,
+  ChatTurnUsageEntry,
   ProviderQuotaCredits,
   ProviderQuotaSnapshot,
   ProviderQuotasMap,
@@ -523,6 +531,7 @@ export interface ChatMessage {
   replyToSnippet?: string;
   responderThreadId?: string;
   responderTurnId?: string;
+  usage?: ChatMessageUsage;
   isStreaming: boolean;
   createdAt: string;
 }
@@ -542,6 +551,7 @@ export interface ChatSession {
   updatedAt: string;
   provider?: AgentProvider;
   backendSessionIds?: ChatSessionBackendIds;
+  usageSummary?: ChatSessionUsageCompact;
 }
 
 export interface ChatSessionSummary {
@@ -552,6 +562,7 @@ export interface ChatSessionSummary {
   createdAt: string;
   updatedAt: string;
   provider?: AgentProvider;
+  usageSummary?: ChatSessionUsageCompact;
 }
 
 export interface BrowserConsoleEntry {
@@ -680,6 +691,7 @@ export interface AppSnapshot {
   tasks: AgentTask[];
   messages: ChatMessage[];
   activeChatSessionId: string;
+  activeChatUsage?: ChatSessionUsageSummary;
   chatSessions: ChatSessionSummary[];
   browserTabs: BrowserTab[];
   activeBrowserTabId: string | null;
