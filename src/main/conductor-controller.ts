@@ -138,6 +138,11 @@ import {
 } from "../shared/task-status.js";
 import type { BrowserManager } from "./browser-manager.js";
 import {
+  WorkerOutputCollector,
+  getTaskProgressMessages,
+  resolveTaskFinalReport,
+} from "../shared/worker-output.js";
+import {
   AgyAcpClient,
   parseAgySessionUpdate,
   type AgyAcpMcpServerConfig,
@@ -921,6 +926,13 @@ export class ConductorController {
   private providerQuotas: ProviderQuotasMap = {};
   private readonly codexThreadLastTotalUsage = new Map<string, NormalizedRawUsage>();
   private readonly codexWorkerPendingUsage = new Map<string, TokenUsage>();
+  private readonly codexWorkerOutputTrackers = new Map<
+    string,
+    {
+      collector: WorkerOutputCollector;
+      activeItemId: string | null;
+    }
+  >();
   private lastErrorBanner: string | null = null;
   private readonly repoLandLocks = new Map<string, Promise<unknown>>();
   private readonly activeProjectReconcileRepos = new Set<string>();
@@ -6325,6 +6337,10 @@ export class ConductorController {
       }
 
       const launchedAt = new Date().toISOString();
+      this.codexWorkerOutputTrackers.set(task.id, {
+        collector: new WorkerOutputCollector(),
+        activeItemId: null,
+      });
       this.updateTask(task.id, (t) => {
         t.provider = "codex";
         t.workerThreadId = threadId;
@@ -6332,6 +6348,8 @@ export class ConductorController {
         t.status = "running";
         t.autoResumeOnStartup = false;
         t.latestOutput = "";
+        t.finalReport = null;
+        t.progressMessages = [];
         t.currentStep = stepText;
         t.activities.push({
           id: crypto.randomUUID(),
@@ -6642,10 +6660,17 @@ export class ConductorController {
       case "turn/started":
         this.codexWorkerPendingUsage.delete(taskId);
         this.pendingUserActionTaskIds.delete(taskId);
+        this.codexWorkerOutputTrackers.set(taskId, {
+          collector: new WorkerOutputCollector(),
+          activeItemId: null,
+        });
         this.updateTask(taskId, (t) => {
           t.status = "running";
           t.pendingUserAction = null;
           t.activeTurnId = notification.turnId;
+          t.latestOutput = "";
+          t.finalReport = null;
+          t.progressMessages = [];
           t.currentStep = this.activeConflictResolveTaskIds.has(taskId)
             ? `コンフリクトを自力解消中... (${t.autoResolveConflictAttempts ?? 1}/${MAX_AUTO_CONFLICT_RESOLVE_ATTEMPTS})`
             : "作業中...";
@@ -6658,12 +6683,33 @@ export class ConductorController {
         const delta = asString(notification.params.delta);
         if (!delta) return;
         const awaitingUserAction = this.pendingUserActionTaskIds.has(taskId);
+        const now = new Date().toISOString();
+        let tracker = this.codexWorkerOutputTrackers.get(taskId);
+        if (!tracker) {
+          tracker = {
+            collector: new WorkerOutputCollector(task.progressMessages),
+            activeItemId: null,
+          };
+          this.codexWorkerOutputTrackers.set(taskId, tracker);
+        }
+        const itemId = notification.itemId ?? null;
+        if (itemId && tracker.activeItemId && tracker.activeItemId !== itemId) {
+          tracker.collector.sealCurrentAsProgress(now, () => crypto.randomUUID());
+        }
+        if (itemId) {
+          tracker.activeItemId = itemId;
+        }
+        const liveText = tracker.collector.appendDelta(delta);
+        const progressSnapshot = tracker.collector.getProgressMessages();
         this.updateTask(taskId, (t) => {
-          t.latestOutput += delta;
+          t.latestOutput = liveText;
+          if (progressSnapshot.length > 0) {
+            t.progressMessages = progressSnapshot;
+          }
           if (!awaitingUserAction) {
             t.currentStep = "報告を生成中...";
           }
-          t.updatedAt = new Date().toISOString();
+          t.updatedAt = now;
         });
         this.scheduleBroadcast();
         break;
@@ -6680,6 +6726,15 @@ export class ConductorController {
         this.updateTask(taskId, (t) => {
           const now = new Date().toISOString();
           if (type === "commandExecution") {
+            const tracker = this.codexWorkerOutputTrackers.get(taskId);
+            if (tracker) {
+              const sealed = tracker.collector.sealCurrentAsProgress(now, () => crypto.randomUUID());
+              if (sealed) {
+                t.progressMessages = tracker.collector.getProgressMessages();
+                t.latestOutput = "";
+              }
+              tracker.activeItemId = null;
+            }
             const cmd = asString(item.command) ?? "command";
             if (!awaitingUserAction) {
               t.currentStep = completed ? `コマンド完了: ${cmd.slice(0, 40)}` : `実行中: ${cmd.slice(0, 40)}`;
@@ -6695,6 +6750,15 @@ export class ConductorController {
               });
             }
           } else if (type === "fileChange") {
+            const tracker = this.codexWorkerOutputTrackers.get(taskId);
+            if (tracker) {
+              const sealed = tracker.collector.sealCurrentAsProgress(now, () => crypto.randomUUID());
+              if (sealed) {
+                t.progressMessages = tracker.collector.getProgressMessages();
+                t.latestOutput = "";
+              }
+              tracker.activeItemId = null;
+            }
             const changes = Array.isArray(item.changes) ? item.changes : [];
             const paths = changes
               .map((c) => asString(asRecord(c)?.path))
@@ -6716,14 +6780,26 @@ export class ConductorController {
           } else if (type === "agentMessage" && completed) {
             const text = asString(item.text);
             if (text) {
+              let tracker = this.codexWorkerOutputTrackers.get(taskId);
+              if (!tracker) {
+                tracker = {
+                  collector: new WorkerOutputCollector(t.progressMessages),
+                  activeItemId: null,
+                };
+                this.codexWorkerOutputTrackers.set(taskId, tracker);
+              }
+              const itemId = notification.itemId ?? asString(item.id) ?? null;
+              if (itemId && tracker.activeItemId && tracker.activeItemId !== itemId) {
+                const sealed = tracker.collector.sealCurrentAsProgress(now, () => crypto.randomUUID());
+                if (sealed) {
+                  t.progressMessages = tracker.collector.getProgressMessages();
+                }
+              }
+              if (itemId) {
+                tracker.activeItemId = itemId;
+              }
+              tracker.collector.replaceActiveText(text);
               t.latestOutput = text;
-              t.activities.push({
-                id: crypto.randomUUID(),
-                kind: "message",
-                title: "Worker 報告",
-                detail: text.slice(0, 1200),
-                timestamp: now,
-              });
               if (!t.previewURL) {
                 const localUrl = extractFirstLocalUrl(text);
                 if (localUrl) t.previewURL = localUrl;
@@ -6778,6 +6854,33 @@ export class ConductorController {
         const requestedUserAction = this.pendingUserActionTaskIds.has(taskId);
         this.activeConflictResolveTaskIds.delete(taskId);
         this.pendingUserActionTaskIds.delete(taskId);
+        const outputTracker = this.codexWorkerOutputTrackers.get(taskId);
+        this.codexWorkerOutputTrackers.delete(taskId);
+        const finalizedCodexOutput = outputTracker
+          ? outputTracker.collector.finalize({
+              ok: turnStatus === "completed",
+              interrupted: turnStatus === "interrupted",
+              allowPromoteLastProgress: turnStatus === "completed" && !requestedUserAction,
+              idFactory: () => crypto.randomUUID(),
+            })
+          : null;
+        if (finalizedCodexOutput) {
+          this.updateTask(taskId, (tTask) => {
+            tTask.progressMessages = finalizedCodexOutput.progressMessages;
+            tTask.finalReport = finalizedCodexOutput.finalReport || null;
+            tTask.latestOutput = finalizedCodexOutput.finalReport;
+            if (!tTask.previewURL && finalizedCodexOutput.finalReport) {
+              const localUrl = extractFirstLocalUrl(finalizedCodexOutput.finalReport);
+              if (localUrl) tTask.previewURL = localUrl;
+            }
+          });
+        } else {
+          this.updateTask(taskId, (tTask) => {
+            if (tTask.finalReport === undefined && tTask.latestOutput.trim()) {
+              tTask.finalReport = tTask.latestOutput.trim();
+            }
+          });
+        }
         void this.subagentManager.cancelAllForTask(
           taskId,
           turnStatus === "completed"
@@ -6831,7 +6934,7 @@ export class ConductorController {
             updatedTask = tTask;
           });
           if (updatedTask) {
-            const excerpt = buildTaskCompletionExcerpt(updatedTask.latestOutput);
+            const excerpt = buildTaskCompletionExcerpt(resolveTaskFinalReport(updatedTask));
             this.appendTaskEventMessage(
               updatedTask,
               updatedTask.status === "failed"
@@ -6860,7 +6963,13 @@ export class ConductorController {
             tTask.landStatus = "landing";
             tTask.currentStep = t(locale, "taskStep.autoLanding");
             tTask.updatedAt = new Date().toISOString();
-            excerpt = buildTaskCompletionExcerpt(tTask.latestOutput);
+            const reportForExcerpt =
+              typeof tTask.finalReport === "string"
+                ? tTask.finalReport
+                : tTask.finalReport === null
+                  ? ""
+                  : tTask.latestOutput;
+            excerpt = buildTaskCompletionExcerpt(reportForExcerpt);
           });
           this.persist();
           this.broadcastSnapshot();
@@ -6890,7 +6999,7 @@ export class ConductorController {
         updatedTask = this.tasks.find((tTask) => tTask.id === taskId) ?? updatedTask;
 
         if (updatedTask) {
-          const excerpt = buildTaskCompletionExcerpt(updatedTask.latestOutput);
+          const excerpt = buildTaskCompletionExcerpt(resolveTaskFinalReport(updatedTask));
           this.appendTaskEventMessage(
             updatedTask,
             t(locale, "taskEvent.completedReview"),
@@ -7429,6 +7538,10 @@ export class ConductorController {
           effort: effectiveEffort,
         });
 
+        this.codexWorkerOutputTrackers.set(task.id, {
+          collector: new WorkerOutputCollector(),
+          activeItemId: null,
+        });
         this.updateTask(task.id, (t) => {
           t.workerThreadId = threadId;
           t.activeTurnId = turnId;
@@ -7436,6 +7549,8 @@ export class ConductorController {
           t.status = "running";
           t.autoResumeOnStartup = false;
           t.latestOutput = "";
+          t.finalReport = null;
+          t.progressMessages = [];
           t.currentStep = "作業中...";
           t.activities.push({
             id: crypto.randomUUID(),
@@ -7515,6 +7630,8 @@ export class ConductorController {
         const recentTranscriptExcerpt = transcriptPath
           ? readRecentAgyTranscriptExcerpt(transcriptPath)
           : null;
+        const resolvedFinalReport = resolveTaskFinalReport(task);
+        const progressEntries = getTaskProgressMessages(task);
         return {
           text: JSON.stringify(
             {
@@ -7523,7 +7640,12 @@ export class ConductorController {
               worker_prompt: truncateTaskText(task.workerPrompt, 2000),
               last_worker_prompt: truncateTaskText(task.lastWorkerPrompt, 2000),
               worktree_path: gitDir,
-              latest_output: task.latestOutput.slice(-4000),
+              latest_output: (resolvedFinalReport || task.latestOutput).slice(-4000),
+              final_report: resolvedFinalReport ? resolvedFinalReport.slice(-4000) : null,
+              progress_messages: progressEntries.slice(-15).map((p) => ({
+                text: p.text.slice(0, 600),
+                timestamp: p.timestamp,
+              })),
               git_status: gitDir ? getGitStatusSummary(gitDir) : null,
               git_diff_stat: gitDir ? getGitDiffStat(gitDir) : null,
               transcript_path: transcriptPath,
@@ -9498,6 +9620,10 @@ export class ConductorController {
     });
     const now = new Date().toISOString();
     this.pendingUserActionTaskIds.delete(task.id);
+    this.codexWorkerOutputTrackers.set(task.id, {
+      collector: new WorkerOutputCollector(),
+      activeItemId: null,
+    });
     this.updateTask(task.id, (t) => {
       t.status = "running";
       t.pendingUserAction = null;
@@ -9506,6 +9632,8 @@ export class ConductorController {
       t.lastWorkerPrompt = trimmedPrompt;
       t.activeTurnId = turnId;
       t.latestOutput = "";
+      t.finalReport = null;
+      t.progressMessages = [];
       t.currentStep = "追加指示を実行中...";
       t.activities.push({
         id: crypto.randomUUID(),
@@ -9548,6 +9676,7 @@ export class ConductorController {
   }): void {
     const label = args.provider === "agy" ? "AGY" : "Claude";
     const generation = this.bumpCliWorkerGeneration(args.taskId);
+    const outputCollector = new WorkerOutputCollector();
     let sawOutput = false;
     let finishedSync = false;
     this.pendingUserActionTaskIds.delete(args.taskId);
@@ -9557,6 +9686,8 @@ export class ConductorController {
       t.pendingUserAction = null;
       t.autoResumeOnStartup = false;
       t.latestOutput = "";
+      t.finalReport = null;
+      t.progressMessages = [];
       t.currentStep = args.initialStep ?? `${label} で作業中...`;
       t.activities.push({
         id: crypto.randomUUID(),
@@ -9596,12 +9727,28 @@ export class ConductorController {
         }
         sawOutput = true;
         const awaitingUserAction = this.pendingUserActionTaskIds.has(args.taskId);
+        const liveText = outputCollector.appendDelta(delta);
         this.updateTask(args.taskId, (t) => {
-          t.latestOutput += delta;
+          t.latestOutput = liveText;
           if (!awaitingUserAction) {
             t.currentStep = `${label} が報告を生成中...`;
           }
           t.updatedAt = new Date().toISOString();
+        });
+        this.scheduleBroadcast();
+      },
+      onTurnBoundary: () => {
+        if (this.isShuttingDown || !this.isCurrentCliWorkerGeneration(args.taskId, generation)) {
+          return;
+        }
+        const now = new Date().toISOString();
+        const sealed = outputCollector.sealCurrentAsProgress(now, () => crypto.randomUUID());
+        if (!sealed) return;
+        const progressSnapshot = outputCollector.getProgressMessages();
+        this.updateTask(args.taskId, (t) => {
+          t.progressMessages = progressSnapshot;
+          t.latestOutput = "";
+          t.updatedAt = now;
         });
         this.scheduleBroadcast();
       },
@@ -9617,7 +9764,14 @@ export class ConductorController {
         }
         sawOutput = true;
         const awaitingUserAction = this.pendingUserActionTaskIds.has(args.taskId);
+        const now = new Date().toISOString();
+        const sealed = outputCollector.sealCurrentAsProgress(now, () => crypto.randomUUID());
+        const progressSnapshot = sealed ? outputCollector.getProgressMessages() : null;
         this.updateTask(args.taskId, (t) => {
+          if (progressSnapshot) {
+            t.progressMessages = progressSnapshot;
+            t.latestOutput = "";
+          }
           if (!awaitingUserAction) {
             t.currentStep = ev.completed ? `完了: ${ev.name}` : `実行中: ${ev.name}`;
           }
@@ -9627,10 +9781,10 @@ export class ConductorController {
               kind: ev.isError ? "error" : "command",
               title: ev.name,
               detail: ev.detail ?? null,
-              timestamp: new Date().toISOString(),
+              timestamp: now,
             });
           }
-          t.updatedAt = new Date().toISOString();
+          t.updatedAt = now;
         });
         this.broadcastSnapshot();
       },
@@ -9642,6 +9796,7 @@ export class ConductorController {
       onComplete: (outcome: {
         ok: boolean;
         finalText: string;
+        progressMessages?: string[];
         errorMessage?: string;
         interrupted?: boolean;
         usage?: CliTurnUsage;
@@ -9710,15 +9865,24 @@ export class ConductorController {
         this.activeConflictResolveTaskIds.delete(args.taskId);
         this.pendingUserActionTaskIds.delete(args.taskId);
 
+        const finalizedOutput = outputCollector.finalize({
+          ok: outcome.ok,
+          interrupted: outcome.interrupted,
+          allowPromoteLastProgress: outcome.ok && !outcome.interrupted && !requestedUserAction,
+          explicitFinalText: outcome.finalText,
+          explicitProgressMessages: outcome.progressMessages,
+          idFactory: () => crypto.randomUUID(),
+        });
+
         let preparedTask: AgentTask | undefined;
         this.updateTask(args.taskId, (t) => {
           t.activeTurnId = null;
           t.autoResumeOnStartup = false;
-          if (outcome.finalText && !t.latestOutput) {
-            t.latestOutput = outcome.finalText;
-          }
-          if (!t.previewURL) {
-            const localUrl = extractFirstLocalUrl(t.latestOutput);
+          t.progressMessages = finalizedOutput.progressMessages;
+          t.finalReport = finalizedOutput.finalReport || null;
+          t.latestOutput = finalizedOutput.finalReport;
+          if (!t.previewURL && finalizedOutput.finalReport) {
+            const localUrl = extractFirstLocalUrl(finalizedOutput.finalReport);
             if (localUrl) t.previewURL = localUrl;
           }
           t.updatedAt = new Date().toISOString();
@@ -9779,7 +9943,7 @@ export class ConductorController {
 
           if (finishedTask) {
             const excerpt = buildTaskCompletionExcerpt(
-              finishedTask.latestOutput || outcome.errorMessage || "",
+              resolveTaskFinalReport(finishedTask) || outcome.errorMessage || "",
             );
             this.appendTaskEventMessage(
               finishedTask,
@@ -9802,9 +9966,7 @@ export class ConductorController {
 
         if (shouldAutoLand && preparedTask) {
           const locale = this.getUiLocale();
-          const excerpt = buildTaskCompletionExcerpt(
-            preparedTask.latestOutput || outcome.finalText || "",
-          );
+          const excerpt = buildTaskCompletionExcerpt(finalizedOutput.finalReport);
           this.updateTask(args.taskId, (tTask) => {
             tTask.status = "running";
             tTask.landStatus = "landing";
@@ -9838,7 +10000,7 @@ export class ConductorController {
 
         if (finishedTask) {
           const excerpt = buildTaskCompletionExcerpt(
-            finishedTask.latestOutput || outcome.errorMessage || "",
+            resolveTaskFinalReport(finishedTask) || outcome.errorMessage || "",
           );
           this.appendTaskEventMessage(
             finishedTask,
@@ -9949,6 +10111,7 @@ export class ConductorController {
     callbacks: {
       onSessionId: (sid: string) => void;
       onTextDelta: (delta: string) => void;
+      onTurnBoundary?: () => void;
       onToolEvent: (ev: {
         id: string;
         name: string;
@@ -9959,6 +10122,7 @@ export class ConductorController {
       onComplete: (outcome: {
         ok: boolean;
         finalText: string;
+        progressMessages?: string[];
         errorMessage?: string;
         interrupted?: boolean;
         usage?: CliTurnUsage;
@@ -9968,7 +10132,7 @@ export class ConductorController {
     let cancelled = false;
     let activeSessionId: string | null = null;
     let fallbackTurn: RunningCliTurn | null = null;
-    let accumulated = "";
+    const acpCollector = new WorkerOutputCollector();
     let resolveDone!: () => void;
     const donePromise = new Promise<void>((resolve) => {
       resolveDone = resolve;
@@ -10025,10 +10189,16 @@ export class ConductorController {
           taskId: args.taskId,
           generation: args.generation,
           onTextDelta: (delta) => {
-            accumulated += delta;
+            acpCollector.appendDelta(delta);
             args.callbacks.onTextDelta(delta);
           },
-          onToolEvent: args.callbacks.onToolEvent,
+          onToolEvent: (ev) => {
+            const sealed = acpCollector.sealCurrentAsProgress();
+            if (sealed) {
+              args.callbacks.onTurnBoundary?.();
+            }
+            args.callbacks.onToolEvent(ev);
+          },
         });
 
         const promptRes = await this.agyWorkerClient.prompt({
@@ -10040,10 +10210,16 @@ export class ConductorController {
         const normalizedUsage = promptRes.usage
           ? normalizeRawTokenUsage(promptRes.usage, "agy")
           : null;
+        const ok = stopReason !== "cancelled" && !cancelled;
+        const interrupted = cancelled || stopReason === "cancelled";
+        const finalized = acpCollector.finalize({ ok, interrupted });
         args.callbacks.onComplete({
-          ok: stopReason !== "cancelled" && !cancelled,
-          finalText: accumulated,
-          interrupted: cancelled || stopReason === "cancelled",
+          ok,
+          finalText: finalized.finalReport,
+          ...(finalized.progressMessages.length > 0
+            ? { progressMessages: finalized.progressMessages.map((p) => p.text) }
+            : {}),
+          interrupted,
           ...(normalizedUsage ? { usage: normalizedUsage } : {}),
         });
         resolveDone();
@@ -10052,7 +10228,15 @@ export class ConductorController {
           this.activeAgyWorkerSessions.delete(activeSessionId);
         }
         if (cancelled) {
-          args.callbacks.onComplete({ ok: false, finalText: accumulated, interrupted: true });
+          const finalized = acpCollector.finalize({ ok: false, interrupted: true });
+          args.callbacks.onComplete({
+            ok: false,
+            finalText: finalized.finalReport,
+            ...(finalized.progressMessages.length > 0
+              ? { progressMessages: finalized.progressMessages.map((p) => p.text) }
+              : {}),
+            interrupted: true,
+          });
           resolveDone();
           return;
         }

@@ -30,6 +30,7 @@ import type {
   UsageBudgetSettings,
   UsageRecord,
   WorkerActivityEntry,
+  WorkerProgressEntry,
 } from "../../shared/types.js";
 
 function areStringArraysEqual(
@@ -383,6 +384,23 @@ function arePendingUserActionsEqual(
   );
 }
 
+function areProgressMessagesEqual(
+  a: readonly WorkerProgressEntry[] | undefined,
+  b: readonly WorkerProgressEntry[] | undefined,
+): boolean {
+  if (a === b) return true;
+  if (!a || !b) return (a?.length ?? 0) === (b?.length ?? 0);
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    const x = a[i];
+    const y = b[i];
+    if (x.id !== y.id || x.text !== y.text || x.timestamp !== y.timestamp) {
+      return false;
+    }
+  }
+  return true;
+}
+
 export function areAgentTasksEqual(a: AgentTask, b: AgentTask): boolean {
   if (a === b) return true;
   return (
@@ -405,6 +423,7 @@ export function areAgentTasksEqual(a: AgentTask, b: AgentTask): boolean {
     a.activeTurnId === b.activeTurnId &&
     a.previewURL === b.previewURL &&
     a.latestOutput === b.latestOutput &&
+    a.finalReport === b.finalReport &&
     a.worktreePath === b.worktreePath &&
     a.worktreeBranch === b.worktreeBranch &&
     a.baseBranch === b.baseBranch &&
@@ -420,6 +439,7 @@ export function areAgentTasksEqual(a: AgentTask, b: AgentTask): boolean {
     a.createdAt === b.createdAt &&
     a.updatedAt === b.updatedAt &&
     areStringArraysEqual(a.conflictFiles, b.conflictFiles) &&
+    areProgressMessagesEqual(a.progressMessages, b.progressMessages) &&
     areActivitiesEqual(a.activities, b.activities) &&
     areSubagentsEqual(a.subagents, b.subagents) &&
     areSubagentSummaryEqual(a.subagentSummary, b.subagentSummary) &&

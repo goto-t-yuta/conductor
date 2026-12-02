@@ -13,6 +13,7 @@ import {
   MAX_IMAGE_FILE_BYTES,
   type LocalImageErrorCode,
 } from "./image-viewer.js";
+import { sanitizeProgressMessages } from "../shared/worker-output.js";
 import {
   ensureCompatMp4ForVideo,
   inspectLocalVideoFile,
@@ -721,6 +722,10 @@ export function buildRemoteSnapshot(snapshot: AppSnapshot): Record<string, unkno
         }
       : null;
     const rawOutput = typeof t.latestOutput === "string" ? t.latestOutput : "";
+    const rawFinalReport = typeof t.finalReport === "string" ? t.finalReport : t.finalReport;
+    const rawProgress = Array.isArray(t.progressMessages) ? t.progressMessages : [];
+    const projectedProgress =
+      rawProgress.length > 0 ? sanitizeProgressMessages(rawProgress, 10, 600) ?? [] : [];
     return {
       id: t.id,
       taskNumber: t.taskNumber,
@@ -737,6 +742,20 @@ export function buildRemoteSnapshot(snapshot: AppSnapshot): Record<string, unkno
         rawOutput.length > REMOTE_TASK_OUTPUT_MAX_CHARS
           ? rawOutput.slice(-REMOTE_TASK_OUTPUT_MAX_CHARS)
           : rawOutput,
+      ...(rawFinalReport !== undefined
+        ? {
+            finalReport:
+              typeof rawFinalReport === "string" && rawFinalReport.length > REMOTE_TASK_OUTPUT_MAX_CHARS
+                ? rawFinalReport.slice(-REMOTE_TASK_OUTPUT_MAX_CHARS)
+                : rawFinalReport,
+          }
+        : {}),
+      ...(projectedProgress.length > 0
+        ? {
+            progressMessages: projectedProgress,
+            progressCount: rawProgress.length,
+          }
+        : {}),
       outputLength: rawOutput.length,
       activities: [],
       activityCount: rawActivities.length,
@@ -4151,7 +4170,9 @@ export function renderMobileFallbackHtml(): string {
       let text = "";
       let label = "コピーしました";
       if (field === "latestOutput") {
-        text = (t && t.latestOutput) || "";
+        text = (t && t.status !== "running" && typeof t.finalReport === "string"
+          ? t.finalReport
+          : (t && t.latestOutput)) || "";
         label = "タスク出力をコピーしました";
       } else if (field === "summary") {
         text = (t && t.summary) || "";
@@ -5401,8 +5422,17 @@ export function renderMobileFallbackHtml(): string {
       const mergedActivities = (detailTask.activities && detailTask.activities.length > 0)
         ? detailTask.activities
         : (snapTask.latestActivity ? [snapTask.latestActivity] : []);
+      const detailProgress = Array.isArray(detailTask.progressMessages) ? detailTask.progressMessages : [];
+      const snapProgress = Array.isArray(snapTask.progressMessages) ? snapTask.progressMessages : [];
+      const mergedProgress = detailProgress.length >= snapProgress.length ? detailProgress : snapProgress;
+      const mergedFinalReport =
+        detailTime >= snapTime && detailTask.finalReport !== undefined
+          ? detailTask.finalReport
+          : (snapTask.finalReport !== undefined ? snapTask.finalReport : detailTask.finalReport);
       return Object.assign({}, detailTask, snapTask, {
         latestOutput: useDetailOutput ? detailOutput : (snapOutput || detailOutput),
+        ...(mergedFinalReport !== undefined ? { finalReport: mergedFinalReport } : {}),
+        progressMessages: mergedProgress,
         activities: mergedActivities,
       });
     }
@@ -5854,7 +5884,13 @@ export function renderMobileFallbackHtml(): string {
         const stepText = (t.status === "needs_input" && t.pendingUserAction && t.pendingUserAction.summary)
           ? t.pendingUserAction.summary
           : (t.currentStep || (t.latestActivity && t.latestActivity.title) || "");
-        const outputSnippet = (t.latestOutput || "").replace(/\\s+/g, " ").trim().slice(0, 140);
+        const progressArr = Array.isArray(t.progressMessages) ? t.progressMessages : [];
+        const rawSnippetSource = t.status === "running"
+          ? ((t.latestOutput || "").trim() || (progressArr.length > 0 ? String(progressArr[progressArr.length - 1].text || "") : ""))
+          : (typeof t.finalReport === "string"
+              ? t.finalReport
+              : (t.finalReport === null ? "" : (t.latestOutput || "")));
+        const outputSnippet = rawSnippetSource.replace(/\\s+/g, " ").trim().slice(0, 140);
         const landBadge = t.landStatus === "landed" && t.landedBranch
           ? '<span class="chip ok">Landed → ' + esc(t.landedBranch) + "</span>"
           : (t.worktreeBranch ? '<span class="chip neutral">' + esc(t.worktreeBranch) + "</span>" : "");
@@ -5967,13 +6003,28 @@ export function renderMobileFallbackHtml(): string {
     }
 
     function toggleTaskToolLog(taskId) {
-      const prefs = taskUiPrefs.get(taskId) || { toolLogExpanded: null };
+      const prefs = taskUiPrefs.get(taskId) || { toolLogExpanded: null, progressLogExpanded: null };
       const snapTask = ((snapshot && snapshot.tasks) || []).find((x) => x.id === taskId);
       const cached = taskDetailCache.get(taskId);
       const t = mergeTaskForDisplay(snapTask, cached && cached.task);
       const defaultExpanded = Boolean(t && t.status === "running" && !(t.latestOutput || "").trim());
       const current = prefs.toolLogExpanded === null ? defaultExpanded : prefs.toolLogExpanded;
       prefs.toolLogExpanded = !current;
+      taskUiPrefs.set(taskId, prefs);
+      if (openTaskId === taskId) renderTaskSheet(taskId, true);
+    }
+
+    function toggleTaskProgressLog(taskId) {
+      const prefs = taskUiPrefs.get(taskId) || { toolLogExpanded: null, progressLogExpanded: null };
+      const snapTask = ((snapshot && snapshot.tasks) || []).find((x) => x.id === taskId);
+      const cached = taskDetailCache.get(taskId);
+      const t = mergeTaskForDisplay(snapTask, cached && cached.task);
+      const finalText = t && t.status !== "running"
+        ? (typeof t.finalReport === "string" ? t.finalReport : (t.finalReport === null ? "" : (t.latestOutput || "")))
+        : "";
+      const defaultExpanded = !finalText.trim();
+      const current = prefs.progressLogExpanded === null ? defaultExpanded : prefs.progressLogExpanded;
+      prefs.progressLogExpanded = !current;
       taskUiPrefs.set(taskId, prefs);
       if (openTaskId === taskId) renderTaskSheet(taskId, true);
     }
@@ -6007,11 +6058,25 @@ export function renderMobileFallbackHtml(): string {
       const activities = Array.isArray(t.activities) ? t.activities : [];
       const totalActCount = Math.max(activities.length, typeof t.activityCount === "number" ? t.activityCount : 0);
       const partitioned = partitionTaskActivities(activities);
-      const prefs = taskUiPrefs.get(taskId) || { toolLogExpanded: null };
-      const hasOutput = Boolean((t.latestOutput || "").trim());
+      const prefs = taskUiPrefs.get(taskId) || { toolLogExpanded: null, progressLogExpanded: null };
+      const progressEntries = Array.isArray(t.progressMessages)
+        ? t.progressMessages.filter((p) => p && typeof p.text === "string" && p.text.trim())
+        : [];
+      const finalReportText = !isRunning
+        ? (typeof t.finalReport === "string"
+            ? t.finalReport
+            : (t.finalReport === null ? "" : String(t.latestOutput || "")))
+        : "";
+      const liveOutputText = isRunning ? String(t.latestOutput || "") : "";
+      const hasOutput = isRunning
+        ? Boolean(liveOutputText.trim() || progressEntries.length > 0)
+        : Boolean(finalReportText.trim());
       const toolLogExpanded = prefs.toolLogExpanded === null
         ? (isRunning && !hasOutput)
         : prefs.toolLogExpanded;
+      const progressLogExpanded = prefs.progressLogExpanded === null
+        ? (!finalReportText.trim() && progressEntries.length > 0)
+        : prefs.progressLogExpanded;
 
       const wt = cached && cached.worktreeStatus;
       const gitStatus = cached && cached.gitStatus;
@@ -6047,20 +6112,51 @@ export function renderMobileFallbackHtml(): string {
           (!isNeedsInput ? '<button class="btn sm" onclick="mentionTaskFromSheet(\\'' + esc(t.id) + '\\')">@ チャットで参照</button>' : "") +
         "</div>";
 
-      const outputSectionHtml = hasOutput
-        ? '<div class="section-label">' +
-            '<span class="row-left"><span>' + (isRunning ? "ストリーミング出力" : "最新出力・完了レポート") + "</span>" +
-              (isRunning ? '<span class="row-left" style="font-size:10.5px;color:#a5b4fc;text-transform:none;"><span class="live-pulse"></span>更新中</span>' : "") +
-            "</span>" +
-            '<button type="button" class="copy-btn" data-testid="mobile-task-output-copy-btn" onclick="copyTaskField(this, \\'' + escAttr(t.id) + '\\', \\'latestOutput\\', event)">コピー</button>' +
+      const progressItemsHtml = progressEntries.map((entry, idx) =>
+        '<div class="tool-log-item" data-testid="mobile-progress-log-item">' +
+          '<div class="tool-log-title">' +
+            '<span class="tool-log-idx">#' + (idx + 1) + "</span>" +
+            (entry.timestamp ? '<span class="activity-time">' + esc(formatShortTime(entry.timestamp)) + "</span>" : "") +
           "</div>" +
-          '<div class="panel-box" data-testid="mobile-task-output">' + renderMarkdown(t.latestOutput, basePath) + "</div>"
-        : (isRunning
-            ? '<div class="section-label"><span>最新出力</span><span style="font-size:10.5px;color:#a5b4fc;text-transform:none;">出力待機中</span></div>' +
+          '<div style="margin-top:4px;font-size:12.5px;">' + renderMarkdown(entry.text, basePath) + "</div>" +
+        "</div>"
+      ).join("");
+
+      const outputSectionHtml = isRunning
+        ? ((progressEntries.length > 0 || liveOutputText.trim())
+            ? '<div class="section-label">' +
+                '<span class="row-left"><span>実行中の進捗</span>' +
+                  '<span class="row-left" style="font-size:10.5px;color:#a5b4fc;text-transform:none;"><span class="live-pulse"></span>更新中</span>' +
+                "</span>" +
+              "</div>" +
+              (progressEntries.length > 0
+                ? '<div class="tool-log-box" data-testid="mobile-live-progress-history"><div class="tool-log-list">' + progressItemsHtml + "</div></div>"
+                : "") +
+              (liveOutputText.trim()
+                ? '<div class="panel-box" data-testid="mobile-task-output">' + renderMarkdown(liveOutputText, basePath) + "</div>"
+                : "")
+            : '<div class="section-label"><span>実行中の進捗</span><span style="font-size:10.5px;color:#a5b4fc;text-transform:none;">出力待機中</span></div>' +
               '<div class="panel-box" style="color:var(--muted);font-size:12.5px;">' +
-                '<div class="row-left"><span class="spinner"></span><span>エージェントが作業を進めています。ツール実行ログや出力が届き次第ここに表示されます。</span></div>' +
+                '<div class="row-left"><span class="spinner"></span><span>エージェントが作業を進めています。進捗や出力が届き次第ここに表示されます。</span></div>' +
+              "</div>")
+        : ((finalReportText.trim()
+            ? '<div class="section-label">' +
+                '<span>最終レポート</span>' +
+                '<button type="button" class="copy-btn" data-testid="mobile-task-output-copy-btn" onclick="copyTaskField(this, \\'' + escAttr(t.id) + '\\', \\'latestOutput\\', event)">コピー</button>' +
+              "</div>" +
+              '<div class="panel-box" data-testid="mobile-task-output">' + renderMarkdown(finalReportText, basePath) + "</div>"
+            : "") +
+          (progressEntries.length > 0
+            ? '<div class="tool-log-box" data-testid="mobile-progress-log-section" style="margin-top:8px;">' +
+                '<button type="button" class="tool-log-toggle" data-testid="mobile-progress-log-toggle" onclick="toggleTaskProgressLog(\\'' + esc(t.id) + '\\')">' +
+                  '<span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">途中の進捗ログ（' + esc(progressEntries.length) + "件）</span>" +
+                  '<span style="flex-shrink:0;">' + (progressLogExpanded ? "▾" : "▸") + "</span>" +
+                "</button>" +
+                (progressLogExpanded
+                  ? '<div class="tool-log-list" data-testid="mobile-progress-log-list">' + progressItemsHtml + "</div>"
+                  : "") +
               "</div>"
-            : "");
+            : ""));
 
       const highSignalIcon = (kind) => {
         if (kind === "error") return "⚠";

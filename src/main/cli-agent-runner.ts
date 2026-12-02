@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import type { ModelOption, ProviderQuotaWindow } from "../shared/types.js";
 import { normalizeRawTokenUsage, type NormalizedRawUsage } from "../shared/usage.js";
+import { WorkerOutputCollector } from "../shared/worker-output.js";
 import { prepareSpawnCommand, terminateProcessTree } from "./platform.js";
 import {
   enrichedEnvironment,
@@ -15,6 +16,8 @@ export type CliTurnUsage = NormalizedRawUsage;
 export interface CliTurnCallbacks {
   onSessionId?: (sessionId: string) => void;
   onTextDelta?: (delta: string) => void;
+  /** Fired when an intermediate text segment finishes before a tool call or next assistant turn. */
+  onTurnBoundary?: () => void;
   onReasoningDelta?: (delta: string) => void;
   onRateLimit?: (window: ProviderQuotaWindow) => void;
   onUsageUpdate?: (usage: CliTurnUsage) => void;
@@ -27,7 +30,10 @@ export interface CliTurnCallbacks {
   }) => void;
   onComplete?: (outcome: {
     ok: boolean;
+    /** Authoritative final turn text (excludes intermediate progress segments). */
     finalText: string;
+    /** Chronological intermediate progress messages emitted before subsequent tool calls/turns. */
+    progressMessages?: string[];
     errorMessage?: string;
     interrupted?: boolean;
     usage?: CliTurnUsage;
@@ -473,6 +479,477 @@ export function removeWorkerClaudeMcpConfig(configPath: string | null | undefine
   }
 }
 
+export interface StreamParserHandle {
+  handleLine(line: string): void;
+  finalizeOnExit(options: {
+    cancelled: boolean;
+    exitCode: number | null;
+    stderrText?: string;
+    errorMessage?: string;
+  }): void;
+}
+
+export function createAgyStreamParser(
+  callbacks: CliTurnCallbacks,
+): StreamParserHandle {
+  const collector = new WorkerOutputCollector();
+  let currentAgentStepIndex: number | null = null;
+  let sawAnyTextDelta = false;
+  let latestUsage: CliTurnUsage | undefined;
+  let completed = false;
+
+  const sealSegment = () => {
+    const sealed = collector.sealCurrentAsProgress();
+    if (sealed) {
+      callbacks.onTurnBoundary?.();
+    }
+  };
+
+  const finish = (outcome: {
+    ok: boolean;
+    finalText: string;
+    progressMessages?: string[];
+    errorMessage?: string;
+    interrupted?: boolean;
+    usage?: CliTurnUsage;
+  }) => {
+    if (completed) return;
+    completed = true;
+    callbacks.onComplete?.(outcome);
+  };
+
+  return {
+    handleLine(line: string): void {
+      let parsed: Record<string, unknown> | null = null;
+      try {
+        parsed = asRecord(JSON.parse(line));
+      } catch {
+        return;
+      }
+      if (!parsed) return;
+
+      const eventType = asString(parsed.event);
+      const convId = asString(parsed.conversation_id);
+      if (convId) callbacks.onSessionId?.(convId);
+
+      if (eventType === "step_update") {
+        const update = asRecord(parsed.step_update);
+        if (!update) return;
+        const stepType = asString(update.step_type) ?? "";
+        const state = asString(update.state) ?? "";
+        const stepIndex = typeof update.step_index === "number" ? update.step_index : 0;
+
+        if (stepType === "agent_response") {
+          if (currentAgentStepIndex !== null && stepIndex !== currentAgentStepIndex) {
+            sealSegment();
+          }
+          currentAgentStepIndex = stepIndex;
+          const delta = asString(update.text_delta);
+          if (delta) {
+            sawAnyTextDelta = true;
+            collector.appendDelta(delta);
+            callbacks.onTextDelta?.(delta);
+          }
+          const thought = asString(update.thinking_delta) ?? asString(update.thought_delta);
+          if (thought) {
+            callbacks.onReasoningDelta?.(thought);
+          }
+        } else if (stepType && stepType !== "user_input") {
+          sealSegment();
+          currentAgentStepIndex = null;
+          const rawToolName =
+            asString(update.tool_name) ??
+            asString(asRecord(update.tool_call)?.name) ??
+            stepType;
+          const toolArgs = asRecord(asRecord(update.tool_call)?.arguments);
+          const normalizedToolName = rawToolName
+            .replace(/^default_api:/, "")
+            .replace(/^mcp_+conductor_worker_+/, "");
+          let detail =
+            asString(update.summary) ??
+            asString(update.command) ??
+            asString(update.path) ??
+            undefined;
+          // Failsafe observation for native AGY subagents/workflows and Conductor worker MCP tools
+          if (normalizedToolName === "invoke_subagent" && !detail) {
+            const role = asString(toolArgs?.Role) ?? asString(toolArgs?.role);
+            const typeName = asString(toolArgs?.TypeName) ?? asString(toolArgs?.type_name);
+            detail = [role, typeName ? `(${typeName})` : null].filter(Boolean).join(" ") || undefined;
+          } else if (normalizedToolName === "run_workflow" && !detail) {
+            detail = asString(toolArgs?.Description) ?? asString(toolArgs?.description) ?? undefined;
+          } else if (normalizedToolName === "spawn_subagents" && !detail) {
+            const subs = Array.isArray(toolArgs?.subagents) ? toolArgs.subagents : [];
+            if (subs.length > 0) {
+              detail = `${subs.length} subagent(s)`;
+            }
+          }
+          callbacks.onToolEvent?.({
+            id: `agy-step-${stepIndex}`,
+            name: rawToolName,
+            detail,
+            completed: state === "DONE" || state === "ERROR" || state === "CANCELLED",
+            isError: state === "ERROR",
+          });
+        }
+        return;
+      }
+
+      if (eventType === "usage" || eventType === "token_usage") {
+        const parsedUsage = extractAgyStreamJsonUsage(parsed);
+        if (parsedUsage) {
+          latestUsage = parsedUsage;
+          callbacks.onUsageUpdate?.(parsedUsage);
+        }
+        return;
+      }
+
+      if (eventType === "result") {
+        const result = asRecord(parsed.result);
+        const status = asString(result?.status) ?? "SUCCESS";
+        const ok = status === "SUCCESS";
+        const rawResponse = asString(result?.response) ?? "";
+        const finalized = collector.finalize({
+          ok,
+          explicitFinalText: rawResponse,
+        });
+        if (!sawAnyTextDelta && finalized.finalReport) {
+          sawAnyTextDelta = true;
+          callbacks.onTextDelta?.(finalized.finalReport);
+        }
+        const errMsg = asString(result?.error) ?? undefined;
+        const resultUsage = extractAgyStreamJsonUsage(parsed) ?? latestUsage;
+        finish({
+          ok,
+          finalText: finalized.finalReport,
+          ...(finalized.progressMessages.length > 0
+            ? { progressMessages: finalized.progressMessages.map((p) => p.text) }
+            : {}),
+          errorMessage: ok ? undefined : errMsg ?? `agy status: ${status}`,
+          ...(resultUsage ? { usage: resultUsage } : {}),
+        });
+      }
+    },
+
+    finalizeOnExit(options): void {
+      if (completed) return;
+      const ok = !options.cancelled && !options.errorMessage && options.exitCode === 0;
+      const finalized = collector.finalize({
+        ok,
+        interrupted: options.cancelled,
+      });
+      const progressMessages =
+        finalized.progressMessages.length > 0
+          ? finalized.progressMessages.map((p) => p.text)
+          : undefined;
+      if (options.errorMessage) {
+        finish({
+          ok: false,
+          finalText: finalized.finalReport,
+          ...(progressMessages ? { progressMessages } : {}),
+          errorMessage: options.errorMessage,
+          usage: latestUsage,
+        });
+      } else if (options.cancelled) {
+        finish({
+          ok: false,
+          finalText: finalized.finalReport,
+          ...(progressMessages ? { progressMessages } : {}),
+          interrupted: true,
+          usage: latestUsage,
+        });
+      } else if (options.exitCode === 0) {
+        finish({
+          ok: true,
+          finalText: finalized.finalReport,
+          ...(progressMessages ? { progressMessages } : {}),
+          usage: latestUsage,
+        });
+      } else {
+        finish({
+          ok: false,
+          finalText: finalized.finalReport,
+          ...(progressMessages ? { progressMessages } : {}),
+          errorMessage:
+            options.stderrText?.trim() || `agy exited with code ${options.exitCode ?? "null"}`,
+          usage: latestUsage,
+        });
+      }
+    },
+  };
+}
+
+export function createClaudeStreamParser(
+  callbacks: CliTurnCallbacks,
+  initialModel?: string | null,
+): StreamParserHandle {
+  const collector = new WorkerOutputCollector();
+  let observedModel: string | null = initialModel ?? null;
+  let sawStreamText = false;
+  let sawAnyTextDelta = false;
+  let completed = false;
+  const activeToolIds = new Set<string>();
+  const assistantStepUsages = new Map<string, NormalizedRawUsage>();
+  let anonymousAssistantStepSeq = 0;
+
+  const aggregateAssistantStepUsage = (): CliTurnUsage | undefined => {
+    if (assistantStepUsages.size === 0) return undefined;
+    let inputTokens = 0;
+    let cachedInputTokens = 0;
+    let cacheCreationInputTokens = 0;
+    let outputTokens = 0;
+    let reasoningTokens = 0;
+    for (const u of assistantStepUsages.values()) {
+      inputTokens += u.inputTokens;
+      cachedInputTokens += u.cachedInputTokens;
+      cacheCreationInputTokens += u.cacheCreationInputTokens;
+      outputTokens += u.outputTokens;
+      reasoningTokens += u.reasoningTokens;
+    }
+    if (inputTokens + cachedInputTokens + cacheCreationInputTokens + outputTokens === 0) {
+      return undefined;
+    }
+    return {
+      inputTokens,
+      cachedInputTokens,
+      cacheCreationInputTokens,
+      outputTokens,
+      reasoningTokens,
+      ...(observedModel ? { model: observedModel } : {}),
+    };
+  };
+
+  const sealSegment = () => {
+    const sealed = collector.sealCurrentAsProgress();
+    if (sealed) {
+      callbacks.onTurnBoundary?.();
+    }
+  };
+
+  const finish = (outcome: {
+    ok: boolean;
+    finalText: string;
+    progressMessages?: string[];
+    errorMessage?: string;
+    interrupted?: boolean;
+    usage?: CliTurnUsage;
+  }) => {
+    if (completed) return;
+    completed = true;
+    callbacks.onComplete?.(outcome);
+  };
+
+  return {
+    handleLine(line: string): void {
+      let parsed: Record<string, unknown> | null = null;
+      try {
+        parsed = asRecord(JSON.parse(line));
+      } catch {
+        return;
+      }
+      if (!parsed) return;
+
+      const sessionId = asString(parsed.session_id);
+      if (sessionId) callbacks.onSessionId?.(sessionId);
+
+      const type = asString(parsed.type);
+
+      if (type === "stream_event") {
+        const ev = asRecord(parsed.event);
+        const evType = asString(ev?.type);
+        if (evType === "message_start") {
+          sealSegment();
+        } else if (evType === "content_block_start") {
+          const contentBlock = asRecord(ev?.content_block);
+          if (asString(contentBlock?.type) === "tool_use") {
+            sealSegment();
+          }
+        } else if (evType === "content_block_delta") {
+          const delta = asRecord(ev?.delta);
+          const deltaType = asString(delta?.type);
+          if (deltaType === "text_delta") {
+            const text = asString(delta?.text);
+            if (text) {
+              sawStreamText = true;
+              sawAnyTextDelta = true;
+              collector.appendDelta(text);
+              callbacks.onTextDelta?.(text);
+            }
+          } else if (deltaType === "thinking_delta") {
+            const thinking = asString(delta?.thinking);
+            if (thinking) callbacks.onReasoningDelta?.(thinking);
+          }
+        }
+        return;
+      }
+
+      if (type === "system") {
+        const sysModel = asString(parsed.model);
+        if (sysModel) observedModel = sysModel;
+        return;
+      }
+
+      if (type === "assistant") {
+        const message = asRecord(parsed.message);
+        const msgModel = asString(message?.model);
+        if (msgModel) observedModel = msgModel;
+        const stepUsage = normalizeRawTokenUsage(message?.usage, "claude");
+        if (stepUsage) {
+          const stepKey = asString(message?.id) ?? `anon-${(anonymousAssistantStepSeq += 1)}`;
+          const prevStep = assistantStepUsages.get(stepKey);
+          const prevTotal = prevStep
+            ? prevStep.inputTokens +
+              prevStep.cachedInputTokens +
+              prevStep.cacheCreationInputTokens +
+              prevStep.outputTokens
+            : -1;
+          const nextTotal =
+            stepUsage.inputTokens +
+            stepUsage.cachedInputTokens +
+            stepUsage.cacheCreationInputTokens +
+            stepUsage.outputTokens;
+          if (nextTotal >= prevTotal) {
+            assistantStepUsages.set(stepKey, stepUsage);
+            const liveAgg = aggregateAssistantStepUsage();
+            if (liveAgg) callbacks.onUsageUpdate?.(liveAgg);
+          }
+        }
+        const content = Array.isArray(message?.content) ? message.content : [];
+        for (const rawBlock of content) {
+          const block = asRecord(rawBlock);
+          const blockType = asString(block?.type);
+          if (blockType === "tool_use") {
+            sealSegment();
+            const id = asString(block?.id) ?? `claude-tool-${activeToolIds.size}`;
+            const name = asString(block?.name) ?? "tool";
+            activeToolIds.add(id);
+            const input = asRecord(block?.input);
+            const detail =
+              asString(input?.command) ??
+              asString(input?.file_path) ??
+              asString(input?.url) ??
+              asString(input?.title) ??
+              undefined;
+            callbacks.onToolEvent?.({ id, name, detail, completed: false });
+          } else if (blockType === "text" && !sawStreamText) {
+            const text = asString(block?.text);
+            if (text) {
+              sawAnyTextDelta = true;
+              collector.appendDelta(text);
+              callbacks.onTextDelta?.(text);
+            }
+          }
+        }
+        // Reset per-message stream flag so subsequent assistant messages in a multi-step
+        // or post-compaction turn still emit fallback text if stream_event deltas are absent.
+        sawStreamText = false;
+        return;
+      }
+
+      if (type === "user") {
+        // Tool results arrive in synthetic user messages — mark those tool chips completed
+        const message = asRecord(parsed.message);
+        const content = Array.isArray(message?.content) ? message.content : [];
+        for (const rawBlock of content) {
+          const block = asRecord(rawBlock);
+          if (asString(block?.type) === "tool_result") {
+            sealSegment();
+            const toolUseId = asString(block?.tool_use_id);
+            if (toolUseId && activeToolIds.has(toolUseId)) {
+              activeToolIds.delete(toolUseId);
+              callbacks.onToolEvent?.({
+                id: toolUseId,
+                name: "tool",
+                completed: true,
+                isError: block?.is_error === true,
+              });
+            }
+          }
+        }
+        return;
+      }
+
+      if (type === "rate_limit_event") {
+        const rateLimitWindow = extractClaudeRateLimitEvent(parsed);
+        if (rateLimitWindow) {
+          callbacks.onRateLimit?.(rateLimitWindow);
+        }
+        return;
+      }
+
+      if (type === "result") {
+        const isError = parsed.is_error === true;
+        const rawResult = asString(parsed.result) ?? "";
+        const finalized = collector.finalize({
+          ok: !isError,
+          explicitFinalText: isError ? "" : rawResult,
+        });
+        if (!sawAnyTextDelta && finalized.finalReport && !isError) {
+          sawAnyTextDelta = true;
+          callbacks.onTextDelta?.(finalized.finalReport);
+        }
+        const usage =
+          extractClaudeStreamJsonUsage(parsed, observedModel) ?? aggregateAssistantStepUsage();
+        finish({
+          ok: !isError,
+          finalText: finalized.finalReport,
+          ...(finalized.progressMessages.length > 0
+            ? { progressMessages: finalized.progressMessages.map((p) => p.text) }
+            : {}),
+          errorMessage: isError ? rawResult || "Claude Code error" : undefined,
+          ...(usage ? { usage } : {}),
+        });
+      }
+    },
+
+    finalizeOnExit(options): void {
+      if (completed) return;
+      const ok = !options.cancelled && !options.errorMessage && options.exitCode === 0;
+      const finalized = collector.finalize({
+        ok,
+        interrupted: options.cancelled,
+      });
+      const progressMessages =
+        finalized.progressMessages.length > 0
+          ? finalized.progressMessages.map((p) => p.text)
+          : undefined;
+      const fallbackUsage = aggregateAssistantStepUsage();
+      if (options.errorMessage) {
+        finish({
+          ok: false,
+          finalText: finalized.finalReport,
+          ...(progressMessages ? { progressMessages } : {}),
+          errorMessage: options.errorMessage,
+          ...(fallbackUsage ? { usage: fallbackUsage } : {}),
+        });
+      } else if (options.cancelled) {
+        finish({
+          ok: false,
+          finalText: finalized.finalReport,
+          ...(progressMessages ? { progressMessages } : {}),
+          interrupted: true,
+          ...(fallbackUsage ? { usage: fallbackUsage } : {}),
+        });
+      } else if (options.exitCode === 0) {
+        finish({
+          ok: true,
+          finalText: finalized.finalReport,
+          ...(progressMessages ? { progressMessages } : {}),
+          ...(fallbackUsage ? { usage: fallbackUsage } : {}),
+        });
+      } else {
+        finish({
+          ok: false,
+          finalText: finalized.finalReport,
+          ...(progressMessages ? { progressMessages } : {}),
+          errorMessage:
+            options.stderrText?.trim() || `claude exited with code ${options.exitCode ?? "null"}`,
+          ...(fallbackUsage ? { usage: fallbackUsage } : {}),
+        });
+      }
+    },
+  };
+}
+
 export function runAgyTurn(
   options: {
     cwd: string;
@@ -527,11 +1004,9 @@ export function runAgyTurn(
     windowsHide: prepared.windowsHide,
   });
 
+  const parser = createAgyStreamParser(callbacks);
   let stdoutBuf = "";
   let stderrBuf = "";
-  let accumulatedText = "";
-  let latestUsage: CliTurnUsage | undefined;
-  let completed = false;
   let cancelled = false;
   let exited = false;
   let cancelForceKill: (() => void) | null = null;
@@ -550,18 +1025,6 @@ export function runAgyTurn(
     resolveExit();
   };
 
-  const finish = (outcome: {
-    ok: boolean;
-    finalText: string;
-    errorMessage?: string;
-    interrupted?: boolean;
-    usage?: CliTurnUsage;
-  }) => {
-    if (completed) return;
-    completed = true;
-    callbacks.onComplete?.(outcome);
-  };
-
   proc.stdout.setEncoding("utf8");
   proc.stdout.on("data", (chunk: string) => {
     stdoutBuf += chunk;
@@ -569,7 +1032,7 @@ export function runAgyTurn(
     while (idx !== -1) {
       const line = stdoutBuf.slice(0, idx).trim();
       stdoutBuf = stdoutBuf.slice(idx + 1);
-      if (line) handleAgyLine(line);
+      if (line) parser.handleLine(line);
       idx = stdoutBuf.indexOf("\n");
     }
   });
@@ -581,123 +1044,14 @@ export function runAgyTurn(
 
   proc.on("error", (err) => {
     markExited();
-    finish({ ok: false, finalText: accumulatedText, errorMessage: err.message });
+    parser.finalizeOnExit({ cancelled, exitCode: null, errorMessage: err.message });
   });
 
   proc.on("exit", (code) => {
     markExited();
-    if (stdoutBuf.trim()) handleAgyLine(stdoutBuf.trim());
-    if (!completed) {
-      if (cancelled) {
-        finish({ ok: false, finalText: accumulatedText, interrupted: true, usage: latestUsage });
-      } else if (code === 0) {
-        finish({ ok: true, finalText: accumulatedText, usage: latestUsage });
-      } else {
-        finish({
-          ok: false,
-          finalText: accumulatedText,
-          errorMessage: stderrBuf.trim() || `agy exited with code ${code ?? "null"}`,
-          usage: latestUsage,
-        });
-      }
-    }
+    if (stdoutBuf.trim()) parser.handleLine(stdoutBuf.trim());
+    parser.finalizeOnExit({ cancelled, exitCode: code, stderrText: stderrBuf });
   });
-
-  function handleAgyLine(line: string): void {
-    let parsed: Record<string, unknown> | null = null;
-    try {
-      parsed = asRecord(JSON.parse(line));
-    } catch {
-      return;
-    }
-    if (!parsed) return;
-
-    const eventType = asString(parsed.event);
-    const convId = asString(parsed.conversation_id);
-    if (convId) callbacks.onSessionId?.(convId);
-
-    if (eventType === "step_update") {
-      const update = asRecord(parsed.step_update);
-      if (!update) return;
-      const stepType = asString(update.step_type) ?? "";
-      const state = asString(update.state) ?? "";
-      const stepIndex = typeof update.step_index === "number" ? update.step_index : 0;
-
-      if (stepType === "agent_response") {
-        const delta = asString(update.text_delta);
-        if (delta) {
-          accumulatedText += delta;
-          callbacks.onTextDelta?.(delta);
-        }
-        const thought = asString(update.thinking_delta) ?? asString(update.thought_delta);
-        if (thought) {
-          callbacks.onReasoningDelta?.(thought);
-        }
-      } else if (stepType && stepType !== "user_input") {
-        const rawToolName =
-          asString(update.tool_name) ??
-          asString(asRecord(update.tool_call)?.name) ??
-          stepType;
-        const toolArgs = asRecord(asRecord(update.tool_call)?.arguments);
-        const normalizedToolName = rawToolName
-          .replace(/^default_api:/, "")
-          .replace(/^mcp_+conductor_worker_+/, "");
-        let detail =
-          asString(update.summary) ??
-          asString(update.command) ??
-          asString(update.path) ??
-          undefined;
-        // Failsafe observation for native AGY subagents/workflows and Conductor worker MCP tools
-        if (normalizedToolName === "invoke_subagent" && !detail) {
-          const role = asString(toolArgs?.Role) ?? asString(toolArgs?.role);
-          const typeName = asString(toolArgs?.TypeName) ?? asString(toolArgs?.type_name);
-          detail = [role, typeName ? `(${typeName})` : null].filter(Boolean).join(" ") || undefined;
-        } else if (normalizedToolName === "run_workflow" && !detail) {
-          detail = asString(toolArgs?.Description) ?? asString(toolArgs?.description) ?? undefined;
-        } else if (normalizedToolName === "spawn_subagents" && !detail) {
-          const subs = Array.isArray(toolArgs?.subagents) ? toolArgs.subagents : [];
-          if (subs.length > 0) {
-            detail = `${subs.length} subagent(s)`;
-          }
-        }
-        callbacks.onToolEvent?.({
-          id: `agy-step-${stepIndex}`,
-          name: rawToolName,
-          detail,
-          completed: state === "DONE" || state === "ERROR" || state === "CANCELLED",
-          isError: state === "ERROR",
-        });
-      }
-      return;
-    }
-
-    if (eventType === "usage" || eventType === "token_usage") {
-      const parsedUsage = extractAgyStreamJsonUsage(parsed);
-      if (parsedUsage) {
-        latestUsage = parsedUsage;
-        callbacks.onUsageUpdate?.(parsedUsage);
-      }
-      return;
-    }
-
-    if (eventType === "result") {
-      const result = asRecord(parsed.result);
-      const status = asString(result?.status) ?? "SUCCESS";
-      const response = asString(result?.response) ?? accumulatedText;
-      if (!accumulatedText && response) {
-        accumulatedText = response;
-        callbacks.onTextDelta?.(response);
-      }
-      const errMsg = asString(result?.error) ?? undefined;
-      const resultUsage = extractAgyStreamJsonUsage(parsed) ?? latestUsage;
-      finish({
-        ok: status === "SUCCESS",
-        finalText: accumulatedText || response,
-        errorMessage: status === "SUCCESS" ? undefined : errMsg ?? `agy status: ${status}`,
-        ...(resultUsage ? { usage: resultUsage } : {}),
-      });
-    }
-  }
 
   return {
     cancel() {
@@ -782,12 +1136,9 @@ export function runClaudeTurn(
     windowsHide: prepared.windowsHide,
   });
 
+  const parser = createClaudeStreamParser(callbacks, options.model ?? null);
   let stdoutBuf = "";
   let stderrBuf = "";
-  let accumulatedText = "";
-  let observedModel: string | null = options.model ?? null;
-  let sawStreamText = false;
-  let completed = false;
   let cancelled = false;
   let exited = false;
   let cancelForceKill: (() => void) | null = null;
@@ -795,36 +1146,6 @@ export function runClaudeTurn(
   const exitPromise = new Promise<void>((resolve) => {
     resolveExit = resolve;
   });
-  const activeToolIds = new Set<string>();
-  const assistantStepUsages = new Map<string, NormalizedRawUsage>();
-  let anonymousAssistantStepSeq = 0;
-
-  const aggregateAssistantStepUsage = (): CliTurnUsage | undefined => {
-    if (assistantStepUsages.size === 0) return undefined;
-    let inputTokens = 0;
-    let cachedInputTokens = 0;
-    let cacheCreationInputTokens = 0;
-    let outputTokens = 0;
-    let reasoningTokens = 0;
-    for (const u of assistantStepUsages.values()) {
-      inputTokens += u.inputTokens;
-      cachedInputTokens += u.cachedInputTokens;
-      cacheCreationInputTokens += u.cacheCreationInputTokens;
-      outputTokens += u.outputTokens;
-      reasoningTokens += u.reasoningTokens;
-    }
-    if (inputTokens + cachedInputTokens + cacheCreationInputTokens + outputTokens === 0) {
-      return undefined;
-    }
-    return {
-      inputTokens,
-      cachedInputTokens,
-      cacheCreationInputTokens,
-      outputTokens,
-      reasoningTokens,
-      ...(observedModel ? { model: observedModel } : {}),
-    };
-  };
 
   const markExited = () => {
     if (exited) return;
@@ -836,18 +1157,6 @@ export function runClaudeTurn(
     resolveExit();
   };
 
-  const finish = (outcome: {
-    ok: boolean;
-    finalText: string;
-    errorMessage?: string;
-    interrupted?: boolean;
-    usage?: CliTurnUsage;
-  }) => {
-    if (completed) return;
-    completed = true;
-    callbacks.onComplete?.(outcome);
-  };
-
   proc.stdout.setEncoding("utf8");
   proc.stdout.on("data", (chunk: string) => {
     stdoutBuf += chunk;
@@ -855,7 +1164,7 @@ export function runClaudeTurn(
     while (idx !== -1) {
       const line = stdoutBuf.slice(0, idx).trim();
       stdoutBuf = stdoutBuf.slice(idx + 1);
-      if (line) handleClaudeLine(line);
+      if (line) parser.handleLine(line);
       idx = stdoutBuf.indexOf("\n");
     }
   });
@@ -867,180 +1176,14 @@ export function runClaudeTurn(
 
   proc.on("error", (err) => {
     markExited();
-    finish({ ok: false, finalText: accumulatedText, errorMessage: err.message });
+    parser.finalizeOnExit({ cancelled, exitCode: null, errorMessage: err.message });
   });
 
   proc.on("exit", (code) => {
     markExited();
-    if (stdoutBuf.trim()) handleClaudeLine(stdoutBuf.trim());
-    if (!completed) {
-      const fallbackUsage = aggregateAssistantStepUsage();
-      if (cancelled) {
-        finish({
-          ok: false,
-          finalText: accumulatedText,
-          interrupted: true,
-          ...(fallbackUsage ? { usage: fallbackUsage } : {}),
-        });
-      } else if (code === 0) {
-        finish({
-          ok: true,
-          finalText: accumulatedText,
-          ...(fallbackUsage ? { usage: fallbackUsage } : {}),
-        });
-      } else {
-        finish({
-          ok: false,
-          finalText: accumulatedText,
-          errorMessage: stderrBuf.trim() || `claude exited with code ${code ?? "null"}`,
-          ...(fallbackUsage ? { usage: fallbackUsage } : {}),
-        });
-      }
-    }
+    if (stdoutBuf.trim()) parser.handleLine(stdoutBuf.trim());
+    parser.finalizeOnExit({ cancelled, exitCode: code, stderrText: stderrBuf });
   });
-
-  function handleClaudeLine(line: string): void {
-    let parsed: Record<string, unknown> | null = null;
-    try {
-      parsed = asRecord(JSON.parse(line));
-    } catch {
-      return;
-    }
-    if (!parsed) return;
-
-    const sessionId = asString(parsed.session_id);
-    if (sessionId) callbacks.onSessionId?.(sessionId);
-
-    const type = asString(parsed.type);
-
-    if (type === "stream_event") {
-      const ev = asRecord(parsed.event);
-      const evType = asString(ev?.type);
-      if (evType === "content_block_delta") {
-        const delta = asRecord(ev?.delta);
-        const deltaType = asString(delta?.type);
-        if (deltaType === "text_delta") {
-          const text = asString(delta?.text);
-          if (text) {
-            sawStreamText = true;
-            accumulatedText += text;
-            callbacks.onTextDelta?.(text);
-          }
-        } else if (deltaType === "thinking_delta") {
-          const thinking = asString(delta?.thinking);
-          if (thinking) callbacks.onReasoningDelta?.(thinking);
-        }
-      }
-      return;
-    }
-
-    if (type === "system") {
-      const sysModel = asString(parsed.model);
-      if (sysModel) observedModel = sysModel;
-      return;
-    }
-
-    if (type === "assistant") {
-      const message = asRecord(parsed.message);
-      const msgModel = asString(message?.model);
-      if (msgModel) observedModel = msgModel;
-      const stepUsage = normalizeRawTokenUsage(message?.usage, "claude");
-      if (stepUsage) {
-        const stepKey = asString(message?.id) ?? `anon-${(anonymousAssistantStepSeq += 1)}`;
-        const prevStep = assistantStepUsages.get(stepKey);
-        const prevTotal = prevStep
-          ? prevStep.inputTokens +
-            prevStep.cachedInputTokens +
-            prevStep.cacheCreationInputTokens +
-            prevStep.outputTokens
-          : -1;
-        const nextTotal =
-          stepUsage.inputTokens +
-          stepUsage.cachedInputTokens +
-          stepUsage.cacheCreationInputTokens +
-          stepUsage.outputTokens;
-        if (nextTotal >= prevTotal) {
-          assistantStepUsages.set(stepKey, stepUsage);
-          const liveAgg = aggregateAssistantStepUsage();
-          if (liveAgg) callbacks.onUsageUpdate?.(liveAgg);
-        }
-      }
-      const content = Array.isArray(message?.content) ? message.content : [];
-      for (const rawBlock of content) {
-        const block = asRecord(rawBlock);
-        const blockType = asString(block?.type);
-        if (blockType === "tool_use") {
-          const id = asString(block?.id) ?? `claude-tool-${activeToolIds.size}`;
-          const name = asString(block?.name) ?? "tool";
-          activeToolIds.add(id);
-          const input = asRecord(block?.input);
-          const detail =
-            asString(input?.command) ??
-            asString(input?.file_path) ??
-            asString(input?.url) ??
-            asString(input?.title) ??
-            undefined;
-          callbacks.onToolEvent?.({ id, name, detail, completed: false });
-        } else if (blockType === "text" && !sawStreamText) {
-          const text = asString(block?.text);
-          if (text) {
-            accumulatedText += text;
-            callbacks.onTextDelta?.(text);
-          }
-        }
-      }
-      // Reset per-message stream flag so subsequent assistant messages in a multi-step
-      // or post-compaction turn still emit fallback text if stream_event deltas are absent.
-      sawStreamText = false;
-      return;
-    }
-
-    if (type === "user") {
-      // Tool results arrive in synthetic user messages — mark those tool chips completed
-      const message = asRecord(parsed.message);
-      const content = Array.isArray(message?.content) ? message.content : [];
-      for (const rawBlock of content) {
-        const block = asRecord(rawBlock);
-        if (asString(block?.type) === "tool_result") {
-          const toolUseId = asString(block?.tool_use_id);
-          if (toolUseId && activeToolIds.has(toolUseId)) {
-            activeToolIds.delete(toolUseId);
-            callbacks.onToolEvent?.({
-              id: toolUseId,
-              name: "tool",
-              completed: true,
-              isError: block?.is_error === true,
-            });
-          }
-        }
-      }
-      return;
-    }
-
-    if (type === "rate_limit_event") {
-      const rateLimitWindow = extractClaudeRateLimitEvent(parsed);
-      if (rateLimitWindow) {
-        callbacks.onRateLimit?.(rateLimitWindow);
-      }
-      return;
-    }
-
-    if (type === "result") {
-      const isError = parsed.is_error === true;
-      const resultText = asString(parsed.result) ?? accumulatedText;
-      if (!accumulatedText && resultText && !isError) {
-        accumulatedText = resultText;
-        callbacks.onTextDelta?.(resultText);
-      }
-      const usage = extractClaudeStreamJsonUsage(parsed, observedModel) ?? undefined;
-      finish({
-        ok: !isError,
-        finalText: accumulatedText || resultText,
-        errorMessage: isError ? resultText || "Claude Code error" : undefined,
-        ...(usage ? { usage } : {}),
-      });
-    }
-  }
 
   return {
     cancel() {

@@ -36,6 +36,7 @@ import {
   summarizeChatSessionUsage,
   toCompactChatSessionUsage,
 } from "../shared/usage.js";
+import { sanitizeProgressMessages } from "../shared/worker-output.js";
 import { DEFAULT_VOICE_READBACK_ENABLED } from "../shared/voice.js";
 import { defaultIsProcessAlive } from "./instance-lock.js";
 import { normalizePathForCompare } from "./platform.js";
@@ -135,10 +136,15 @@ export interface SaveStateResult {
 }
 
 function sanitizeTaskSubagentsForPersistence(task: AgentTask): AgentTask {
-  if (!Array.isArray(task.subagents) || task.subagents.length === 0) {
-    return task;
+  let next: AgentTask = task;
+  if (Array.isArray(task.progressMessages)) {
+    const cleaned = sanitizeProgressMessages(task.progressMessages);
+    next = { ...next, progressMessages: cleaned };
   }
-  const trimmed = task.subagents.map((sub) => ({
+  if (!Array.isArray(next.subagents) || next.subagents.length === 0) {
+    return next;
+  }
+  const trimmed = next.subagents.map((sub) => ({
     ...sub,
     outputPreview:
       typeof sub.outputPreview === "string" &&
@@ -149,7 +155,7 @@ function sanitizeTaskSubagentsForPersistence(task: AgentTask): AgentTask {
       ? sub.recentActivities.slice(-MAX_SUBAGENT_RECENT_ACTIVITIES)
       : [],
   }));
-  return { ...task, subagents: trimmed };
+  return { ...next, subagents: trimmed };
 }
 
 function pickPreferredTask(
@@ -176,9 +182,21 @@ function pickPreferredTask(
       diskActivities > incomingActivities ? diskTask : incomingTask,
     );
   }
-  const diskOutputLen = typeof diskTask.latestOutput === "string" ? diskTask.latestOutput.length : 0;
+  const diskProgress = Array.isArray(diskTask.progressMessages) ? diskTask.progressMessages.length : 0;
+  const incomingProgress = Array.isArray(incomingTask.progressMessages)
+    ? incomingTask.progressMessages.length
+    : 0;
+  if (diskProgress !== incomingProgress) {
+    return sanitizeTaskSubagentsForPersistence(
+      diskProgress > incomingProgress ? diskTask : incomingTask,
+    );
+  }
+  const diskOutputLen =
+    (typeof diskTask.finalReport === "string" ? diskTask.finalReport.length : 0) ||
+    (typeof diskTask.latestOutput === "string" ? diskTask.latestOutput.length : 0);
   const incomingOutputLen =
-    typeof incomingTask.latestOutput === "string" ? incomingTask.latestOutput.length : 0;
+    (typeof incomingTask.finalReport === "string" ? incomingTask.finalReport.length : 0) ||
+    (typeof incomingTask.latestOutput === "string" ? incomingTask.latestOutput.length : 0);
   if (diskOutputLen !== incomingOutputLen) {
     return sanitizeTaskSubagentsForPersistence(
       diskOutputLen > incomingOutputLen ? diskTask : incomingTask,

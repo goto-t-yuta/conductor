@@ -377,6 +377,12 @@ export interface WorkerActivityEntry {
   subagentLabel?: string;
 }
 
+export interface WorkerProgressEntry {
+  id: string;
+  text: string;
+  timestamp: string;
+}
+
 export interface AgentTask {
   id: string;
   taskNumber: number;
@@ -398,7 +404,22 @@ export interface AgentTask {
   workerThreadId: string | null;
   activeTurnId: string | null;
   previewURL: string | null;
+  /**
+   * Canonical output field kept for backwards compatibility:
+   * - While running: active model turn's live streaming text.
+   * - When finished: clean final report ONLY (without intermediate progress concatenated).
+   */
   latestOutput: string;
+  /**
+   * Authoritative final completion report (null while running or when failed without a report;
+   * undefined on legacy persisted tasks which fall back to `latestOutput`).
+   */
+  finalReport?: string | null;
+  /**
+   * Intermediate progress / commentary messages emitted before tool calls or subsequent turns
+   * in chronological order. Never concatenated into `finalReport` or completed `latestOutput`.
+   */
+  progressMessages?: WorkerProgressEntry[];
   activities: WorkerActivityEntry[];
   subagents?: TaskSubagentRun[];
   subagentSummary?: TaskSubagentSummaryCounts;
