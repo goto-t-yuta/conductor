@@ -299,7 +299,7 @@ export interface TaskInspectorModalProps {
   videoCache?: MarkdownVideoCache;
 }
 
-export const TaskInspectorModal: React.FC<TaskInspectorModalProps> = ({
+export const TaskInspectorModal: React.FC<TaskInspectorModalProps> = React.memo(({
   task,
   project = null,
   projectColorHex,
@@ -529,6 +529,30 @@ export const TaskInspectorModal: React.FC<TaskInspectorModalProps> = ({
       ? task.worktreeBranch ?? null
       : project?.gitBranch ?? task.baseBranch ?? null);
 
+  const taskMarkdownBasePath = useMemo(
+    () => buildTaskMarkdownBasePath(task),
+    [task.worktreePath, task.projectPath],
+  );
+
+  const handleOpenLatestOutputUrl = useCallback(
+    (url: string) => {
+      onOpenPreviewUrl(url);
+      onClose();
+    },
+    [onOpenPreviewUrl, onClose],
+  );
+
+  const handleOpenLatestOutputMarkdownFile = useMemo(
+    () =>
+      onOpenMarkdownFile
+        ? (target: string, base?: string) => {
+            onOpenMarkdownFile(target, base);
+            onClose();
+          }
+        : undefined,
+    [onOpenMarkdownFile, onClose],
+  );
+
   return (
     <div
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 backdrop-blur-[2px] p-6"
@@ -643,7 +667,7 @@ export const TaskInspectorModal: React.FC<TaskInspectorModalProps> = ({
                     <MarkdownView
                       content={task.pendingUserAction.details}
                       locale={locale}
-                      baseFilePath={buildTaskMarkdownBasePath(task)}
+                      baseFilePath={taskMarkdownBasePath}
                       onOpenUrl={onOpenPreviewUrl}
                       onOpenMarkdownFile={onOpenMarkdownFile}
                       onOpenImage={onOpenImage}
@@ -998,21 +1022,11 @@ export const TaskInspectorModal: React.FC<TaskInspectorModalProps> = ({
                 <MarkdownView
                   content={task.latestOutput}
                   locale={locale}
-                  baseFilePath={buildTaskMarkdownBasePath(task)}
+                  baseFilePath={taskMarkdownBasePath}
                   imageCache={imageCache}
                   videoCache={videoCache}
-                  onOpenUrl={(url) => {
-                    onOpenPreviewUrl(url);
-                    onClose();
-                  }}
-                  onOpenMarkdownFile={
-                    onOpenMarkdownFile
-                      ? (target, base) => {
-                          onOpenMarkdownFile(target, base);
-                          onClose();
-                        }
-                      : undefined
-                  }
+                  onOpenUrl={handleOpenLatestOutputUrl}
+                  onOpenMarkdownFile={handleOpenLatestOutputMarkdownFile}
                   onOpenImage={onOpenImage}
                 />
               </div>
@@ -1197,7 +1211,7 @@ export const TaskInspectorModal: React.FC<TaskInspectorModalProps> = ({
       </div>
     </div>
   );
-};
+});
 
 const HighSignalActivityItem: React.FC<{ activity: WorkerActivityEntry }> = ({ activity }) => {
   const isError = activity.kind === "error";

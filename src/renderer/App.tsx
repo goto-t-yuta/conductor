@@ -2409,6 +2409,125 @@ export const App: React.FC = () => {
     }
   }, [appUpdate?.latestRelease?.tagName]);
 
+  const selectedTask = useMemo(
+    () =>
+      selectedTaskId && snapshot
+        ? snapshot.tasks.find((t) => t.id === selectedTaskId) ?? null
+        : null,
+    [selectedTaskId, snapshot?.tasks],
+  );
+
+  const selectedTaskProject = useMemo(
+    () =>
+      selectedTask && snapshot
+        ? snapshot.projects.find(
+            (p) =>
+              p.id === selectedTask.projectId ||
+              p.name.toLowerCase() === selectedTask.projectName.toLowerCase(),
+          ) ?? null
+        : null,
+    [selectedTask, snapshot?.projects],
+  );
+
+  const selectedTaskRef = useRef<AgentTask | null>(null);
+  selectedTaskRef.current = selectedTask;
+  const selectedTaskProjectRef = useRef<Project | null>(null);
+  selectedTaskProjectRef.current = selectedTaskProject;
+
+  const handleCloseTaskInspector = useCallback(() => {
+    setSelectedTaskId(null);
+  }, []);
+
+  const handleInspectorUpdateStatus = useCallback(
+    (st: AgentTaskStatus) => {
+      const task = selectedTaskRef.current;
+      if (!task) return;
+      return handleUpdateTaskStatus(task.id, st);
+    },
+    [handleUpdateTaskStatus],
+  );
+
+  const handleInspectorOpenPreviewUrl = useCallback(
+    (url: string) => {
+      const task = selectedTaskRef.current;
+      if (!task) return;
+      void handleOpenUrlInBrowser(url, { task });
+    },
+    [handleOpenUrlInBrowser],
+  );
+
+  const handleInspectorOpenMarkdownFile = useCallback(
+    (target: string, base?: string) => {
+      handleOpenMarkdownFile(target, base, {
+        fallbackProjectId: selectedTaskProjectRef.current?.id ?? null,
+      });
+    },
+    [handleOpenMarkdownFile],
+  );
+
+  const handleInspectorOpenImage = useCallback(
+    (image: MarkdownOpenedImage) => {
+      handleOpenMarkdownImage(image, {
+        projectId: selectedTaskProjectRef.current?.id ?? null,
+      });
+    },
+    [handleOpenMarkdownImage],
+  );
+
+  const handleInspectorMentionInChat = useCallback(() => {
+    const task = selectedTaskRef.current;
+    if (!task) return;
+    handleMentionTask(task);
+  }, [handleMentionTask]);
+
+  const handleInspectorStopWorker = useCallback(() => {
+    const task = selectedTaskRef.current;
+    if (!task) return;
+    void window.conductor.stopTaskWorker(task.id);
+  }, []);
+
+  const handleInspectorLandTask = useCallback((opts?: { createPr?: boolean }) => {
+    const task = selectedTaskRef.current;
+    if (!task) return;
+    return window.conductor.landTask(task.id, opts);
+  }, []);
+
+  const handleInspectorSyncLandStatus = useCallback(() => {
+    const task = selectedTaskRef.current;
+    if (!task) return;
+    return window.conductor.syncTaskLandStatus(task.id);
+  }, []);
+
+  const handleInspectorForceMarkDone = useCallback(() => {
+    const task = selectedTaskRef.current;
+    if (!task) return;
+    return handleUpdateTaskStatus(task.id, "done", { force: true });
+  }, [handleUpdateTaskStatus]);
+
+  const handleInspectorResolveConflictWithAI = useCallback(() => {
+    const task = selectedTaskRef.current;
+    if (!task) return;
+    return window.conductor.resolveTaskConflictWithAI(task.id);
+  }, []);
+
+  const handleInspectorCleanupWorktree = useCallback(async () => {
+    const task = selectedTaskRef.current;
+    if (!task) return;
+    await window.conductor.cleanupTaskWorktree(task.id);
+  }, []);
+
+  const handleInspectorGetSubagentDetail = useCallback((subagentId: string) => {
+    const task = selectedTaskRef.current;
+    if (!task) return Promise.resolve(null);
+    return window.conductor.getSubagentDetail(task.id, subagentId);
+  }, []);
+
+  const handleInspectorCancelSubagent = useCallback((subagentId: string) => {
+    const task = selectedTaskRef.current;
+    if (!task) return;
+    return window.conductor.cancelSubagent(task.id, subagentId);
+  }, []);
+
   if (!snapshot) {
     return (
       <div className="h-full w-full flex items-center justify-center text-[13px] text-zinc-400">
@@ -2416,18 +2535,6 @@ export const App: React.FC = () => {
       </div>
     );
   }
-
-  const selectedTask = selectedTaskId
-    ? snapshot.tasks.find((t) => t.id === selectedTaskId) ?? null
-    : null;
-
-  const selectedTaskProject = selectedTask
-    ? snapshot.projects.find(
-        (p) =>
-          p.id === selectedTask.projectId ||
-          p.name.toLowerCase() === selectedTask.projectName.toLowerCase(),
-      ) ?? null
-    : null;
 
   const selectedTaskColor = selectedTaskProject?.colorHex ?? "#6366F1";
 
@@ -2649,32 +2756,20 @@ export const App: React.FC = () => {
           projectColorHex={selectedTaskColor}
           defaultIntegrationMode={snapshot.defaultIntegrationMode}
           locale={uiLocale}
-          onClose={() => setSelectedTaskId(null)}
-          onUpdateStatus={(st) => handleUpdateTaskStatus(selectedTask.id, st)}
-          onOpenPreviewUrl={(url) => void handleOpenUrlInBrowser(url, { task: selectedTask })}
-          onOpenMarkdownFile={(target, base) =>
-            handleOpenMarkdownFile(target, base, {
-              fallbackProjectId: selectedTaskProject?.id ?? null,
-            })
-          }
-          onOpenImage={(image) =>
-            handleOpenMarkdownImage(image, { projectId: selectedTaskProject?.id ?? null })
-          }
-          onMentionInChat={() => handleMentionTask(selectedTask)}
-          onStopWorker={() => void window.conductor.stopTaskWorker(selectedTask.id)}
-          onLandTask={(opts) => window.conductor.landTask(selectedTask.id, opts)}
-          onSyncLandStatus={() => window.conductor.syncTaskLandStatus(selectedTask.id)}
-          onForceMarkDone={() => handleUpdateTaskStatus(selectedTask.id, "done", { force: true })}
-          onResolveConflictWithAI={() => window.conductor.resolveTaskConflictWithAI(selectedTask.id)}
-          onCleanupWorktree={async () => {
-            await window.conductor.cleanupTaskWorktree(selectedTask.id);
-          }}
-          onGetSubagentDetail={(subagentId) =>
-            window.conductor.getSubagentDetail(selectedTask.id, subagentId)
-          }
-          onCancelSubagent={(subagentId) =>
-            window.conductor.cancelSubagent(selectedTask.id, subagentId)
-          }
+          onClose={handleCloseTaskInspector}
+          onUpdateStatus={handleInspectorUpdateStatus}
+          onOpenPreviewUrl={handleInspectorOpenPreviewUrl}
+          onOpenMarkdownFile={handleInspectorOpenMarkdownFile}
+          onOpenImage={handleInspectorOpenImage}
+          onMentionInChat={handleInspectorMentionInChat}
+          onStopWorker={handleInspectorStopWorker}
+          onLandTask={handleInspectorLandTask}
+          onSyncLandStatus={handleInspectorSyncLandStatus}
+          onForceMarkDone={handleInspectorForceMarkDone}
+          onResolveConflictWithAI={handleInspectorResolveConflictWithAI}
+          onCleanupWorktree={handleInspectorCleanupWorktree}
+          onGetSubagentDetail={handleInspectorGetSubagentDetail}
+          onCancelSubagent={handleInspectorCancelSubagent}
         />
       )}
 
