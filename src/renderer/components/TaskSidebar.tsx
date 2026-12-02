@@ -30,7 +30,6 @@ import {
   Zap,
 } from "lucide-react";
 import type { AgentTask, AgentTaskStatus, IntegrationMode, Project } from "../../shared/types.js";
-import { isNonDefaultWorkingBranch } from "../../shared/git-branch.js";
 import { formatTaskUserActionKindLabel, t, type UiLocale } from "../../shared/i18n.js";
 import { findProjectForTask, formatTaskCode } from "../../shared/mentions.js";
 import {
@@ -745,7 +744,6 @@ export const TaskSidebar: React.FC<TaskSidebarProps> = React.memo(({
               {quickFilterPartition.visible.map((entry) => {
                 const p = entry.project;
                 const active = selectedProjectId === p.id;
-                const isWorkingBranch = isNonDefaultWorkingBranch(p.gitBranch);
                 const basePillTitle = active
                   ? t(locale, "sidebar.projectFilterClearProjectTitle", { name: p.name })
                   : t(locale, "sidebar.projectFilterSelectProjectTitle", {
@@ -767,9 +765,7 @@ export const TaskSidebar: React.FC<TaskSidebarProps> = React.memo(({
                     className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full text-[10.5px] font-medium border transition-colors cursor-pointer max-w-full ${
                       active
                         ? "bg-indigo-600 border-indigo-600 text-white dark:bg-indigo-500 dark:border-indigo-500 dark:text-white shadow-xs"
-                        : isWorkingBranch
-                          ? "bg-amber-500/10 dark:bg-amber-500/12 border-amber-500/30 text-zinc-800 dark:text-zinc-200 hover:bg-amber-500/16"
-                          : "bg-zinc-200/55 dark:bg-zinc-800/75 border-transparent text-zinc-700 dark:text-zinc-300 hover:bg-zinc-200 dark:hover:bg-zinc-700/80"
+                        : "bg-zinc-200/55 dark:bg-zinc-800/75 border-transparent text-zinc-700 dark:text-zinc-300 hover:bg-zinc-200 dark:hover:bg-zinc-700/80"
                     }`}
                   >
                     <span
@@ -778,25 +774,9 @@ export const TaskSidebar: React.FC<TaskSidebarProps> = React.memo(({
                       }`}
                       style={{ backgroundColor: p.colorHex }}
                     />
-                    <span className={`truncate ${active ? "max-w-[100px]" : "max-w-[70px]"}`}>
+                    <span className={`truncate ${active ? "max-w-[132px]" : "max-w-[70px]"}`}>
                       {p.name}
                     </span>
-                    {active && p.gitBranch && (
-                      <ProjectBranchBadge
-                        branch={p.gitBranch}
-                        locale={locale}
-                        size="xs"
-                        inverted
-                        maxWidthClass="max-w-[78px]"
-                        testId={`project-filter-branch-${p.id}`}
-                      />
-                    )}
-                    {!active && isWorkingBranch && (
-                      <GitBranch
-                        data-testid={`project-filter-nondefault-${p.id}`}
-                        className="w-2.5 h-2.5 text-amber-600 dark:text-amber-400 shrink-0"
-                      />
-                    )}
                     {active && <X className="w-2.5 h-2.5 shrink-0 opacity-85" />}
                   </button>
                 );
@@ -1492,6 +1472,18 @@ export const ProjectTaskGroupSection: React.FC<ProjectTaskGroupSectionProps> = (
     forceExpanded,
   );
 
+  const baseGroupTitle = forceExpanded
+    ? t(locale, "sidebar.projectGroupMatchTitle", {
+        filtered: group.tasks.length,
+        total: totalInProject,
+      })
+    : isExpanded
+      ? t(locale, "sidebar.projectGroupCollapseTitle", { name: group.projectName })
+      : t(locale, "sidebar.projectGroupExpandTitle", { name: group.projectName });
+  const groupTitle = group.gitBranch
+    ? `${baseGroupTitle} · ${getProjectBranchTitle(group.gitBranch, locale)}`
+    : baseGroupTitle;
+
   return (
     <div
       data-testid="project-group-section"
@@ -1510,16 +1502,7 @@ export const ProjectTaskGroupSection: React.FC<ProjectTaskGroupSectionProps> = (
             onToggleCollapse(collapseKey);
           }
         }}
-        title={
-          forceExpanded
-            ? t(locale, "sidebar.projectGroupMatchTitle", {
-                filtered: group.tasks.length,
-                total: totalInProject,
-              })
-            : isExpanded
-              ? t(locale, "sidebar.projectGroupCollapseTitle", { name: group.projectName })
-              : t(locale, "sidebar.projectGroupExpandTitle", { name: group.projectName })
-        }
+        title={groupTitle}
         className={`w-full flex items-center justify-between gap-1.5 px-1.5 py-1 rounded-lg text-left transition-colors ${
           forceExpanded
             ? "bg-indigo-500/[0.08] dark:bg-indigo-500/[0.14] cursor-default"
@@ -1539,15 +1522,6 @@ export const ProjectTaskGroupSection: React.FC<ProjectTaskGroupSectionProps> = (
           <span className="text-[11px] font-semibold text-zinc-700 dark:text-zinc-200 truncate">
             {group.projectName}
           </span>
-          {group.gitBranch && (
-            <ProjectBranchBadge
-              branch={group.gitBranch}
-              locale={locale}
-              size="xs"
-              maxWidthClass="max-w-[84px]"
-              testId={`project-group-branch-${group.groupKey}`}
-            />
-          )}
         </span>
         <span className="inline-flex items-center gap-1 shrink-0">
           {group.needsInputCount > 0 && (
@@ -1714,6 +1688,22 @@ export const TaskCard: React.FC<TaskCardProps> = ({
     !isNeedsInput &&
     task.landStatus !== "landed";
   const isPrMode = effectiveMode === "per-task-pr";
+  const currentBranch = parentBranch?.trim() || null;
+  const hasTaskGitBadge = Boolean(
+    (task.landStatus === "landed" && task.landedBranch) ||
+      task.landStatus === "pr_created" ||
+      task.landStatus === "pushed" ||
+      task.worktreeBranch,
+  );
+  const showWorktreeBranchBadge = Boolean(
+    task.worktreeBranch &&
+      task.landStatus !== "landed" &&
+      task.landStatus !== "pr_created" &&
+      task.landStatus !== "pushed" &&
+      (task.landStatus === "conflict" ||
+        task.landStatus === "error" ||
+        task.worktreeBranch.trim() !== currentBranch),
+  );
 
   return (
     <div
@@ -1842,13 +1832,25 @@ export const TaskCard: React.FC<TaskCardProps> = ({
         </div>
       )}
 
-      {/* Git Worktree / Land Status Badges */}
-      {(task.worktreeBranch || task.landedBranch) && (
-        <div className="mt-1 flex flex-wrap items-center gap-1 min-w-0">
+      {/* Current Project Branch & Git Worktree / Land Status Badges */}
+      {(currentBranch || hasTaskGitBadge) && (
+        <div
+          data-testid="task-card-git-row"
+          className="mt-1 flex flex-wrap items-center gap-1 min-w-0"
+        >
+          {currentBranch && (
+            <ProjectBranchBadge
+              branch={currentBranch}
+              locale={locale}
+              size="xs"
+              maxWidthClass="max-w-full"
+              testId="task-card-current-branch"
+            />
+          )}
           {task.landStatus === "landed" && task.landedBranch ? (
             <span
               data-testid="task-landed-badge"
-              className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[9.5px] font-mono font-medium bg-emerald-500/12 text-emerald-700 dark:text-emerald-300 max-w-full truncate"
+              className="inline-flex items-center gap-1 px-1.5 py-0.25 rounded text-[9.5px] font-mono font-medium leading-tight bg-emerald-500/12 text-emerald-700 dark:text-emerald-300 max-w-full truncate"
               title={`Landed → ${task.landedBranch}`}
             >
               <GitMerge className="w-2.5 h-2.5 shrink-0" />
@@ -1857,7 +1859,7 @@ export const TaskCard: React.FC<TaskCardProps> = ({
           ) : task.landStatus === "pr_created" ? (
             <span
               data-testid="task-pr-badge"
-              className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[9.5px] font-mono font-medium bg-indigo-500/12 text-indigo-600 dark:text-indigo-300 max-w-full truncate"
+              className="inline-flex items-center gap-1 px-1.5 py-0.25 rounded text-[9.5px] font-mono font-medium leading-tight bg-indigo-500/12 text-indigo-600 dark:text-indigo-300 max-w-full truncate"
               title={task.prUrl ?? task.worktreeBranch ?? "PR Created"}
             >
               <GitPullRequest className="w-2.5 h-2.5 shrink-0" />
@@ -1866,7 +1868,7 @@ export const TaskCard: React.FC<TaskCardProps> = ({
           ) : task.landStatus === "pushed" ? (
             <span
               data-testid="task-pushed-badge"
-              className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[9.5px] font-mono font-medium bg-sky-500/12 text-sky-700 dark:text-sky-300 max-w-full truncate"
+              className="inline-flex items-center gap-1 px-1.5 py-0.25 rounded text-[9.5px] font-mono font-medium leading-tight bg-sky-500/12 text-sky-700 dark:text-sky-300 max-w-full truncate"
               title={`Pushed: ${task.worktreeBranch}`}
             >
               <GitPullRequest className="w-2.5 h-2.5 shrink-0" />
@@ -1875,29 +1877,31 @@ export const TaskCard: React.FC<TaskCardProps> = ({
           ) : (
             task.worktreeBranch && (
               <>
-                <span
-                  data-testid="task-worktree-badge"
-                  className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[9.5px] font-mono max-w-full truncate ${
-                    task.landStatus === "conflict" || task.landStatus === "error"
-                      ? "bg-rose-500/12 text-rose-600 dark:text-rose-400"
-                      : "bg-zinc-200/70 dark:bg-zinc-800 text-zinc-600 dark:text-zinc-300"
-                  }`}
-                  title={
-                    parentBranch
-                      ? t(locale, "sidebar.worktreeTitleParent", {
-                          branch: task.worktreeBranch,
-                          parent: parentBranch,
-                        })
-                      : t(locale, "sidebar.worktreeTitle", { branch: task.worktreeBranch })
-                  }
-                >
-                  <GitBranch className="w-2.5 h-2.5 shrink-0" />
-                  <span className="truncate">{task.worktreeBranch}</span>
-                </span>
+                {showWorktreeBranchBadge && (
+                  <span
+                    data-testid="task-worktree-badge"
+                    className={`inline-flex items-center gap-1 px-1.5 py-0.25 rounded text-[9.5px] font-mono leading-tight max-w-full truncate ${
+                      task.landStatus === "conflict" || task.landStatus === "error"
+                        ? "bg-rose-500/12 text-rose-600 dark:text-rose-400 border border-rose-500/25"
+                        : "bg-zinc-100/80 dark:bg-zinc-800/50 text-zinc-500 dark:text-zinc-400 border border-dashed border-zinc-300/80 dark:border-zinc-700/80"
+                    }`}
+                    title={
+                      parentBranch
+                        ? t(locale, "sidebar.worktreeTitleParent", {
+                            branch: task.worktreeBranch,
+                            parent: parentBranch,
+                          })
+                        : t(locale, "sidebar.worktreeTitle", { branch: task.worktreeBranch })
+                    }
+                  >
+                    <GitBranch className="w-2.5 h-2.5 shrink-0" />
+                    <span className="truncate">{task.worktreeBranch}</span>
+                  </span>
+                )}
                 {needsLand && task.status !== "running" && !isNeedsInput && (
                   <span
                     data-testid="task-unlanded-badge"
-                    className="inline-flex items-center px-1.5 py-0.5 rounded text-[9.5px] font-semibold bg-amber-500/15 text-amber-700 dark:text-amber-300 shrink-0"
+                    className="inline-flex items-center px-1.5 py-0.25 rounded text-[9.5px] font-semibold leading-tight bg-amber-500/15 text-amber-700 dark:text-amber-300 shrink-0"
                     title={doneBlockedReason ?? undefined}
                   >
                     {t(locale, "task.unlandedBadge")}

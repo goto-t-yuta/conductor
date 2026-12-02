@@ -1000,7 +1000,7 @@ describe("TaskCard & TaskSidebar rendering and click isolation", () => {
     expect(zeroTasksSelectedHtml).toContain("すべてのプロジェクトを表示");
   });
 
-  it("displays current checked-out project branches and highlights non-default working branches across sidebar views", () => {
+  it("displays current checked-out project branches inside task cards without bloating the sidebar header or filter strip", () => {
     const projects: Project[] = [
       makeProject({
         id: "proj-main",
@@ -1041,7 +1041,7 @@ describe("TaskCard & TaskSidebar rendering and click isolation", () => {
       }),
     ];
 
-    // 1. Default sidebar view: group headers show branch badges; non-default branch gets amber accent & filter pill indicator
+    // 1. Default grouped sidebar view: branch badges live inside task cards (not in quick filter strip or group headers)
     const defaultHtml = renderToStaticMarkup(
       <TaskSidebar
         {...makeSidebarProps({
@@ -1054,21 +1054,21 @@ describe("TaskCard & TaskSidebar rendering and click isolation", () => {
       />,
     );
 
-    // Group headers
-    expect(defaultHtml).toContain('data-testid="project-group-branch-core-api"');
-    expect(defaultHtml).toContain('data-testid="project-group-branch-checkout-web"');
+    // Task cards render compact current branch badges and highlight non-default working branches
     expect(defaultHtml).toMatch(
-      /data-testid="project-group-branch-core-api"[^>]*data-branch="main"[^>]*data-non-default-branch="false"/,
+      /data-testid="task-card-current-branch"[^>]*data-branch="main"[^>]*data-non-default-branch="false"/,
     );
     expect(defaultHtml).toMatch(
-      /data-testid="project-group-branch-checkout-web"[^>]*data-branch="feat\/payment-v2"[^>]*data-non-default-branch="true"/,
+      /data-testid="task-card-current-branch"[^>]*data-branch="feat\/payment-v2"[^>]*data-non-default-branch="true"/,
     );
 
-    // Quick filter strip: inactive non-default working branch shows subtle amber icon; main does not
-    expect(defaultHtml).toContain('data-testid="project-filter-nondefault-proj-feat"');
+    // Top quick filter strip & project group headers omit inline branch badges to keep the upper sidebar compact
+    expect(defaultHtml).not.toContain('data-testid="project-group-branch-core-api"');
+    expect(defaultHtml).not.toContain('data-testid="project-group-branch-checkout-web"');
+    expect(defaultHtml).not.toContain('data-testid="project-filter-nondefault-proj-feat"');
     expect(defaultHtml).not.toContain('data-testid="project-filter-nondefault-proj-main"');
 
-    // Expanded project list: shows badges for main, master (default), and feat/payment-v2 (non-default)
+    // Expanded project list (collapsed by default) and filter popover still show branch badges
     expect(defaultHtml).toMatch(
       /data-testid="project-list-branch-proj-main"[^>]*data-non-default-branch="false"/,
     );
@@ -1079,24 +1079,25 @@ describe("TaskCard & TaskSidebar rendering and click isolation", () => {
       /data-testid="project-list-branch-proj-feat"[^>]*data-non-default-branch="true"/,
     );
     expect(defaultHtml).toContain("feat/payment-v2");
-
-    // Project filter popover rows show branch badges
     expect(defaultHtml).toMatch(
       /data-testid="project-filter-option-branch-proj-feat"[^>]*data-non-default-branch="true"/,
     );
 
-    // 2. When a project filter pill is selected (active), it displays the checked-out branch inline
+    // 2. Selecting a project filter pill keeps the top filter strip compact (no inline branch badge inside pill)
+    //    while the filtered task card still shows the checked-out branch
     const selectedHtml = renderToStaticMarkup(
       <TaskSidebar
         {...makeSidebarProps({
           projects,
           tasks,
           selectedProjectId: "proj-feat",
+          defaultGroupByProject: false,
         })}
       />,
     );
+    expect(selectedHtml).not.toContain('data-testid="project-filter-branch-proj-feat"');
     expect(selectedHtml).toMatch(
-      /data-testid="project-filter-branch-proj-feat"[^>]*data-branch="feat\/payment-v2"[^>]*data-non-default-branch="true"/,
+      /data-testid="task-card-current-branch"[^>]*data-branch="feat\/payment-v2"[^>]*data-non-default-branch="true"/,
     );
 
     // 3. English locale tooltips contain zero Japanese characters

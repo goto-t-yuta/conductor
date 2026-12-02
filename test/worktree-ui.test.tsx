@@ -123,6 +123,9 @@ describe("Worktree & Settings UI", () => {
       />,
     );
 
+    expect(html).toMatch(
+      /data-testid="task-card-current-branch"[^>]*data-branch="main"[^>]*data-non-default-branch="false"/,
+    );
     expect(html).toContain('data-testid="task-worktree-badge"');
     expect(html).toContain("conductor/task-wt1");
     expect(html).toContain('data-testid="task-quick-land"');
