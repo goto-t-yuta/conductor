@@ -91,6 +91,8 @@ import dev.conductor.mobile.model.BrowserPreviewLogic
 import dev.conductor.mobile.model.ExplicitMentionTarget
 import dev.conductor.mobile.model.Project
 import dev.conductor.mobile.model.QuickTaskAction
+import dev.conductor.mobile.model.StreamTransportState
+import dev.conductor.mobile.model.TailnetNode
 import dev.conductor.mobile.model.TaskActivityLog
 import dev.conductor.mobile.model.TaskDetailResponse
 import dev.conductor.mobile.model.TaskDetailSync
@@ -104,6 +106,7 @@ import dev.conductor.mobile.ui.components.CopyTextButton
 import dev.conductor.mobile.ui.components.MarkdownVariant
 import dev.conductor.mobile.ui.components.ProjectPill
 import dev.conductor.mobile.ui.components.ProviderPill
+import dev.conductor.mobile.ui.components.TailnetNodeSwitcherPill
 import dev.conductor.mobile.ui.components.TaskCodeBadge
 import dev.conductor.mobile.ui.components.TaskStatusBadge
 import dev.conductor.mobile.ui.components.TaskStatusIcon
@@ -114,6 +117,10 @@ import dev.conductor.mobile.ui.theme.ConductorTheme
 @Composable
 fun TasksScreen(
     snapshot: AppSnapshot?,
+    activeNode: TailnetNode? = null,
+    nodeCount: Int = 0,
+    transportState: StreamTransportState = StreamTransportState.DISCONNECTED,
+    onOpenNodeSwitcher: () -> Unit = {},
     groupByProject: Boolean,
     selectedTaskId: String?,
     selectedTaskDetail: TaskDetailResponse?,
@@ -195,34 +202,48 @@ fun TasksScreen(
                     tint = colors.indigo,
                     modifier = Modifier.size(18.dp),
                 )
-                Text(
-                    text = "Tasks",
-                    fontSize = 15.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = colors.textPrimary,
-                )
-                if (runningTotal > 0) {
-                    Surface(
-                        color = colors.indigoBg,
-                        shape = RoundedCornerShape(99.dp),
+                Column {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
                         Text(
-                            text = "$runningTotal",
-                            fontSize = 11.sp,
+                            text = "Tasks",
+                            fontSize = 15.sp,
                             fontWeight = FontWeight.SemiBold,
-                            color = colors.indigoText,
-                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 1.dp),
+                            color = colors.textPrimary,
                         )
+                        if (runningTotal > 0) {
+                            Surface(
+                                color = colors.indigoBg,
+                                shape = RoundedCornerShape(99.dp),
+                            ) {
+                                Text(
+                                    text = "$runningTotal",
+                                    fontSize = 10.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = colors.indigoText,
+                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp),
+                                )
+                            }
+                        }
                     }
+                    Text(
+                        text = "確認待ち $reviewTotal · 完了 $doneTotal",
+                        fontSize = 10.5.sp,
+                        color = colors.textMuted,
+                        maxLines = 1,
+                    )
                 }
-                Text(
-                    text = "確認待ち $reviewTotal · 完了 $doneTotal",
-                    fontSize = 11.5.sp,
-                    color = colors.textMuted,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f),
-                )
+                if (activeNode != null || nodeCount > 0) {
+                    TailnetNodeSwitcherPill(
+                        activeNode = activeNode,
+                        nodeCount = nodeCount,
+                        transportState = transportState,
+                        onClick = onOpenNodeSwitcher,
+                    )
+                }
+                Spacer(modifier = Modifier.weight(1f))
 
                 // Group by project toggle pill (matches desktop TaskSidebar Layers button)
                 Surface(

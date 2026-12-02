@@ -58,6 +58,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.view.WindowCompat
 import dev.conductor.mobile.model.AppUpdateStatus
+import dev.conductor.mobile.model.TailnetNode
 import dev.conductor.mobile.model.TerminalConnectionState
 import dev.conductor.mobile.ui.ConductorViewModel
 import dev.conductor.mobile.ui.components.ConductorFileViewerDialog
@@ -68,6 +69,10 @@ import dev.conductor.mobile.ui.components.LocalConductorFileOpener
 import dev.conductor.mobile.ui.components.LocalConductorImageContext
 import dev.conductor.mobile.ui.components.LocalConductorUrlOpener
 import dev.conductor.mobile.ui.components.LocalConductorVideoContext
+import dev.conductor.mobile.ui.components.TailnetDeleteConfirmDialog
+import dev.conductor.mobile.ui.components.TailnetEditorMode
+import dev.conductor.mobile.ui.components.TailnetNodeEditorSheet
+import dev.conductor.mobile.ui.components.TailnetNodeSwitcherSheet
 import dev.conductor.mobile.ui.components.UpdateAvailableBanner
 import dev.conductor.mobile.ui.screens.BrowserScreen
 import dev.conductor.mobile.ui.screens.ChatScreen
@@ -172,26 +177,29 @@ private fun ConductorMobileApp(viewModel: ConductorViewModel) {
     val snackbarHostState = remember { SnackbarHostState() }
     var currentTab by rememberSaveable { mutableStateOf(MainTab.CHAT) }
     var showQrScanner by rememberSaveable { mutableStateOf(false) }
+    var showNodeSwitcherSheet by remember { mutableStateOf(false) }
+    var nodeEditorMode by remember { mutableStateOf<TailnetEditorMode?>(null) }
+    var nodePendingDeletion by remember { mutableStateOf<TailnetNode?>(null) }
     val chatListState = rememberLazyListState()
     val terminalListState = rememberLazyListState()
     val chatScrollSessionState = rememberChatScrollSessionState()
-    var lastConnectedServerUrl by rememberSaveable { mutableStateOf("") }
+    var lastConnectedTargetKey by rememberSaveable { mutableStateOf("") }
 
     LaunchedEffect(currentTab) {
         viewModel.videoPlaybackCoordinator.pauseAllInline()
     }
 
-    LaunchedEffect(state.isLoaded, state.config.isConfigured, state.config.serverUrl) {
+    LaunchedEffect(state.isLoaded, state.config.isConfigured, state.activeNodeId, state.config.serverUrl) {
         if (!state.isLoaded) return@LaunchedEffect
         if (!state.config.isConfigured) {
             chatScrollSessionState.reset()
-            lastConnectedServerUrl = ""
+            lastConnectedTargetKey = ""
         } else {
-            val currentUrl = state.config.serverUrl
-            if (lastConnectedServerUrl.isNotEmpty() && lastConnectedServerUrl != currentUrl) {
+            val currentTargetKey = "${state.activeNodeId.orEmpty()}|${state.config.serverUrl}"
+            if (lastConnectedTargetKey.isNotEmpty() && lastConnectedTargetKey != currentTargetKey) {
                 chatScrollSessionState.reset()
             }
-            lastConnectedServerUrl = currentUrl
+            lastConnectedTargetKey = currentTargetKey
         }
     }
 
@@ -249,6 +257,10 @@ private fun ConductorMobileApp(viewModel: ConductorViewModel) {
             ) {
                 SetupScreen(
                     initialConfig = state.config,
+                    savedNodes = state.tailnetNodes,
+                    nodeHealthById = state.nodeHealthById,
+                    isCheckingAllNodes = state.isCheckingAllNodes,
+                    switchingNodeId = state.switchingNodeId,
                     pendingDeepLink = state.pendingDeepLinkConfig,
                     themeMode = state.themeMode,
                     isTesting = state.isTestingConnection,
@@ -263,10 +275,39 @@ private fun ConductorMobileApp(viewModel: ConductorViewModel) {
                     onOpenReleasePage = viewModel::openReleasePage,
                     onConsumeDeepLink = viewModel::consumePendingDeepLink,
                     onOpenQrScanner = { showQrScanner = true },
+                    onSelectSavedNode = { nodeId ->
+                        viewModel.selectTailnetNode(nodeId)
+                        currentTab = MainTab.CHAT
+                    },
+                    onCheckNodeHealth = { nodeId -> viewModel.checkTailnetNodeHealth(nodeId, silent = false) },
+                    onCheckAllNodesHealth = { viewModel.checkAllTailnetNodesHealth(silent = false) },
+                    onOpenEditNode = { node -> nodeEditorMode = TailnetEditorMode.Edit(node) },
+                    onRequestDeleteNode = { node -> nodePendingDeletion = node },
                     onTestConnection = viewModel::testConnection,
                     onSaveAndConnect = viewModel::saveAndConnect,
                 )
             }
+        }
+
+        nodeEditorMode?.let { mode ->
+            TailnetNodeEditorSheet(
+                mode = mode,
+                isTesting = state.isTestingConnection,
+                lastTestResult = state.lastTestResult,
+                onClearTestResult = viewModel::clearLastTestResult,
+                onOpenQrScanner = { showQrScanner = true },
+                onTestConnection = viewModel::testConnection,
+                onSaveNode = viewModel::upsertTailnetNode,
+                onDismiss = { nodeEditorMode = null },
+            )
+        }
+
+        nodePendingDeletion?.let { node ->
+            TailnetDeleteConfirmDialog(
+                node = node,
+                onConfirmDelete = { viewModel.removeTailnetNode(node.id) },
+                onDismiss = { nodePendingDeletion = null },
+            )
         }
         return
     }
@@ -499,12 +540,15 @@ private fun ConductorMobileApp(viewModel: ConductorViewModel) {
                 when (currentTab) {
                     MainTab.CHAT -> ChatScreen(
                         snapshot = state.snapshot,
+                        activeNode = state.activeNode,
+                        nodeCount = state.tailnetNodes.size,
                         transportState = state.transportState,
                         composerText = state.composerText,
                         selectedMentions = state.selectedMentions,
                         pendingAttachments = state.pendingAttachments,
                         isProcessingImages = state.isProcessingImages,
                         isSending = state.isSending,
+                        onOpenNodeSwitcher = { showNodeSwitcherSheet = true },
                         onComposerTextChange = viewModel::updateComposerText,
                         onAddMention = viewModel::addMention,
                         onRemoveMention = viewModel::removeMention,
@@ -526,6 +570,10 @@ private fun ConductorMobileApp(viewModel: ConductorViewModel) {
 
                     MainTab.TASKS -> TasksScreen(
                         snapshot = state.snapshot,
+                        activeNode = state.activeNode,
+                        nodeCount = state.tailnetNodes.size,
+                        transportState = state.transportState,
+                        onOpenNodeSwitcher = { showNodeSwitcherSheet = true },
                         groupByProject = state.groupTasksByProject,
                         selectedTaskId = state.selectedTaskId,
                         selectedTaskDetail = state.selectedTaskDetail,
@@ -555,6 +603,10 @@ private fun ConductorMobileApp(viewModel: ConductorViewModel) {
                     MainTab.BROWSER -> BrowserScreen(
                         snapshot = state.snapshot,
                         config = state.config,
+                        activeNode = state.activeNode,
+                        nodeCount = state.tailnetNodes.size,
+                        transportState = state.transportState,
+                        onOpenNodeSwitcher = { showNodeSwitcherSheet = true },
                         previewState = state.browserPreview,
                         onSelectMacTab = viewModel::selectBrowserTab,
                         onOpenCustomUrl = { url, title -> viewModel.openInAppPreview(url, title) },
@@ -579,12 +631,15 @@ private fun ConductorMobileApp(viewModel: ConductorViewModel) {
 
                     MainTab.SETTINGS -> SettingsScreen(
                         config = state.config,
+                        tailnetNodes = state.tailnetNodes,
+                        activeNodeId = state.activeNodeId,
+                        nodeHealthById = state.nodeHealthById,
+                        isCheckingAllNodes = state.isCheckingAllNodes,
+                        switchingNodeId = state.switchingNodeId,
                         themeMode = state.themeMode,
                         transportState = state.transportState,
                         transportDetail = state.transportDetail,
                         snapshot = state.snapshot,
-                        isTesting = state.isTestingConnection,
-                        lastTestResult = state.lastTestResult,
                         appUpdate = state.appUpdate,
                         onSelectThemeMode = viewModel::setThemeMode,
                         onCheckForUpdates = { viewModel.checkForUpdates(silent = false) },
@@ -594,14 +649,56 @@ private fun ConductorMobileApp(viewModel: ConductorViewModel) {
                         onOpenUnknownSourcesSettings = viewModel::openUnknownAppSourcesSettings,
                         onOpenReleasePage = viewModel::openReleasePage,
                         onOpenQrScanner = { showQrScanner = true },
+                        onOpenAddNode = { nodeEditorMode = TailnetEditorMode.Add },
+                        onOpenEditNode = { node -> nodeEditorMode = TailnetEditorMode.Edit(node) },
+                        onRequestDeleteNode = { node -> nodePendingDeletion = node },
+                        onSelectNode = viewModel::selectTailnetNode,
+                        onCheckNodeHealth = { nodeId -> viewModel.checkTailnetNodeHealth(nodeId, silent = false) },
+                        onCheckAllNodesHealth = { viewModel.checkAllTailnetNodesHealth(silent = false) },
                         onReconnect = viewModel::reconnect,
-                        onTestConnection = viewModel::testConnection,
-                        onSaveConfig = viewModel::saveAndConnect,
                         onDisconnect = viewModel::disconnect,
                     )
                 }
             }
         }
+    }
+
+    if (showNodeSwitcherSheet) {
+        TailnetNodeSwitcherSheet(
+            nodes = state.tailnetNodes,
+            activeNodeId = state.activeNodeId,
+            nodeHealthById = state.nodeHealthById,
+            isCheckingAll = state.isCheckingAllNodes,
+            switchingNodeId = state.switchingNodeId,
+            onSelectNode = viewModel::selectTailnetNode,
+            onCheckNodeHealth = { nodeId -> viewModel.checkTailnetNodeHealth(nodeId, silent = false) },
+            onCheckAllHealth = { viewModel.checkAllTailnetNodesHealth(silent = false) },
+            onAddViaQr = { showQrScanner = true },
+            onAddManually = { nodeEditorMode = TailnetEditorMode.Add },
+            onOpenManageSettings = { currentTab = MainTab.SETTINGS },
+            onDismiss = { showNodeSwitcherSheet = false },
+        )
+    }
+
+    nodeEditorMode?.let { mode ->
+        TailnetNodeEditorSheet(
+            mode = mode,
+            isTesting = state.isTestingConnection,
+            lastTestResult = state.lastTestResult,
+            onClearTestResult = viewModel::clearLastTestResult,
+            onOpenQrScanner = { showQrScanner = true },
+            onTestConnection = viewModel::testConnection,
+            onSaveNode = viewModel::upsertTailnetNode,
+            onDismiss = { nodeEditorMode = null },
+        )
+    }
+
+    nodePendingDeletion?.let { node ->
+        TailnetDeleteConfirmDialog(
+            node = node,
+            onConfirmDelete = { viewModel.removeTailnetNode(node.id) },
+            onDismiss = { nodePendingDeletion = null },
+        )
     }
 
     activeFileViewerRequest?.let { req ->

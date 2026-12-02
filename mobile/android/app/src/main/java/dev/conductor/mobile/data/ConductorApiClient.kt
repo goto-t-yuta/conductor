@@ -13,6 +13,11 @@ import dev.conductor.mobile.model.ConnectionConfig
 import dev.conductor.mobile.model.ExplicitMentionTarget
 import dev.conductor.mobile.model.HealthResponse
 import dev.conductor.mobile.model.RemoteFileResponse
+import dev.conductor.mobile.model.TailnetEndpointLogic
+import dev.conductor.mobile.model.TailnetNode
+import dev.conductor.mobile.model.TailnetNodeHealth
+import dev.conductor.mobile.model.TailnetNodeHealthState
+import dev.conductor.mobile.model.TailnetNodeRegistryLogic
 import dev.conductor.mobile.model.TaskDetailResponse
 import dev.conductor.mobile.model.TaskLandRequest
 import dev.conductor.mobile.model.TaskStatusRequest
@@ -297,6 +302,7 @@ class ConductorApiClient(
     restWriteTimeoutMs: Long = 15_000L,
     landReadTimeoutMs: Long = 60_000L,
     sseReadTimeoutMs: Long = 40_000L,
+    healthTimeoutMs: Long = 4_000L,
 ) {
     @OptIn(ExperimentalSerializationApi::class)
     private val json = Json {
@@ -356,8 +362,22 @@ class ConductorApiClient(
         .protocols(listOf(Protocol.HTTP_1_1))
         .build()
 
+    // Dedicated short-timeout client for Tailnet multi-node health & auth probes.
+    // Redirects are disabled to prevent Bearer token leakage or SSRF to unintended hosts.
+    private val healthClient: OkHttpClient = OkHttpClient.Builder()
+        .connectTimeout(healthTimeoutMs, TimeUnit.MILLISECONDS)
+        .readTimeout(healthTimeoutMs, TimeUnit.MILLISECONDS)
+        .writeTimeout(healthTimeoutMs, TimeUnit.MILLISECONDS)
+        .callTimeout(healthTimeoutMs + 1_000L, TimeUnit.MILLISECONDS)
+        .retryOnConnectionFailure(false)
+        .followRedirects(false)
+        .followSslRedirects(false)
+        .protocols(listOf(Protocol.HTTP_1_1))
+        .build()
+
     fun close() {
         restClient.connectionPool.evictAll()
+        healthClient.connectionPool.evictAll()
         mediaClient.connectionPool.evictAll()
         videoStreamClient.connectionPool.evictAll()
         sseClient.connectionPool.evictAll()
@@ -685,6 +705,139 @@ class ConductorApiClient(
             health = health,
             snapshot = snap,
             message = "接続成功 ($hostLabel · Projects: ${snap.projects.size}, Tasks: ${snap.tasks.size})",
+        )
+    }
+
+    /**
+     * Probes a registered Tailnet node matching desktop `TailnetConnectionManager.checkNodeHealth`:
+     * 1. Enforces Tailnet host boundary unless `allowNonTailnet` is explicitly enabled.
+     * 2. Calls unauthenticated `GET /api/health` (no redirects) and measures latency.
+     * 3. Verifies Bearer authentication via `GET /api/snapshot` (distinguishing `ONLINE`, `AUTH_ERROR`, `OFFLINE`).
+     */
+    suspend fun checkNodeHealth(node: TailnetNode): TailnetNodeHealth = withContext(Dispatchers.IO) {
+        val checkedAt = TailnetNodeRegistryLogic.nowIso()
+        if (!node.isTailnetBoundary && !node.allowNonTailnet) {
+            return@withContext TailnetNodeHealth(
+                state = TailnetNodeHealthState.OFFLINE,
+                checkedAt = checkedAt,
+                authenticated = false,
+                error = "Tailnet 境界外のホスト \"${node.host}\" への接続がブロックされました（外部ホスト許可が必要です）",
+            )
+        }
+
+        val base = node.baseUrl
+        val startMs = System.currentTimeMillis()
+        val healthParsed: HealthResponse
+        val latencyMs: Long
+
+        try {
+            val healthReq = Request.Builder()
+                .url("$base/api/health")
+                .header("Accept", "application/json, */*")
+                .get()
+                .build()
+            healthClient.newCall(healthReq).execute().use { res ->
+                latencyMs = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
+                if (res.code in 300..399) {
+                    return@withContext TailnetNodeHealth(
+                        state = TailnetNodeHealthState.OFFLINE,
+                        checkedAt = checkedAt,
+                        latencyMs = latencyMs,
+                        authenticated = null,
+                        error = "リダイレクト応答 (HTTP ${res.code}) はセキュリティのため拒否されました",
+                    )
+                }
+                val body = res.body?.string().orEmpty()
+                val decoded = runCatching { json.decodeFromString<HealthResponse>(body) }.getOrNull()
+                if (res.code != 200 || decoded == null || !decoded.ok) {
+                    return@withContext TailnetNodeHealth(
+                        state = TailnetNodeHealthState.OFFLINE,
+                        checkedAt = checkedAt,
+                        latencyMs = latencyMs,
+                        service = decoded?.service?.takeIf { it.isNotBlank() },
+                        version = decoded?.version?.takeIf { it.isNotBlank() },
+                        hostname = decoded?.hostname?.takeIf { it.isNotBlank() },
+                        tailscaleIp = decoded?.tailscaleIp?.takeIf { it.isNotBlank() },
+                        magicDnsName = decoded?.magicDnsName?.takeIf { it.isNotBlank() },
+                        capabilities = decoded?.capabilities,
+                        authenticated = null,
+                        error = "ヘルスチェック応答が不正です (HTTP ${res.code})",
+                    )
+                }
+                healthParsed = decoded
+            }
+        } catch (err: Exception) {
+            val elapsed = (System.currentTimeMillis() - startMs).coerceAtLeast(1L)
+            return@withContext TailnetNodeHealth(
+                state = TailnetNodeHealthState.OFFLINE,
+                checkedAt = checkedAt,
+                latencyMs = elapsed,
+                authenticated = false,
+                error = TailnetEndpointLogic.redactSecrets(
+                    err.message ?: "サーバーに到達できません",
+                    listOf(node.token),
+                ),
+            )
+        }
+
+        var authenticated = false
+        var finalState = TailnetNodeHealthState.ONLINE
+        var authError: String? = null
+
+        try {
+            val snapReq = Request.Builder()
+                .url("$base/api/snapshot")
+                .header("Accept", "application/json, */*")
+                .header("Authorization", "Bearer ${node.token.trim()}")
+                .get()
+                .build()
+            healthClient.newCall(snapReq).execute().use { res ->
+                if (res.code in 300..399) {
+                    authenticated = false
+                    finalState = TailnetNodeHealthState.OFFLINE
+                    authError = "リダイレクト応答 (HTTP ${res.code}) は拒否されました"
+                } else if (res.code == 200) {
+                    val body = res.body?.string().orEmpty()
+                    val decodedSnap = runCatching { json.decodeFromString<AppSnapshot>(body) }.getOrNull()
+                    if (decodedSnap != null) {
+                        authenticated = true
+                        finalState = TailnetNodeHealthState.ONLINE
+                    } else {
+                        authenticated = false
+                        finalState = TailnetNodeHealthState.OFFLINE
+                        authError = "スナップショット応答を解析できませんでした"
+                    }
+                } else if (res.code == 401 || res.code == 403) {
+                    authenticated = false
+                    finalState = TailnetNodeHealthState.AUTH_ERROR
+                    authError = "認証エラー (HTTP ${res.code}): Bearer Token を確認してください"
+                } else {
+                    authenticated = false
+                    finalState = TailnetNodeHealthState.OFFLINE
+                    authError = "スナップショット確認に失敗しました (HTTP ${res.code})"
+                }
+            }
+        } catch (err: Exception) {
+            authenticated = false
+            finalState = TailnetNodeHealthState.OFFLINE
+            authError = TailnetEndpointLogic.redactSecrets(
+                err.message ?: "スナップショット確認に失敗しました",
+                listOf(node.token),
+            )
+        }
+
+        TailnetNodeHealth(
+            state = finalState,
+            checkedAt = checkedAt,
+            latencyMs = latencyMs,
+            service = healthParsed.service.takeIf { it.isNotBlank() },
+            version = healthParsed.version.takeIf { it.isNotBlank() },
+            hostname = healthParsed.hostname.takeIf { it.isNotBlank() },
+            tailscaleIp = healthParsed.tailscaleIp?.takeIf { it.isNotBlank() },
+            magicDnsName = healthParsed.magicDnsName?.takeIf { it.isNotBlank() },
+            capabilities = healthParsed.capabilities,
+            authenticated = authenticated,
+            error = authError,
         )
     }
 

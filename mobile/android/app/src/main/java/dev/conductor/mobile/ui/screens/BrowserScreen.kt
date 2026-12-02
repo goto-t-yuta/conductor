@@ -89,6 +89,9 @@ import dev.conductor.mobile.model.BrowserPreviewState
 import dev.conductor.mobile.model.BrowserTab
 import dev.conductor.mobile.model.ConnectionConfig
 import dev.conductor.mobile.model.PreviewLoadTarget
+import dev.conductor.mobile.model.StreamTransportState
+import dev.conductor.mobile.model.TailnetNode
+import dev.conductor.mobile.ui.components.TailnetNodeSwitcherPill
 import dev.conductor.mobile.ui.theme.ConductorTheme
 
 @SuppressLint("SetJavaScriptEnabled")
@@ -96,6 +99,10 @@ import dev.conductor.mobile.ui.theme.ConductorTheme
 fun BrowserScreen(
     snapshot: AppSnapshot?,
     config: ConnectionConfig,
+    activeNode: TailnetNode? = null,
+    nodeCount: Int = 0,
+    transportState: StreamTransportState = StreamTransportState.DISCONNECTED,
+    onOpenNodeSwitcher: () -> Unit = {},
     previewState: BrowserPreviewState,
     onSelectMacTab: (String) -> Unit,
     onOpenCustomUrl: (String, String?) -> Unit,
@@ -249,7 +256,7 @@ fun BrowserScreen(
                     modifier = Modifier.size(16.dp),
                 )
                 Text(
-                    text = "Mac Browser",
+                    text = "Browser",
                     fontSize = 13.sp,
                     fontWeight = FontWeight.SemiBold,
                     color = colors.textPrimary,
@@ -267,6 +274,14 @@ fun BrowserScreen(
                             modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp),
                         )
                     }
+                }
+                if (activeNode != null || nodeCount > 0) {
+                    TailnetNodeSwitcherPill(
+                        activeNode = activeNode,
+                        nodeCount = nodeCount,
+                        transportState = transportState,
+                        onClick = onOpenNodeSwitcher,
+                    )
                 }
                 Spacer(modifier = Modifier.weight(1f))
                 if (isCurrentProxied) {

@@ -4,11 +4,17 @@ Mac 上の **Conductor** デスクトップアプリに **Tailscale** 経由で�
 
 ## 主な機能
 
+- **Tailnet 複数端末接続・切替**:
+  - Tailscale Tailnet 上の複数台のデスクトップ Conductor 端末（Mac / Linux / Windows 等）を一覧管理・追加・編集・削除・ワンタップ切替
+  - **ヘッダーのクイック端末スイッチャー**: Chat / Tasks / Browser のヘッダーピルからいつでも登録済み端末の状態を確認し、1 タップで接続先を切り替え（切替時にスナップショット・タスク詳細・ターミナル・ブラウザ・キャッシュをクリーンリセット）
+  - **個別 / 一括疎通確認**: デスクトップ版と同じ `/api/health` + 認証付き `/api/snapshot` プローブにより、オンライン（レイテンシ ms 付き）／認証エラー／オフライン状態を判定し、ホスト名・Tailscale IP・MagicDNS メタデータを自動補完
+  - **Tailnet 境界ガード**: `100.64.0.0/10`・`fd7a:115c:a1e0::/48`・`*.ts.net` MagicDNS・LAN/Loopback を境界内として自動分類し、境界外の外部ホストは明示的オプトインなしにはブロック
+  - **QRコード / ディープリンクでの追加登録**: 複数台目の QR コードを読み取ると既存端末を保持したまま新規追加して切替（同一エンドポイントはトークン更新）
 - **Setup / 接続画面**:
   - **QRコードスキャンでワンタップリンク**: デスクトップの「設定 → リモートアクセス → Step 2」QRコードを読み取るだけで URL・Bearer Token を自動保存して即座に接続（CameraX + ZXing、Google Play 開発者サービス不要）
   - システムカメラで読み取った `conductor://connect?...` / `conductor://link?...` ディープリンクからの自動リンク対応
-  - Tailscale URL (`http://100.x.x.x:4789`) + Bearer Token 入力・URI 一括貼り付け
-  - 接続テスト（`/api/health` + `/api/snapshot`）と Jetpack DataStore への永続保存
+  - Tailscale URL (`http://100.x.x.x:4789` / `*.ts.net`) + 表示ラベル + Bearer Token 入力・URI 一括貼り付け
+  - 接続テスト（`/api/health` + `/api/snapshot`）と Jetpack DataStore への永続保存（旧単一接続設定からの自動マイグレーション対応）
 - **Chat**:
   - SSE (`/api/events`) によるリアルタイムストリーム同期 + 自動再接続 / フォールバックポーリング
   - ストリーミング中の応答表示・個別停止 / 全停止・新規チャット作成
@@ -18,7 +24,7 @@ Mac 上の **Conductor** デスクトップアプリに **Tailscale** 経由で�
   - タスク詳細ボトムシート（Worktree / Git Status / 最新出力）
   - ワンタップの **Stop** / **Land** / **Done** / **Reopen**（デスクトップ側ガードと連動）
 - **Settings**:
-  - テーマ切替（System / Light / Dark）、アプリ内アップデート確認（GitHub Releases 直接参照・APK ダウンロード＆インストール）、SSE / ポーリング接続ステータス確認、URL・Token 編集、再接続、切断
+  - 現在の接続先端末ステータス確認（Live SSE / Polling、再接続、切断）、Tailnet 複数端末の一覧・追加・編集・削除・一括疎通確認、テーマ切替（System / Light / Dark）、アプリ内アップデート確認（GitHub Releases 直接参照・APK ダウンロード＆インストール）
 
 ## 事前準備
 
