@@ -145,6 +145,10 @@ function sendToRenderer(channel: string, payload: unknown): void {
   mainWindow.webContents.send(channel, payload);
 }
 
+function resolveFallbackFilePathOrUrl(pathOrUrl: string): string {
+  return controller?.resolveDeletedWorktreePathOrUrl(pathOrUrl) ?? pathOrUrl;
+}
+
 function createApplicationMenu(): void {
   const isMac = process.platform === "darwin";
   const template: Electron.MenuItemConstructorOptions[] = [
@@ -348,7 +352,8 @@ function registerIpcHandlers(): void {
 
   ipcMain.handle("conductor:removeProject", (_e, projectId: string) => controller?.removeProject(projectId));
   ipcMain.handle("conductor:openPathInFinder", (_e, targetPath: string) => {
-    const normalized = normalizePathForOsShell(targetPath);
+    const resolvedTarget = resolveFallbackFilePathOrUrl(targetPath);
+    const normalized = normalizePathForOsShell(resolvedTarget);
     if (normalized) {
       shell.showItemInFolder(normalized);
     }
@@ -682,12 +687,15 @@ function registerIpcHandlers(): void {
   ipcMain.handle("browser:setBounds", (_e, bounds: BrowserBounds) => browserManager?.setBounds(bounds));
   ipcMain.handle(
     "browser:navigate",
-    (_e, url: string, newTab?: boolean, projectId?: string | null) =>
-      browserManager?.navigate(url, Boolean(newTab), projectId),
+    (_e, url: string, newTab?: boolean, projectId?: string | null) => {
+      const targetUrl = /^file:\/\//i.test(url.trim()) ? resolveFallbackFilePathOrUrl(url) : url;
+      return browserManager?.navigate(targetUrl, Boolean(newTab), projectId);
+    },
   );
-  ipcMain.handle("browser:newTab", (_e, url?: string, projectId?: string | null) =>
-    browserManager?.createTab(url ?? "", undefined, undefined, true, projectId),
-  );
+  ipcMain.handle("browser:newTab", (_e, url?: string, projectId?: string | null) => {
+    const targetUrl = url && /^file:\/\//i.test(url.trim()) ? resolveFallbackFilePathOrUrl(url) : url;
+    return browserManager?.createTab(targetUrl ?? "", undefined, undefined, true, projectId);
+  });
   ipcMain.handle("browser:selectTab", (_e, tabId: string) => browserManager?.selectTab(tabId));
   ipcMain.handle("browser:closeTab", (_e, tabId: string) => browserManager?.closeTab(tabId));
   ipcMain.handle("browser:back", () => browserManager?.goBack());
@@ -719,7 +727,10 @@ function registerIpcHandlers(): void {
     (_e, filePathOrUrl: string, baseFilePath?: string) =>
       controller?.isRemoteTailnetActive()
         ? controller.getTailnetManager().readRemoteMarkdownFile(filePathOrUrl)
-        : readLocalMarkdownFile(filePathOrUrl, baseFilePath),
+        : readLocalMarkdownFile(
+            resolveFallbackFilePathOrUrl(filePathOrUrl),
+            baseFilePath ? resolveFallbackFilePathOrUrl(baseFilePath) : baseFilePath,
+          ),
   );
 
   ipcMain.handle(
@@ -739,7 +750,7 @@ function registerIpcHandlers(): void {
         sendToRenderer("markdown:fileChanged", event),
       );
     }
-    return markdownWatcher.watch(filePathOrUrl);
+    return markdownWatcher.watch(resolveFallbackFilePathOrUrl(filePathOrUrl));
   });
 
   ipcMain.handle("markdown:unwatch", () => {
@@ -750,10 +761,16 @@ function registerIpcHandlers(): void {
   ipcMain.handle("image:readFile", (_e, filePathOrUrl: string, baseFilePath?: string) =>
     controller?.isRemoteTailnetActive()
       ? controller.getTailnetManager().readRemoteImageFile(filePathOrUrl)
-      : readLocalImageFile(filePathOrUrl, baseFilePath),
+      : readLocalImageFile(
+          resolveFallbackFilePathOrUrl(filePathOrUrl),
+          baseFilePath ? resolveFallbackFilePathOrUrl(baseFilePath) : baseFilePath,
+        ),
   );
   ipcMain.handle("media:readVideo", (_e, filePathOrUrl: string, baseFilePath?: string) =>
-    readLocalVideoFile(filePathOrUrl, baseFilePath),
+    readLocalVideoFile(
+      resolveFallbackFilePathOrUrl(filePathOrUrl),
+      baseFilePath ? resolveFallbackFilePathOrUrl(baseFilePath) : baseFilePath,
+    ),
   );
 
   // Project File Tree read-only IPC (fs:list-dir, fs:read-text-file)
@@ -1031,7 +1048,11 @@ if (!gotSingleInstanceLock) {
         app.dock.setIcon(dockIcon);
       }
     }
-    protocol.handle(CONDUCTOR_MEDIA_PROTOCOL, (request) => handleConductorMediaRequest(request));
+    protocol.handle(CONDUCTOR_MEDIA_PROTOCOL, (request) =>
+      handleConductorMediaRequest(request, {
+        resolvePathFallback: resolveFallbackFilePathOrUrl,
+      }),
+    );
     createApplicationMenu();
     registerIpcHandlers();
     await createWindow();

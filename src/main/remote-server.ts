@@ -160,6 +160,7 @@ export interface RemoteBridgeController {
   syncTaskLandStatus?(taskId: string, options?: SyncTaskLandStatusOptions): SyncTaskLandStatusResult;
   getTaskGitStatus(taskId: string): string | null;
   getTaskWorktreeStatus(taskId: string): TaskWorktreeStatus | null;
+  resolveDeletedWorktreePathOrUrl?(pathOrUrl: string): string;
   getSubagentDetail?(taskId: string, subagentId: string): unknown | null;
   listInboxItems?(filter?: InboxFilterCriteria): InboxItem[];
   upsertInboxItem?(input: UpsertInboxItemInput): UpsertInboxItemResult;
@@ -2500,6 +2501,10 @@ export class RemoteBridgeServer {
     return Array.from(roots);
   }
 
+  private resolveFallbackPathOrUrl(rawPath: string): string {
+    return this.controller.resolveDeletedWorktreePathOrUrl?.(rawPath) ?? rawPath;
+  }
+
   private handleLocalFileRead(
     parsedUrl: URL,
     req: http.IncomingMessage,
@@ -2512,8 +2517,10 @@ export class RemoteBridgeServer {
       return;
     }
 
-    const result = inspectAndReadRemoteFile(rawPath, {
-      baseFilePath: rawBase,
+    const effectivePath = this.resolveFallbackPathOrUrl(rawPath);
+    const effectiveBase = rawBase ? this.resolveFallbackPathOrUrl(rawBase) : undefined;
+    const result = inspectAndReadRemoteFile(effectivePath, {
+      baseFilePath: effectiveBase,
       allowedRoots: this.collectAllowedFileRoots(),
     });
     if (!result.ok) {
@@ -2542,7 +2549,9 @@ export class RemoteBridgeServer {
       return;
     }
 
-    const inspected = inspectLocalImageFile(rawPath, rawBase);
+    const effectivePath = this.resolveFallbackPathOrUrl(rawPath);
+    const effectiveBase = rawBase ? this.resolveFallbackPathOrUrl(rawBase) : undefined;
+    const inspected = inspectLocalImageFile(effectivePath, effectiveBase);
     if (!inspected.ok) {
       this.sendJson(
         res,
@@ -2611,7 +2620,9 @@ export class RemoteBridgeServer {
       return;
     }
 
-    const inspected = inspectLocalVideoFile(rawPath, rawBase);
+    const effectivePath = this.resolveFallbackPathOrUrl(rawPath);
+    const effectiveBase = rawBase ? this.resolveFallbackPathOrUrl(rawBase) : undefined;
+    const inspected = inspectLocalVideoFile(effectivePath, effectiveBase);
     if (!inspected.ok) {
       this.sendJson(
         res,
