@@ -61,6 +61,7 @@ import type {
   UsageRecord,
   UsageSource,
   WorkerActivityEntry,
+  DefaultBranchSyncResult,
 } from "../shared/types.js";
 import { normalizePersistedTailnetNodes } from "../shared/tailnet.js";
 import {
@@ -213,6 +214,7 @@ import { TailnetConnectionManager } from "./tailnet-manager.js";
 import {
   canonicalDirectory,
   getGitBranch,
+  getGitBranchFast,
   getGitStatusSummary,
   resolveClaudeExecutable,
   resolveCodexExecutable,
@@ -937,6 +939,7 @@ export class ConductorController {
   private readonly repoLandLocks = new Map<string, Promise<unknown>>();
   private readonly activeProjectReconcileRepos = new Set<string>();
   private lastFocusReconcileAtMs = 0;
+  private lastProjectBranchRefreshAtMs = 0;
   private readonly activeConflictResolveTaskIds = new Set<string>();
   private readonly pendingUserActionTaskIds = new Set<string>();
 
@@ -2329,6 +2332,7 @@ export class ConductorController {
     if (existing) {
       existing.source = "manual";
       existing.lastActiveAt = now;
+      existing.gitBranch = getGitBranchFast(canonical);
       this.persist();
       this.broadcastSnapshot();
       return existing;
@@ -5391,8 +5395,34 @@ export class ConductorController {
     return { reconciledCount, retriedLandCount, updatedTaskIds };
   }
 
+  public refreshProjectBranches(options?: { force?: boolean }): boolean {
+    if (this.isShuttingDown || this.projects.length === 0) return false;
+    const nowMs = this.now();
+    if (!options?.force && nowMs - this.lastProjectBranchRefreshAtMs < 3_000) {
+      return false;
+    }
+    this.lastProjectBranchRefreshAtMs = nowMs;
+    let changed = false;
+    const nextProjects = this.projects.map((p) => {
+      if (!p.path || !fs.existsSync(p.path)) return p;
+      const latestBranch = getGitBranchFast(p.path);
+      if (latestBranch !== p.gitBranch) {
+        changed = true;
+        return { ...p, gitBranch: latestBranch };
+      }
+      return p;
+    });
+    if (changed) {
+      this.projects = nextProjects;
+      this.persist();
+      this.broadcastSnapshot();
+    }
+    return changed;
+  }
+
   public reconcileStaleTasksOnFocus(): void {
     if (this.isShuttingDown) return;
+    this.refreshProjectBranches();
     const nowMs = this.now();
     if (nowMs - this.lastFocusReconcileAtMs < 5_000) {
       return;
@@ -5576,6 +5606,37 @@ export class ConductorController {
     });
   }
 
+  private formatDefaultBranchSyncActivity(sync: DefaultBranchSyncResult): {
+    title: string;
+    detail: string | null;
+  } {
+    const branchLabel = sync.branch ?? "HEAD";
+    const beforeShort = sync.beforeCommit ? sync.beforeCommit.slice(0, 7) : "?";
+    const afterShort = sync.afterCommit ? sync.afterCommit.slice(0, 7) : "?";
+    if (sync.status === "updated") {
+      return {
+        title: `デフォルトブランチ自動同期: ${branchLabel} (${beforeShort} → ${afterShort})`,
+        detail: sync.remoteRef ? `${sync.remoteRef} から fast-forward 更新しました。` : null,
+      };
+    }
+    if (sync.status === "up_to_date") {
+      return {
+        title: `デフォルトブランチ確認: ${branchLabel} は最新 (${afterShort})`,
+        detail: sync.remoteRef ? `${sync.remoteRef} と一致しています。` : null,
+      };
+    }
+    return {
+      title: `デフォルトブランチ自動同期スキップ (${sync.reason})`,
+      detail: [
+        sync.branch ? `branch=${sync.branch}` : null,
+        sync.remoteRef ? `remote=${sync.remoteRef}` : null,
+        sync.detail ?? null,
+      ]
+        .filter(Boolean)
+        .join(" / ") || null,
+    };
+  }
+
   public provisionWorktreeForTask(
     taskId: string,
     project: Project,
@@ -5584,6 +5645,7 @@ export class ConductorController {
     created: boolean;
     worktreePath: string | null;
     worktreeBranch: string | null;
+    defaultBranchSync?: DefaultBranchSyncResult;
   } {
     const existing = this.tasks.find((t) => t.id === taskId);
     if (existing?.worktreePath && fs.existsSync(existing.worktreePath)) {
@@ -5592,6 +5654,7 @@ export class ConductorController {
         created: false,
         worktreePath: existing.worktreePath,
         worktreeBranch: existing.worktreeBranch ?? null,
+        defaultBranchSync: existing.defaultBranchSync ?? undefined,
       };
     }
 
@@ -5603,12 +5666,41 @@ export class ConductorController {
       taskNumber: existing?.taskNumber,
     });
 
+    if (res.defaultBranchSync) {
+      const s = res.defaultBranchSync;
+      console.info(
+        `[Conductor] Default branch sync (${project.name}): status=${s.status} reason=${s.reason}` +
+          `${s.branch ? ` branch=${s.branch}` : ""}` +
+          `${s.remoteRef ? ` remoteRef=${s.remoteRef}` : ""}` +
+          `${s.beforeCommit && s.afterCommit && s.beforeCommit !== s.afterCommit ? ` ${s.beforeCommit.slice(0, 7)}->${s.afterCommit.slice(0, 7)}` : ""}` +
+          `${s.detail ? ` detail=${s.detail}` : ""}`,
+      );
+    }
+
+    if (res.baseBranch !== undefined) {
+      const nextBranch = res.baseBranch ?? null;
+      let projectBranchChanged = false;
+      this.projects = this.projects.map((p) => {
+        if (p.id !== project.id && p.path !== project.path) return p;
+        if (p.gitBranch === nextBranch) return p;
+        projectBranchChanged = true;
+        return { ...p, gitBranch: nextBranch };
+      });
+      if (projectBranchChanged) {
+        this.persist();
+      }
+    }
+
     if (res.created && res.worktreePath && res.worktreeBranch) {
+      const syncActivity = res.defaultBranchSync
+        ? this.formatDefaultBranchSyncActivity(res.defaultBranchSync)
+        : null;
       this.updateTask(taskId, (t) => {
         t.worktreePath = res.worktreePath;
         t.worktreeBranch = res.worktreeBranch;
         t.baseBranch = res.baseBranch ?? null;
         t.baseCommit = res.baseCommit ?? null;
+        t.defaultBranchSync = res.defaultBranchSync ?? null;
         t.landStatus = "unlanded";
         t.landedBranch = null;
         t.landedCommit = null;
@@ -5618,12 +5710,22 @@ export class ConductorController {
         t.conflictParentHead = null;
         t.conflictTargetBranch = null;
         t.autoResolveConflictAttempts = undefined;
+        if (syncActivity) {
+          t.activities.push({
+            id: crypto.randomUUID(),
+            kind: "system",
+            title: syncActivity.title,
+            detail: syncActivity.detail,
+            timestamp: res.defaultBranchSync?.syncedAt ?? new Date().toISOString(),
+          });
+        }
       });
       return {
         cwd: res.cwd,
         created: true,
         worktreePath: res.worktreePath,
         worktreeBranch: res.worktreeBranch,
+        defaultBranchSync: res.defaultBranchSync,
       };
     }
 
@@ -5632,12 +5734,14 @@ export class ConductorController {
       t.worktreeBranch = null;
       t.baseBranch = null;
       t.baseCommit = null;
+      t.defaultBranchSync = res.defaultBranchSync ?? null;
     });
     return {
       cwd: project.path,
       created: false,
       worktreePath: null,
       worktreeBranch: null,
+      defaultBranchSync: res.defaultBranchSync,
     };
   }
 

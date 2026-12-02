@@ -28,6 +28,8 @@ import {
 import type {
   AgentTask,
   AgentTaskStatus,
+  DefaultBranchSyncReason,
+  DefaultBranchSyncResult,
   IntegrationMode,
   LandTaskResult,
   Project,
@@ -44,6 +46,48 @@ import {
   t,
   type UiLocale,
 } from "../../shared/i18n.js";
+import { ProjectBranchBadge } from "./ProjectBranchBadge.js";
+
+const SYNC_REASON_I18N_KEY: Record<
+  Exclude<DefaultBranchSyncReason, "fast_forwarded" | "already_up_to_date">,
+  Parameters<typeof t>[1]
+> = {
+  no_remote: "inspector.syncReason.no_remote",
+  detached_head: "inspector.syncReason.detached_head",
+  not_default_branch: "inspector.syncReason.not_default_branch",
+  operation_in_progress: "inspector.syncReason.operation_in_progress",
+  dirty_working_tree: "inspector.syncReason.dirty_working_tree",
+  fetch_timeout: "inspector.syncReason.fetch_timeout",
+  fetch_failed: "inspector.syncReason.fetch_failed",
+  remote_ref_missing: "inspector.syncReason.remote_ref_missing",
+  local_ahead: "inspector.syncReason.local_ahead",
+  diverged: "inspector.syncReason.diverged",
+  ff_merge_failed: "inspector.syncReason.ff_merge_failed",
+};
+
+function formatDefaultBranchSyncSummary(
+  sync: DefaultBranchSyncResult,
+  locale: UiLocale,
+): string {
+  const branch = sync.branch ?? "HEAD";
+  if (sync.status === "updated") {
+    return t(locale, "inspector.syncUpdated", {
+      branch,
+      before: sync.beforeCommit ? sync.beforeCommit.slice(0, 7) : "?",
+      after: sync.afterCommit ? sync.afterCommit.slice(0, 7) : "?",
+    });
+  }
+  if (sync.status === "up_to_date") {
+    return t(locale, "inspector.syncUpToDate", { branch });
+  }
+  const reasonKey =
+    sync.reason === "fast_forwarded" || sync.reason === "already_up_to_date"
+      ? null
+      : SYNC_REASON_I18N_KEY[sync.reason];
+  return t(locale, "inspector.syncSkipped", {
+    reason: reasonKey ? t(locale, reasonKey) : sync.reason,
+  });
+}
 import { formatTaskCode } from "../../shared/mentions.js";
 import {
   canRecheckAndMarkDoneFromUi,
@@ -553,6 +597,8 @@ export const TaskInspectorModal: React.FC<TaskInspectorModalProps> = React.memo(
       });
   }, [onSyncLandStatus, task]);
 
+  const currentProjectBranch = worktreeStatus?.parentBranch ?? project?.gitBranch ?? null;
+
   const targetBranchDisplay =
     worktreeStatus?.suggestedTargetBranch ??
     (effectiveMode === "per-task-pr"
@@ -749,10 +795,25 @@ export const TaskInspectorModal: React.FC<TaskInspectorModalProps> = React.memo(
             </div>
           )}
 
-          {task.projectPath && (
-            <div className="flex items-center gap-2 text-[11.5px] font-mono text-zinc-500">
-              <Folder className="w-3.5 h-3.5 shrink-0" />
-              <span className="truncate">{task.projectPath}</span>
+          {(task.projectPath || currentProjectBranch) && (
+            <div className="flex items-center justify-between gap-2 text-[11.5px] font-mono text-zinc-500 min-w-0">
+              <div className="flex items-center gap-2 min-w-0 flex-1">
+                {task.projectPath && (
+                  <>
+                    <Folder className="w-3.5 h-3.5 shrink-0" />
+                    <span className="truncate">{task.projectPath}</span>
+                  </>
+                )}
+              </div>
+              {currentProjectBranch && (
+                <ProjectBranchBadge
+                  branch={currentProjectBranch}
+                  locale={locale}
+                  size="sm"
+                  maxWidthClass="max-w-[200px]"
+                  testId="inspector-current-project-branch"
+                />
+              )}
             </div>
           )}
 
@@ -844,6 +905,25 @@ export const TaskInspectorModal: React.FC<TaskInspectorModalProps> = React.memo(
                   </span>
                 )}
               </div>
+
+              {task.defaultBranchSync && (
+                <div
+                  data-testid="inspector-default-branch-sync"
+                  data-sync-status={task.defaultBranchSync.status}
+                  data-sync-reason={task.defaultBranchSync.reason}
+                  title={task.defaultBranchSync.detail ?? undefined}
+                  className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md text-[11px] font-mono max-w-full truncate ${
+                    task.defaultBranchSync.status === "updated"
+                      ? "bg-emerald-500/12 text-emerald-700 dark:text-emerald-300 border border-emerald-500/20"
+                      : "bg-zinc-200/60 dark:bg-zinc-800/80 text-zinc-500 dark:text-zinc-400"
+                  }`}
+                >
+                  <RefreshCw className="w-3 h-3 shrink-0" />
+                  <span className="truncate">
+                    {formatDefaultBranchSyncSummary(task.defaultBranchSync, locale)}
+                  </span>
+                </div>
+              )}
 
               {task.worktreePath && (
                 <div className="text-[11px] font-mono text-zinc-400 truncate" title={task.worktreePath}>

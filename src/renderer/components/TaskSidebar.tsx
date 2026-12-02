@@ -30,6 +30,7 @@ import {
   Zap,
 } from "lucide-react";
 import type { AgentTask, AgentTaskStatus, IntegrationMode, Project } from "../../shared/types.js";
+import { isNonDefaultWorkingBranch } from "../../shared/git-branch.js";
 import { formatTaskUserActionKindLabel, t, type UiLocale } from "../../shared/i18n.js";
 import { findProjectForTask, formatTaskCode } from "../../shared/mentions.js";
 import {
@@ -72,6 +73,7 @@ import {
   type TaskProjectGroup,
   type TaskSidebarSection,
 } from "../lib/task-sidebar.js";
+import { ProjectBranchBadge, getProjectBranchTitle } from "./ProjectBranchBadge.js";
 
 export interface TaskSidebarProps {
   projects: Project[];
@@ -81,6 +83,7 @@ export interface TaskSidebarProps {
   locale?: UiLocale;
   selectedProjectId: string | null;
   selectedTaskId: string | null;
+  defaultProjectsExpanded?: boolean;
   defaultProjectFilterPopoverOpen?: boolean;
   defaultProjectFilterSearch?: string;
   defaultCompletedExpanded?: boolean;
@@ -139,6 +142,7 @@ export const TaskSidebar: React.FC<TaskSidebarProps> = React.memo(({
   locale = "ja",
   selectedProjectId,
   selectedTaskId,
+  defaultProjectsExpanded = false,
   defaultProjectFilterPopoverOpen = false,
   defaultProjectFilterSearch = "",
   defaultCompletedExpanded = false,
@@ -163,7 +167,7 @@ export const TaskSidebar: React.FC<TaskSidebarProps> = React.memo(({
   onDeleteTask,
   onLandTask,
 }) => {
-  const [projectsExpanded, setProjectsExpanded] = useState(false);
+  const [projectsExpanded, setProjectsExpanded] = useState(defaultProjectsExpanded);
   const [projectSearch, setProjectSearch] = useState("");
   const [projectFilterPopoverOpen, setProjectFilterPopoverOpen] = useState(
     defaultProjectFilterPopoverOpen,
@@ -455,7 +459,10 @@ export const TaskSidebar: React.FC<TaskSidebarProps> = React.memo(({
     const q = projectSearch.trim().toLowerCase();
     return q
       ? projects.filter(
-          (p) => p.name.toLowerCase().includes(q) || p.path.toLowerCase().includes(q),
+          (p) =>
+            p.name.toLowerCase().includes(q) ||
+            p.path.toLowerCase().includes(q) ||
+            (p.gitBranch ?? "").toLowerCase().includes(q),
         )
       : projects;
   }, [projects, projectSearch]);
@@ -527,6 +534,10 @@ export const TaskSidebar: React.FC<TaskSidebarProps> = React.memo(({
           })
         : t(locale, "sidebar.projectFilterTotalBadgeTitle", { total: entry.totalCount });
 
+    const rowTitle = entry.project.gitBranch
+      ? `${entry.project.path} (${getProjectBranchTitle(entry.project.gitBranch, locale)})`
+      : entry.project.path;
+
     return (
       <button
         key={entry.project.id}
@@ -536,8 +547,8 @@ export const TaskSidebar: React.FC<TaskSidebarProps> = React.memo(({
         data-testid={`project-filter-option-${entry.project.id}`}
         onClick={() => handleSelectFilterProject(entry.project.id)}
         onMouseEnter={() => setHighlightedFilterIndex(optionIndex)}
-        title={entry.project.path}
-        className={`w-full flex items-center gap-2 px-2 py-1.5 rounded-lg text-left transition-colors cursor-pointer ${
+        title={rowTitle}
+        className={`w-full flex items-center gap-1.5 px-2 py-1.5 rounded-lg text-left transition-colors cursor-pointer ${
           active
             ? "bg-indigo-500/15 text-zinc-900 dark:text-zinc-100 font-medium"
             : highlighted
@@ -549,7 +560,16 @@ export const TaskSidebar: React.FC<TaskSidebarProps> = React.memo(({
           className="w-2 h-2 rounded-full shrink-0"
           style={{ backgroundColor: entry.project.colorHex }}
         />
-        <span className="text-[11.5px] truncate flex-1">{entry.project.name}</span>
+        <span className="text-[11.5px] truncate flex-1 min-w-0">{entry.project.name}</span>
+        {entry.project.gitBranch && (
+          <ProjectBranchBadge
+            branch={entry.project.gitBranch}
+            locale={locale}
+            size="xs"
+            maxWidthClass="max-w-[88px]"
+            testId={`project-filter-option-branch-${entry.project.id}`}
+          />
+        )}
         {entry.totalCount > 0 && (
           <span
             title={badgeTitle}
@@ -725,6 +745,17 @@ export const TaskSidebar: React.FC<TaskSidebarProps> = React.memo(({
               {quickFilterPartition.visible.map((entry) => {
                 const p = entry.project;
                 const active = selectedProjectId === p.id;
+                const isWorkingBranch = isNonDefaultWorkingBranch(p.gitBranch);
+                const basePillTitle = active
+                  ? t(locale, "sidebar.projectFilterClearProjectTitle", { name: p.name })
+                  : t(locale, "sidebar.projectFilterSelectProjectTitle", {
+                      name: p.name,
+                      active: entry.activeCount,
+                      total: entry.totalCount,
+                    });
+                const pillTitle = p.gitBranch
+                  ? `${basePillTitle} · ${getProjectBranchTitle(p.gitBranch, locale)}`
+                  : basePillTitle;
                 return (
                   <button
                     key={p.id}
@@ -732,19 +763,13 @@ export const TaskSidebar: React.FC<TaskSidebarProps> = React.memo(({
                     data-testid={`project-filter-pill-${p.id}`}
                     aria-pressed={active}
                     onClick={() => handleSelectFilterProject(active ? null : p.id)}
-                    title={
-                      active
-                        ? t(locale, "sidebar.projectFilterClearProjectTitle", { name: p.name })
-                        : t(locale, "sidebar.projectFilterSelectProjectTitle", {
-                            name: p.name,
-                            active: entry.activeCount,
-                            total: entry.totalCount,
-                          })
-                    }
+                    title={pillTitle}
                     className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-full text-[10.5px] font-medium border transition-colors cursor-pointer max-w-full ${
                       active
                         ? "bg-indigo-600 border-indigo-600 text-white dark:bg-indigo-500 dark:border-indigo-500 dark:text-white shadow-xs"
-                        : "bg-zinc-200/55 dark:bg-zinc-800/75 border-transparent text-zinc-700 dark:text-zinc-300 hover:bg-zinc-200 dark:hover:bg-zinc-700/80"
+                        : isWorkingBranch
+                          ? "bg-amber-500/10 dark:bg-amber-500/12 border-amber-500/30 text-zinc-800 dark:text-zinc-200 hover:bg-amber-500/16"
+                          : "bg-zinc-200/55 dark:bg-zinc-800/75 border-transparent text-zinc-700 dark:text-zinc-300 hover:bg-zinc-200 dark:hover:bg-zinc-700/80"
                     }`}
                   >
                     <span
@@ -753,9 +778,25 @@ export const TaskSidebar: React.FC<TaskSidebarProps> = React.memo(({
                       }`}
                       style={{ backgroundColor: p.colorHex }}
                     />
-                    <span className={`truncate ${active ? "max-w-[132px]" : "max-w-[70px]"}`}>
+                    <span className={`truncate ${active ? "max-w-[100px]" : "max-w-[70px]"}`}>
                       {p.name}
                     </span>
+                    {active && p.gitBranch && (
+                      <ProjectBranchBadge
+                        branch={p.gitBranch}
+                        locale={locale}
+                        size="xs"
+                        inverted
+                        maxWidthClass="max-w-[78px]"
+                        testId={`project-filter-branch-${p.id}`}
+                      />
+                    )}
+                    {!active && isWorkingBranch && (
+                      <GitBranch
+                        data-testid={`project-filter-nondefault-${p.id}`}
+                        className="w-2.5 h-2.5 text-amber-600 dark:text-amber-400 shrink-0"
+                      />
+                    )}
                     {active && <X className="w-2.5 h-2.5 shrink-0 opacity-85" />}
                   </button>
                 );
@@ -984,7 +1025,11 @@ export const TaskSidebar: React.FC<TaskSidebarProps> = React.memo(({
                   <div
                     key={p.id}
                     onClick={() => onSelectProjectFilter(active ? null : p.id)}
-                    title={p.path}
+                    title={
+                      p.gitBranch
+                        ? `${p.path} (${getProjectBranchTitle(p.gitBranch, locale)})`
+                        : p.path
+                    }
                     className={`group flex items-center gap-1.5 px-2 py-1 rounded-md text-[11.5px] cursor-pointer transition-colors ${
                       active
                         ? "bg-indigo-500/15 text-zinc-900 dark:text-white font-medium"
@@ -995,7 +1040,7 @@ export const TaskSidebar: React.FC<TaskSidebarProps> = React.memo(({
                       className="w-2 h-2 rounded-full shrink-0"
                       style={{ backgroundColor: p.colorHex }}
                     />
-                    <span className="truncate flex-1">{p.name}</span>
+                    <span className="truncate flex-1 min-w-0">{p.name}</span>
                     {projModeOpt && (
                       <span
                         className="px-1 py-0.2 rounded text-[9px] font-medium bg-indigo-500/12 text-indigo-600 dark:text-indigo-300 shrink-0"
@@ -1007,9 +1052,13 @@ export const TaskSidebar: React.FC<TaskSidebarProps> = React.memo(({
                       </span>
                     )}
                     {p.gitBranch && (
-                      <span className="text-[9.5px] font-mono text-zinc-400 truncate max-w-[60px]">
-                        {p.gitBranch}
-                      </span>
+                      <ProjectBranchBadge
+                        branch={p.gitBranch}
+                        locale={locale}
+                        size="xs"
+                        maxWidthClass="max-w-[96px]"
+                        testId={`project-list-branch-${p.id}`}
+                      />
                     )}
                     <button
                       type="button"
@@ -1490,6 +1539,15 @@ export const ProjectTaskGroupSection: React.FC<ProjectTaskGroupSectionProps> = (
           <span className="text-[11px] font-semibold text-zinc-700 dark:text-zinc-200 truncate">
             {group.projectName}
           </span>
+          {group.gitBranch && (
+            <ProjectBranchBadge
+              branch={group.gitBranch}
+              locale={locale}
+              size="xs"
+              maxWidthClass="max-w-[84px]"
+              testId={`project-group-branch-${group.groupKey}`}
+            />
+          )}
         </span>
         <span className="inline-flex items-center gap-1 shrink-0">
           {group.needsInputCount > 0 && (

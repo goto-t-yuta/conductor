@@ -465,6 +465,56 @@ export function getGitBranch(dir: string): string | null {
   }
 }
 
+/**
+ * Lightweight, subprocess-free lookup of a Git repository's checked-out branch
+ * by reading `.git/HEAD` (including linked worktree `.git` gitdir files).
+ * Falls back to `getGitBranch()` if reading fails unexpectedly.
+ */
+export function getGitBranchFast(dir: string): string | null {
+  try {
+    let current = path.resolve(dir);
+    for (let depth = 0; depth < 16; depth += 1) {
+      const dotGit = path.join(current, ".git");
+      if (fs.existsSync(dotGit)) {
+        const stat = fs.statSync(dotGit);
+        let gitDir: string | null = null;
+        if (stat.isDirectory()) {
+          gitDir = dotGit;
+        } else if (stat.isFile()) {
+          const content = fs.readFileSync(dotGit, "utf8").trim();
+          const match = /^gitdir:\s*(.+)$/i.exec(content);
+          if (match?.[1]) {
+            gitDir = path.resolve(current, match[1].trim());
+          }
+        }
+        if (gitDir) {
+          const headFile = path.join(gitDir, "HEAD");
+          if (fs.existsSync(headFile)) {
+            const head = fs.readFileSync(headFile, "utf8").trim();
+            if (head.startsWith("ref:")) {
+              const ref = head.slice("ref:".length).trim();
+              if (ref.startsWith("refs/heads/")) {
+                return ref.slice("refs/heads/".length) || null;
+              }
+              return ref || null;
+            }
+            if (head.length > 0) {
+              return "HEAD";
+            }
+          }
+        }
+        return null;
+      }
+      const parent = path.dirname(current);
+      if (parent === current) break;
+      current = parent;
+    }
+    return null;
+  } catch {
+    return getGitBranch(dir);
+  }
+}
+
 export function getGitStatusSummary(dir: string): string | null {
   try {
     const out = execFileSync(resolveGitExecutable(), ["-C", dir, "status", "--short"], {

@@ -34,6 +34,7 @@ import {
   type UiLocale,
 } from "../../shared/i18n.js";
 import { DEFAULT_PREFERRED_LANGUAGE, LANGUAGE_OPTIONS } from "../../shared/language.js";
+import { ProjectBranchBadge } from "./ProjectBranchBadge.js";
 import {
   ANDROID_APK_DOWNLOAD_URL,
   ANDROID_RELEASES_PAGE_URL,
@@ -2105,10 +2106,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                           {proj.name}
                         </span>
                         {proj.gitBranch && (
-                          <span className="inline-flex items-center gap-0.5 px-1.5 py-0.2 rounded bg-zinc-200/70 dark:bg-zinc-800 font-mono text-[10px] text-zinc-500 dark:text-zinc-400 shrink-0 max-w-[140px] truncate">
-                            <GitBranch className="w-2.5 h-2.5 shrink-0" />
-                            <span className="truncate">{proj.gitBranch}</span>
-                          </span>
+                          <ProjectBranchBadge
+                            branch={proj.gitBranch}
+                            locale={activeLocale}
+                            size="xs"
+                            maxWidthClass="max-w-[140px]"
+                            testId={`settings-project-branch-${proj.id}`}
+                          />
                         )}
                       </div>
                       <div className="text-[10.5px] font-mono text-zinc-400 truncate">

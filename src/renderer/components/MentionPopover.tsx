@@ -4,7 +4,6 @@ import {
   CheckCircle2,
   Clock,
   Folder,
-  GitBranch,
   Hand,
   Loader2,
   XCircle,
@@ -23,6 +22,7 @@ import {
 } from "../lib/composer-perf.js";
 import { compactDisplayPath } from "../lib/platform.js";
 import { ProjectNamePill, TaskCodePill } from "./MentionChips.js";
+import { ProjectBranchBadge } from "./ProjectBranchBadge.js";
 
 interface MentionPopoverProps {
   query: ActiveMentionQuery;
@@ -196,10 +196,13 @@ export const MentionPopover: React.FC<MentionPopoverProps> = React.memo(({
                         @{item.project.name}
                       </span>
                       {item.project.gitBranch && (
-                        <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[10px] font-mono bg-zinc-200/70 dark:bg-zinc-800 text-zinc-500 dark:text-zinc-400 shrink-0 max-w-[100px] truncate">
-                          <GitBranch className="w-2.5 h-2.5 shrink-0" />
-                          <span className="truncate">{item.project.gitBranch}</span>
-                        </span>
+                        <ProjectBranchBadge
+                          branch={item.project.gitBranch}
+                          locale={locale}
+                          size="xs"
+                          maxWidthClass="max-w-[120px]"
+                          testId={`mention-popover-branch-${item.project.id}`}
+                        />
                       )}
                       {item.taskCount > 0 && (
                         <span

@@ -999,4 +999,118 @@ describe("TaskCard & TaskSidebar rendering and click isolation", () => {
     expect(zeroTasksSelectedHtml).toContain('data-testid="empty-tasks-clear-project-filter"');
     expect(zeroTasksSelectedHtml).toContain("すべてのプロジェクトを表示");
   });
+
+  it("displays current checked-out project branches and highlights non-default working branches across sidebar views", () => {
+    const projects: Project[] = [
+      makeProject({
+        id: "proj-main",
+        name: "core-api",
+        colorHex: "#3B82F6",
+        gitBranch: "main",
+      }),
+      makeProject({
+        id: "proj-feat",
+        name: "checkout-web",
+        colorHex: "#10B981",
+        gitBranch: "feat/payment-v2",
+      }),
+      makeProject({
+        id: "proj-master",
+        name: "legacy-cli",
+        colorHex: "#F59E0B",
+        gitBranch: "master",
+      }),
+    ];
+
+    const tasks: AgentTask[] = [
+      makeTask({
+        id: "t-main",
+        taskNumber: 1,
+        title: "Refactor health check",
+        projectId: "proj-main",
+        projectName: "core-api",
+        status: "running",
+      }),
+      makeTask({
+        id: "t-feat",
+        taskNumber: 2,
+        title: "Add coupon field",
+        projectId: "proj-feat",
+        projectName: "checkout-web",
+        status: "needs_review",
+      }),
+    ];
+
+    // 1. Default sidebar view: group headers show branch badges; non-default branch gets amber accent & filter pill indicator
+    const defaultHtml = renderToStaticMarkup(
+      <TaskSidebar
+        {...makeSidebarProps({
+          projects,
+          tasks,
+          defaultGroupByProject: true,
+          defaultProjectsExpanded: true,
+          defaultProjectFilterPopoverOpen: true,
+        })}
+      />,
+    );
+
+    // Group headers
+    expect(defaultHtml).toContain('data-testid="project-group-branch-core-api"');
+    expect(defaultHtml).toContain('data-testid="project-group-branch-checkout-web"');
+    expect(defaultHtml).toMatch(
+      /data-testid="project-group-branch-core-api"[^>]*data-branch="main"[^>]*data-non-default-branch="false"/,
+    );
+    expect(defaultHtml).toMatch(
+      /data-testid="project-group-branch-checkout-web"[^>]*data-branch="feat\/payment-v2"[^>]*data-non-default-branch="true"/,
+    );
+
+    // Quick filter strip: inactive non-default working branch shows subtle amber icon; main does not
+    expect(defaultHtml).toContain('data-testid="project-filter-nondefault-proj-feat"');
+    expect(defaultHtml).not.toContain('data-testid="project-filter-nondefault-proj-main"');
+
+    // Expanded project list: shows badges for main, master (default), and feat/payment-v2 (non-default)
+    expect(defaultHtml).toMatch(
+      /data-testid="project-list-branch-proj-main"[^>]*data-non-default-branch="false"/,
+    );
+    expect(defaultHtml).toMatch(
+      /data-testid="project-list-branch-proj-master"[^>]*data-non-default-branch="false"/,
+    );
+    expect(defaultHtml).toMatch(
+      /data-testid="project-list-branch-proj-feat"[^>]*data-non-default-branch="true"/,
+    );
+    expect(defaultHtml).toContain("feat/payment-v2");
+
+    // Project filter popover rows show branch badges
+    expect(defaultHtml).toMatch(
+      /data-testid="project-filter-option-branch-proj-feat"[^>]*data-non-default-branch="true"/,
+    );
+
+    // 2. When a project filter pill is selected (active), it displays the checked-out branch inline
+    const selectedHtml = renderToStaticMarkup(
+      <TaskSidebar
+        {...makeSidebarProps({
+          projects,
+          tasks,
+          selectedProjectId: "proj-feat",
+        })}
+      />,
+    );
+    expect(selectedHtml).toMatch(
+      /data-testid="project-filter-branch-proj-feat"[^>]*data-branch="feat\/payment-v2"[^>]*data-non-default-branch="true"/,
+    );
+
+    // 3. English locale tooltips contain zero Japanese characters
+    const enHtml = renderToStaticMarkup(
+      <TaskSidebar
+        {...makeSidebarProps({
+          projects,
+          tasks,
+          locale: "en",
+          defaultProjectsExpanded: true,
+        })}
+      />,
+    );
+    expect(enHtml).toContain("non-default working branch");
+    expect(enHtml).not.toMatch(/[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff]/);
+  });
 });

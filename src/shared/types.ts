@@ -203,6 +203,35 @@ export type TaskLandStatus =
   | "conflict"
   | "error";
 
+export type DefaultBranchSyncStatus = "updated" | "up_to_date" | "skipped";
+
+export type DefaultBranchSyncReason =
+  | "fast_forwarded"
+  | "already_up_to_date"
+  | "no_remote"
+  | "detached_head"
+  | "not_default_branch"
+  | "operation_in_progress"
+  | "dirty_working_tree"
+  | "fetch_timeout"
+  | "fetch_failed"
+  | "remote_ref_missing"
+  | "local_ahead"
+  | "diverged"
+  | "ff_merge_failed";
+
+export interface DefaultBranchSyncResult {
+  status: DefaultBranchSyncStatus;
+  reason: DefaultBranchSyncReason;
+  branch?: string | null;
+  remote?: string | null;
+  remoteRef?: string | null;
+  beforeCommit?: string | null;
+  afterCommit?: string | null;
+  detail?: string | null;
+  syncedAt: string;
+}
+
 export interface Project {
   id: string;
   name: string;
@@ -427,6 +456,7 @@ export interface AgentTask {
   worktreeBranch?: string | null;
   baseBranch?: string | null;
   baseCommit?: string | null;
+  defaultBranchSync?: DefaultBranchSyncResult | null;
   landStatus?: TaskLandStatus;
   landedBranch?: string | null;
   landedCommit?: string | null;

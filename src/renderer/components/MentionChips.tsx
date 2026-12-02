@@ -2,6 +2,7 @@ import React from "react";
 import { X } from "lucide-react";
 import type { ResolvedMentionChip } from "../../shared/mentions.js";
 import { t, type UiLocale } from "../../shared/i18n.js";
+import { ProjectBranchBadge } from "./ProjectBranchBadge.js";
 
 export interface TaskCodePillProps {
   code: string;
@@ -114,6 +115,15 @@ export const DraftMentionContextBar: React.FC<DraftMentionContextBarProps> = ({
               colorHex={chip.projectColorHex}
               maxWidthClass="max-w-[180px]"
             />
+            {chip.project.gitBranch && (
+              <ProjectBranchBadge
+                branch={chip.project.gitBranch}
+                locale={locale}
+                size="xs"
+                maxWidthClass="max-w-[110px]"
+                testId={`draft-mention-branch-${chip.project.id}`}
+              />
+            )}
             <button
               type="button"
               data-testid={`draft-mention-remove-project-${chip.project.id}`}
