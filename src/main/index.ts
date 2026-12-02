@@ -13,6 +13,7 @@ import type {
   ScheduledJobUpsertInput,
   SendMessagePayload,
   SubagentGuardrailConfig,
+  SyncTaskLandStatusOptions,
   TailnetNodeUpsertInput,
   TaskStatusUpdateOptions,
   TerminalCreateOptions,
@@ -562,15 +563,17 @@ function registerIpcHandlers(): void {
             message: "Controller not initialized",
           },
   );
-  ipcMain.handle("conductor:syncTaskLandStatus", (_e, taskId: string) =>
-    controller?.isRemoteTailnetActive()
-      ? controller.getTailnetManager().syncTaskLandStatus(taskId)
-      : controller?.syncTaskLandStatus(taskId) ?? {
-          ok: false,
-          updated: false,
-          reason: "error",
-          message: "Controller not initialized",
-        },
+  ipcMain.handle(
+    "conductor:syncTaskLandStatus",
+    (_e, taskId: string, options?: SyncTaskLandStatusOptions) =>
+      controller?.isRemoteTailnetActive()
+        ? controller.getTailnetManager().syncTaskLandStatus(taskId, options)
+        : controller?.syncTaskLandStatus(taskId, options) ?? {
+            ok: false,
+            updated: false,
+            reason: "error",
+            message: "Controller not initialized",
+          },
   );
   ipcMain.handle("conductor:resolveTaskConflictWithAI", (_e, taskId: string) =>
     controller?.resolveTaskConflictWithAI(taskId) ?? {
@@ -911,6 +914,11 @@ async function createWindow(): Promise<void> {
     } else {
       await mainWindow.loadFile(rendererHtmlPath);
     }
+
+    mainWindow.on("focus", () => {
+      if (controller !== nextController) return;
+      nextController.reconcileStaleTasksOnFocus();
+    });
 
     mainWindow.on("closed", () => {
       voiceTts.stop();

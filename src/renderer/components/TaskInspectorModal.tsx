@@ -45,6 +45,7 @@ import {
 } from "../../shared/i18n.js";
 import { formatTaskCode } from "../../shared/mentions.js";
 import {
+  canRecheckAndMarkDoneFromUi,
   getLocalizedMarkTaskDoneBlockedReason,
   requiresLandBeforeDone,
   validateManualTaskStatusTransition,
@@ -131,7 +132,9 @@ export const TaskInspectorQuickStatusButton: React.FC<TaskInspectorQuickStatusBu
     quickTransition.action === "done"
       ? getLocalizedMarkTaskDoneBlockedReason(task, locale)
       : null;
-  const isBlocked = Boolean(doneBlockedReason);
+  const canAutoRecheckOnDone =
+    quickTransition.action === "done" && canRecheckAndMarkDoneFromUi(task);
+  const isBlocked = Boolean(doneBlockedReason) && !canAutoRecheckOnDone;
   const isDisabled = isBlocked || disabled;
 
   return (
@@ -146,6 +149,7 @@ export const TaskInspectorQuickStatusButton: React.FC<TaskInspectorQuickStatusBu
           return;
         }
         if (
+          !canAutoRecheckOnDone &&
           !validateManualTaskStatusTransition({
             currentStatus: task.status,
             nextStatus: quickTransition.nextStatus,
@@ -158,7 +162,11 @@ export const TaskInspectorQuickStatusButton: React.FC<TaskInspectorQuickStatusBu
         }
         onUpdateStatus(quickTransition.nextStatus);
       }}
-      title={doneBlockedReason ?? quickTransition.title}
+      title={
+        canAutoRecheckOnDone
+          ? t(locale, "task.doneRecheckErrorTitle")
+          : (doneBlockedReason ?? quickTransition.title)
+      }
       aria-label={`${task.title}: ${quickTransition.label}`}
       className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[12px] font-medium border transition-colors shrink-0 ${
         isDisabled
@@ -208,20 +216,33 @@ export const TaskStatusSelect: React.FC<TaskStatusSelectProps> = ({
     },
     locale,
   );
-  const allowMarkDone = !doneBlockedReason;
+  const canAutoRecheckOnDone = canRecheckAndMarkDoneFromUi({
+    status,
+    worktreePath,
+    worktreeBranch,
+    landStatus,
+  });
+  const allowMarkDone = !doneBlockedReason || canAutoRecheckOnDone;
   return (
     <select
       data-testid="inspector-status-select"
       value={status}
       disabled={disabled}
       aria-label={t(locale, "inspector.statusAria")}
-      title={allowMarkDone ? t(locale, "inspector.statusTitle") : doneBlockedReason!}
+      title={
+        canAutoRecheckOnDone
+          ? t(locale, "task.doneRecheckErrorTitle")
+          : allowMarkDone
+            ? t(locale, "inspector.statusTitle")
+            : doneBlockedReason!
+      }
       onChange={(e) => {
         if (disabled) {
           return;
         }
         const nextStatus = e.target.value as AgentTaskStatus;
         if (
+          !(nextStatus === "done" && canAutoRecheckOnDone) &&
           !validateManualTaskStatusTransition({
             currentStatus: status,
             nextStatus,
@@ -311,6 +332,7 @@ export const TaskInspectorModal: React.FC<TaskInspectorModalProps> = ({
   const [isUpdatingStatus, setIsUpdatingStatus] = useState(false);
   const [statusUpdateError, setStatusUpdateError] = useState<string | null>(null);
   const isUpdatingStatusRef = useRef(false);
+  const autoSyncedErrorTaskIdRef = useRef<string | null>(null);
   const mountedRef = useRef(true);
 
   useEffect(() => {
@@ -473,6 +495,33 @@ export const TaskInspectorModal: React.FC<TaskInspectorModalProps> = ({
     project?.integrationMode,
     defaultIntegrationMode,
   ]);
+
+  useEffect(() => {
+    if (!onSyncLandStatus || !canRecheckAndMarkDoneFromUi(task)) {
+      return;
+    }
+    if (autoSyncedErrorTaskIdRef.current === task.id) {
+      return;
+    }
+    autoSyncedErrorTaskIdRef.current = task.id;
+    void Promise.resolve(onSyncLandStatus())
+      .then((res) => {
+        if (
+          mountedRef.current &&
+          res &&
+          typeof res === "object" &&
+          "updated" in res &&
+          res.updated &&
+          "message" in res &&
+          res.message
+        ) {
+          setSyncLandFeedback(res.message);
+        }
+      })
+      .catch(() => {
+        // Non-fatal; user can still manually click Re-check Land or Land
+      });
+  }, [onSyncLandStatus, task]);
 
   const targetBranchDisplay =
     worktreeStatus?.suggestedTargetBranch ??

@@ -443,6 +443,10 @@ export interface TaskStatusUpdateOptions {
   force?: boolean;
 }
 
+export interface SyncTaskLandStatusOptions {
+  retryLandIfClean?: boolean;
+}
+
 export interface SyncTaskLandStatusResult {
   ok: boolean;
   updated: boolean;
@@ -452,9 +456,11 @@ export interface SyncTaskLandStatusResult {
     | "merged_into_base"
     | "no_changes"
     | "worktree_removed"
+    | "retried_land"
     | "already_landed"
     | "unlanded"
     | "error";
+  parentCanLandCleanly?: boolean;
   message: string;
 }
 
@@ -851,7 +857,10 @@ export interface ConductorAPI {
   getTaskGitStatus(taskId: string): Promise<string | null>;
   getTaskWorktreeStatus(taskId: string): Promise<TaskWorktreeStatus | null>;
   landTask(taskId: string, options?: { createPr?: boolean }): Promise<LandTaskResult>;
-  syncTaskLandStatus(taskId: string): Promise<SyncTaskLandStatusResult>;
+  syncTaskLandStatus(
+    taskId: string,
+    options?: SyncTaskLandStatusOptions,
+  ): Promise<SyncTaskLandStatusResult>;
   resolveTaskConflictWithAI(taskId: string): Promise<{ ok: boolean; error?: string }>;
   cleanupTaskWorktree(taskId: string): Promise<{ ok: boolean; error?: string }>;
   getSubagentDetail(taskId: string, subagentId: string): Promise<TaskSubagentDetail | null>;

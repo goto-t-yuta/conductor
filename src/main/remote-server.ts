@@ -69,6 +69,7 @@ import type {
   ScheduledJobRunResult,
   ScheduledJobUpsertInput,
   SendMessagePayload,
+  SyncTaskLandStatusOptions,
   SyncTaskLandStatusResult,
   TaskStatusUpdateOptions,
   TaskStatusUpdateResult,
@@ -155,7 +156,7 @@ export interface RemoteBridgeController {
   stopTaskWorker(taskId: string): Promise<void>;
   deleteTask?(taskId: string): void;
   landTask(taskId: string, options?: { createPr?: boolean }): Promise<LandTaskResult>;
-  syncTaskLandStatus?(taskId: string): SyncTaskLandStatusResult;
+  syncTaskLandStatus?(taskId: string, options?: SyncTaskLandStatusOptions): SyncTaskLandStatusResult;
   getTaskGitStatus(taskId: string): string | null;
   getTaskWorktreeStatus(taskId: string): TaskWorktreeStatus | null;
   getSubagentDetail?(taskId: string, subagentId: string): unknown | null;
@@ -2093,8 +2094,20 @@ export class RemoteBridgeServer {
       }
 
       if (method === "POST" && action === "sync-land") {
+        const parsed = await this.readJsonBody(req);
+        if (!parsed.ok) {
+          this.sendJson(res, parsed.status, { ok: false, error: parsed.error });
+          return;
+        }
+        const retryLandIfClean =
+          typeof parsed.data.retryLandIfClean === "boolean"
+            ? parsed.data.retryLandIfClean
+            : undefined;
         const syncResult = this.controller.syncTaskLandStatus
-          ? this.controller.syncTaskLandStatus(task.id)
+          ? this.controller.syncTaskLandStatus(
+              task.id,
+              retryLandIfClean !== undefined ? { retryLandIfClean } : undefined,
+            )
           : {
               ok: false,
               updated: false,
@@ -6018,6 +6031,9 @@ export function renderMobileFallbackHtml(): string {
           (isRunning ? '<button class="btn sm danger" onclick="taskStop(\\'' + esc(t.id) + '\\')">ワーカー停止</button>' : "") +
           (!isRunning && !isNeedsInput && (hasWorktree || isUnlanded) && t.landStatus !== "landed" ? '<button class="btn sm primary" onclick="taskLand(\\'' + esc(t.id) + '\\')">Land</button>' : "") +
           (!isRunning && !isNeedsInput && isUnlanded ? '<button class="btn sm" onclick="taskSyncLand(\\'' + esc(t.id) + '\\')">状態再確認</button>' : "") +
+          (!isDone && !isNeedsInput && !isRunning && isUnlanded && t.landStatus === "error"
+            ? '<button class="btn sm ok" onclick="taskStatus(\\'' + esc(t.id) + '\\', \\'done\\', false)">再評価して完了</button>'
+            : "") +
           (!isDone && !isNeedsInput ? (!isRunning && isUnlanded
             ? '<button class="btn sm warn" onclick="taskStatus(\\'' + esc(t.id) + '\\', \\'done\\', true)">強制完了</button>'
             : (!isRunning ? '<button class="btn sm ok" onclick="taskStatus(\\'' + esc(t.id) + '\\', \\'done\\', false)">完了にする</button>' : ""))

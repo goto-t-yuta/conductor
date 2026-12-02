@@ -480,10 +480,11 @@ export function conductorMCPTools(): MCPToolDefinition[] {
     },
     {
       name: "update_task",
-      description: "Update an existing task's status, title, summary, current step, or preview URL.",
+      description:
+        "Update an existing task's status, title, summary, current step, or preview URL. When transitioning a non-running task to `done`, Conductor automatically re-evaluates its worktree/parent Git state (reconciling already-merged/squash-merged/empty worktrees and retrying local Land for `land_status: error` tasks if the parent repo is now clean). For explicit Land retries or project-wide worktree synchronization, prefer `sync_task_land_status` or `land_task` before using `force: true`.",
       inputSchema: schema(
         {
-          task_id: s("Task ID"),
+          task_id: s("Task ID (UUID or T# code)"),
           title: s("Updated title (written in Conductor's configured output language)"),
           summary: s("Updated summary (written in Conductor's configured output language)"),
           status: s("queued | running | needs_input | needs_review | done | failed"),
@@ -493,6 +494,33 @@ export function conductorMCPTools(): MCPToolDefinition[] {
           },
           current_step: s("Updated progress label (written in Conductor's configured output language)"),
           preview_url: s("Preview URL"),
+        },
+        ["task_id"],
+      ),
+    },
+    {
+      name: "sync_task_land_status",
+      description:
+        "Safely re-evaluate and synchronize Git worktree / Land status for a specific task (`task_id`) or across all eligible non-running unlanded/errored tasks (optionally filtered by `project_name` or `project_path`). Detects already-merged (including fast-forward, merge commit, rebase, cherry-pick, and squash-merge), no-diff, or already-removed worktrees, cleans them up, and sets `land_status: landed`. When `retry_land` is enabled (default: true for `land_status: error` tasks), also safely retries local Land (`feature-branch` / `direct` mode only; never pushes in `per-task-pr` mode) once the parent repo is clean. Never touches running tasks.",
+      inputSchema: schema({
+        task_id: s(
+          "Optional Task ID (UUID or T# code). Omit to re-evaluate all non-running unlanded/errored tasks (optionally scoped by project_name/project_path).",
+        ),
+        project_name: s("Optional registered project name filter when `task_id` is omitted"),
+        project_path: s("Optional local project path filter when `task_id` is omitted"),
+        retry_land: b(
+          "Optional: retry local Land when parent repo is clean in feature-branch/direct mode (default: true for `land_status: error` tasks, false for `unlanded` tasks unless explicitly set to true)",
+        ),
+      }),
+    },
+    {
+      name: "land_task",
+      description:
+        "Explicitly Land (or retry Land for) a non-running task's isolated Git worktree into the parent repository (`feature-branch` / `direct` mode) or push / open a PR (`per-task-pr` mode). Automatically reconciles already-merged, squash-merged, no-diff, or removed worktrees, cleans up the worktree, and then re-evaluates sibling unlanded/errored tasks in the same project. Blocked while the task's worker is running.",
+      inputSchema: schema(
+        {
+          task_id: s("Task ID (UUID or T# code)"),
+          create_pr: b("Optional (per-task-pr mode only): also create a GitHub PR via gh CLI after pushing (default false)"),
         },
         ["task_id"],
       ),

@@ -48,6 +48,7 @@ import type {
   Project,
   ProviderStatus,
   SendMessagePayload,
+  SyncTaskLandStatusOptions,
   SyncTaskLandStatusResult,
   TaskStatusUpdateOptions,
   TaskStatusUpdateResult,
@@ -1473,13 +1474,16 @@ export class TailnetConnectionManager {
     }
   }
 
-  public async syncTaskLandStatus(taskId: string): Promise<SyncTaskLandStatusResult> {
+  public async syncTaskLandStatus(
+    taskId: string,
+    options?: SyncTaskLandStatusOptions,
+  ): Promise<SyncTaskLandStatusResult> {
     const node = this.requireActiveRemoteNode();
     try {
       const res = await this.requestNodeJson<SyncTaskLandStatusResult>(node, {
         method: "POST",
         path: `/api/tasks/${encodeURIComponent(taskId)}/sync-land`,
-        body: {},
+        body: options?.retryLandIfClean !== undefined ? { retryLandIfClean: options.retryLandIfClean } : {},
       });
       await this.refreshActiveRemoteSnapshotSilent();
       if (res.data && typeof res.data.ok === "boolean") {

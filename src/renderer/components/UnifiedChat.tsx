@@ -61,6 +61,7 @@ import {
   type MentionChipRemovalTarget,
 } from "../../shared/mentions.js";
 import {
+  canRecheckAndMarkDoneFromUi,
   getLocalizedMarkTaskDoneBlockedReason,
   requiresLandBeforeDone,
   validateManualTaskStatusTransition,
@@ -2212,7 +2213,10 @@ export const TaskEventCard: React.FC<TaskEventCardProps> = ({
     resolvedTask && quickTransition?.action === "done"
       ? getLocalizedMarkTaskDoneBlockedReason(resolvedTask, locale)
       : null;
-  const isQuickDoneBlocked = Boolean(doneBlockedReason);
+  const canAutoRecheckOnDone = Boolean(
+    resolvedTask && quickTransition?.action === "done" && canRecheckAndMarkDoneFromUi(resolvedTask),
+  );
+  const isQuickDoneBlocked = Boolean(doneBlockedReason) && !canAutoRecheckOnDone;
   const hasActiveWorktree = Boolean(
     resolvedTask?.worktreePath?.trim() || resolvedTask?.worktreeBranch?.trim(),
   );
@@ -2388,6 +2392,7 @@ export const TaskEventCard: React.FC<TaskEventCardProps> = ({
                   onClick={(e) => {
                     e.stopPropagation();
                     if (
+                      !canAutoRecheckOnDone &&
                       !validateManualTaskStatusTransition({
                         currentStatus: resolvedTask.status,
                         nextStatus: quickTransition.nextStatus,
@@ -2400,7 +2405,11 @@ export const TaskEventCard: React.FC<TaskEventCardProps> = ({
                     }
                     onUpdateTaskStatus(resolvedTask.id, quickTransition.nextStatus);
                   }}
-                  title={doneBlockedReason ?? quickTransition.title}
+                  title={
+                    canAutoRecheckOnDone
+                      ? t(locale, "task.doneRecheckErrorTitle")
+                      : (doneBlockedReason ?? quickTransition.title)
+                  }
                   aria-label={`${resolvedTask.title}: ${quickTransition.label}`}
                   className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-medium border transition-colors shrink-0 whitespace-nowrap ${
                     isQuickDoneBlocked

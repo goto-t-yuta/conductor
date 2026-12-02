@@ -135,6 +135,8 @@ export const UI_STRINGS = {
     "task.blockedRunning": "実行中のタスクは直接完了にできません。先にワーカーを停止してください。",
     "task.blockedUnlanded":
       "未Landの変更が残っているため完了にできません。先に Land を実行（または Worktree を破棄）してください。",
+    "task.doneRecheckErrorTitle":
+      "親リポジトリの状態を再確認し、マージ済みまたは自動 Land 可能であればクリーンアップして完了にします",
 
     // TaskSidebar & Questions
     "sidebar.tasks": "タスク",
@@ -326,7 +328,7 @@ export const UI_STRINGS = {
     "inspector.pushPrNoGhTitle": "ブランチを Push（gh CLI 未検出の場合は Push のみ実行）",
     "inspector.recheckLandBtn": "状態を再確認",
     "inspector.recheckLandTitle":
-      "親ブランチへのマージ済み・差分なし状態を再確認して同期します",
+      "親ブランチへのマージ済み・差分なし状態を再確認して同期します（自動Landエラー時は親リポがクリーンなら自動Landも再試行します）",
     "inspector.recheckingLand": "確認中...",
     "inspector.forceDoneBtn": "強制完了",
     "inspector.forceDoneTitle":
@@ -1125,6 +1127,8 @@ export const UI_STRINGS = {
     "task.blockedRunning": "Cannot mark a running task as done. Stop the worker first.",
     "task.blockedUnlanded":
       "Cannot mark as done while unlanded changes remain. Land the changes (or remove the worktree) first.",
+    "task.doneRecheckErrorTitle":
+      "Re-checks parent repo state and marks done if already merged or auto-landable",
 
     // TaskSidebar & Questions
     "sidebar.tasks": "Tasks",
@@ -1316,7 +1320,7 @@ export const UI_STRINGS = {
     "inspector.pushPrNoGhTitle": "Push branch (push only if gh CLI is not available)",
     "inspector.recheckLandBtn": "Re-check Land",
     "inspector.recheckLandTitle":
-      "Re-check whether this worktree is already merged into the base/parent branch or has no diff",
+      "Re-check whether this worktree is already merged or has no diff (and retry local auto-land if the parent repo is now clean)",
     "inspector.recheckingLand": "Checking...",
     "inspector.forceDoneBtn": "Force Done",
     "inspector.forceDoneTitle":
@@ -2140,6 +2144,10 @@ export function getFriendlyToolLabel(name: string, locale: UiLocale = "ja"): str
         return "Create task";
       case "update_task":
         return "Update task";
+      case "sync_task_land_status":
+        return "Sync task land status";
+      case "land_task":
+        return "Land task worktree";
       case "start_worker":
         return "Start worker";
       case "send_to_worker":
@@ -2202,6 +2210,10 @@ export function getFriendlyToolLabel(name: string, locale: UiLocale = "ja"): str
       return "タスクを作成";
     case "update_task":
       return "タスクを更新";
+    case "sync_task_land_status":
+      return "Land状態を再確認・同期";
+    case "land_task":
+      return "Worktree を Land";
     case "start_worker":
       return "ワーカーを起動";
     case "send_to_worker":

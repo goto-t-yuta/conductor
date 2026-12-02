@@ -38,6 +38,7 @@ import type {
   SendMessagePayload,
   SubagentGuardrailConfig,
   SubagentRealtimeEvent,
+  SyncTaskLandStatusOptions,
   SyncTaskLandStatusResult,
   TaskPendingUserAction,
   TaskStatusUpdateOptions,
@@ -163,6 +164,7 @@ import {
   createTaskWorktree,
   evaluateWorktreeLandState,
   getGitHeadCommit,
+  getGitRepoRoot,
   inspectTaskWorktree,
   isValidIntegrationMode,
   landTaskWorktree,
@@ -346,6 +348,8 @@ function buildMcpArgsCorrelationKey(
     case "send_to_worker":
     case "get_task_detail":
     case "update_task":
+    case "land_task":
+    case "sync_task_land_status":
     case "stop_worker": {
       const taskId = pick("task_id").toLowerCase();
       return taskId ? `task:${taskId}` : null;
@@ -412,7 +416,8 @@ export function buildOrchestratorDeveloperInstructions(
     "7. **Explicit target mentions**: Users may explicitly attach project/task mention chips (without repeating `@...` in the message text) or type `@<projectName>`, `@T<number>`, or `@<projectName>/T<number>` inline (e.g., `@agent_terminal_2`, `@T1`, `@agent_terminal_2/T1`). When an `[Explicitly Mentioned Context]` section is provided, treat those resolved projects and tasks as authoritative targets—operate directly on their exact path, project name, `task_id` (UUID), or `T#` code without guessing.",
     "8. **Answer quick verified questions directly**: For quick questions that can be verified immediately with fast read-only tools (`search_web`, `read_file`, `get_task_detail`, `run_command`, browser inspection), status checks, or browser inspection, verify first and reply directly without creating unnecessary tasks; when verification requires deeper work, give a clearly labeled unverified provisional view and immediately launch `start_worker` to validate.",
     "9. **Past chat history lookup**: When you need earlier conversation details, prior decisions, file paths, or messages beyond the recent transcript window, call `search_chat_history` (read-only keyword/time/offset search over Unified Chat history).",
-    `10. **Language (STRICT)**: ${buildOrchestratorLanguageInstruction(preferredLanguage)}`,
+    "10. **Recovering stuck `land_status: error` / unlanded worktree tasks**: Whenever a past task is stuck in `land_status: error` or `unlanded` (for example after a parent repo is cleaned up, a PR is merged, or manual git operations finish), call `sync_task_land_status` (with `task_id`, `project_name`, or no filter to sweep all projects) or `land_task` (to explicitly Land / retry Land for a specific task) to safely reconcile or retry local Land and clean up stale worktrees—prefer these over `update_task(..., force: true)`.",
+    `11. **Language (STRICT)**: ${buildOrchestratorLanguageInstruction(preferredLanguage)}`,
   ].join("\n");
 }
 
@@ -912,6 +917,8 @@ export class ConductorController {
   private readonly codexWorkerPendingUsage = new Map<string, TokenUsage>();
   private lastErrorBanner: string | null = null;
   private readonly repoLandLocks = new Map<string, Promise<unknown>>();
+  private readonly activeProjectReconcileRepos = new Set<string>();
+  private lastFocusReconcileAtMs = 0;
   private readonly activeConflictResolveTaskIds = new Set<string>();
   private readonly pendingUserActionTaskIds = new Set<string>();
 
@@ -1289,6 +1296,9 @@ export class ConductorController {
     this.discoverLocalWorkspaceProjects();
     this.reconcileAllUnlandedTasks({ allowNoChanges: false });
     this.broadcastSnapshot();
+    if (this.tasks.some((t) => t.landStatus === "error" && t.status !== "running")) {
+      void this.reconcileAllProjectsUnlandedTasks({ retryErroredAutoLand: true });
+    }
 
     try {
       if (!this.mcpServer) {
@@ -1616,6 +1626,7 @@ export class ConductorController {
   public async rescanAllProjects(): Promise<void> {
     this.discoverLocalWorkspaceProjects();
     this.reconcileAllUnlandedTasks({ allowNoChanges: false });
+    await this.reconcileAllProjectsUnlandedTasks({ retryErroredAutoLand: true });
     this.broadcastSnapshot();
     if (this.isConnected) {
       await this.discoverCodexHistoryProjects();
@@ -4748,7 +4759,208 @@ export class ConductorController {
     };
   }
 
-  public syncTaskLandStatus(taskId: string): SyncTaskLandStatusResult {
+  private resolveRepoLockKey(projectPath: string): string {
+    return getGitRepoRoot(projectPath) ?? canonicalDirectory(projectPath) ?? path.resolve(projectPath);
+  }
+
+  private tryRetryErroredTaskLandSync(
+    taskId: string,
+    options: {
+      allowUnlanded?: boolean;
+      persistAndBroadcast?: boolean;
+      holdLockAlready?: boolean;
+      triggerSource: "done_guard" | "sync_land" | "sibling_land" | "background_reconcile";
+    },
+  ): {
+    attempted: boolean;
+    landed: boolean;
+    result: LandTaskResult | null;
+  } {
+    const task = this.tasks.find((t) => t.id === taskId);
+    if (
+      !task ||
+      !task.projectPath ||
+      (!task.worktreePath && !task.worktreeBranch) ||
+      task.status === "running" ||
+      this.hasActiveWorkerForTask(task) ||
+      !requiresLandBeforeDone(task)
+    ) {
+      return { attempted: false, landed: false, result: null };
+    }
+
+    const eligibleStatus =
+      task.landStatus === "error" || (options.allowUnlanded === true && task.landStatus === "unlanded");
+    if (!eligibleStatus) {
+      return { attempted: false, landed: false, result: null };
+    }
+
+    const effectiveMode = this.getEffectiveIntegrationModeForProject(task.projectId, task.projectPath);
+    if (effectiveMode !== "feature-branch" && effectiveMode !== "direct") {
+      return { attempted: false, landed: false, result: null };
+    }
+
+    const repoKey = this.resolveRepoLockKey(task.projectPath);
+    if (!options.holdLockAlready && this.repoLandLocks.has(repoKey)) {
+      return { attempted: false, landed: false, result: null };
+    }
+
+    const preEval = evaluateWorktreeLandState({
+      parentPath: task.projectPath,
+      worktreePath: task.worktreePath,
+      worktreeBranch: task.worktreeBranch,
+      baseBranch: task.baseBranch,
+      baseCommit: task.baseCommit,
+    });
+    if (!preEval.repoRoot || !preEval.parentCanLandCleanly) {
+      return { attempted: false, landed: false, result: null };
+    }
+
+    const result = landTaskWorktree({
+      parentPath: task.projectPath,
+      worktreePath: task.worktreePath ?? "",
+      worktreeBranch: task.worktreeBranch ?? "",
+      baseBranch: task.baseBranch,
+      baseCommit: task.baseCommit,
+      taskTitle: task.title,
+      taskSummary: task.summary,
+      taskNumber: task.taskNumber,
+      taskId: task.id,
+      mode: effectiveMode,
+      createPr: false,
+    });
+
+    const now = new Date().toISOString();
+    let mutated = false;
+
+    if (result.action === "landed" || result.action === "noop") {
+      mutated = true;
+      this.updateTask(taskId, (t) => {
+        t.landStatus = "landed";
+        t.landedBranch = result.targetBranch ?? null;
+        t.landedCommit = result.commitHash ?? null;
+        t.worktreePath = null;
+        t.worktreeBranch = null;
+        t.landError = null;
+        t.conflictFiles = undefined;
+        t.conflictParentHead = null;
+        t.conflictTargetBranch = null;
+        t.autoResolveConflictAttempts = undefined;
+        t.currentStep =
+          result.action === "noop"
+            ? "変更なし (Worktree 削除済み)"
+            : result.targetBranch
+              ? `Landed → ${result.targetBranch}`
+              : "Landed";
+        t.activities.push({
+          id: crypto.randomUUID(),
+          kind: "system",
+          title:
+            result.action === "noop"
+              ? "Auto-land retried (no changes)"
+              : `Auto-land retried & completed → ${result.targetBranch ?? "branch"}`,
+          detail: result.message,
+          timestamp: now,
+        });
+        t.updatedAt = now;
+      });
+      const refreshedBranch = getGitBranch(task.projectPath);
+      this.projects = this.projects.map((p) =>
+        p.path === task.projectPath || (task.projectId && p.id === task.projectId)
+          ? { ...p, gitBranch: refreshedBranch }
+          : p,
+      );
+    } else if (result.action === "conflict") {
+      mutated = true;
+      this.updateTask(taskId, (t) => {
+        t.landStatus = "conflict";
+        t.landError = result.message;
+        t.conflictFiles = result.conflictFiles ?? [];
+        t.conflictParentHead = result.parentHead ?? null;
+        t.conflictTargetBranch = result.targetBranch ?? null;
+        t.currentStep = "リベースコンフリクト";
+        t.activities.push({
+          id: crypto.randomUUID(),
+          kind: "error",
+          title: "Auto-land retry conflict (aborted cleanly)",
+          detail: result.message,
+          timestamp: now,
+        });
+        t.updatedAt = now;
+      });
+    } else if (result.message && result.message !== task.landError) {
+      mutated = true;
+      this.updateTask(taskId, (t) => {
+        t.landStatus = "error";
+        t.landError = result.message;
+        t.updatedAt = now;
+      });
+    }
+
+    if (mutated && options.persistAndBroadcast) {
+      this.persist();
+      this.broadcastSnapshot();
+    }
+
+    return {
+      attempted: true,
+      landed: result.action === "landed" || result.action === "noop",
+      result,
+    };
+  }
+
+  private reconcileAndRetryTaskBeforeDone(
+    taskId: string,
+    options: { force: boolean },
+  ): {
+    retriedConflictError: string | null;
+    landedOrReconciledProjectPath: string | null;
+  } {
+    const task = this.tasks.find((t) => t.id === taskId);
+    if (!task) {
+      return { retriedConflictError: null, landedOrReconciledProjectPath: null };
+    }
+    const reconciled = this.reconcileTaskLandStatusInternal(taskId, {
+      allowNoChanges: options.force || task.landStatus === "error",
+      allowMissingWorktree: true,
+      persistAndBroadcast: false,
+    });
+    if (reconciled.updated) {
+      return {
+        retriedConflictError: null,
+        landedOrReconciledProjectPath: null,
+      };
+    }
+
+    const latestTask = this.tasks.find((t) => t.id === taskId) ?? task;
+    if (!options.force && requiresLandBeforeDone(latestTask) && latestTask.landStatus === "error") {
+      const retry = this.tryRetryErroredTaskLandSync(taskId, {
+        allowUnlanded: false,
+        persistAndBroadcast: false,
+        triggerSource: "done_guard",
+      });
+      if (retry.landed) {
+        return {
+          retriedConflictError: null,
+          landedOrReconciledProjectPath: latestTask.projectPath ?? null,
+        };
+      }
+      if (retry.attempted && retry.result?.action === "conflict") {
+        this.persist();
+        this.broadcastSnapshot();
+        return {
+          retriedConflictError: retry.result.message,
+          landedOrReconciledProjectPath: null,
+        };
+      }
+    }
+
+    return { retriedConflictError: null, landedOrReconciledProjectPath: null };
+  }
+
+  public syncTaskLandStatus(
+    taskId: string,
+    options?: SyncTaskLandStatusOptions,
+  ): SyncTaskLandStatusResult {
     const task = this.tasks.find((t) => t.id === taskId);
     if (!task) {
       return {
@@ -4773,15 +4985,75 @@ export class ConductorController {
       persistAndBroadcast: true,
     });
     const latest = this.tasks.find((t) => t.id === taskId) ?? task;
+    if (outcome.updated) {
+      return {
+        ok: true,
+        updated: true,
+        landStatus: latest.landStatus,
+        reason: outcome.eval?.reason ?? "no_changes",
+        parentCanLandCleanly: true,
+        message: outcome.message,
+      };
+    }
+    if (outcome.alreadyLanded) {
+      return {
+        ok: true,
+        updated: false,
+        landStatus: latest.landStatus,
+        reason: "already_landed",
+        parentCanLandCleanly: true,
+        message: outcome.message,
+      };
+    }
+
+    const shouldRetryLand =
+      options?.retryLandIfClean === true
+        ? latest.landStatus === "error" || latest.landStatus === "unlanded"
+        : options?.retryLandIfClean !== false && latest.landStatus === "error";
+
+    if (shouldRetryLand) {
+      const retry = this.tryRetryErroredTaskLandSync(taskId, {
+        allowUnlanded: options?.retryLandIfClean === true,
+        persistAndBroadcast: true,
+        triggerSource: "sync_land",
+      });
+      const afterRetry = this.tasks.find((t) => t.id === taskId) ?? latest;
+      if (retry.landed) {
+        if (afterRetry.projectPath) {
+          void this.reconcileProjectUnlandedTasks(afterRetry.projectPath, {
+            excludeTaskId: taskId,
+            retryErroredAutoLand: true,
+          });
+        }
+        return {
+          ok: true,
+          updated: true,
+          landStatus: afterRetry.landStatus,
+          reason: "retried_land",
+          parentCanLandCleanly: true,
+          message:
+            retry.result?.message ??
+            "親リポジトリがクリーンになったため自動 Land を再試行し完了しました。",
+        };
+      }
+      if (retry.attempted && retry.result) {
+        return {
+          ok: true,
+          updated: retry.result.action === "conflict",
+          landStatus: afterRetry.landStatus,
+          reason: "unlanded",
+          parentCanLandCleanly: false,
+          message: retry.result.message,
+        };
+      }
+    }
+
     return {
       ok: true,
-      updated: outcome.updated,
+      updated: false,
       landStatus: latest.landStatus,
-      reason: outcome.updated
-        ? (outcome.eval?.reason ?? "no_changes")
-        : outcome.alreadyLanded
-          ? "already_landed"
-          : "unlanded",
+      reason: "unlanded",
+      parentCanLandCleanly: outcome.eval?.parentCanLandCleanly ?? false,
       message: outcome.message,
     };
   }
@@ -4798,7 +5070,7 @@ export class ConductorController {
         continue;
       }
       const outcome = this.reconcileTaskLandStatusInternal(task.id, {
-        allowNoChanges: Boolean(options?.allowNoChanges),
+        allowNoChanges: Boolean(options?.allowNoChanges) || task.landStatus === "error",
         allowMissingWorktree: true,
         persistAndBroadcast: false,
       });
@@ -4813,6 +5085,202 @@ export class ConductorController {
     return updatedCount;
   }
 
+  public async reconcileProjectUnlandedTasks(
+    projectPath: string,
+    options?: {
+      excludeTaskId?: string;
+      retryErroredAutoLand?: boolean;
+      allowNoChangesForErrored?: boolean;
+      allowUnlandedRetry?: boolean;
+      forceRetryAutoLand?: boolean;
+    },
+  ): Promise<{
+    reconciledCount: number;
+    retriedLandCount: number;
+    updatedTaskIds: string[];
+  }> {
+    if (this.isShuttingDown || !projectPath) {
+      return { reconciledCount: 0, retriedLandCount: 0, updatedTaskIds: [] };
+    }
+    const targetRepoKey = this.resolveRepoLockKey(projectPath);
+    if (this.activeProjectReconcileRepos.has(targetRepoKey)) {
+      return { reconciledCount: 0, retriedLandCount: 0, updatedTaskIds: [] };
+    }
+
+    this.activeProjectReconcileRepos.add(targetRepoKey);
+    let reconciledCount = 0;
+    let retriedLandCount = 0;
+    const updatedTaskIds: string[] = [];
+
+    try {
+      const candidates = [...this.tasks]
+        .filter((t) => {
+          if (t.id === options?.excludeTaskId) return false;
+          if (!t.projectPath) return false;
+          if (
+            t.status === "running" ||
+            t.status === "queued" ||
+            this.hasActiveWorkerForTask(t) ||
+            !requiresLandBeforeDone(t) ||
+            t.landStatus === "landing"
+          ) {
+            return false;
+          }
+          return this.resolveRepoLockKey(t.projectPath) === targetRepoKey;
+        })
+        .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+
+      const retryCandidates: AgentTask[] = [];
+
+      for (const task of candidates) {
+        if (this.isShuttingDown) break;
+        const outcome = this.reconcileTaskLandStatusInternal(task.id, {
+          allowNoChanges:
+            task.landStatus === "error" && options?.allowNoChangesForErrored !== false,
+          allowMissingWorktree: true,
+          persistAndBroadcast: false,
+        });
+        if (outcome.updated) {
+          reconciledCount += 1;
+          updatedTaskIds.push(task.id);
+          continue;
+        }
+        const latest = this.tasks.find((t) => t.id === task.id);
+        if (
+          latest &&
+          latest.status !== "done" &&
+          (latest.landStatus === "error" ||
+            (options?.allowUnlandedRetry === true && latest.landStatus === "unlanded"))
+        ) {
+          retryCandidates.push(latest);
+        }
+      }
+
+      const shouldRetry =
+        Boolean(options?.retryErroredAutoLand) &&
+        (this.autoLandOnComplete || Boolean(options?.forceRetryAutoLand));
+
+      if (shouldRetry && retryCandidates.length > 0 && !this.isShuttingDown) {
+        await this.withRepoLandLock(targetRepoKey, async () => {
+          for (const candidate of retryCandidates) {
+            if (this.isShuttingDown) break;
+            const latest = this.tasks.find((t) => t.id === candidate.id);
+            if (
+              !latest ||
+              latest.status === "running" ||
+              latest.status === "done" ||
+              this.hasActiveWorkerForTask(latest) ||
+              !requiresLandBeforeDone(latest)
+            ) {
+              continue;
+            }
+            const recheck = this.reconcileTaskLandStatusInternal(latest.id, {
+              allowNoChanges: latest.landStatus === "error",
+              allowMissingWorktree: true,
+              persistAndBroadcast: false,
+            });
+            if (recheck.updated) {
+              reconciledCount += 1;
+              updatedTaskIds.push(latest.id);
+              continue;
+            }
+            const retry = this.tryRetryErroredTaskLandSync(latest.id, {
+              allowUnlanded: options?.allowUnlandedRetry === true,
+              persistAndBroadcast: false,
+              holdLockAlready: true,
+              triggerSource: "sibling_land",
+            });
+            if (retry.landed) {
+              retriedLandCount += 1;
+              updatedTaskIds.push(latest.id);
+            } else if (retry.attempted && retry.result?.action === "conflict") {
+              updatedTaskIds.push(latest.id);
+            }
+          }
+        });
+      }
+
+      if (updatedTaskIds.length > 0) {
+        this.persist();
+        this.broadcastSnapshot();
+      }
+    } finally {
+      this.activeProjectReconcileRepos.delete(targetRepoKey);
+    }
+
+    return { reconciledCount, retriedLandCount, updatedTaskIds };
+  }
+
+  public async reconcileAllProjectsUnlandedTasks(options?: {
+    retryErroredAutoLand?: boolean;
+    allowUnlandedRetry?: boolean;
+    forceRetryAutoLand?: boolean;
+  }): Promise<{
+    reconciledCount: number;
+    retriedLandCount: number;
+    updatedTaskIds: string[];
+  }> {
+    if (this.isShuttingDown) {
+      return { reconciledCount: 0, retriedLandCount: 0, updatedTaskIds: [] };
+    }
+    const seenRepoKeys = new Set<string>();
+    const projectPaths: string[] = [];
+    for (const task of this.tasks) {
+      if (
+        !task.projectPath ||
+        task.status === "running" ||
+        task.status === "queued" ||
+        this.hasActiveWorkerForTask(task) ||
+        !requiresLandBeforeDone(task)
+      ) {
+        continue;
+      }
+      const key = this.resolveRepoLockKey(task.projectPath);
+      if (!seenRepoKeys.has(key)) {
+        seenRepoKeys.add(key);
+        projectPaths.push(task.projectPath);
+      }
+    }
+
+    let reconciledCount = 0;
+    let retriedLandCount = 0;
+    const updatedTaskIds: string[] = [];
+
+    for (const p of projectPaths) {
+      if (this.isShuttingDown) break;
+      const res = await this.reconcileProjectUnlandedTasks(p, {
+        retryErroredAutoLand: options?.retryErroredAutoLand,
+        allowUnlandedRetry: options?.allowUnlandedRetry,
+        forceRetryAutoLand: options?.forceRetryAutoLand,
+      });
+      reconciledCount += res.reconciledCount;
+      retriedLandCount += res.retriedLandCount;
+      updatedTaskIds.push(...res.updatedTaskIds);
+    }
+
+    return { reconciledCount, retriedLandCount, updatedTaskIds };
+  }
+
+  public reconcileStaleTasksOnFocus(): void {
+    if (this.isShuttingDown) return;
+    const nowMs = this.now();
+    if (nowMs - this.lastFocusReconcileAtMs < 5_000) {
+      return;
+    }
+    const hasCandidate = this.tasks.some(
+      (t) =>
+        t.status !== "running" &&
+        t.status !== "queued" &&
+        !this.hasActiveWorkerForTask(t) &&
+        requiresLandBeforeDone(t),
+    );
+    if (!hasCandidate) {
+      return;
+    }
+    this.lastFocusReconcileAtMs = nowMs;
+    void this.reconcileAllProjectsUnlandedTasks({ retryErroredAutoLand: true });
+  }
+
   public updateTaskStatus(
     taskId: string,
     status: AgentTaskStatus,
@@ -4824,6 +5292,8 @@ export class ConductorController {
     }
     const hasActiveWorker = this.hasActiveWorkerForTask(task);
     const force = Boolean(options?.force);
+    let retriedConflictError: string | null = null;
+    let landedOrReconciledProjectPath: string | null = null;
 
     if (
       status === "done" &&
@@ -4831,11 +5301,9 @@ export class ConductorController {
       !hasActiveWorker &&
       requiresLandBeforeDone(task)
     ) {
-      this.reconcileTaskLandStatusInternal(taskId, {
-        allowNoChanges: force,
-        allowMissingWorktree: true,
-        persistAndBroadcast: false,
-      });
+      const preDone = this.reconcileAndRetryTaskBeforeDone(taskId, { force });
+      retriedConflictError = preDone.retriedConflictError;
+      landedOrReconciledProjectPath = preDone.landedOrReconciledProjectPath;
     }
 
     const latestTask = this.tasks.find((t) => t.id === taskId) ?? task;
@@ -4851,7 +5319,7 @@ export class ConductorController {
     if (!validation.ok) {
       return {
         ok: false,
-        error: validation.error ?? RUNNING_TASK_DONE_BLOCKED_REASON,
+        error: retriedConflictError ?? validation.error ?? RUNNING_TASK_DONE_BLOCKED_REASON,
       };
     }
 
@@ -4883,6 +5351,12 @@ export class ConductorController {
     });
     this.persist();
     this.broadcastSnapshot();
+    if (landedOrReconciledProjectPath) {
+      void this.reconcileProjectUnlandedTasks(landedOrReconciledProjectPath, {
+        excludeTaskId: taskId,
+        retryErroredAutoLand: true,
+      });
+    }
     return { ok: true };
   }
 
@@ -5161,8 +5635,8 @@ export class ConductorController {
       };
     }
 
-    const repoKey = initialTask.projectPath;
-    return this.withRepoLandLock(repoKey, async () => {
+    const repoKey = this.resolveRepoLockKey(initialTask.projectPath);
+    const result = await this.withRepoLandLock<LandTaskResult>(repoKey, async () => {
       const task = this.tasks.find((t) => t.id === taskId);
       if (!task || !task.projectPath || (!task.worktreePath && !task.worktreeBranch)) {
         return {
@@ -5294,6 +5768,21 @@ export class ConductorController {
       this.broadcastSnapshot();
       return result;
     });
+
+    if (
+      result.ok &&
+      (result.action === "landed" ||
+        result.action === "noop" ||
+        result.action === "pushed" ||
+        result.action === "pr_created")
+    ) {
+      await this.reconcileProjectUnlandedTasks(initialTask.projectPath, {
+        excludeTaskId: taskId,
+        retryErroredAutoLand: true,
+      });
+    }
+
+    return result;
   }
 
   private getUiLocale(): UiLocale {
@@ -5753,7 +6242,7 @@ export class ConductorController {
     const initialTask = this.tasks.find((t) => t.id === taskId);
     if (!initialTask || !initialTask.projectPath) return;
 
-    const repoKey = initialTask.projectPath;
+    const repoKey = this.resolveRepoLockKey(initialTask.projectPath);
     const lockedOutcome = await this.withRepoLandLock(repoKey, async () => {
       if (this.isShuttingDown) return null;
       const task = this.tasks.find((t) => t.id === taskId);
@@ -5897,6 +6386,10 @@ export class ConductorController {
       }
       this.persist();
       this.broadcastSnapshot();
+      await this.reconcileProjectUnlandedTasks(initialTask.projectPath, {
+        excludeTaskId: taskId,
+        retryErroredAutoLand: true,
+      });
       return;
     }
 
@@ -6465,6 +6958,8 @@ export class ConductorController {
           typeof args.status === "string" && validStatuses.includes(args.status as AgentTaskStatus)
             ? (args.status as AgentTaskStatus)
             : null;
+        let retriedConflictError: string | null = null;
+        let landedOrReconciledProjectPath: string | null = null;
         if (requestedStatus) {
           const hasActiveWorker = this.hasActiveWorkerForTask(targetTask);
           const force = args.force === true;
@@ -6474,11 +6969,9 @@ export class ConductorController {
             !hasActiveWorker &&
             requiresLandBeforeDone(targetTask)
           ) {
-            this.reconcileTaskLandStatusInternal(taskId, {
-              allowNoChanges: force,
-              allowMissingWorktree: true,
-              persistAndBroadcast: false,
-            });
+            const preDone = this.reconcileAndRetryTaskBeforeDone(taskId, { force });
+            retriedConflictError = preDone.retriedConflictError;
+            landedOrReconciledProjectPath = preDone.landedOrReconciledProjectPath;
           }
           const latestTarget = this.tasks.find((t) => t.id === taskId) ?? targetTask;
           const validation = validateManualTaskStatusTransition({
@@ -6492,7 +6985,7 @@ export class ConductorController {
           });
           if (!validation.ok) {
             return {
-              text: validation.error ?? RUNNING_TASK_DONE_BLOCKED_REASON,
+              text: retriedConflictError ?? validation.error ?? RUNNING_TASK_DONE_BLOCKED_REASON,
               isError: true,
             };
           }
@@ -6521,7 +7014,137 @@ export class ConductorController {
         );
         this.persist();
         this.broadcastSnapshot();
+        if (landedOrReconciledProjectPath) {
+          await this.reconcileProjectUnlandedTasks(landedOrReconciledProjectPath, {
+            excludeTaskId: taskId,
+            retryErroredAutoLand: true,
+          });
+        }
         return { text: JSON.stringify(this.taskSummary(updated), null, 2) };
+      }
+
+      case "sync_task_land_status": {
+        const taskRef = asString(args.task_id);
+        const retryLandArg = typeof args.retry_land === "boolean" ? args.retry_land : undefined;
+        if (taskRef) {
+          const targetTask = this.resolveTaskByIdOrCode(taskRef);
+          if (!targetTask) {
+            return { text: "Task not found", isError: true };
+          }
+          const syncRes = this.syncTaskLandStatus(
+            targetTask.id,
+            retryLandArg !== undefined ? { retryLandIfClean: retryLandArg } : undefined,
+          );
+          const latest = this.tasks.find((t) => t.id === targetTask.id) ?? targetTask;
+          this.recordMcpMentionAssociation(
+            "sync_task_land_status",
+            args,
+            createTaskMentionRef(latest, this.projects),
+            context,
+          );
+          return {
+            text: JSON.stringify(
+              {
+                ...syncRes,
+                task: this.taskSummary(latest),
+              },
+              null,
+              2,
+            ),
+            isError: !syncRes.ok,
+          };
+        }
+
+        const projQuery = asString(args.project_name) ?? asString(args.project_path);
+        if (projQuery) {
+          const matchedProject = this.findProject(projQuery);
+          const targetPath = matchedProject?.path ?? canonicalDirectory(projQuery);
+          if (!targetPath) {
+            return { text: `Project not found: ${projQuery}`, isError: true };
+          }
+          const batchRes = await this.reconcileProjectUnlandedTasks(targetPath, {
+            retryErroredAutoLand: retryLandArg !== false,
+            allowUnlandedRetry: retryLandArg === true,
+            forceRetryAutoLand: retryLandArg === true,
+          });
+          if (matchedProject) {
+            this.recordMcpMentionAssociation(
+              "sync_task_land_status",
+              args,
+              createProjectMentionRef(matchedProject),
+              context,
+            );
+          }
+          const updatedTasks = batchRes.updatedTaskIds
+            .map((id) => this.tasks.find((t) => t.id === id))
+            .filter((t): t is AgentTask => Boolean(t))
+            .map((t) => this.taskSummary(t));
+          return {
+            text: JSON.stringify(
+              {
+                ok: true,
+                scope: matchedProject?.name ?? targetPath,
+                reconciled_count: batchRes.reconciledCount,
+                retried_land_count: batchRes.retriedLandCount,
+                updated_tasks: updatedTasks,
+              },
+              null,
+              2,
+            ),
+          };
+        }
+
+        const allRes = await this.reconcileAllProjectsUnlandedTasks({
+          retryErroredAutoLand: retryLandArg !== false,
+          allowUnlandedRetry: retryLandArg === true,
+          forceRetryAutoLand: retryLandArg === true,
+        });
+        const updatedTasks = allRes.updatedTaskIds
+          .map((id) => this.tasks.find((t) => t.id === id))
+          .filter((t): t is AgentTask => Boolean(t))
+          .map((t) => this.taskSummary(t));
+        return {
+          text: JSON.stringify(
+            {
+              ok: true,
+              scope: "all",
+              reconciled_count: allRes.reconciledCount,
+              retried_land_count: allRes.retriedLandCount,
+              updated_tasks: updatedTasks,
+            },
+            null,
+            2,
+          ),
+        };
+      }
+
+      case "land_task": {
+        const taskRef = asString(args.task_id);
+        const targetTask = this.resolveTaskByIdOrCode(taskRef);
+        if (!targetTask) {
+          return { text: "Task not found", isError: true };
+        }
+        const landRes = await this.landTask(targetTask.id, {
+          createPr: args.create_pr === true,
+        });
+        const latest = this.tasks.find((t) => t.id === targetTask.id) ?? targetTask;
+        this.recordMcpMentionAssociation(
+          "land_task",
+          args,
+          createTaskMentionRef(latest, this.projects),
+          context,
+        );
+        return {
+          text: JSON.stringify(
+            {
+              ...landRes,
+              task: this.taskSummary(latest),
+            },
+            null,
+            2,
+          ),
+          isError: !landRes.ok,
+        };
       }
 
       case "start_worker": {
@@ -8159,6 +8782,7 @@ export class ConductorController {
       worktree_branch: t.worktreeBranch ?? null,
       base_branch: t.baseBranch ?? null,
       land_status: t.landStatus ?? null,
+      land_error: t.landError ?? null,
       landed_branch: t.landedBranch ?? null,
       pr_url: t.prUrl ?? null,
     };

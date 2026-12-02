@@ -122,7 +122,8 @@ const api: ConductorAPI = {
   getTaskGitStatus: (taskId) => ipcRenderer.invoke("conductor:getTaskGitStatus", taskId),
   getTaskWorktreeStatus: (taskId) => ipcRenderer.invoke("conductor:getTaskWorktreeStatus", taskId),
   landTask: (taskId, options) => ipcRenderer.invoke("conductor:landTask", taskId, options),
-  syncTaskLandStatus: (taskId) => ipcRenderer.invoke("conductor:syncTaskLandStatus", taskId),
+  syncTaskLandStatus: (taskId, options) =>
+    ipcRenderer.invoke("conductor:syncTaskLandStatus", taskId, options),
   resolveTaskConflictWithAI: (taskId) =>
     ipcRenderer.invoke("conductor:resolveTaskConflictWithAI", taskId),
   cleanupTaskWorktree: (taskId) => ipcRenderer.invoke("conductor:cleanupTaskWorktree", taskId),

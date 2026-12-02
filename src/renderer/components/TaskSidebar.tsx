@@ -33,6 +33,7 @@ import type { AgentTask, AgentTaskStatus, IntegrationMode, Project } from "../..
 import { formatTaskUserActionKindLabel, t, type UiLocale } from "../../shared/i18n.js";
 import { findProjectForTask, formatTaskCode } from "../../shared/mentions.js";
 import {
+  canRecheckAndMarkDoneFromUi,
   getLocalizedMarkTaskDoneBlockedReason,
   requiresLandBeforeDone,
   validateManualTaskStatusTransition,
@@ -1645,7 +1646,9 @@ export const TaskCard: React.FC<TaskCardProps> = ({
     quickTransition?.action === "done"
       ? getLocalizedMarkTaskDoneBlockedReason(task, locale)
       : null;
-  const isQuickDoneBlocked = Boolean(doneBlockedReason);
+  const canAutoRecheckOnDone =
+    quickTransition?.action === "done" && canRecheckAndMarkDoneFromUi(task);
+  const isQuickDoneBlocked = Boolean(doneBlockedReason) && !canAutoRecheckOnDone;
   const canQuickLand =
     Boolean(onLand) &&
     (hasActiveWorktree || needsLand) &&
@@ -1993,6 +1996,7 @@ export const TaskCard: React.FC<TaskCardProps> = ({
               onClick={(e) => {
                 e.stopPropagation();
                 if (
+                  !canAutoRecheckOnDone &&
                   !validateManualTaskStatusTransition({
                     currentStatus: task.status,
                     nextStatus: quickTransition.nextStatus,
@@ -2005,7 +2009,11 @@ export const TaskCard: React.FC<TaskCardProps> = ({
                 }
                 onUpdateStatus(quickTransition.nextStatus);
               }}
-              title={doneBlockedReason ?? quickTransition.title}
+              title={
+                canAutoRecheckOnDone
+                  ? t(locale, "task.doneRecheckErrorTitle")
+                  : (doneBlockedReason ?? quickTransition.title)
+              }
               aria-label={`${task.title}: ${quickTransition.label}`}
               className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md text-[10.5px] font-medium border transition-colors shrink-0 ${
                 isQuickDoneBlocked
