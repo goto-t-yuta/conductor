@@ -6,17 +6,23 @@ import type {
   AgentTaskStatus,
   BrowserBounds,
   ChatAttachment,
+  ConvertInboxItemToTaskOptions,
+  InboxFilterCriteria,
   IntegrationMode,
   PreferredLanguage,
+  ScheduledJobUpsertInput,
   SendMessagePayload,
   SubagentGuardrailConfig,
   TailnetNodeUpsertInput,
   TaskStatusUpdateOptions,
   TerminalCreateOptions,
+  UpdateInboxItemPatch,
+  UpsertInboxItemInput,
   UsageBudgetSettings,
   VoiceMicPermissionResult,
   VoiceSpeakRequest,
 } from "../shared/types.js";
+import { isSafeInboxExternalUrl } from "../shared/inbox.js";
 import { AppUpdater } from "./app-updater.js";
 import { loadAppIcon } from "./app-icon.js";
 import { BrowserManager } from "./browser-manager.js";
@@ -227,6 +233,11 @@ function createApplicationMenu(): void {
           label: "新しいターミナルタブを開く",
           accelerator: "CmdOrCtrl+Shift+T",
           click: () => sendToRenderer("conductor:shortcut", "new-terminal"),
+        },
+        {
+          label: "Inbox & 定期巡回ジョブを開く",
+          accelerator: "CmdOrCtrl+Shift+I",
+          click: () => sendToRenderer("conductor:shortcut", "open-inbox"),
         },
         { type: "separator" },
         {
@@ -582,6 +593,86 @@ function registerIpcHandlers(): void {
         ok: false,
         error: "Controller not initialized",
       },
+  );
+
+  // Generic Inbox & Scheduled Agent Jobs IPC
+  ipcMain.handle("conductor:openExternalUrl", async (_e, url: string) => {
+    const trimmed = typeof url === "string" ? url.trim() : "";
+    if (!isSafeInboxExternalUrl(trimmed)) {
+      return { ok: false, error: "Unsupported or unsafe URL scheme" };
+    }
+    try {
+      await shell.openExternal(trimmed);
+      return { ok: true };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : String(err) };
+    }
+  });
+  ipcMain.handle("conductor:listInboxItems", (_e, filter?: InboxFilterCriteria) =>
+    controller?.listInboxItems(filter) ?? [],
+  );
+  ipcMain.handle("conductor:upsertInboxItem", (_e, input: UpsertInboxItemInput) =>
+    controller?.upsertInboxItem(input) ?? {
+      ok: false,
+      created: false,
+      updated: false,
+      error: "Controller not initialized",
+    },
+  );
+  ipcMain.handle(
+    "conductor:updateInboxItem",
+    (_e, itemId: string, patch: UpdateInboxItemPatch) =>
+      controller?.updateInboxItem(itemId, patch) ?? {
+        ok: false,
+        created: false,
+        updated: false,
+        error: "Controller not initialized",
+      },
+  );
+  ipcMain.handle("conductor:deleteInboxItem", (_e, itemId: string) =>
+    controller?.deleteInboxItem(itemId) ?? {
+      ok: false,
+      error: "Controller not initialized",
+    },
+  );
+  ipcMain.handle(
+    "conductor:convertInboxItemToTask",
+    (_e, itemId: string, options?: ConvertInboxItemToTaskOptions) =>
+      controller?.convertInboxItemToTask(itemId, options) ?? {
+        ok: false,
+        error: "Controller not initialized",
+      },
+  );
+  ipcMain.handle("conductor:listScheduledJobs", () => controller?.listScheduledJobs() ?? []);
+  ipcMain.handle("conductor:upsertScheduledJob", (_e, input: ScheduledJobUpsertInput) =>
+    controller?.upsertScheduledJob(input) ?? {
+      ok: false,
+      error: "Controller not initialized",
+    },
+  );
+  ipcMain.handle("conductor:deleteScheduledJob", (_e, jobId: string) =>
+    controller?.deleteScheduledJob(jobId) ?? {
+      ok: false,
+      error: "Controller not initialized",
+    },
+  );
+  ipcMain.handle("conductor:toggleScheduledJob", (_e, jobId: string, enabled: boolean) =>
+    controller?.toggleScheduledJob(jobId, Boolean(enabled)) ?? {
+      ok: false,
+      error: "Controller not initialized",
+    },
+  );
+  ipcMain.handle("conductor:runScheduledJobNow", (_e, jobId: string) =>
+    controller?.runScheduledJobNow(jobId) ?? {
+      ok: false,
+      error: "Controller not initialized",
+    },
+  );
+  ipcMain.handle("conductor:cancelScheduledJob", (_e, jobId: string) =>
+    controller?.cancelScheduledJob(jobId) ?? {
+      ok: false,
+      error: "Controller not initialized",
+    },
   );
 
   // Browser IPC

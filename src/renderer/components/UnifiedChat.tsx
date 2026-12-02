@@ -16,6 +16,7 @@ import {
   GitPullRequest,
   Hand,
   Image as ImageIcon,
+  Inbox,
   Laptop,
   Loader2,
   MessageSquare,
@@ -182,6 +183,7 @@ interface UnifiedChatProps {
   onSetWorkerProvider: (provider: AgentProvider) => void;
   onSetChatModel: (model: string, effort?: string) => void;
   onSetWorkerModel: (model: string, effort?: string) => void;
+  onOpenInbox?: () => void;
   onOpenUsage?: () => void;
   onOpenSettings?: () => void;
   onOpenTailnetSettings?: () => void;
@@ -250,6 +252,7 @@ export const UnifiedChat: React.FC<UnifiedChatProps> = React.memo(({
   onSetWorkerProvider,
   onSetChatModel,
   onSetWorkerModel,
+  onOpenInbox,
   onOpenUsage,
   onOpenSettings,
   onOpenTailnetSettings,
@@ -642,6 +645,14 @@ export const UnifiedChat: React.FC<UnifiedChatProps> = React.memo(({
         isSpeaking={isSpeaking}
         appUpdate={appUpdate}
         tailnet={snapshot.tailnet}
+        inboxOpenCount={(snapshot.inboxItems ?? []).filter((i) => i.status === "open").length}
+        inboxHighOpenCount={
+          (snapshot.inboxItems ?? []).filter((i) => i.status === "open" && i.priority === "high")
+            .length
+        }
+        runningJobCount={
+          (snapshot.scheduledJobs ?? []).filter((j) => j.lastStatus === "running").length
+        }
         onToggleSidebar={onToggleSidebar}
         onReconnect={onReconnect}
         onStopAll={onStopAll}
@@ -650,6 +661,7 @@ export const UnifiedChat: React.FC<UnifiedChatProps> = React.memo(({
         onSetWorkerProvider={onSetWorkerProvider}
         onSetChatModel={onSetChatModel}
         onSetWorkerModel={onSetWorkerModel}
+        onOpenInbox={onOpenInbox}
         onOpenUsage={onOpenUsage}
         onToggleVoiceReadback={onToggleVoiceReadback}
         onOpenSettings={onOpenSettings}
@@ -1013,6 +1025,9 @@ interface UnifiedChatHeaderProps {
   isSpeaking: boolean;
   appUpdate: AppUpdateState | null;
   tailnet?: TailnetStateSnapshot;
+  inboxOpenCount?: number;
+  inboxHighOpenCount?: number;
+  runningJobCount?: number;
   onToggleSidebar: () => void;
   onReconnect: () => void;
   onStopAll: () => void;
@@ -1021,6 +1036,7 @@ interface UnifiedChatHeaderProps {
   onSetWorkerProvider: (provider: AgentProvider) => void;
   onSetChatModel: (model: string, effort?: string) => void;
   onSetWorkerModel: (model: string, effort?: string) => void;
+  onOpenInbox?: () => void;
   onOpenUsage?: () => void;
   onToggleVoiceReadback?: () => void;
   onOpenSettings?: () => void;
@@ -1059,6 +1075,9 @@ const UnifiedChatHeader: React.FC<UnifiedChatHeaderProps> = React.memo(({
   isSpeaking,
   appUpdate,
   tailnet,
+  inboxOpenCount = 0,
+  inboxHighOpenCount = 0,
+  runningJobCount = 0,
   onToggleSidebar,
   onReconnect,
   onStopAll,
@@ -1067,6 +1086,7 @@ const UnifiedChatHeader: React.FC<UnifiedChatHeaderProps> = React.memo(({
   onSetWorkerProvider,
   onSetChatModel,
   onSetWorkerModel,
+  onOpenInbox,
   onOpenUsage,
   onToggleVoiceReadback,
   onOpenSettings,
@@ -1552,6 +1572,45 @@ const UnifiedChatHeader: React.FC<UnifiedChatHeaderProps> = React.memo(({
               </>
             )}
           </div>
+
+          {onOpenInbox && (
+            <button
+              type="button"
+              data-testid="open-inbox-btn"
+              onClick={onOpenInbox}
+              title={t(locale, "inbox.headerPillTitle")}
+              className={`inline-flex items-center gap-1 px-2 py-1 rounded-full text-[11px] font-medium transition-colors cursor-pointer tabular-nums whitespace-nowrap shrink-0 ${
+                inboxHighOpenCount > 0
+                  ? "bg-rose-500/12 text-rose-700 dark:text-rose-300 border border-rose-500/25 hover:bg-rose-500/20"
+                  : inboxOpenCount > 0
+                    ? "bg-indigo-500/12 text-indigo-700 dark:text-indigo-300 border border-indigo-500/25 hover:bg-indigo-500/20"
+                    : "text-zinc-600 dark:text-zinc-300 bg-zinc-100/80 dark:bg-zinc-800/70 hover:bg-zinc-200/80 dark:hover:bg-zinc-800 hover:text-zinc-900 dark:hover:text-zinc-100"
+              }`}
+            >
+              {runningJobCount > 0 ? (
+                <Loader2 className="w-3 h-3 shrink-0 animate-spin text-indigo-500" />
+              ) : (
+                <Inbox
+                  className={`w-3 h-3 shrink-0 ${
+                    inboxHighOpenCount > 0 ? "text-rose-500" : "text-indigo-500"
+                  }`}
+                />
+              )}
+              <span className="hidden @[420px]:inline">{t(locale, "inbox.headerPillLabel")}</span>
+              {inboxOpenCount > 0 && (
+                <span
+                  data-testid="inbox-open-count-badge"
+                  className={`px-1.5 py-0.2 rounded-full text-[10px] font-semibold leading-4 ${
+                    inboxHighOpenCount > 0
+                      ? "bg-rose-500 text-white"
+                      : "bg-indigo-500/20 text-indigo-700 dark:text-indigo-200"
+                  }`}
+                >
+                  {inboxOpenCount}
+                </span>
+              )}
+            </button>
+          )}
 
           {onOpenUsage && (
             <button

@@ -12,7 +12,13 @@ import type {
   ChatMessageMentionRef,
   ChatSession,
   ChatTaskEventKind,
+  ConvertInboxItemToTaskOptions,
+  ConvertInboxItemToTaskResult,
   ExplicitMentionTarget,
+  InboxFilterCriteria,
+  InboxItem,
+  InboxItemPriority,
+  InboxItemStatus,
   IntegrationMode,
   LandTaskResult,
   ModelOption,
@@ -24,6 +30,11 @@ import type {
   ProviderQuotaWindow,
   ProviderStatus,
   RemoteAccessStatus,
+  ScheduledJob,
+  ScheduledJobMutationResult,
+  ScheduledJobRunResult,
+  ScheduledJobScheduleKind,
+  ScheduledJobUpsertInput,
   SendMessagePayload,
   SubagentGuardrailConfig,
   SubagentRealtimeEvent,
@@ -36,6 +47,9 @@ import type {
   TaskUserActionKind,
   TaskWorktreeStatus,
   TokenUsage,
+  UpdateInboxItemPatch,
+  UpsertInboxItemInput,
+  UpsertInboxItemResult,
   UsageBudgetSettings,
   TailnetHealthCheckResult,
   TailnetNodeConfig,
@@ -48,6 +62,25 @@ import type {
   WorkerActivityEntry,
 } from "../shared/types.js";
 import { normalizePersistedTailnetNodes } from "../shared/tailnet.js";
+import {
+  DEFAULT_JOB_CRON_EXPRESSION,
+  applyUpsertInboxItem,
+  buildInboxTaskWorkerPrompt,
+  clampJobIntervalMinutes,
+  computeNextJobRunAt,
+  filterInboxItems,
+  isSafeInboxExternalUrl,
+  isValidInboxPriority,
+  isValidInboxStatus,
+  isValidScheduleKind,
+  normalizeDueAt,
+  normalizePersistedInboxItems,
+  normalizePersistedScheduledJobs,
+  normalizeTags,
+  sortInboxItems,
+  summarizeInboxItems,
+  validateCronExpression,
+} from "../shared/inbox.js";
 import { PROJECT_PALETTE } from "../shared/types.js";
 import {
   appendUsageRecord,
@@ -174,6 +207,13 @@ import {
   resolveCodexExecutable,
 } from "./shell-env.js";
 import { mergePersistedStates, type StateStore } from "./state-store.js";
+import {
+  ScheduledJobScheduler,
+  buildScheduledJobSystemInstructions,
+  type ScheduledJobExecutionHandle,
+  type ScheduledJobExecutionOutcome,
+  type ScheduledJobExecutor,
+} from "./scheduled-job-runner.js";
 import {
   buildFallbackRerunPrompt,
   buildSessionResumePrompt,
@@ -845,6 +885,28 @@ export class ConductorController {
   private usageRecords: UsageRecord[] = [];
   private usageBudgets: UsageBudgetSettings = normalizeUsageBudgetSettings(undefined);
   private subagentGuardrails: SubagentGuardrailConfig = { ...DEFAULT_SUBAGENT_GUARDRAIL_CONFIG };
+  private inboxItems: InboxItem[] = [];
+  private scheduledJobs: ScheduledJob[] = [];
+  private readonly scheduledJobScheduler: ScheduledJobScheduler;
+  private readonly jobRunUpsertCounts = new Map<string, number>();
+  private readonly activeJobCodexTurns = new Map<
+    string,
+    {
+      jobId: string;
+      threadId: string;
+      turnId: string;
+      finalText: string;
+      resolve: (outcome: ScheduledJobExecutionOutcome) => void;
+    }
+  >();
+  private readonly activeJobAgySessions = new Map<
+    string,
+    {
+      jobId: string;
+      accumulated: string;
+    }
+  >();
+  private readonly jobClaudeMcpConfigPaths = new Map<string, string>();
   private providerQuotas: ProviderQuotasMap = {};
   private readonly codexThreadLastTotalUsage = new Map<string, NormalizedRawUsage>();
   private readonly codexWorkerPendingUsage = new Map<string, TokenUsage>();
@@ -943,6 +1005,9 @@ export class ConductorController {
     agyBrainBaseDir?: string;
     detectRemoteNetwork?: () => TailscaleNetworkInfo;
     discoverTailnetPeers?: () => DiscoveredTailnetPeerRaw[];
+    scheduledJobExecutor?: ScheduledJobExecutor;
+    scheduledJobTickIntervalMs?: number;
+    scheduledJobTimeoutMs?: number;
   }) {
     this.store = options.store;
     this.browser = options.browser;
@@ -1021,6 +1086,67 @@ export class ConductorController {
       this.subagentGuardrails,
     );
     this.subagentManager.hydrateFromTasks(this.tasks);
+
+    this.scheduledJobScheduler = new ScheduledJobScheduler({
+      getJobs: () => this.scheduledJobs,
+      resolveJobCwd: (job) => this.resolveScheduledJobCwd(job),
+      buildSystemInstructions: (job) => {
+        const project = job.projectId
+          ? this.projects.find((p) => p.id === job.projectId) ?? null
+          : null;
+        return buildScheduledJobSystemInstructions({
+          job,
+          projectName: project?.name ?? null,
+          preferredLanguage: this.preferredLanguage,
+        });
+      },
+      executeJob:
+        options.scheduledJobExecutor ??
+        ((job, ctx) => this.executeScheduledJobInternal(job, ctx)),
+      onJobStarted: (jobId, startedAtIso) => {
+        this.jobRunUpsertCounts.set(jobId, 0);
+        this.scheduledJobs = this.scheduledJobs.map((j) =>
+          j.id === jobId
+            ? {
+                ...j,
+                lastStatus: "running",
+                lastError: null,
+                lastRunAt: startedAtIso,
+                updatedAt: startedAtIso,
+              }
+            : j,
+        );
+        this.persist();
+        this.broadcastSnapshot();
+      },
+      onJobFinished: (jobId, res) => {
+        const upsertedCount = this.jobRunUpsertCounts.get(jobId) ?? 0;
+        this.jobRunUpsertCounts.delete(jobId);
+        this.scheduledJobs = this.scheduledJobs.map((j) =>
+          j.id === jobId
+            ? {
+                ...j,
+                lastStatus: res.ok ? "success" : res.cancelled ? "idle" : "error",
+                lastError: res.ok ? null : res.errorMessage,
+                lastOutputSummary: res.outputSummary ?? j.lastOutputSummary,
+                lastItemsUpserted: upsertedCount,
+                nextRunAt: res.nextRunAt,
+                runCount: res.cancelled ? j.runCount : j.runCount + 1,
+                updatedAt: res.finishedAtIso,
+              }
+            : j,
+        );
+        this.persist();
+        this.broadcastSnapshot();
+      },
+      now: this.now,
+      ...(options.scheduledJobTickIntervalMs !== undefined
+        ? { tickIntervalMs: options.scheduledJobTickIntervalMs }
+        : {}),
+      ...(options.scheduledJobTimeoutMs !== undefined
+        ? { defaultTimeoutMs: options.scheduledJobTimeoutMs }
+        : {}),
+    });
 
     this.remoteServer = new RemoteBridgeServer(this, {
       port: this.remoteAccessPort,
@@ -1126,6 +1252,8 @@ export class ConductorController {
       usageBudgets: this.usageBudgets,
       providerQuotas: this.providerQuotas,
       subagentGuardrails: this.subagentGuardrails,
+      inboxItems: this.inboxItems,
+      scheduledJobs: this.scheduledJobs,
       lastErrorBanner: this.lastErrorBanner,
     };
   }
@@ -1234,6 +1362,7 @@ export class ConductorController {
       }
       this.persist();
       this.broadcastSnapshot();
+      this.scheduledJobScheduler.start();
 
       if (this.pendingAutoResumeTaskIds.length > 0 && !this.isShuttingDown) {
         void this.resumePendingInterruptedTasks();
@@ -1558,6 +1687,13 @@ export class ConductorController {
     this.orchestratorClient.stop();
     this.workerClient.stop();
     this.subagentCodexClient.stop();
+    this.scheduledJobScheduler.stop();
+    for (const [jobId, cfgPath] of this.jobClaudeMcpConfigPaths.entries()) {
+      removeWorkerClaudeMcpConfig(cfgPath);
+      this.jobClaudeMcpConfigPaths.delete(jobId);
+    }
+    this.activeJobCodexTurns.clear();
+    this.activeJobAgySessions.clear();
     this.tailnetManager.dispose();
     if (this.remoteServer) {
       await this.remoteServer.stop();
@@ -3627,6 +3763,14 @@ export class ConductorController {
   }
 
   private handleAgySessionUpdate(event: AgyAcpSessionUpdate): void {
+    const jobSession = this.activeJobAgySessions.get(event.sessionId);
+    if (jobSession) {
+      const parsed = parseAgySessionUpdate(event.raw);
+      if (parsed.kind === "textDelta") {
+        jobSession.accumulated += parsed.text;
+      }
+      return;
+    }
     const lane = this.agyResponderLanes.find((l) => l.sessionId === event.sessionId);
     if (!lane || !lane.activeAssistantMessageId || lane.cancelled) return;
     const messageId = lane.activeAssistantMessageId;
@@ -4107,6 +4251,25 @@ export class ConductorController {
       this.updateProviderQuota(quotaUpdate);
     }
     if (!notification.threadId) return;
+    const activeJobTurn = this.activeJobCodexTurns.get(notification.threadId);
+    if (activeJobTurn) {
+      if (notification.method === "item/agentMessage/delta") {
+        const delta = asString(notification.params.delta) ?? "";
+        if (delta) activeJobTurn.finalText += delta;
+      } else if (notification.method === "turn/completed") {
+        this.activeJobCodexTurns.delete(notification.threadId);
+        const turnStatus = asString(asRecord(notification.params.turn)?.status) ?? "completed";
+        const errMsg =
+          asString(asRecord(asRecord(notification.params.turn)?.error)?.message) ?? null;
+        activeJobTurn.resolve({
+          ok: turnStatus === "completed",
+          outputSummary: activeJobTurn.finalText.trim() || null,
+          errorMessage: errMsg,
+          cancelled: turnStatus === "interrupted",
+        });
+      }
+      return;
+    }
     if (notification.turnId) {
       const turnKey = `${notification.threadId}:${notification.turnId}`;
       if (this.cancelledCodexTurns.has(turnKey)) {
@@ -6739,9 +6902,967 @@ export class ConductorController {
         return { text: JSON.stringify(diag, null, 2) };
       }
 
+      case "upsert_inbox_item":
+      case "list_inbox_items":
+      case "update_inbox_item":
+      case "delete_inbox_item":
+        return this.handleInboxMCPToolCall(name, args, context?.jobId ?? null);
+
+      case "list_scheduled_jobs": {
+        return {
+          text: JSON.stringify(
+            {
+              ok: true,
+              total: this.scheduledJobs.length,
+              jobs: this.scheduledJobs.map((j) => ({
+                id: j.id,
+                name: j.name,
+                enabled: j.enabled,
+                schedule_kind: j.scheduleKind,
+                interval_minutes: j.intervalMinutes,
+                cron_expression: j.cronExpression,
+                project_id: j.projectId ?? null,
+                provider: j.provider ?? null,
+                last_status: j.lastStatus,
+                last_run_at: j.lastRunAt,
+                next_run_at: j.nextRunAt,
+                last_items_upserted: j.lastItemsUpserted,
+                last_error: j.lastError,
+              })),
+            },
+            null,
+            2,
+          ),
+        };
+      }
+
+      case "run_scheduled_job": {
+        const jobRef = asString(args.job_id);
+        if (!jobRef) {
+          return { text: JSON.stringify({ ok: false, error: "Missing job_id" }), isError: true };
+        }
+        const res = this.runScheduledJobNow(jobRef);
+        return {
+          text: JSON.stringify(res, null, 2),
+          isError: !res.ok,
+        };
+      }
+
       default:
         return { text: `Unknown tool: ${name}`, isError: true };
     }
+  }
+
+  // MARK: - Generic Inbox & Scheduled Agent Jobs
+
+  private handleInboxMCPToolCall(
+    name: string,
+    args: Record<string, unknown>,
+    contextJobId: string | null,
+  ): MCPToolResult {
+    switch (name) {
+      case "upsert_inbox_item": {
+        const sourceKey = asString(args.source_key)?.trim() ?? "";
+        const source = asString(args.source)?.trim() ?? "";
+        const title = asString(args.title)?.trim() ?? "";
+        if (!sourceKey || !source || !title) {
+          return {
+            text: JSON.stringify({
+              ok: false,
+              error: "`source_key`, `source`, and `title` are required for upsert_inbox_item.",
+            }),
+            isError: true,
+          };
+        }
+        const rawPriority = asString(args.priority);
+        const rawStatus = asString(args.status);
+        const suggestedProjRef = asString(args.suggested_project)?.trim() || null;
+        const matchedProj = suggestedProjRef
+          ? this.projects.find((p) => p.id === suggestedProjRef) ??
+            this.findProject(suggestedProjRef)
+          : null;
+        const scheduledJobId =
+          asString(args.scheduled_job_id)?.trim() || contextJobId || undefined;
+        const tags = Array.isArray(args.tags)
+          ? args.tags.filter((t): t is string => typeof t === "string")
+          : undefined;
+
+        const result = this.upsertInboxItem({
+          sourceKey,
+          source,
+          title,
+          ...(typeof args.summary === "string" ? { summary: args.summary } : {}),
+          ...(rawPriority && isValidInboxPriority(rawPriority) ? { priority: rawPriority } : {}),
+          ...(rawStatus && isValidInboxStatus(rawStatus) ? { status: rawStatus } : {}),
+          ...(args.reopen === true ? { reopen: true } : {}),
+          ...(args.sender !== undefined ? { sender: asString(args.sender) } : {}),
+          ...(args.channel !== undefined ? { channel: asString(args.channel) } : {}),
+          ...(args.due_at !== undefined ? { dueAt: asString(args.due_at) } : {}),
+          ...(args.source_url !== undefined ? { sourceUrl: asString(args.source_url) } : {}),
+          ...(args.suggested_prompt !== undefined
+            ? { suggestedPrompt: asString(args.suggested_prompt) }
+            : {}),
+          ...(suggestedProjRef !== null
+            ? {
+                suggestedProjectId: matchedProj?.id ?? null,
+                suggestedProjectName: matchedProj?.name ?? suggestedProjRef,
+              }
+            : {}),
+          ...(tags !== undefined ? { tags } : {}),
+          ...(args.related_task_id !== undefined
+            ? { relatedTaskId: asString(args.related_task_id) }
+            : {}),
+          ...(scheduledJobId ? { scheduledJobId } : {}),
+        });
+
+        if (result.ok && scheduledJobId && this.jobRunUpsertCounts.has(scheduledJobId)) {
+          this.jobRunUpsertCounts.set(
+            scheduledJobId,
+            (this.jobRunUpsertCounts.get(scheduledJobId) ?? 0) + 1,
+          );
+        }
+
+        return {
+          text: JSON.stringify(result, null, 2),
+          isError: !result.ok,
+        };
+      }
+
+      case "list_inbox_items": {
+        const rawStatus = asString(args.status);
+        const status: InboxItemStatus | "all" =
+          rawStatus === "all"
+            ? "all"
+            : rawStatus && isValidInboxStatus(rawStatus)
+              ? rawStatus
+              : "open";
+        const rawPriority = asString(args.priority);
+        const priority: InboxItemPriority | "all" =
+          rawPriority && isValidInboxPriority(rawPriority) ? rawPriority : "all";
+        const source = asString(args.source) ?? "all";
+        const query = asString(args.query) ?? "";
+        const limit =
+          typeof args.limit === "number" && Number.isFinite(args.limit)
+            ? Math.max(1, Math.min(200, Math.floor(args.limit)))
+            : 50;
+
+        const filtered = this.listInboxItems({ status, priority, source, query });
+        const summary = summarizeInboxItems(this.inboxItems);
+        return {
+          text: JSON.stringify(
+            {
+              ok: true,
+              summary,
+              matched: filtered.length,
+              items: filtered.slice(0, limit),
+            },
+            null,
+            2,
+          ),
+        };
+      }
+
+      case "update_inbox_item": {
+        const itemRef = asString(args.item_id)?.trim() ?? "";
+        if (!itemRef) {
+          return {
+            text: JSON.stringify({ ok: false, error: "Missing `item_id`." }),
+            isError: true,
+          };
+        }
+        const patch: UpdateInboxItemPatch = {};
+        if (typeof args.title === "string") patch.title = args.title;
+        if (typeof args.summary === "string") patch.summary = args.summary;
+        if (typeof args.source === "string") patch.source = args.source;
+        const rawPriority = asString(args.priority);
+        if (rawPriority && isValidInboxPriority(rawPriority)) patch.priority = rawPriority;
+        const rawStatus = asString(args.status);
+        if (rawStatus && isValidInboxStatus(rawStatus)) patch.status = rawStatus;
+        if (args.sender !== undefined) patch.sender = asString(args.sender);
+        if (args.channel !== undefined) patch.channel = asString(args.channel);
+        if (args.due_at !== undefined) patch.dueAt = asString(args.due_at);
+        if (args.source_url !== undefined) patch.sourceUrl = asString(args.source_url);
+        if (args.suggested_prompt !== undefined) {
+          patch.suggestedPrompt = asString(args.suggested_prompt);
+        }
+        if (args.suggested_project !== undefined) {
+          const ref = asString(args.suggested_project)?.trim() || null;
+          const matched = ref
+            ? this.projects.find((p) => p.id === ref) ?? this.findProject(ref)
+            : null;
+          patch.suggestedProjectId = matched?.id ?? null;
+          patch.suggestedProjectName = matched?.name ?? ref;
+        }
+        if (args.related_task_id !== undefined) {
+          patch.relatedTaskId = asString(args.related_task_id);
+        }
+        if (Array.isArray(args.tags)) {
+          patch.tags = args.tags.filter((t): t is string => typeof t === "string");
+        }
+        const result = this.updateInboxItem(itemRef, patch);
+        return {
+          text: JSON.stringify(result, null, 2),
+          isError: !result.ok,
+        };
+      }
+
+      case "delete_inbox_item": {
+        const itemRef = asString(args.item_id)?.trim() ?? "";
+        if (!itemRef) {
+          return {
+            text: JSON.stringify({ ok: false, error: "Missing `item_id`." }),
+            isError: true,
+          };
+        }
+        const result = this.deleteInboxItem(itemRef);
+        return {
+          text: JSON.stringify(result, null, 2),
+          isError: !result.ok,
+        };
+      }
+
+      default:
+        return { text: `Unknown inbox MCP tool: ${name}`, isError: true };
+    }
+  }
+
+  public listInboxItems(filter?: InboxFilterCriteria): InboxItem[] {
+    if (!filter) return sortInboxItems(this.inboxItems);
+    return filterInboxItems(this.inboxItems, filter);
+  }
+
+  public upsertInboxItem(input: UpsertInboxItemInput): UpsertInboxItemResult {
+    const sourceKey = input.sourceKey?.trim() ?? "";
+    const source = input.source?.trim() ?? "";
+    const title = input.title?.trim() ?? "";
+    if (!sourceKey) {
+      return { ok: false, created: false, updated: false, error: "sourceKey is required" };
+    }
+    if (!source) {
+      return { ok: false, created: false, updated: false, error: "source is required" };
+    }
+    if (!title) {
+      return { ok: false, created: false, updated: false, error: "title is required" };
+    }
+
+    const res = applyUpsertInboxItem(this.inboxItems, input, {
+      nowIso: new Date(this.now()).toISOString(),
+      generateId: () => crypto.randomUUID(),
+    });
+    this.inboxItems = res.items;
+    this.persist();
+    this.broadcastSnapshot();
+    return {
+      ok: true,
+      created: res.created,
+      updated: res.updated,
+      item: res.item,
+    };
+  }
+
+  public updateInboxItem(
+    itemIdOrSourceKey: string,
+    patch: UpdateInboxItemPatch,
+  ): UpsertInboxItemResult {
+    const ref = itemIdOrSourceKey.trim();
+    const idx = this.inboxItems.findIndex((it) => it.id === ref || it.sourceKey === ref);
+    if (idx < 0) {
+      return { ok: false, created: false, updated: false, error: "Inbox item not found" };
+    }
+    const existing = this.inboxItems[idx]!;
+    const nowIso = new Date(this.now()).toISOString();
+    const nextUrl =
+      patch.sourceUrl !== undefined
+        ? patch.sourceUrl && isSafeInboxExternalUrl(patch.sourceUrl)
+          ? patch.sourceUrl.trim()
+          : null
+        : existing.sourceUrl ?? null;
+
+    const updated: InboxItem = {
+      ...existing,
+      ...(patch.title !== undefined && patch.title.trim()
+        ? { title: patch.title.trim().slice(0, 240) }
+        : {}),
+      ...(patch.summary !== undefined ? { summary: patch.summary.trim().slice(0, 4000) } : {}),
+      ...(patch.source !== undefined && patch.source.trim()
+        ? { source: patch.source.trim().slice(0, 60) }
+        : {}),
+      ...(patch.priority && isValidInboxPriority(patch.priority)
+        ? { priority: patch.priority }
+        : {}),
+      ...(patch.status && isValidInboxStatus(patch.status) ? { status: patch.status } : {}),
+      ...(patch.sender !== undefined ? { sender: patch.sender?.trim().slice(0, 120) || null } : {}),
+      ...(patch.channel !== undefined
+        ? { channel: patch.channel?.trim().slice(0, 120) || null }
+        : {}),
+      ...(patch.dueAt !== undefined ? { dueAt: normalizeDueAt(patch.dueAt) } : {}),
+      sourceUrl: nextUrl,
+      ...(patch.suggestedPrompt !== undefined
+        ? { suggestedPrompt: patch.suggestedPrompt?.trim().slice(0, 6000) || null }
+        : {}),
+      ...(patch.suggestedProjectId !== undefined
+        ? { suggestedProjectId: patch.suggestedProjectId?.trim() || null }
+        : {}),
+      ...(patch.suggestedProjectName !== undefined
+        ? { suggestedProjectName: patch.suggestedProjectName?.trim().slice(0, 120) || null }
+        : {}),
+      ...(patch.tags !== undefined ? { tags: normalizeTags(patch.tags) } : {}),
+      ...(patch.relatedTaskId !== undefined
+        ? { relatedTaskId: patch.relatedTaskId?.trim() || null }
+        : {}),
+      updatedAt: nowIso,
+    };
+
+    const next = [...this.inboxItems];
+    next[idx] = updated;
+    this.inboxItems = sortInboxItems(next);
+    this.persist();
+    this.broadcastSnapshot();
+    return { ok: true, created: false, updated: true, item: updated };
+  }
+
+  public deleteInboxItem(itemIdOrSourceKey: string): { ok: boolean; error?: string } {
+    const ref = itemIdOrSourceKey.trim();
+    const before = this.inboxItems.length;
+    this.inboxItems = this.inboxItems.filter((it) => it.id !== ref && it.sourceKey !== ref);
+    if (this.inboxItems.length === before) {
+      return { ok: false, error: "Inbox item not found" };
+    }
+    this.persist();
+    this.broadcastSnapshot();
+    return { ok: true };
+  }
+
+  /**
+   * One-click conversion of an Inbox item into an AgentTask (and immediate background Worker run by default).
+   * Supports both a registered project (isolated git worktree) and a General/no-project workspace so
+   * non-code Inbox items (e.g. replying to external messages or drafting docs) can also be executed immediately.
+   */
+  public async convertInboxItemToTask(
+    itemId: string,
+    options?: ConvertInboxItemToTaskOptions,
+  ): Promise<ConvertInboxItemToTaskResult> {
+    const item = this.inboxItems.find((it) => it.id === itemId || it.sourceKey === itemId);
+    if (!item) {
+      return { ok: false, error: "Inbox item not found" };
+    }
+
+    const explicitProjId = options?.projectId === undefined ? undefined : options.projectId;
+    let project: Project | null = null;
+    if (explicitProjId) {
+      project = this.projects.find((p) => p.id === explicitProjId) ?? null;
+    } else if (explicitProjId === undefined) {
+      if (item.suggestedProjectId) {
+        project = this.projects.find((p) => p.id === item.suggestedProjectId) ?? null;
+      }
+      if (!project && item.suggestedProjectName) {
+        project = this.findProject(item.suggestedProjectName);
+      }
+    }
+
+    const prompt = buildInboxTaskWorkerPrompt(item, options?.prompt);
+    const shouldStartWorker = options?.startWorker !== false;
+    const nowIso = new Date(this.now()).toISOString();
+
+    if (!shouldStartWorker) {
+      const task: AgentTask = {
+        id: crypto.randomUUID(),
+        taskNumber: this.allocateTaskNumber(),
+        title: item.title,
+        summary: item.summary,
+        projectId: project?.id ?? null,
+        projectName: project?.name ?? "General",
+        projectPath: project?.path ?? null,
+        status: "queued",
+        workerPrompt: prompt,
+        lastWorkerPrompt: prompt,
+        currentStep: null,
+        workerThreadId: null,
+        activeTurnId: null,
+        previewURL: item.sourceUrl ?? null,
+        latestOutput: "",
+        activities: [],
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      };
+      this.tasks = [task, ...this.tasks];
+      const updated = this.updateInboxItem(item.id, {
+        status: "converted",
+        relatedTaskId: task.id,
+      });
+      return {
+        ok: true,
+        taskId: task.id,
+        taskNumber: task.taskNumber,
+        item: updated.item,
+      };
+    }
+
+    const chosenProvider: AgentProvider =
+      options?.provider === "codex" ||
+      options?.provider === "agy" ||
+      options?.provider === "claude"
+        ? options.provider
+        : this.workerProvider;
+
+    const effectiveModel =
+      options?.model ??
+      (chosenProvider === this.workerProvider
+        ? this.workerModel
+        : chosenProvider === "agy"
+          ? strongestAgyModel(this.providers.agy.models)
+          : this.providers[chosenProvider].models[0]?.model ?? null);
+    const effectiveEffort =
+      chosenProvider === this.workerProvider ? this.workerEffort : null;
+
+    const generalWorkspaceDir = path.join(this.store.baseDir, "inbox-workspace");
+    if (!project) {
+      fs.mkdirSync(generalWorkspaceDir, { recursive: true });
+    }
+    const targetProject: Project = project ?? {
+      id: "general-inbox",
+      name: "General",
+      path: generalWorkspaceDir,
+      colorHex: "#6366F1",
+      gitBranch: null,
+      addedAt: nowIso,
+    };
+
+    const task: AgentTask = {
+      id: crypto.randomUUID(),
+      taskNumber: this.allocateTaskNumber(),
+      title: item.title,
+      summary: item.summary,
+      projectId: project?.id ?? null,
+      projectName: targetProject.name,
+      projectPath: project?.path ?? null,
+      status: "running",
+      provider: chosenProvider,
+      autoResumeOnStartup: false,
+      workerPrompt: prompt,
+      lastWorkerPrompt: prompt,
+      workerModel: effectiveModel,
+      workerEffort: effectiveEffort,
+      currentStep: `${this.providers[chosenProvider].label} ワーカー起動中...`,
+      workerThreadId: null,
+      activeTurnId: null,
+      previewURL: item.sourceUrl ?? null,
+      latestOutput: "",
+      activities: [],
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+    this.tasks = [task, ...this.tasks];
+
+    const wt = project
+      ? this.provisionWorktreeForTask(task.id, project)
+      : { cwd: generalWorkspaceDir, worktreeBranch: null };
+    const workerCwd = wt.cwd;
+    const hasWorkerMcp = Boolean(this.mcpServer?.getWorkerUrl());
+    const canUseSubagents = this.subagentGuardrails.enabled && hasWorkerMcp;
+    const codexWorkerToken =
+      chosenProvider === "codex" && hasWorkerMcp
+        ? this.subagentManager.issueWorkerToken({
+            taskId: task.id,
+            generation: this.bumpCliWorkerGeneration(task.id),
+            cwd: workerCwd,
+            projectName: targetProject.name,
+            provider: "codex",
+            model: effectiveModel,
+            effort: effectiveEffort,
+          }).token
+        : null;
+    const workerInstructions = buildWorkerDeveloperInstructions({
+      projectName: targetProject.name,
+      cwd: workerCwd,
+      projectPath: project?.path ?? null,
+      worktreeBranch: wt.worktreeBranch,
+      preferredLanguage: this.preferredLanguage,
+      workerChatProtocol: {
+        enabled: true,
+        workerToken: codexWorkerToken,
+        provider: chosenProvider,
+      },
+      ...(canUseSubagents
+        ? {
+            subagentProtocol: {
+              enabled: true,
+              workerToken: codexWorkerToken,
+              provider: chosenProvider,
+            },
+          }
+        : {}),
+    });
+
+    try {
+      if (chosenProvider === "agy" || chosenProvider === "claude") {
+        this.launchCliProjectWorker({
+          taskId: task.id,
+          provider: chosenProvider,
+          project: targetProject,
+          cwd: workerCwd,
+          worktreeBranch: wt.worktreeBranch,
+          prompt,
+          workerInstructions,
+          model: effectiveModel,
+          effort: effectiveEffort,
+          resumeSessionId: null,
+        });
+      } else {
+        const threadId = await this.workerClient.startThread({
+          cwd: workerCwd,
+          model: effectiveModel,
+          developerInstructions: workerInstructions,
+        });
+        const turnId = await this.workerClient.startTurn({
+          threadId,
+          text: prompt,
+          model: effectiveModel,
+          effort: effectiveEffort,
+        });
+        this.updateTask(task.id, (tTask) => {
+          tTask.workerThreadId = threadId;
+          tTask.activeTurnId = turnId;
+          tTask.provider = "codex";
+          tTask.status = "running";
+          tTask.currentStep = "作業中...";
+          tTask.activities.push({
+            id: crypto.randomUUID(),
+            kind: "system",
+            title: `Codex worker started from Inbox (${item.source})`,
+            detail: item.title,
+            timestamp: new Date(this.now()).toISOString(),
+          });
+          tTask.updatedAt = new Date(this.now()).toISOString();
+        });
+      }
+    } catch (err) {
+      const errMsg = err instanceof Error ? err.message : String(err);
+      this.updateTask(task.id, (tTask) => {
+        tTask.status = "failed";
+        tTask.currentStep = errMsg;
+        tTask.updatedAt = new Date(this.now()).toISOString();
+      });
+      this.persist();
+      this.broadcastSnapshot();
+      return { ok: false, taskId: task.id, taskNumber: task.taskNumber, error: errMsg };
+    }
+
+    const updatedInbox = this.updateInboxItem(item.id, {
+      status: "converted",
+      relatedTaskId: task.id,
+    });
+    return {
+      ok: true,
+      taskId: task.id,
+      taskNumber: task.taskNumber,
+      item: updatedInbox.item,
+    };
+  }
+
+  public listScheduledJobs(): ScheduledJob[] {
+    return [...this.scheduledJobs];
+  }
+
+  public upsertScheduledJob(input: ScheduledJobUpsertInput): ScheduledJobMutationResult {
+    const name = input.name?.trim() ?? "";
+    const prompt = input.prompt?.trim() ?? "";
+    if (!name) return { ok: false, error: "Job name is required" };
+    if (!prompt) return { ok: false, error: "Execution prompt is required" };
+
+    const scheduleKind: ScheduledJobScheduleKind = isValidScheduleKind(input.scheduleKind)
+      ? input.scheduleKind
+      : "interval";
+    const intervalMinutes = clampJobIntervalMinutes(input.intervalMinutes);
+    const cronExpression = input.cronExpression?.trim() || DEFAULT_JOB_CRON_EXPRESSION;
+    if (scheduleKind === "cron") {
+      const validation = validateCronExpression(cronExpression);
+      if (!validation.ok) {
+        return { ok: false, error: validation.error ?? "Invalid cron expression" };
+      }
+    }
+
+    const enabled = input.enabled !== false;
+    const provider: AgentProvider | null =
+      input.provider === "codex" || input.provider === "agy" || input.provider === "claude"
+        ? input.provider
+        : null;
+    const projectId =
+      input.projectId && this.projects.some((p) => p.id === input.projectId)
+        ? input.projectId
+        : null;
+    const nowDate = new Date(this.now());
+    const nowIso = nowDate.toISOString();
+
+    const existingIdx = input.id ? this.scheduledJobs.findIndex((j) => j.id === input.id) : -1;
+    if (existingIdx >= 0) {
+      const existing = this.scheduledJobs[existingIdx]!;
+      const scheduleChanged =
+        existing.scheduleKind !== scheduleKind ||
+        existing.intervalMinutes !== intervalMinutes ||
+        existing.cronExpression !== cronExpression ||
+        existing.enabled !== enabled;
+      const nextRunAt = enabled
+        ? scheduleChanged || !existing.nextRunAt
+          ? computeNextJobRunAt(
+              { enabled, scheduleKind, intervalMinutes, cronExpression, lastRunAt: existing.lastRunAt },
+              nowDate,
+            )
+          : existing.nextRunAt
+        : null;
+
+      const updated: ScheduledJob = {
+        ...existing,
+        name: name.slice(0, 120),
+        description: input.description?.trim().slice(0, 300) || null,
+        enabled,
+        scheduleKind,
+        intervalMinutes,
+        cronExpression,
+        prompt: prompt.slice(0, 12_000),
+        projectId,
+        provider,
+        model: input.model?.trim().slice(0, 120) || null,
+        nextRunAt,
+        updatedAt: nowIso,
+      };
+      const next = [...this.scheduledJobs];
+      next[existingIdx] = updated;
+      this.scheduledJobs = next;
+      this.persist();
+      this.broadcastSnapshot();
+      return { ok: true, job: updated };
+    }
+
+    const nextRunAt = computeNextJobRunAt(
+      { enabled, scheduleKind, intervalMinutes, cronExpression, lastRunAt: null },
+      nowDate,
+    );
+    const created: ScheduledJob = {
+      id: crypto.randomUUID(),
+      name: name.slice(0, 120),
+      description: input.description?.trim().slice(0, 300) || null,
+      enabled,
+      scheduleKind,
+      intervalMinutes,
+      cronExpression,
+      prompt: prompt.slice(0, 12_000),
+      projectId,
+      provider,
+      model: input.model?.trim().slice(0, 120) || null,
+      lastRunAt: null,
+      nextRunAt,
+      lastStatus: "idle",
+      lastError: null,
+      lastOutputSummary: null,
+      lastItemsUpserted: 0,
+      runCount: 0,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+    this.scheduledJobs = [created, ...this.scheduledJobs];
+    this.persist();
+    this.broadcastSnapshot();
+    return { ok: true, job: created };
+  }
+
+  public deleteScheduledJob(jobId: string): { ok: boolean; error?: string } {
+    this.scheduledJobScheduler.cancelJob(jobId);
+    const before = this.scheduledJobs.length;
+    this.scheduledJobs = this.scheduledJobs.filter((j) => j.id !== jobId);
+    if (this.scheduledJobs.length === before) {
+      return { ok: false, error: "Scheduled job not found" };
+    }
+    this.persist();
+    this.broadcastSnapshot();
+    return { ok: true };
+  }
+
+  public toggleScheduledJob(jobId: string, enabled: boolean): ScheduledJobMutationResult {
+    const idx = this.scheduledJobs.findIndex((j) => j.id === jobId);
+    if (idx < 0) return { ok: false, error: "Scheduled job not found" };
+    const existing = this.scheduledJobs[idx]!;
+    const nowDate = new Date(this.now());
+    const updated: ScheduledJob = {
+      ...existing,
+      enabled,
+      nextRunAt: enabled
+        ? computeNextJobRunAt(
+            {
+              enabled: true,
+              scheduleKind: existing.scheduleKind,
+              intervalMinutes: existing.intervalMinutes,
+              cronExpression: existing.cronExpression,
+              lastRunAt: existing.lastRunAt,
+            },
+            nowDate,
+          )
+        : null,
+      updatedAt: nowDate.toISOString(),
+    };
+    const next = [...this.scheduledJobs];
+    next[idx] = updated;
+    this.scheduledJobs = next;
+    this.persist();
+    this.broadcastSnapshot();
+    return { ok: true, job: updated };
+  }
+
+  public runScheduledJobNow(jobIdOrName: string): ScheduledJobRunResult {
+    const ref = jobIdOrName.trim();
+    const job = this.scheduledJobs.find(
+      (j) => j.id === ref || j.name.toLowerCase() === ref.toLowerCase(),
+    );
+    if (!job) {
+      return { ok: false, error: "Scheduled job not found" };
+    }
+    const res = this.scheduledJobScheduler.runJobNow(job);
+    const latest = this.scheduledJobs.find((j) => j.id === job.id) ?? job;
+    if (!res.started) {
+      return { ok: false, started: false, job: latest, error: res.error };
+    }
+    return { ok: true, started: true, job: latest };
+  }
+
+  public cancelScheduledJob(jobId: string): { ok: boolean; error?: string } {
+    const cancelled = this.scheduledJobScheduler.cancelJob(jobId);
+    if (!cancelled) {
+      return { ok: false, error: "Scheduled job is not currently running" };
+    }
+    return { ok: true };
+  }
+
+  public tickScheduledJobs(): string[] {
+    return this.scheduledJobScheduler.tick();
+  }
+
+  private resolveScheduledJobCwd(job: ScheduledJob): string {
+    if (job.projectId) {
+      const proj = this.projects.find((p) => p.id === job.projectId);
+      if (proj?.path && fs.existsSync(proj.path)) {
+        return proj.path;
+      }
+    }
+    const dir = path.join(this.store.baseDir, "scheduled-jobs");
+    fs.mkdirSync(dir, { recursive: true });
+    return dir;
+  }
+
+  private cleanupJobClaudeMcpConfig(jobId: string): void {
+    const cfgPath = this.jobClaudeMcpConfigPaths.get(jobId);
+    if (!cfgPath) return;
+    this.jobClaudeMcpConfigPaths.delete(jobId);
+    removeWorkerClaudeMcpConfig(cfgPath);
+  }
+
+  private executeScheduledJobInternal(
+    job: ScheduledJob,
+    context: { systemInstructions: string; cwd: string; timeoutMs: number },
+  ): ScheduledJobExecutionHandle {
+    const chosenProvider: AgentProvider = job.provider ?? this.workerProvider;
+    const effectiveModel =
+      job.model ??
+      (chosenProvider === this.workerProvider
+        ? this.workerModel
+        : chosenProvider === "agy"
+          ? strongestAgyModel(this.providers.agy.models)
+          : this.providers[chosenProvider].models[0]?.model ?? null);
+    const effectiveEffort =
+      chosenProvider === this.workerProvider ? this.workerEffort : null;
+
+    const mcpUrl = this.mcpServer?.getUrl() ?? null;
+    const mcpToken = this.mcpServer?.bearerToken ?? null;
+    const jobScopedMcpUrl =
+      mcpUrl && mcpToken ? appendUrlQueryParam(mcpUrl, "jobId", job.id) : null;
+
+    if (chosenProvider === "claude") {
+      this.cleanupJobClaudeMcpConfig(job.id);
+      let mcpConfigPath: string | null = null;
+      if (jobScopedMcpUrl && mcpToken) {
+        mcpConfigPath = writeClaudeMcpConfig(
+          path.join(this.store.baseDir, "job-mcp"),
+          jobScopedMcpUrl,
+          mcpToken,
+          `job-${job.id.replace(/[^a-zA-Z0-9_-]/g, "_")}.json`,
+          "conductor",
+        );
+        this.jobClaudeMcpConfigPaths.set(job.id, mcpConfigPath);
+      }
+
+      let resolveOutcome!: (outcome: ScheduledJobExecutionOutcome) => void;
+      const promise = new Promise<ScheduledJobExecutionOutcome>((resolve) => {
+        resolveOutcome = resolve;
+      });
+      const turn = this.cliWorkerRunner.runClaudeTurn(
+        {
+          cwd: context.cwd,
+          prompt: job.prompt,
+          systemPrompt: context.systemInstructions,
+          model: effectiveModel,
+          effort: effectiveEffort,
+          mcpConfigPath,
+        },
+        {
+          onComplete: (outcome) => {
+            this.cleanupJobClaudeMcpConfig(job.id);
+            resolveOutcome({
+              ok: outcome.ok,
+              outputSummary: outcome.finalText?.trim() || null,
+              errorMessage: outcome.errorMessage ?? null,
+              cancelled: outcome.interrupted,
+            });
+          },
+        },
+      );
+      return {
+        cancel: () => {
+          this.cleanupJobClaudeMcpConfig(job.id);
+          turn.cancel();
+        },
+        promise,
+      };
+    }
+
+    if (chosenProvider === "agy") {
+      let cancelled = false;
+      let activeSessionId: string | null = null;
+      let fallbackTurn: RunningCliTurn | null = null;
+
+      const promise = (async (): Promise<ScheduledJobExecutionOutcome> => {
+        if (
+          !this.hasCustomAgyWorkerRunner &&
+          jobScopedMcpUrl &&
+          mcpToken &&
+          this.agyOrchestratorClient.isAvailable()
+        ) {
+          try {
+            await this.agyOrchestratorClient.connect();
+            if (cancelled) return { ok: false, cancelled: true };
+            const session = await this.agyOrchestratorClient.createSession({
+              cwd: context.cwd,
+              mcpServers: [
+                {
+                  name: "conductor",
+                  url: jobScopedMcpUrl,
+                  bearerToken: mcpToken,
+                },
+              ],
+              systemPromptAppend: context.systemInstructions,
+            });
+            activeSessionId = session.sessionId;
+            if (effectiveModel) {
+              await this.agyOrchestratorClient.setModel(session.sessionId, effectiveModel).catch(() => {});
+            }
+            const tracker = { jobId: job.id, accumulated: "" };
+            this.activeJobAgySessions.set(session.sessionId, tracker);
+            try {
+              await this.agyOrchestratorClient.prompt({
+                sessionId: session.sessionId,
+                text: job.prompt,
+              });
+              return {
+                ok: !cancelled,
+                outputSummary: tracker.accumulated.trim() || null,
+                cancelled,
+              };
+            } finally {
+              this.activeJobAgySessions.delete(session.sessionId);
+            }
+          } catch (err) {
+            if (cancelled) return { ok: false, cancelled: true };
+            const msg = err instanceof Error ? err.message : String(err);
+            return { ok: false, errorMessage: msg };
+          }
+        }
+
+        return await new Promise<ScheduledJobExecutionOutcome>((resolve) => {
+          fallbackTurn = this.cliWorkerRunner.runAgyTurn(
+            {
+              cwd: context.cwd,
+              prompt: `${context.systemInstructions}\n\n${job.prompt}`,
+              model: effectiveModel,
+              effort: effectiveEffort,
+            },
+            {
+              onComplete: (outcome) => {
+                resolve({
+                  ok: outcome.ok,
+                  outputSummary: outcome.finalText?.trim() || null,
+                  errorMessage: outcome.errorMessage ?? null,
+                  cancelled: outcome.interrupted,
+                });
+              },
+            },
+          );
+        });
+      })();
+
+      return {
+        cancel: () => {
+          cancelled = true;
+          if (activeSessionId) {
+            this.agyOrchestratorClient.cancelSession(activeSessionId);
+          }
+          fallbackTurn?.cancel();
+        },
+        promise,
+      };
+    }
+
+    // Default: Codex via orchestratorClient (already connected to Conductor's `/mcp` server)
+    let cancelled = false;
+    let activeThreadId: string | null = null;
+    let activeTurnId: string | null = null;
+    let resolveTurn!: (outcome: ScheduledJobExecutionOutcome) => void;
+    const promise = new Promise<ScheduledJobExecutionOutcome>((resolve) => {
+      resolveTurn = resolve;
+    });
+
+    void (async () => {
+      try {
+        const threadId = await this.orchestratorClient.startThread({
+          cwd: context.cwd,
+          model: effectiveModel,
+          developerInstructions: context.systemInstructions,
+        });
+        activeThreadId = threadId;
+        if (cancelled) {
+          resolveTurn({ ok: false, cancelled: true });
+          return;
+        }
+        const turnId = await this.orchestratorClient.startTurn({
+          threadId,
+          text: job.prompt,
+          model: effectiveModel,
+          effort: effectiveEffort,
+        });
+        activeTurnId = turnId;
+        this.activeJobCodexTurns.set(threadId, {
+          jobId: job.id,
+          threadId,
+          turnId,
+          finalText: "",
+          resolve: resolveTurn,
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        resolveTurn({ ok: false, errorMessage: msg });
+      }
+    })();
+
+    return {
+      cancel: () => {
+        cancelled = true;
+        if (activeThreadId) {
+          this.activeJobCodexTurns.delete(activeThreadId);
+          if (activeTurnId) {
+            void this.orchestratorClient.interruptTurn(activeThreadId, activeTurnId).catch(() => {});
+          }
+        }
+        resolveTurn({ ok: false, cancelled: true });
+      },
+      promise,
+    };
   }
 
   // MARK: - Helpers
@@ -8417,6 +9538,12 @@ export class ConductorController {
         };
       }
 
+      case "upsert_inbox_item":
+      case "list_inbox_items":
+      case "update_inbox_item":
+      case "delete_inbox_item":
+        return this.handleInboxMCPToolCall(name, args, null);
+
       default:
         return {
           text: JSON.stringify({ ok: false, error: `Unknown worker MCP tool: ${name}` }),
@@ -8666,6 +9793,10 @@ export class ConductorController {
     this.usageRecords = normalizeUsageRecords(saved.usageRecords);
     this.usageBudgets = normalizeUsageBudgetSettings(saved.usageBudgets);
     this.subagentGuardrails = normalizeSubagentGuardrailConfig(saved.subagentGuardrails);
+    this.inboxItems = normalizePersistedInboxItems(saved.inboxItems);
+    this.scheduledJobs = normalizePersistedScheduledJobs(saved.scheduledJobs, {
+      resetRunningToIdle: true,
+    });
     this.browser.restore(saved.browserTabs, saved.activeBrowserTabId);
     if (normalized.changed || normalizedChats.changed || resumePrep.changed) {
       this.persist();
@@ -8707,6 +9838,8 @@ export class ConductorController {
       usageRecords: this.usageRecords,
       usageBudgets: this.usageBudgets,
       subagentGuardrails: this.subagentGuardrails,
+      inboxItems: this.inboxItems,
+      scheduledJobs: this.scheduledJobs,
     };
   }
 
@@ -8731,6 +9864,8 @@ export class ConductorController {
     this.usageRecords = normalizeUsageRecords(merged.usageRecords);
     this.subagentGuardrails = normalizeSubagentGuardrailConfig(merged.subagentGuardrails);
     this.subagentManager?.updateConfig(this.subagentGuardrails);
+    this.inboxItems = normalizePersistedInboxItems(merged.inboxItems);
+    this.scheduledJobs = normalizePersistedScheduledJobs(merged.scheduledJobs);
   }
 
   /**

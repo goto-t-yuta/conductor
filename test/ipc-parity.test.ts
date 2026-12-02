@@ -172,6 +172,18 @@ describe("IPC handler registration & preload channel parity", () => {
     expect(allMainHandles).toContain("conductor:checkTailnetNodeHealth");
     expect(allMainHandles).toContain("conductor:checkAllTailnetNodesHealth");
     expect(allMainHandles).toContain("conductor:discoverTailnetPeers");
+    expect(allMainHandles).toContain("conductor:openExternalUrl");
+    expect(allMainHandles).toContain("conductor:listInboxItems");
+    expect(allMainHandles).toContain("conductor:upsertInboxItem");
+    expect(allMainHandles).toContain("conductor:updateInboxItem");
+    expect(allMainHandles).toContain("conductor:deleteInboxItem");
+    expect(allMainHandles).toContain("conductor:convertInboxItemToTask");
+    expect(allMainHandles).toContain("conductor:listScheduledJobs");
+    expect(allMainHandles).toContain("conductor:upsertScheduledJob");
+    expect(allMainHandles).toContain("conductor:deleteScheduledJob");
+    expect(allMainHandles).toContain("conductor:toggleScheduledJob");
+    expect(allMainHandles).toContain("conductor:runScheduledJobNow");
+    expect(allMainHandles).toContain("conductor:cancelScheduledJob");
     expect(preloadInvokes).toContain("fs:list-dir");
     expect(preloadInvokes).toContain("fs:read-text-file");
     expect(preloadInvokes).toContain("markdown:write-file");

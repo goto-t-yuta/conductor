@@ -64,6 +64,45 @@ import type {
   TailnetStateSnapshot,
   TailnetSwitchResult,
 } from "./tailnet.js";
+import type {
+  ConvertInboxItemToTaskOptions,
+  ConvertInboxItemToTaskResult,
+  InboxFilterCriteria,
+  InboxItem,
+  InboxItemPriority,
+  InboxItemStatus,
+  InboxSummaryCounts,
+  ScheduledJob,
+  ScheduledJobMutationResult,
+  ScheduledJobRunResult,
+  ScheduledJobRunStatus,
+  ScheduledJobScheduleKind,
+  ScheduledJobTemplate,
+  ScheduledJobUpsertInput,
+  UpdateInboxItemPatch,
+  UpsertInboxItemInput,
+  UpsertInboxItemResult,
+} from "./inbox.js";
+
+export type {
+  ConvertInboxItemToTaskOptions,
+  ConvertInboxItemToTaskResult,
+  InboxFilterCriteria,
+  InboxItem,
+  InboxItemPriority,
+  InboxItemStatus,
+  InboxSummaryCounts,
+  ScheduledJob,
+  ScheduledJobMutationResult,
+  ScheduledJobRunResult,
+  ScheduledJobRunStatus,
+  ScheduledJobScheduleKind,
+  ScheduledJobTemplate,
+  ScheduledJobUpsertInput,
+  UpdateInboxItemPatch,
+  UpsertInboxItemInput,
+  UpsertInboxItemResult,
+} from "./inbox.js";
 
 export type {
   AppUpdateDownloadProgress,
@@ -665,6 +704,8 @@ export interface AppSnapshot {
   usageBudgets?: UsageBudgetSettings;
   providerQuotas?: ProviderQuotasMap;
   subagentGuardrails?: SubagentGuardrailConfig;
+  inboxItems?: InboxItem[];
+  scheduledJobs?: ScheduledJob[];
   lastErrorBanner: string | null;
 }
 
@@ -700,6 +741,8 @@ export interface PersistedState {
   usageRecords?: UsageRecord[];
   usageBudgets?: UsageBudgetSettings;
   subagentGuardrails?: SubagentGuardrailConfig;
+  inboxItems?: InboxItem[];
+  scheduledJobs?: ScheduledJob[];
 }
 
 export interface TaskStatusUpdateResult {
@@ -818,6 +861,23 @@ export interface ConductorAPI {
     reason?: string,
   ): Promise<{ ok: boolean; error?: string }>;
   onSubagentEvent(listener: (event: SubagentRealtimeEvent) => void): () => void;
+
+  // Generic Inbox & Scheduled Agent Jobs
+  openExternalUrl(url: string): Promise<{ ok: boolean; error?: string }>;
+  listInboxItems(filter?: InboxFilterCriteria): Promise<InboxItem[]>;
+  upsertInboxItem(input: UpsertInboxItemInput): Promise<UpsertInboxItemResult>;
+  updateInboxItem(itemId: string, patch: UpdateInboxItemPatch): Promise<UpsertInboxItemResult>;
+  deleteInboxItem(itemId: string): Promise<{ ok: boolean; error?: string }>;
+  convertInboxItemToTask(
+    itemId: string,
+    options?: ConvertInboxItemToTaskOptions,
+  ): Promise<ConvertInboxItemToTaskResult>;
+  listScheduledJobs(): Promise<ScheduledJob[]>;
+  upsertScheduledJob(input: ScheduledJobUpsertInput): Promise<ScheduledJobMutationResult>;
+  deleteScheduledJob(jobId: string): Promise<{ ok: boolean; error?: string }>;
+  toggleScheduledJob(jobId: string, enabled: boolean): Promise<ScheduledJobMutationResult>;
+  runScheduledJobNow(jobId: string): Promise<ScheduledJobRunResult>;
+  cancelScheduledJob(jobId: string): Promise<{ ok: boolean; error?: string }>;
 
   // In-App Chromium Browser (WebContentsView + CDP)
   browserSetBounds(bounds: BrowserBounds): Promise<void>;

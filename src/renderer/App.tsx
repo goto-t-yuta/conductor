@@ -27,6 +27,7 @@ import {
 } from "../shared/voice.js";
 import { speakTextWithFallback, stopAllVoicePlayback } from "./lib/voice-client.js";
 import { ImageLightboxModal } from "./components/ImageLightboxModal.js";
+import { InboxModal, type InboxModalTab } from "./components/InboxModal.js";
 import type { MarkdownOpenedImage } from "./components/MarkdownView.js";
 import type { MarkdownViewerTab } from "./components/MarkdownViewerPane.js";
 import { SettingsModal, type SettingsModalTab } from "./components/SettingsModal.js";
@@ -163,6 +164,7 @@ export const App: React.FC = () => {
   const [selectedProjectId, setSelectedProjectId] = useState<string | null>(null);
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
   const [settingsModalTab, setSettingsModalTab] = useState<SettingsModalTab | null>(null);
+  const [inboxModalTab, setInboxModalTab] = useState<InboxModalTab | null>(null);
   const [appUpdate, setAppUpdate] = useState<AppUpdateState | null>(null);
   const [dismissedUpdateTag, setDismissedUpdateTag] = useState<string | null>(null);
   const [voiceAutoSend, setVoiceAutoSend] = useState<boolean>(() => loadVoiceAutoSend());
@@ -1900,6 +1902,9 @@ export const App: React.FC = () => {
           setDismissedUpdateTag(null);
           setSettingsModalTab("general");
           break;
+        case "open-inbox":
+          setInboxModalTab((prev) => (prev === null ? "inbox" : null));
+          break;
       }
     });
   }, [
@@ -2221,6 +2226,10 @@ export const App: React.FC = () => {
     void window.conductor.refreshProviderQuotas();
   }, []);
 
+  const handleOpenInbox = useCallback(() => {
+    setInboxModalTab("inbox");
+  }, []);
+
   const handleOpenSettings = useCallback(() => {
     setSettingsModalTab("general");
   }, []);
@@ -2536,6 +2545,7 @@ export const App: React.FC = () => {
           onSetWorkerProvider={handleSetWorkerProvider}
           onSetChatModel={handleSetChatModel}
           onSetWorkerModel={handleSetWorkerModel}
+          onOpenInbox={handleOpenInbox}
           onOpenUsage={handleOpenUsage}
           onOpenSettings={handleOpenSettings}
           onOpenTailnetSettings={handleOpenTailnetSettings}
@@ -2579,7 +2589,10 @@ export const App: React.FC = () => {
               locale={uiLocale}
               isPickingElement={snapshot.isPickingElement}
               hideNativeView={Boolean(
-                selectedTask || settingsModalTab !== null || lightboxImage !== null,
+                selectedTask ||
+                  settingsModalTab !== null ||
+                  inboxModalTab !== null ||
+                  lightboxImage !== null,
               )}
               onNavigateBrowser={handleNavigateBrowserProp}
               onNewBrowserTab={handleNewBrowserTabClick}
@@ -2735,6 +2748,41 @@ export const App: React.FC = () => {
           onOpenUpdateReleasePage={handleOpenUpdateReleasePage}
           onInstallAndRestartUpdate={handleInstallAndRestartUpdate}
           onSetApplyUpdateOnQuit={handleSetApplyUpdateOnQuit}
+        />
+      )}
+      {/* Generic Inbox & Scheduled Agent Jobs Modal (automatically hides WebContentsView while open) */}
+      {inboxModalTab !== null && (
+        <InboxModal
+          items={snapshot.inboxItems ?? []}
+          jobs={snapshot.scheduledJobs ?? []}
+          projects={snapshot.projects}
+          tasks={snapshot.tasks}
+          providers={snapshot.providers}
+          locale={uiLocale}
+          initialTab={inboxModalTab}
+          onClose={() => setInboxModalTab(null)}
+          onUpsertInboxItem={(input) => window.conductor.upsertInboxItem?.(input)}
+          onUpdateInboxItem={(itemId, patch) => window.conductor.updateInboxItem?.(itemId, patch)}
+          onDeleteInboxItem={(itemId) => window.conductor.deleteInboxItem?.(itemId)}
+          onConvertInboxItemToTask={(itemId, options) =>
+            window.conductor.convertInboxItemToTask?.(itemId, options)
+          }
+          onOpenExternalUrl={(url) => window.conductor.openExternalUrl?.(url)}
+          onOpenInAppBrowser={(url) => {
+            setInboxModalTab(null);
+            void handleOpenUrlInBrowser(url);
+          }}
+          onOpenTask={(taskId) => {
+            setInboxModalTab(null);
+            setSelectedTaskId(taskId);
+          }}
+          onUpsertScheduledJob={(input) => window.conductor.upsertScheduledJob?.(input)}
+          onDeleteScheduledJob={(jobId) => window.conductor.deleteScheduledJob?.(jobId)}
+          onToggleScheduledJob={(jobId, enabled) =>
+            window.conductor.toggleScheduledJob?.(jobId, enabled)
+          }
+          onRunScheduledJobNow={(jobId) => window.conductor.runScheduledJobNow?.(jobId)}
+          onCancelScheduledJob={(jobId) => window.conductor.cancelScheduledJob?.(jobId)}
         />
       )}
       {/* Center Image Lightbox Modal (automatically hides WebContentsView while open) */}

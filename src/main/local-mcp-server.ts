@@ -18,6 +18,7 @@ export interface MCPToolCallContext {
   laneId?: string;
   assistantMessageId?: string;
   userMessageId?: string;
+  jobId?: string;
 }
 
 export type MCPToolHandler = (
@@ -366,12 +367,16 @@ export class LocalMCPServer {
         const userMessageId =
           parsedUrl.searchParams.get("userMessageId") ??
           readHeader("x-conductor-user-message-id");
+        const jobId =
+          parsedUrl.searchParams.get("jobId") ??
+          readHeader("x-conductor-job-id");
         const callContext: MCPToolCallContext | undefined =
-          laneId || assistantMessageId || userMessageId
+          laneId || assistantMessageId || userMessageId || jobId
             ? {
                 ...(laneId ? { laneId } : {}),
                 ...(assistantMessageId ? { assistantMessageId } : {}),
                 ...(userMessageId ? { userMessageId } : {}),
+                ...(jobId ? { jobId } : {}),
               }
             : undefined;
         try {
@@ -609,6 +614,139 @@ export function conductorMCPTools(): MCPToolDefinition[] {
       description: "Return recent console errors/warnings and failed network requests (4xx/5xx) captured via CDP on the active tab.",
       inputSchema: schema({}),
     },
+    ...inboxMCPTools(),
+    ...scheduledJobMCPTools(),
+  ];
+}
+
+/**
+ * Generic, service-agnostic Inbox MCP tools exposed on both `/mcp` (Orchestrator & Scheduled Jobs)
+ * and `/mcp/worker` (depth=0 parent workers).
+ */
+export function inboxMCPTools(options?: { includeWorkerToken?: boolean }): MCPToolDefinition[] {
+  const s = (description: string) => ({ type: "string", description });
+  const b = (description: string) => ({ type: "boolean", description });
+  const n = (description: string) => ({ type: "number", description });
+  const workerTokenProp = options?.includeWorkerToken
+    ? {
+        worker_token: s(
+          "Per-task worker session token provided in your instructions (required for Codex workers; auto-attached via URL/header for AGY and Claude)",
+        ),
+      }
+    : {};
+  const schema = (properties: Record<string, unknown>, required: string[] = []) => ({
+    type: "object",
+    properties: {
+      ...properties,
+      ...workerTokenProp,
+    },
+    required,
+  });
+
+  return [
+    {
+      name: "upsert_inbox_item",
+      description:
+        "Idempotently register or update an actionable item in Conductor's generic Inbox using a stable deduplication key (`source_key`). Preserves `done`/`dismissed`/`converted` status on routine re-polling unless `reopen: true` or an explicit `status` is passed.",
+      inputSchema: schema(
+        {
+          source_key: s(
+            "Required stable unique deduplication key (e.g. message ID, permalink, or repo#number) so repeated runs update instead of duplicating",
+          ),
+          source: s("Required free-form source label (e.g. Slack, Teams, Outlook, GitHub, Email)"),
+          title: s("Required short actionable title"),
+          summary: s("Concise summary of background context and required action"),
+          priority: s("Priority level: high | medium | low (default: medium)"),
+          status: s("Optional explicit status: open | done | dismissed | converted"),
+          reopen: b("Set true to reopen an already done/dismissed/converted item back to open"),
+          sender: s("Optional sender/author display name"),
+          channel: s("Optional channel, folder, thread, or repository label"),
+          due_at: s("Optional deadline as ISO-8601 timestamp (e.g. 2026-12-05T18:00:00+09:00) or date string"),
+          source_url: s("Optional deep link or web URL to the original message/item (http/https/mailto/slack/msteams)"),
+          suggested_prompt: s("Optional concrete worker prompt used when the user clicks 'Start Agent Task'"),
+          suggested_project: s("Optional registered project name or ID hint for task conversion"),
+          tags: {
+            type: "array",
+            items: { type: "string" },
+            description: "Optional short tags (up to 12)",
+          },
+          related_task_id: s("Optional linked Conductor AgentTask ID"),
+          scheduled_job_id: s("Optional ScheduledJob ID (auto-populated when called by a scheduled job)"),
+        },
+        ["source_key", "source", "title"],
+      ),
+    },
+    {
+      name: "list_inbox_items",
+      description:
+        "List Conductor Inbox items sorted by priority (high -> medium -> low), due date, and recency, with optional status/priority/source/query filters.",
+      inputSchema: schema({
+        status: s("Status filter: all | open (default) | converted | done | dismissed"),
+        priority: s("Priority filter: all (default) | high | medium | low"),
+        source: s("Optional source label filter (case-insensitive exact match)"),
+        query: s("Optional case-insensitive search substring"),
+        limit: n("Max items to return (default 50, max 200)"),
+      }),
+    },
+    {
+      name: "update_inbox_item",
+      description:
+        "Update an existing Conductor Inbox item by `item_id` (UUID or `source_key`), e.g. changing status (`open` | `done` | `dismissed` | `converted`), priority, summary, due date, or related task ID.",
+      inputSchema: schema(
+        {
+          item_id: s("Inbox item ID (UUID) or `source_key`"),
+          status: s("New status: open | done | dismissed | converted"),
+          priority: s("New priority: high | medium | low"),
+          title: s("Updated title"),
+          summary: s("Updated summary"),
+          source: s("Updated source label"),
+          sender: s("Updated sender"),
+          channel: s("Updated channel/location"),
+          due_at: s("Updated deadline ISO string (empty string clears)"),
+          source_url: s("Updated source URL (empty string clears)"),
+          suggested_prompt: s("Updated suggested worker prompt"),
+          suggested_project: s("Updated suggested project name or ID"),
+          related_task_id: s("Updated linked AgentTask ID"),
+          tags: {
+            type: "array",
+            items: { type: "string" },
+            description: "Updated tags array",
+          },
+        },
+        ["item_id"],
+      ),
+    },
+    {
+      name: "delete_inbox_item",
+      description: "Permanently delete a Conductor Inbox item by `item_id` (UUID or `source_key`).",
+      inputSchema: schema({ item_id: s("Inbox item ID (UUID) or `source_key`") }, ["item_id"]),
+    },
+  ];
+}
+
+/**
+ * Orchestrator MCP tools for inspecting and manually triggering generic Scheduled Agent Jobs.
+ */
+export function scheduledJobMCPTools(): MCPToolDefinition[] {
+  const s = (description: string) => ({ type: "string", description });
+  const schema = (properties: Record<string, unknown>, required: string[] = []) => ({
+    type: "object",
+    properties,
+    required,
+  });
+
+  return [
+    {
+      name: "list_scheduled_jobs",
+      description:
+        "List configured generic Scheduled Agent Jobs, their schedule, enabled state, last run status, next run time, and last error.",
+      inputSchema: schema({}),
+    },
+    {
+      name: "run_scheduled_job",
+      description: "Trigger an immediate manual run of a configured Scheduled Agent Job by `job_id` or exact `name`.",
+      inputSchema: schema({ job_id: s("Scheduled job ID or exact job name") }, ["job_id"]),
+    },
   ];
 }
 
@@ -668,10 +806,14 @@ export function workerChatMCPTools(): MCPToolDefinition[] {
 
 /**
  * Full set of Worker MCP tools exposed on `/mcp/worker` to depth=0 parent workers:
- * Main Chat communication / user-action escalation + autonomous in-task subagent orchestration.
+ * Main Chat communication / user-action escalation + generic Inbox tools + autonomous in-task subagent orchestration.
  */
 export function workerMCPTools(): MCPToolDefinition[] {
-  return [...workerChatMCPTools(), ...workerSubagentMCPTools()];
+  return [
+    ...workerChatMCPTools(),
+    ...inboxMCPTools({ includeWorkerToken: true }),
+    ...workerSubagentMCPTools(),
+  ];
 }
 
 /**

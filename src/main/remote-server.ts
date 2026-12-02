@@ -57,14 +57,25 @@ import type {
   AgentTaskStatus,
   AppSnapshot,
   ChatAttachment,
+  ConvertInboxItemToTaskOptions,
+  ConvertInboxItemToTaskResult,
   ExplicitMentionTarget,
+  InboxFilterCriteria,
+  InboxItem,
   LandTaskResult,
   RemoteAccessStatus,
+  ScheduledJob,
+  ScheduledJobMutationResult,
+  ScheduledJobRunResult,
+  ScheduledJobUpsertInput,
   SendMessagePayload,
   SyncTaskLandStatusResult,
   TaskStatusUpdateOptions,
   TaskStatusUpdateResult,
   TaskWorktreeStatus,
+  UpdateInboxItemPatch,
+  UpsertInboxItemInput,
+  UpsertInboxItemResult,
 } from "../shared/types.js";
 
 export {
@@ -148,6 +159,20 @@ export interface RemoteBridgeController {
   getTaskGitStatus(taskId: string): string | null;
   getTaskWorktreeStatus(taskId: string): TaskWorktreeStatus | null;
   getSubagentDetail?(taskId: string, subagentId: string): unknown | null;
+  listInboxItems?(filter?: InboxFilterCriteria): InboxItem[];
+  upsertInboxItem?(input: UpsertInboxItemInput): UpsertInboxItemResult;
+  updateInboxItem?(itemId: string, patch: UpdateInboxItemPatch): UpsertInboxItemResult;
+  deleteInboxItem?(itemId: string): { ok: boolean; error?: string };
+  convertInboxItemToTask?(
+    itemId: string,
+    options?: ConvertInboxItemToTaskOptions,
+  ): Promise<ConvertInboxItemToTaskResult>;
+  listScheduledJobs?(): ScheduledJob[];
+  upsertScheduledJob?(input: ScheduledJobUpsertInput): ScheduledJobMutationResult;
+  deleteScheduledJob?(jobId: string): { ok: boolean; error?: string };
+  toggleScheduledJob?(jobId: string, enabled: boolean): ScheduledJobMutationResult;
+  runScheduledJobNow?(jobId: string): ScheduledJobRunResult;
+  cancelScheduledJob?(jobId: string): { ok: boolean; error?: string };
 }
 
 export interface RemoteBridgeServerOptions {
@@ -2097,6 +2122,155 @@ export class RemoteBridgeServer {
       }
 
       this.sendJson(res, 405, { ok: false, error: "Method Not Allowed" });
+      return;
+    }
+
+    // Generic Inbox REST endpoints: GET/POST /api/inbox, PATCH/DELETE /api/inbox/:id, POST /api/inbox/:id/convert
+    if (pathname === "/api/inbox") {
+      if (method === "GET") {
+        const statusParam = parsedUrl.searchParams.get("status") ?? undefined;
+        const priorityParam = parsedUrl.searchParams.get("priority") ?? undefined;
+        const sourceParam = parsedUrl.searchParams.get("source") ?? undefined;
+        const queryParam = parsedUrl.searchParams.get("query") ?? undefined;
+        const items =
+          this.controller.listInboxItems?.({
+            ...(statusParam ? { status: statusParam as InboxFilterCriteria["status"] } : {}),
+            ...(priorityParam ? { priority: priorityParam as InboxFilterCriteria["priority"] } : {}),
+            ...(sourceParam ? { source: sourceParam } : {}),
+            ...(queryParam ? { query: queryParam } : {}),
+          }) ??
+          this.controller.getSnapshot().inboxItems ??
+          [];
+        this.sendJson(res, 200, { ok: true, items }, req);
+        return;
+      }
+      if (method === "POST") {
+        const parsed = await this.readJsonBody(req);
+        if (!parsed.ok) {
+          this.sendJson(res, parsed.status, { ok: false, error: parsed.error }, req);
+          return;
+        }
+        const result = this.controller.upsertInboxItem?.(
+          parsed.data as unknown as UpsertInboxItemInput,
+        ) ?? { ok: false, created: false, updated: false, error: "Inbox not supported" };
+        this.sendJson(res, result.ok ? 200 : 400, result, req);
+        return;
+      }
+      this.sendJson(res, 405, { ok: false, error: "Method Not Allowed" }, req);
+      return;
+    }
+
+    const inboxMatch = pathname.match(/^\/api\/inbox\/([^/]+)(?:\/(convert))?$/);
+    if (inboxMatch) {
+      const itemId = decodeURIComponent(inboxMatch[1]!);
+      const action = inboxMatch[2] ?? null;
+      if (action === "convert" && method === "POST") {
+        const parsed = await this.readJsonBody(req);
+        if (!parsed.ok) {
+          this.sendJson(res, parsed.status, { ok: false, error: parsed.error }, req);
+          return;
+        }
+        const result =
+          (await this.controller.convertInboxItemToTask?.(
+            itemId,
+            parsed.data as unknown as ConvertInboxItemToTaskOptions,
+          )) ?? { ok: false, error: "Inbox convert not supported" };
+        this.sendJson(res, result.ok ? 200 : 400, result, req);
+        return;
+      }
+      if (!action && (method === "PATCH" || method === "POST")) {
+        const parsed = await this.readJsonBody(req);
+        if (!parsed.ok) {
+          this.sendJson(res, parsed.status, { ok: false, error: parsed.error }, req);
+          return;
+        }
+        const result = this.controller.updateInboxItem?.(
+          itemId,
+          parsed.data as unknown as UpdateInboxItemPatch,
+        ) ?? { ok: false, created: false, updated: false, error: "Inbox not supported" };
+        this.sendJson(res, result.ok ? 200 : 404, result, req);
+        return;
+      }
+      if (!action && method === "DELETE") {
+        const result = this.controller.deleteInboxItem?.(itemId) ?? {
+          ok: false,
+          error: "Inbox not supported",
+        };
+        this.sendJson(res, result.ok ? 200 : 404, result, req);
+        return;
+      }
+      this.sendJson(res, 405, { ok: false, error: "Method Not Allowed" }, req);
+      return;
+    }
+
+    // Generic Scheduled Jobs REST endpoints: GET/POST /api/jobs, DELETE /api/jobs/:id, POST /api/jobs/:id/(run|cancel|toggle)
+    if (pathname === "/api/jobs") {
+      if (method === "GET") {
+        const jobs =
+          this.controller.listScheduledJobs?.() ??
+          this.controller.getSnapshot().scheduledJobs ??
+          [];
+        this.sendJson(res, 200, { ok: true, jobs }, req);
+        return;
+      }
+      if (method === "POST") {
+        const parsed = await this.readJsonBody(req);
+        if (!parsed.ok) {
+          this.sendJson(res, parsed.status, { ok: false, error: parsed.error }, req);
+          return;
+        }
+        const result = this.controller.upsertScheduledJob?.(
+          parsed.data as unknown as ScheduledJobUpsertInput,
+        ) ?? { ok: false, error: "Scheduled jobs not supported" };
+        this.sendJson(res, result.ok ? 200 : 400, result, req);
+        return;
+      }
+      this.sendJson(res, 405, { ok: false, error: "Method Not Allowed" }, req);
+      return;
+    }
+
+    const jobMatch = pathname.match(/^\/api\/jobs\/([^/]+)(?:\/(run|cancel|toggle))?$/);
+    if (jobMatch) {
+      const jobId = decodeURIComponent(jobMatch[1]!);
+      const action = jobMatch[2] ?? null;
+      if (action === "run" && method === "POST") {
+        const result = this.controller.runScheduledJobNow?.(jobId) ?? {
+          ok: false,
+          error: "Scheduled jobs not supported",
+        };
+        this.sendJson(res, result.ok ? 200 : 409, result, req);
+        return;
+      }
+      if (action === "cancel" && method === "POST") {
+        const result = this.controller.cancelScheduledJob?.(jobId) ?? {
+          ok: false,
+          error: "Scheduled jobs not supported",
+        };
+        this.sendJson(res, result.ok ? 200 : 404, result, req);
+        return;
+      }
+      if (action === "toggle" && method === "POST") {
+        const parsed = await this.readJsonBody(req);
+        if (!parsed.ok) {
+          this.sendJson(res, parsed.status, { ok: false, error: parsed.error }, req);
+          return;
+        }
+        const result = this.controller.toggleScheduledJob?.(
+          jobId,
+          Boolean(parsed.data.enabled),
+        ) ?? { ok: false, error: "Scheduled jobs not supported" };
+        this.sendJson(res, result.ok ? 200 : 404, result, req);
+        return;
+      }
+      if (!action && method === "DELETE") {
+        const result = this.controller.deleteScheduledJob?.(jobId) ?? {
+          ok: false,
+          error: "Scheduled jobs not supported",
+        };
+        this.sendJson(res, result.ok ? 200 : 404, result, req);
+        return;
+      }
+      this.sendJson(res, 405, { ok: false, error: "Method Not Allowed" }, req);
       return;
     }
 

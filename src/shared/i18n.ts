@@ -965,6 +965,118 @@ export const UI_STRINGS = {
     "settings.subagentsTierFast": "高速・軽量 (fast)",
     "settings.subagentsTierStrong": "高精度 (strong)",
     "settings.subagentsResetUnlimited": "すべて無制限に戻す",
+
+    // Inbox & Scheduled Agent Jobs
+    "inbox.headerPillLabel": "Inbox",
+    "inbox.headerPillTitle": "汎用 Inbox と定期巡回ジョブを開く (⌘⇧I)",
+    "inbox.modalTitle": "Inbox & 定期巡回ジョブ",
+    "inbox.modalSubtitle": "優先度順に集約された対応候補と汎用スケジュールジョブを管理します",
+    "inbox.tabInbox": "Inbox",
+    "inbox.tabJobs": "定期巡回ジョブ",
+    "inbox.kpiOpen": "未対応",
+    "inbox.kpiHigh": "高優先度",
+    "inbox.kpiConverted": "タスク化済み",
+    "inbox.kpiDone": "完了 / 無視",
+    "inbox.filterStatusAll": "すべて",
+    "inbox.filterStatusOpen": "未対応",
+    "inbox.filterStatusConverted": "タスク化済み",
+    "inbox.filterStatusDone": "完了",
+    "inbox.filterStatusDismissed": "無視",
+    "inbox.filterPriorityAll": "全優先度",
+    "inbox.priorityHigh": "高",
+    "inbox.priorityMedium": "中",
+    "inbox.priorityLow": "低",
+    "inbox.filterSourceAll": "全ソース",
+    "inbox.searchPlaceholder": "タイトル・要約・送信者・ソースで検索...",
+    "inbox.addManualBtn": "手動追加",
+    "inbox.runAllEnabledJobsBtn": "有効ジョブを実行",
+    "inbox.openJobsTabBtn": "定期巡回ジョブを設定",
+    "inbox.emptyTitle": "表示できる Inbox 項目はありません",
+    "inbox.emptyDesc":
+      "定期巡回ジョブを設定するか、エージェントから MCP ツール upsert_inbox_item を呼び出すと、対応が必要なタスクが優先度順にここへ集約されます。",
+    "inbox.emptyFilteredDesc": "現在のフィルタ条件に一致する項目がありません。",
+    "inbox.clearFiltersBtn": "フィルタをリセット",
+    "inbox.openOriginalUrl": "元URLを開く",
+    "inbox.openInAppBrowser": "右ブラウザで開く",
+    "inbox.convertToTaskBtn": "タスク化して実行",
+    "inbox.convertingBtn": "起動中...",
+    "inbox.openLinkedTaskBtn": "タスク {code} を開く",
+    "inbox.projectGeneral": "General（プロジェクトなし）",
+    "inbox.markDone": "完了",
+    "inbox.markDismissed": "無視",
+    "inbox.reopen": "未対応に戻す",
+    "inbox.dueLabel": "期限: {due}",
+    "inbox.overdueBadge": "期限超過",
+    "inbox.lastSeen": "最終確認: {time}",
+    "inbox.manualFormTitle": "Inbox 項目を手動追加",
+    "inbox.fieldTitle": "タイトル",
+    "inbox.fieldTitlePlaceholder": "例: API 設計レビューへの返信",
+    "inbox.fieldSource": "ソース",
+    "inbox.fieldSourcePlaceholder": "例: Slack, Teams, Outlook, GitHub",
+    "inbox.fieldPriority": "優先度",
+    "inbox.fieldSender": "送信者（任意）",
+    "inbox.fieldChannel": "チャンネル / 場所（任意）",
+    "inbox.fieldDueAt": "期限（任意・ISO日付など）",
+    "inbox.fieldSourceUrl": "元メッセージ URL（任意）",
+    "inbox.fieldSummary": "要約 / 背景",
+    "inbox.fieldSummaryPlaceholder": "対応内容や背景メモ",
+    "inbox.fieldSuggestedPrompt": "タスク化時の作業指示（任意）",
+    "inbox.fieldSuggestedPromptPlaceholder": "ワンクリックで Agent Task 化した際にワーカーへ渡す指示",
+    "inbox.saveItemBtn": "追加する",
+
+    // Scheduled Jobs
+    "jobs.newJobBtn": "新規ジョブを作成",
+    "jobs.templatesHeading": "テンプレートから作成",
+    "jobs.templatesHint":
+      "Conductor 本体は特定サービスや OAuth に依存しません。実行プロンプトから手元のスキル・CLI・MCP を呼び出し、upsert_inbox_item へ登録します。",
+    "jobs.useTemplateBtn": "このテンプレートを使う",
+    "jobs.emptyTitle": "定期巡回ジョブはまだありません",
+    "jobs.emptyDesc":
+      "上のテンプレートまたは「新規ジョブを作成」から、任意のプロンプトを定期実行して Inbox を自動更新できます。",
+    "jobs.statusIdle": "待機中",
+    "jobs.statusRunning": "実行中",
+    "jobs.statusSuccess": "成功",
+    "jobs.statusError": "エラー",
+    "jobs.scheduleEveryMin": "{minutes}分ごと",
+    "jobs.scheduleCron": "Cron: {expr}",
+    "jobs.runNowBtn": "今すぐ実行",
+    "jobs.stopRunBtn": "停止",
+    "jobs.editBtn": "編集",
+    "jobs.duplicateBtn": "複製",
+    "jobs.enabledLabel": "有効",
+    "jobs.disabledLabel": "無効",
+    "jobs.lastRun": "最終実行: {time}",
+    "jobs.neverRun": "未実行",
+    "jobs.nextRun": "次回予定: {time}",
+    "jobs.upsertedCount": "更新: {count}件",
+    "jobs.runCount": "累計 {count}回",
+    "jobs.editorCreateTitle": "定期巡回ジョブを作成",
+    "jobs.editorEditTitle": "定期巡回ジョブを編集",
+    "jobs.fieldName": "ジョブ名",
+    "jobs.fieldNamePlaceholder": "例: 平日朝のメッセージ巡回",
+    "jobs.fieldDescription": "説明（任意）",
+    "jobs.fieldDescriptionPlaceholder": "このジョブの役割メモ",
+    "jobs.fieldScheduleKind": "スケジュール方式",
+    "jobs.scheduleKindInterval": "一定間隔（分）",
+    "jobs.scheduleKindCron": "Cron 式（5フィールド）",
+    "jobs.fieldIntervalMinutes": "実行間隔（分）",
+    "jobs.fieldCronExpression": "Cron 式（分 時 日 月 曜日）",
+    "jobs.cronValidNext": "次回実行予定: {time}",
+    "jobs.cronInvalid": "Cron 式が無効です: {error}",
+    "jobs.fieldProject": "対象プロジェクト（任意）",
+    "jobs.fieldProvider": "実行プロバイダ",
+    "jobs.providerDefault": "既定のワーカー設定を使用",
+    "jobs.fieldPrompt": "実行プロンプト",
+    "jobs.fieldPromptPlaceholder":
+      "手元のスキル・CLI・MCP で情報を確認し、対応が必要な項目を `upsert_inbox_item` で登録してください...",
+    "jobs.mcpHint":
+      "利用可能な Inbox MCP ツール: upsert_inbox_item / list_inbox_items / update_inbox_item / delete_inbox_item",
+    "jobs.saveJobBtn": "ジョブを保存",
+    "jobs.preset15m": "15分ごと",
+    "jobs.preset30m": "30分ごと",
+    "jobs.preset60m": "1時間ごと",
+    "jobs.presetWorkdays30m": "平日 9-19時 30分毎",
+    "jobs.presetWeekday9am": "平日 朝9時",
   },
   en: {
     // Common & App
@@ -1843,6 +1955,118 @@ export const UI_STRINGS = {
     "settings.subagentsTierFast": "Fast (fast)",
     "settings.subagentsTierStrong": "Strong (strong)",
     "settings.subagentsResetUnlimited": "Reset all limits to unlimited",
+
+    // Inbox & Scheduled Agent Jobs
+    "inbox.headerPillLabel": "Inbox",
+    "inbox.headerPillTitle": "Open generic Inbox & Scheduled Jobs (⌘⇧I)",
+    "inbox.modalTitle": "Inbox & Scheduled Jobs",
+    "inbox.modalSubtitle": "Review prioritized action items and manage generic scheduled agent jobs",
+    "inbox.tabInbox": "Inbox",
+    "inbox.tabJobs": "Scheduled Jobs",
+    "inbox.kpiOpen": "Open",
+    "inbox.kpiHigh": "High Priority",
+    "inbox.kpiConverted": "Converted",
+    "inbox.kpiDone": "Done / Dismissed",
+    "inbox.filterStatusAll": "All",
+    "inbox.filterStatusOpen": "Open",
+    "inbox.filterStatusConverted": "Converted",
+    "inbox.filterStatusDone": "Done",
+    "inbox.filterStatusDismissed": "Dismissed",
+    "inbox.filterPriorityAll": "All Priorities",
+    "inbox.priorityHigh": "High",
+    "inbox.priorityMedium": "Medium",
+    "inbox.priorityLow": "Low",
+    "inbox.filterSourceAll": "All Sources",
+    "inbox.searchPlaceholder": "Search by title, summary, sender, or source...",
+    "inbox.addManualBtn": "Add Item",
+    "inbox.runAllEnabledJobsBtn": "Run Enabled Jobs",
+    "inbox.openJobsTabBtn": "Configure Scheduled Jobs",
+    "inbox.emptyTitle": "No Inbox items to display",
+    "inbox.emptyDesc":
+      "Configure a scheduled job or call Conductor's upsert_inbox_item MCP tool from any agent to collect prioritized action items here.",
+    "inbox.emptyFilteredDesc": "No items match the current filter criteria.",
+    "inbox.clearFiltersBtn": "Reset Filters",
+    "inbox.openOriginalUrl": "Open Source URL",
+    "inbox.openInAppBrowser": "Open in Right Browser",
+    "inbox.convertToTaskBtn": "Start Agent Task",
+    "inbox.convertingBtn": "Starting...",
+    "inbox.openLinkedTaskBtn": "Open Task {code}",
+    "inbox.projectGeneral": "General (No Project)",
+    "inbox.markDone": "Done",
+    "inbox.markDismissed": "Dismiss",
+    "inbox.reopen": "Reopen",
+    "inbox.dueLabel": "Due: {due}",
+    "inbox.overdueBadge": "Overdue",
+    "inbox.lastSeen": "Last seen: {time}",
+    "inbox.manualFormTitle": "Add Inbox Item Manually",
+    "inbox.fieldTitle": "Title",
+    "inbox.fieldTitlePlaceholder": "e.g. Reply to API design review",
+    "inbox.fieldSource": "Source",
+    "inbox.fieldSourcePlaceholder": "e.g. Slack, Teams, Outlook, GitHub",
+    "inbox.fieldPriority": "Priority",
+    "inbox.fieldSender": "Sender (optional)",
+    "inbox.fieldChannel": "Channel / Location (optional)",
+    "inbox.fieldDueAt": "Due Date (optional ISO date)",
+    "inbox.fieldSourceUrl": "Source Message URL (optional)",
+    "inbox.fieldSummary": "Summary / Context",
+    "inbox.fieldSummaryPlaceholder": "Background details and required action",
+    "inbox.fieldSuggestedPrompt": "Worker Prompt on Task Conversion (optional)",
+    "inbox.fieldSuggestedPromptPlaceholder": "Instructions passed to the worker when converted to an Agent Task",
+    "inbox.saveItemBtn": "Add to Inbox",
+
+    // Scheduled Jobs
+    "jobs.newJobBtn": "New Job",
+    "jobs.templatesHeading": "Start from a Template",
+    "jobs.templatesHint":
+      "Conductor stays 100% service-agnostic with zero OAuth coupling. Prompts invoke your local skills, CLIs, or MCP servers and upsert results via upsert_inbox_item.",
+    "jobs.useTemplateBtn": "Use Template",
+    "jobs.emptyTitle": "No scheduled jobs yet",
+    "jobs.emptyDesc":
+      "Pick a starter template above or create a custom job to run an agent prompt periodically and keep your Inbox updated.",
+    "jobs.statusIdle": "Idle",
+    "jobs.statusRunning": "Running",
+    "jobs.statusSuccess": "Success",
+    "jobs.statusError": "Error",
+    "jobs.scheduleEveryMin": "Every {minutes}m",
+    "jobs.scheduleCron": "Cron: {expr}",
+    "jobs.runNowBtn": "Run Now",
+    "jobs.stopRunBtn": "Stop",
+    "jobs.editBtn": "Edit",
+    "jobs.duplicateBtn": "Duplicate",
+    "jobs.enabledLabel": "Enabled",
+    "jobs.disabledLabel": "Disabled",
+    "jobs.lastRun": "Last run: {time}",
+    "jobs.neverRun": "Never run",
+    "jobs.nextRun": "Next run: {time}",
+    "jobs.upsertedCount": "Upserted: {count}",
+    "jobs.runCount": "{count} runs",
+    "jobs.editorCreateTitle": "Create Scheduled Job",
+    "jobs.editorEditTitle": "Edit Scheduled Job",
+    "jobs.fieldName": "Job Name",
+    "jobs.fieldNamePlaceholder": "e.g. Weekday Morning Message Triage",
+    "jobs.fieldDescription": "Description (optional)",
+    "jobs.fieldDescriptionPlaceholder": "Short note on what this job collects",
+    "jobs.fieldScheduleKind": "Schedule Type",
+    "jobs.scheduleKindInterval": "Interval (minutes)",
+    "jobs.scheduleKindCron": "Cron Expression (5-field)",
+    "jobs.fieldIntervalMinutes": "Interval (minutes)",
+    "jobs.fieldCronExpression": "Cron Expression (min hour dom month dow)",
+    "jobs.cronValidNext": "Next scheduled run: {time}",
+    "jobs.cronInvalid": "Invalid cron expression: {error}",
+    "jobs.fieldProject": "Target Project (optional)",
+    "jobs.fieldProvider": "Agent Provider",
+    "jobs.providerDefault": "Use default worker provider",
+    "jobs.fieldPrompt": "Execution Prompt",
+    "jobs.fieldPromptPlaceholder":
+      "Inspect your local skills, CLIs, or MCP tools and call `upsert_inbox_item` for actionable items...",
+    "jobs.mcpHint":
+      "Available Inbox MCP tools: upsert_inbox_item / list_inbox_items / update_inbox_item / delete_inbox_item",
+    "jobs.saveJobBtn": "Save Job",
+    "jobs.preset15m": "Every 15m",
+    "jobs.preset30m": "Every 30m",
+    "jobs.preset60m": "Hourly",
+    "jobs.presetWorkdays30m": "Weekdays 9–19h / 30m",
+    "jobs.presetWeekday9am": "Weekdays 9:00 AM",
   },
 } as const satisfies Record<UiLocale, Record<string, string>>;
 
@@ -1946,6 +2170,18 @@ export function getFriendlyToolLabel(name: string, locale: UiLocale = "ja"): str
         return "Request user action";
       case "send_message_to_chat":
         return "Send message to chat";
+      case "upsert_inbox_item":
+        return "Upsert Inbox item";
+      case "list_inbox_items":
+        return "List Inbox items";
+      case "update_inbox_item":
+        return "Update Inbox item";
+      case "delete_inbox_item":
+        return "Delete Inbox item";
+      case "list_scheduled_jobs":
+        return "List scheduled jobs";
+      case "run_scheduled_job":
+        return "Run scheduled job";
       default:
         return name;
     }
@@ -1996,6 +2232,18 @@ export function getFriendlyToolLabel(name: string, locale: UiLocale = "ja"): str
       return "ユーザー対応を依頼";
     case "send_message_to_chat":
       return "チャットへ連絡を送信";
+    case "upsert_inbox_item":
+      return "Inbox 項目を登録/更新";
+    case "list_inbox_items":
+      return "Inbox 一覧を取得";
+    case "update_inbox_item":
+      return "Inbox 項目を更新";
+    case "delete_inbox_item":
+      return "Inbox 項目を削除";
+    case "list_scheduled_jobs":
+      return "定期ジョブ一覧を取得";
+    case "run_scheduled_job":
+      return "定期ジョブを実行";
     default:
       return name;
   }

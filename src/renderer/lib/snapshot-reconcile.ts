@@ -7,12 +7,14 @@ import type {
   ChatMessage,
   ChatMessageMentionRef,
   ChatSessionSummary,
+  InboxItem,
   ModelOption,
   Project,
   ProviderQuotaSnapshot,
   ProviderQuotasMap,
   ProviderStatus,
   RemoteAccessStatus,
+  ScheduledJob,
   SubagentGuardrailConfig,
   TailnetDiscoveredPeer,
   TailnetNodeView,
@@ -664,6 +666,58 @@ function reconcileProviders(
  * top-level arrays preserve referential identity (preventing unnecessary React
  * re-renders and Markdown/Mermaid re-parsing across untouched history items).
  */
+function areInboxItemsEqual(a: InboxItem, b: InboxItem): boolean {
+  if (a === b) return true;
+  return (
+    a.id === b.id &&
+    a.sourceKey === b.sourceKey &&
+    a.source === b.source &&
+    a.title === b.title &&
+    a.summary === b.summary &&
+    a.priority === b.priority &&
+    a.status === b.status &&
+    a.sender === b.sender &&
+    a.channel === b.channel &&
+    a.dueAt === b.dueAt &&
+    a.sourceUrl === b.sourceUrl &&
+    a.suggestedPrompt === b.suggestedPrompt &&
+    a.suggestedProjectId === b.suggestedProjectId &&
+    a.suggestedProjectName === b.suggestedProjectName &&
+    a.relatedTaskId === b.relatedTaskId &&
+    a.scheduledJobId === b.scheduledJobId &&
+    a.createdAt === b.createdAt &&
+    a.updatedAt === b.updatedAt &&
+    a.lastSeenAt === b.lastSeenAt &&
+    areStringArraysEqual(a.tags, b.tags)
+  );
+}
+
+function areScheduledJobsEqual(a: ScheduledJob, b: ScheduledJob): boolean {
+  if (a === b) return true;
+  return (
+    a.id === b.id &&
+    a.name === b.name &&
+    a.description === b.description &&
+    a.enabled === b.enabled &&
+    a.scheduleKind === b.scheduleKind &&
+    a.intervalMinutes === b.intervalMinutes &&
+    a.cronExpression === b.cronExpression &&
+    a.prompt === b.prompt &&
+    a.projectId === b.projectId &&
+    a.provider === b.provider &&
+    a.model === b.model &&
+    a.lastRunAt === b.lastRunAt &&
+    a.nextRunAt === b.nextRunAt &&
+    a.lastStatus === b.lastStatus &&
+    a.lastError === b.lastError &&
+    a.lastOutputSummary === b.lastOutputSummary &&
+    a.lastItemsUpserted === b.lastItemsUpserted &&
+    a.runCount === b.runCount &&
+    a.createdAt === b.createdAt &&
+    a.updatedAt === b.updatedAt
+  );
+}
+
 export function reconcileAppSnapshot(
   prev: AppSnapshot | null,
   next: AppSnapshot,
@@ -726,6 +780,18 @@ export function reconcileAppSnapshot(
   )
     ? prev.subagentGuardrails
     : next.subagentGuardrails;
+  const inboxItems =
+    prev.inboxItems && next.inboxItems
+      ? reconcileKeyedArray(prev.inboxItems, next.inboxItems, areInboxItemsEqual)
+      : prev.inboxItems === next.inboxItems
+        ? prev.inboxItems
+        : next.inboxItems;
+  const scheduledJobs =
+    prev.scheduledJobs && next.scheduledJobs
+      ? reconcileKeyedArray(prev.scheduledJobs, next.scheduledJobs, areScheduledJobsEqual)
+      : prev.scheduledJobs === next.scheduledJobs
+        ? prev.scheduledJobs
+        : next.scheduledJobs;
 
   const unchanged =
     prev.snapshotEpoch === next.snapshotEpoch &&
@@ -764,6 +830,8 @@ export function reconcileAppSnapshot(
     usageBudgets === prev.usageBudgets &&
     providerQuotas === prev.providerQuotas &&
     subagentGuardrails === prev.subagentGuardrails &&
+    inboxItems === prev.inboxItems &&
+    scheduledJobs === prev.scheduledJobs &&
     prev.lastErrorBanner === next.lastErrorBanner;
 
   if (unchanged) {
@@ -786,5 +854,7 @@ export function reconcileAppSnapshot(
     usageBudgets,
     providerQuotas,
     subagentGuardrails,
+    inboxItems,
+    scheduledJobs,
   };
 }

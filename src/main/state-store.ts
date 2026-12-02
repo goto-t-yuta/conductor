@@ -11,6 +11,12 @@ import {
   normalizeChatSessions,
   sanitizeChatMessages,
 } from "../shared/chat-sessions.js";
+import {
+  mergeInboxItems,
+  mergeScheduledJobs,
+  normalizePersistedInboxItems,
+  normalizePersistedScheduledJobs,
+} from "../shared/inbox.js";
 import { DEFAULT_PREFERRED_LANGUAGE, isValidPreferredLanguage } from "../shared/language.js";
 import { normalizeTaskNumbers } from "../shared/mentions.js";
 import { normalizePersistedTailnetNodes } from "../shared/tailnet.js";
@@ -114,6 +120,8 @@ const DEFAULT_STATE: PersistedState = {
   usageRecords: [],
   usageBudgets: DEFAULT_USAGE_BUDGETS,
   subagentGuardrails: DEFAULT_SUBAGENT_GUARDRAIL_CONFIG,
+  inboxItems: [],
+  scheduledJobs: [],
 };
 
 export interface SaveStateResult {
@@ -545,6 +553,16 @@ export function mergePersistedStates(
     subagentGuardrails: normalizeSubagentGuardrailConfig(
       scalarSource.subagentGuardrails ?? scalarFallback.subagentGuardrails,
     ),
+    inboxItems: mergeInboxItems(
+      normalizePersistedInboxItems(disk.inboxItems),
+      normalizePersistedInboxItems(incoming.inboxItems),
+      preferDisk,
+    ),
+    scheduledJobs: mergeScheduledJobs(
+      normalizePersistedScheduledJobs(disk.scheduledJobs),
+      normalizePersistedScheduledJobs(incoming.scheduledJobs),
+      preferDisk,
+    ),
     stateRevision: Math.max(
       typeof disk.stateRevision === "number" ? disk.stateRevision : 0,
       typeof incoming.stateRevision === "number" ? incoming.stateRevision : 0,
@@ -645,6 +663,8 @@ export class StateStore {
       usageRecords: normalizeUsageRecords(parsed.usageRecords),
       usageBudgets: normalizeUsageBudgetSettings(parsed.usageBudgets),
       subagentGuardrails: normalizeSubagentGuardrailConfig(parsed.subagentGuardrails),
+      inboxItems: normalizePersistedInboxItems(parsed.inboxItems),
+      scheduledJobs: normalizePersistedScheduledJobs(parsed.scheduledJobs),
     };
     return {
       state,

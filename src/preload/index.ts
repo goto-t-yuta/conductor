@@ -7,9 +7,12 @@ import type {
   BrowserBounds,
   ChatAttachment,
   ConductorAPI,
+  ConvertInboxItemToTaskOptions,
+  InboxFilterCriteria,
   IntegrationMode,
   MarkdownWatchEvent,
   PreferredLanguage,
+  ScheduledJobUpsertInput,
   SendMessagePayload,
   SubagentGuardrailConfig,
   SubagentRealtimeEvent,
@@ -18,6 +21,8 @@ import type {
   TerminalCreateOptions,
   TerminalDataEvent,
   TerminalExitEvent,
+  UpdateInboxItemPatch,
+  UpsertInboxItemInput,
   UsageBudgetSettings,
   VoiceSpeakRequest,
 } from "../shared/types.js";
@@ -131,6 +136,25 @@ const api: ConductorAPI = {
     ipcRenderer.on("conductor:subagentEvent", handler);
     return () => ipcRenderer.off("conductor:subagentEvent", handler);
   },
+
+  openExternalUrl: (url: string) => ipcRenderer.invoke("conductor:openExternalUrl", url),
+  listInboxItems: (filter?: InboxFilterCriteria) =>
+    ipcRenderer.invoke("conductor:listInboxItems", filter),
+  upsertInboxItem: (input: UpsertInboxItemInput) =>
+    ipcRenderer.invoke("conductor:upsertInboxItem", input),
+  updateInboxItem: (itemId: string, patch: UpdateInboxItemPatch) =>
+    ipcRenderer.invoke("conductor:updateInboxItem", itemId, patch),
+  deleteInboxItem: (itemId: string) => ipcRenderer.invoke("conductor:deleteInboxItem", itemId),
+  convertInboxItemToTask: (itemId: string, options?: ConvertInboxItemToTaskOptions) =>
+    ipcRenderer.invoke("conductor:convertInboxItemToTask", itemId, options),
+  listScheduledJobs: () => ipcRenderer.invoke("conductor:listScheduledJobs"),
+  upsertScheduledJob: (input: ScheduledJobUpsertInput) =>
+    ipcRenderer.invoke("conductor:upsertScheduledJob", input),
+  deleteScheduledJob: (jobId: string) => ipcRenderer.invoke("conductor:deleteScheduledJob", jobId),
+  toggleScheduledJob: (jobId: string, enabled: boolean) =>
+    ipcRenderer.invoke("conductor:toggleScheduledJob", jobId, enabled),
+  runScheduledJobNow: (jobId: string) => ipcRenderer.invoke("conductor:runScheduledJobNow", jobId),
+  cancelScheduledJob: (jobId: string) => ipcRenderer.invoke("conductor:cancelScheduledJob", jobId),
 
   browserSetBounds: (bounds: BrowserBounds) => ipcRenderer.invoke("browser:setBounds", bounds),
   browserNavigate: (url, newTab, projectId) =>
