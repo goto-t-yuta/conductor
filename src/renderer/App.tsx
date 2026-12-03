@@ -1,17 +1,31 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type {
   AgentTask,
   AgentTaskStatus,
   AppSnapshot,
   AppUpdateState,
+  BrowserTab,
   ChatAttachment,
   ChatMessage,
   ExplicitMentionTarget,
+  InboxItem,
+  IntegrationMode,
   MarkdownDocument,
+  PreferredLanguage,
   Project,
   ProjectFileEntry,
   RightPaneMode,
+  ScheduledJob,
+  SubagentGuardrailConfig,
+  UsageBudgetSettings,
+  UsageRecord,
 } from "../shared/types.js";
+import type {
+  ConvertInboxItemToTaskOptions,
+  ScheduledJobUpsertInput,
+  UpdateInboxItemPatch,
+  UpsertInboxItemInput,
+} from "../shared/inbox.js";
 import { classifyProjectFile, formatFileTreeIpcError } from "../shared/file-tree.js";
 import { resolveUiLocale, t } from "../shared/i18n.js";
 import { buildTerminalTabTitle } from "../shared/terminal.js";
@@ -26,16 +40,19 @@ import {
   createInitialVoiceReadbackTracker,
 } from "../shared/voice.js";
 import { speakTextWithFallback, stopAllVoicePlayback } from "./lib/voice-client.js";
-import { ImageLightboxModal } from "./components/ImageLightboxModal.js";
-import { InboxModal, type InboxModalTab } from "./components/InboxModal.js";
+import type { InboxModalTab } from "./components/InboxModal.js";
 import { LinkContextMenuProvider } from "./components/LinkContextMenu.js";
 import type { MarkdownOpenedImage } from "./components/MarkdownView.js";
 import type { MarkdownViewerTab } from "./components/MarkdownViewerPane.js";
-import { SettingsModal, type SettingsModalTab } from "./components/SettingsModal.js";
-import { TaskInspectorModal } from "./components/TaskInspectorModal.js";
+import type { SettingsModalTab } from "./components/SettingsModal.js";
 import { TaskSidebar } from "./components/TaskSidebar.js";
 import { UnifiedChat, type ChatJumpRequest } from "./components/UnifiedChat.js";
 import { UnifiedRightPane } from "./components/UnifiedRightPane.js";
+import { useDragResize } from "./hooks/useDragResize.js";
+import {
+  useStableProjectRecentMdFiles,
+  useStableQuestions,
+} from "./hooks/useRightPaneStabilizers.js";
 import { hideBrowserBounds } from "./lib/browser-bounds-client.js";
 import {
   buildAttachmentFromMarkdownImage,
@@ -57,18 +74,13 @@ import {
   setMarkdownTabViewMode,
 } from "./lib/markdown-editor-state.js";
 import { extractHash, isMarkdownPathOrUrl } from "./lib/markdown-utils.js";
-import {
-  deriveQuestionItems,
-  reconcileUnreadReplies,
-  type QuestionItem,
-} from "./lib/questions.js";
+import { reconcileUnreadReplies, type QuestionItem } from "./lib/questions.js";
 import { stabilizeMentionTasks } from "./lib/composer-perf.js";
 import { reconcileAppSnapshot } from "./lib/snapshot-reconcile.js";
 import {
   activateTabInWorkspace,
   buildProjectSwitcherItems,
   closeTabInWorkspace,
-  filterRecentFilesForProject,
   GENERAL_PROJECT_SCOPE,
   getActiveUnifiedTab,
   getProjectUnifiedTabs,
@@ -96,6 +108,19 @@ import {
   type UnifiedRightPaneTab,
 } from "./lib/right-pane-tabs.js";
 import { terminalOutputStore } from "./lib/terminal-session-store.js";
+
+const SettingsModal = React.lazy(() =>
+  import("./components/SettingsModal.js").then((m) => ({ default: m.SettingsModal })),
+);
+const InboxModal = React.lazy(() =>
+  import("./components/InboxModal.js").then((m) => ({ default: m.InboxModal })),
+);
+const TaskInspectorModal = React.lazy(() =>
+  import("./components/TaskInspectorModal.js").then((m) => ({ default: m.TaskInspectorModal })),
+);
+const ImageLightboxModal = React.lazy(() =>
+  import("./components/ImageLightboxModal.js").then((m) => ({ default: m.ImageLightboxModal })),
+);
 
 const RECENT_MD_STORAGE_KEY = "conductor:recentMarkdownFiles";
 const VOICE_AUTO_SEND_STORAGE_KEY = "conductor:voiceAutoSend";
@@ -154,6 +179,11 @@ function normalizeUrlForCompare(raw: string): string {
 
 const EMPTY_APP_TASKS: AgentTask[] = [];
 const EMPTY_APP_PROJECTS: Project[] = [];
+const EMPTY_APP_MESSAGES: ChatMessage[] = [];
+const EMPTY_BROWSER_TABS: BrowserTab[] = [];
+const EMPTY_USAGE_RECORDS: UsageRecord[] = [];
+const EMPTY_INBOX_ITEMS: InboxItem[] = [];
+const EMPTY_SCHEDULED_JOBS: ScheduledJob[] = [];
 
 export const App: React.FC = () => {
   const [snapshot, setSnapshot] = useState<AppSnapshot | null>(null);
@@ -305,7 +335,13 @@ export const App: React.FC = () => {
   snapshotRef.current = snapshot;
 
   const [leftWidth, setLeftWidth] = useState(268);
+  const leftWidthRef = useRef(leftWidth);
+  leftWidthRef.current = leftWidth;
+  const leftResizeStartWidthRef = useRef(leftWidth);
   const [rightWidth, setRightWidth] = useState(520);
+  const rightWidthRef = useRef(rightWidth);
+  rightWidthRef.current = rightWidth;
+  const rightResizeStartWidthRef = useRef(rightWidth);
 
   // Questions sidebar unread tracking & chat jump state
   const [unreadReplyIds, setUnreadReplyIds] = useState<Set<string>>(() => new Set());
@@ -362,7 +398,7 @@ export const App: React.FC = () => {
   }, [snapshot?.voiceReadbackEnabled, isSpeaking, handleStopSpeaking]);
 
   useEffect(() => {
-    const messages = snapshot?.messages ?? [];
+    const messages = snapshot?.messages ?? EMPTY_APP_MESSAGES;
     const result = reconcileUnreadReplies({
       messages,
       prevStreamingIds: prevStreamingIdsRef.current,
@@ -424,14 +460,13 @@ export const App: React.FC = () => {
   );
   stableMentionTasksRef.current = stableMentionTasks;
 
-  const questions = useMemo(
-    () =>
-      deriveQuestionItems(snapshot?.messages ?? [], unreadReplyIds, uiLocale, {
-        projects: snapshot?.projects ?? EMPTY_APP_PROJECTS,
-        tasks: stableMentionTasks,
-      }),
-    [snapshot?.messages, snapshot?.projects, stableMentionTasks, unreadReplyIds, uiLocale],
-  );
+  const questions = useStableQuestions({
+    messages: snapshot?.messages ?? EMPTY_APP_MESSAGES,
+    unreadReplyIds,
+    locale: uiLocale,
+    projects: snapshot?.projects ?? EMPTY_APP_PROJECTS,
+    tasks: stableMentionTasks,
+  });
 
   useEffect(() => {
     const applyIncomingSnapshot = (incoming: AppSnapshot | null | undefined) => {
@@ -594,12 +629,12 @@ export const App: React.FC = () => {
   const activeProjectScope = workspaceState.activeProjectScope;
   const tabSources = useMemo(
     () => ({
-      browserTabs: snapshot?.browserTabs ?? [],
+      browserTabs: snapshot?.browserTabs ?? EMPTY_BROWSER_TABS,
       mdTabs,
       imageTabs,
       codeTabs,
       terminalTabs,
-      projects: snapshot?.projects ?? [],
+      projects: snapshot?.projects ?? EMPTY_APP_PROJECTS,
     }),
     [snapshot?.browserTabs, snapshot?.projects, mdTabs, imageTabs, codeTabs, terminalTabs],
   );
@@ -637,16 +672,12 @@ export const App: React.FC = () => {
     [switcherData.all, activeProjectScope, activeProjectTabs.length],
   );
 
-  const projectRecentMdFiles = useMemo(
-    () =>
-      filterRecentFilesForProject(
-        recentMdFiles,
-        activeProjectScope,
-        snapshot?.projects ?? [],
-        snapshot?.tasks ?? [],
-      ),
-    [recentMdFiles, activeProjectScope, snapshot?.projects, snapshot?.tasks],
-  );
+  const projectRecentMdFiles = useStableProjectRecentMdFiles({
+    recentMdFiles,
+    activeProjectScope,
+    projects: snapshot?.projects ?? EMPTY_APP_PROJECTS,
+    tasks: snapshot?.tasks ?? EMPTY_APP_TASKS,
+  });
 
   const activeMdPath =
     activeUnifiedTab?.kind === "markdown" ? activeUnifiedTab.markdownTab.filePath : null;
@@ -1250,11 +1281,11 @@ export const App: React.FC = () => {
 
   const handleRetryImageTab = useCallback(
     (tabId: string) => {
-      const target = imageTabs.find((t) => t.id === tabId);
+      const target = imageTabsRef.current.find((t) => t.id === tabId);
       if (!target?.imagePath) return;
       void loadImageTabFromDisk(tabId, target.imagePath);
     },
-    [imageTabs, loadImageTabFromDisk],
+    [loadImageTabFromDisk],
   );
 
   const handleOpenMarkdownImage = useCallback(
@@ -1273,7 +1304,7 @@ export const App: React.FC = () => {
 
   const handleImageLoadError = useCallback(
     (tabId: string) => {
-      const target = imageTabs.find((t) => t.id === tabId);
+      const target = imageTabsRef.current.find((t) => t.id === tabId);
       if (target?.imagePath && !imageDiskFallbackAttemptedRef.current.has(tabId)) {
         void loadImageTabFromDisk(tabId, target.imagePath);
         return;
@@ -1286,7 +1317,7 @@ export const App: React.FC = () => {
         ),
       );
     },
-    [imageTabs, loadImageTabFromDisk],
+    [loadImageTabFromDisk],
   );
 
   const loadCodeFileIntoTab = useCallback(
@@ -1912,27 +1943,26 @@ export const App: React.FC = () => {
     handleCloseRightPane,
   ]);
 
-  const startResize = (e: React.MouseEvent, side: "left" | "right") => {
-    e.preventDefault();
-    const startX = e.clientX;
-    const startW = side === "left" ? leftWidth : rightWidth;
+  const handleStartLeftResize = useDragResize({
+    axis: "x",
+    onStart: () => {
+      leftResizeStartWidthRef.current = leftWidthRef.current;
+    },
+    onResize: (dx) => {
+      setLeftWidth(Math.min(420, Math.max(210, leftResizeStartWidthRef.current + dx)));
+    },
+  });
 
-    const onMove = (ev: MouseEvent) => {
-      const dx = ev.clientX - startX;
-      if (side === "left") {
-        setLeftWidth(Math.min(420, Math.max(210, startW + dx)));
-      } else {
-        const maxRight = Math.max(420, window.innerWidth * 0.62);
-        setRightWidth(Math.min(maxRight, Math.max(320, startW - dx)));
-      }
-    };
-    const onUp = () => {
-      window.removeEventListener("mousemove", onMove);
-      window.removeEventListener("mouseup", onUp);
-    };
-    window.addEventListener("mousemove", onMove);
-    window.addEventListener("mouseup", onUp);
-  };
+  const handleStartRightResize = useDragResize({
+    axis: "x",
+    onStart: () => {
+      rightResizeStartWidthRef.current = rightWidthRef.current;
+    },
+    onResize: (dx) => {
+      const maxRight = Math.max(420, window.innerWidth * 0.62);
+      setRightWidth(Math.min(maxRight, Math.max(320, rightResizeStartWidthRef.current - dx)));
+    },
+  });
 
   const handleSend = useCallback(
     (submittedText?: string) => {
@@ -2555,6 +2585,144 @@ export const App: React.FC = () => {
     return window.conductor.cancelSubagent(task.id, subagentId);
   }, []);
 
+  const handleCloseSettingsModal = useCallback(() => {
+    setSettingsModalTab(null);
+  }, []);
+
+  const handleClearUsage = useCallback(() => {
+    void window.conductor.clearUsageRecords();
+  }, []);
+
+  const handleUpdateUsageBudgets = useCallback((budgets: UsageBudgetSettings) => {
+    void window.conductor.setUsageBudgets(budgets);
+  }, []);
+
+  const handleUpdateSubagentGuardrails = useCallback(
+    (patch: Partial<SubagentGuardrailConfig>) => {
+      void window.conductor.setSubagentGuardrails(patch);
+    },
+    [],
+  );
+
+  const handleRefreshProviderQuotas = useCallback(
+    () => window.conductor.refreshProviderQuotas(),
+    [],
+  );
+
+  const handleSetDefaultIntegrationMode = useCallback((mode: IntegrationMode) => {
+    void window.conductor.setDefaultIntegrationMode(mode);
+  }, []);
+
+  const handleSetAutoLandOnComplete = useCallback((enabled: boolean) => {
+    void window.conductor.setAutoLandOnComplete(enabled);
+  }, []);
+
+  const handleSetProjectIntegrationMode = useCallback(
+    (projectId: string, mode: IntegrationMode | null) => {
+      void window.conductor.setProjectIntegrationMode(projectId, mode);
+    },
+    [],
+  );
+
+  const handleChangePreferredLanguage = useCallback((lang: PreferredLanguage) => {
+    void window.conductor.setPreferredLanguage(lang);
+  }, []);
+
+  const handleSetVoiceReadbackEnabled = useCallback(
+    (enabled: boolean) => {
+      if (!enabled) {
+        handleStopSpeaking();
+      }
+      void window.conductor.setVoiceReadbackEnabled(enabled);
+    },
+    [handleStopSpeaking],
+  );
+
+  const handleSetRemoteAccessEnabled = useCallback((enabled: boolean) => {
+    void window.conductor.setRemoteAccessEnabled(enabled);
+  }, []);
+
+  const handleSetRemoteAccessPort = useCallback((port: number) => {
+    void window.conductor.setRemoteAccessPort(port);
+  }, []);
+
+  const handleRegenerateRemoteAccessToken = useCallback(() => {
+    void window.conductor.regenerateRemoteAccessToken();
+  }, []);
+
+  const handleRefreshRemoteAccessStatus = useCallback(() => {
+    void window.conductor.refreshRemoteAccessStatus();
+  }, []);
+
+  const handleCloseInboxModal = useCallback(() => {
+    setInboxModalTab(null);
+  }, []);
+
+  const handleUpsertInboxItem = useCallback(
+    (input: UpsertInboxItemInput) => window.conductor.upsertInboxItem?.(input),
+    [],
+  );
+
+  const handleUpdateInboxItem = useCallback(
+    (itemId: string, patch: UpdateInboxItemPatch) =>
+      window.conductor.updateInboxItem?.(itemId, patch),
+    [],
+  );
+
+  const handleDeleteInboxItem = useCallback(
+    (itemId: string) => window.conductor.deleteInboxItem?.(itemId),
+    [],
+  );
+
+  const handleConvertInboxItemToTask = useCallback(
+    (itemId: string, options?: ConvertInboxItemToTaskOptions) =>
+      window.conductor.convertInboxItemToTask?.(itemId, options),
+    [],
+  );
+
+  const handleInboxOpenExternalUrl = useCallback(
+    (url: string) => window.conductor.openExternalUrl?.(url),
+    [],
+  );
+
+  const handleInboxOpenInAppBrowser = useCallback(
+    (url: string) => {
+      setInboxModalTab(null);
+      void handleOpenUrlInBrowser(url);
+    },
+    [handleOpenUrlInBrowser],
+  );
+
+  const handleInboxOpenTask = useCallback((taskId: string) => {
+    setInboxModalTab(null);
+    setSelectedTaskId(taskId);
+  }, []);
+
+  const handleUpsertScheduledJob = useCallback(
+    (input: ScheduledJobUpsertInput) => window.conductor.upsertScheduledJob?.(input),
+    [],
+  );
+
+  const handleDeleteScheduledJob = useCallback(
+    (jobId: string) => window.conductor.deleteScheduledJob?.(jobId),
+    [],
+  );
+
+  const handleToggleScheduledJob = useCallback(
+    (jobId: string, enabled: boolean) => window.conductor.toggleScheduledJob?.(jobId, enabled),
+    [],
+  );
+
+  const handleRunScheduledJobNow = useCallback(
+    (jobId: string) => window.conductor.runScheduledJobNow?.(jobId),
+    [],
+  );
+
+  const handleCancelScheduledJob = useCallback(
+    (jobId: string) => window.conductor.cancelScheduledJob?.(jobId),
+    [],
+  );
+
   if (!snapshot) {
     return (
       <div className="h-full w-full flex items-center justify-center text-[13px] text-zinc-400">
@@ -2631,7 +2799,7 @@ export const App: React.FC = () => {
             />
           </div>
           <div
-            onMouseDown={(e) => startResize(e, "left")}
+            onMouseDown={handleStartLeftResize}
             className="w-1 hover:bg-indigo-500/40 cursor-col-resize transition-colors shrink-0"
           />
         </>
@@ -2711,7 +2879,7 @@ export const App: React.FC = () => {
       {snapshot.showBrowserPane && (
         <>
           <div
-            onMouseDown={(e) => startResize(e, "right")}
+            onMouseDown={handleStartRightResize}
             className="w-1 hover:bg-indigo-500/40 cursor-col-resize transition-colors shrink-0"
           />
           <div style={{ width: rightWidth }} className="shrink-0 h-full">
@@ -2780,149 +2948,124 @@ export const App: React.FC = () => {
 
       {/* Task Inspector Modal (automatically hides WebContentsView while open) */}
       {selectedTask && (
-        <TaskInspectorModal
-          task={selectedTask}
-          project={selectedTaskProject}
-          projectColorHex={selectedTaskColor}
-          defaultIntegrationMode={snapshot.defaultIntegrationMode}
-          locale={uiLocale}
-          onClose={handleCloseTaskInspector}
-          onUpdateStatus={handleInspectorUpdateStatus}
-          onOpenPreviewUrl={handleInspectorOpenPreviewUrl}
-          onOpenPreviewUrlNewTab={handleInspectorOpenPreviewUrlNewTab}
-          onOpenMarkdownFile={handleInspectorOpenMarkdownFile}
-          onOpenImage={handleInspectorOpenImage}
-          onMentionInChat={handleInspectorMentionInChat}
-          onStopWorker={handleInspectorStopWorker}
-          onLandTask={handleInspectorLandTask}
-          onSyncLandStatus={handleInspectorSyncLandStatus}
-          onForceMarkDone={handleInspectorForceMarkDone}
-          onResolveConflictWithAI={handleInspectorResolveConflictWithAI}
-          onCleanupWorktree={handleInspectorCleanupWorktree}
-          onGetSubagentDetail={handleInspectorGetSubagentDetail}
-          onCancelSubagent={handleInspectorCancelSubagent}
-        />
+        <Suspense fallback={null}>
+          <TaskInspectorModal
+            task={selectedTask}
+            project={selectedTaskProject}
+            projectColorHex={selectedTaskColor}
+            defaultIntegrationMode={snapshot.defaultIntegrationMode}
+            locale={uiLocale}
+            onClose={handleCloseTaskInspector}
+            onUpdateStatus={handleInspectorUpdateStatus}
+            onOpenPreviewUrl={handleInspectorOpenPreviewUrl}
+            onOpenPreviewUrlNewTab={handleInspectorOpenPreviewUrlNewTab}
+            onOpenMarkdownFile={handleInspectorOpenMarkdownFile}
+            onOpenImage={handleInspectorOpenImage}
+            onMentionInChat={handleInspectorMentionInChat}
+            onStopWorker={handleInspectorStopWorker}
+            onLandTask={handleInspectorLandTask}
+            onSyncLandStatus={handleInspectorSyncLandStatus}
+            onForceMarkDone={handleInspectorForceMarkDone}
+            onResolveConflictWithAI={handleInspectorResolveConflictWithAI}
+            onCleanupWorktree={handleInspectorCleanupWorktree}
+            onGetSubagentDetail={handleInspectorGetSubagentDetail}
+            onCancelSubagent={handleInspectorCancelSubagent}
+          />
+        </Suspense>
       )}
 
       {/* Conductor Settings & Usage Modal */}
       {settingsModalTab !== null && (
-        <SettingsModal
-          defaultIntegrationMode={snapshot.defaultIntegrationMode}
-          autoLandOnComplete={snapshot.autoLandOnComplete}
-          preferredLanguage={snapshot.preferredLanguage}
-          voiceReadbackEnabled={Boolean(snapshot.voiceReadbackEnabled)}
-          voiceAutoSend={voiceAutoSend}
-          remoteAccess={snapshot.remoteAccess}
-          tailnet={snapshot.tailnet}
-          locale={uiLocale}
-          projects={snapshot.projects}
-          initialTab={settingsModalTab}
-          usageRecords={snapshot.usageRecords ?? []}
-          usageBudgets={snapshot.usageBudgets}
-          providerQuotas={snapshot.providerQuotas}
-          subagentGuardrails={snapshot.subagentGuardrails}
-          onClearUsage={() => void window.conductor.clearUsageRecords()}
-          onUpdateUsageBudgets={(budgets) => void window.conductor.setUsageBudgets(budgets)}
-          onUpdateSubagentGuardrails={(patch) =>
-            void window.conductor.setSubagentGuardrails(patch)
-          }
-          onRefreshProviderQuotas={() => window.conductor.refreshProviderQuotas()}
-          onClose={() => setSettingsModalTab(null)}
-          onSetDefaultIntegrationMode={(mode) =>
-            void window.conductor.setDefaultIntegrationMode(mode)
-          }
-          onSetAutoLandOnComplete={(enabled) =>
-            void window.conductor.setAutoLandOnComplete(enabled)
-          }
-          onSetProjectIntegrationMode={(projectId, mode) =>
-            void window.conductor.setProjectIntegrationMode(projectId, mode)
-          }
-          onChangePreferredLanguage={(lang) =>
-            void window.conductor.setPreferredLanguage(lang)
-          }
-          onSetVoiceReadbackEnabled={(enabled) => {
-            if (!enabled) {
-              handleStopSpeaking();
-            }
-            void window.conductor.setVoiceReadbackEnabled(enabled);
-          }}
-          onSetVoiceAutoSend={updateVoiceAutoSend}
-          onSetRemoteAccessEnabled={(enabled) =>
-            void window.conductor.setRemoteAccessEnabled(enabled)
-          }
-          onSetRemoteAccessPort={(port) =>
-            void window.conductor.setRemoteAccessPort(port)
-          }
-          onRegenerateRemoteAccessToken={() =>
-            void window.conductor.regenerateRemoteAccessToken()
-          }
-          onRefreshRemoteAccessStatus={() =>
-            void window.conductor.refreshRemoteAccessStatus()
-          }
-          onSelectTailnetNode={handleSelectTailnetNode}
-          onUpsertTailnetNode={handleUpsertTailnetNode}
-          onRemoveTailnetNode={handleRemoveTailnetNode}
-          onCheckTailnetNodeHealth={handleCheckTailnetNodeHealth}
-          onCheckAllTailnetNodesHealth={handleCheckAllTailnetNodesHealth}
-          onDiscoverTailnetPeers={handleDiscoverTailnetPeers}
-          appUpdate={appUpdate}
-          onCheckForUpdates={handleCheckForUpdates}
-          onDownloadAndOpenUpdate={handleDownloadAndOpenUpdate}
-          onCancelUpdateDownload={handleCancelUpdateDownload}
-          onOpenDownloadedUpdate={handleOpenDownloadedUpdate}
-          onShowDownloadedUpdateInFolder={handleShowDownloadedUpdateInFolder}
-          onOpenUpdateReleasePage={handleOpenUpdateReleasePage}
-          onInstallAndRestartUpdate={handleInstallAndRestartUpdate}
-          onSetApplyUpdateOnQuit={handleSetApplyUpdateOnQuit}
-        />
+        <Suspense fallback={null}>
+          <SettingsModal
+            defaultIntegrationMode={snapshot.defaultIntegrationMode}
+            autoLandOnComplete={snapshot.autoLandOnComplete}
+            preferredLanguage={snapshot.preferredLanguage}
+            voiceReadbackEnabled={Boolean(snapshot.voiceReadbackEnabled)}
+            voiceAutoSend={voiceAutoSend}
+            remoteAccess={snapshot.remoteAccess}
+            tailnet={snapshot.tailnet}
+            locale={uiLocale}
+            projects={snapshot.projects}
+            initialTab={settingsModalTab}
+            usageRecords={snapshot.usageRecords ?? EMPTY_USAGE_RECORDS}
+            usageBudgets={snapshot.usageBudgets}
+            providerQuotas={snapshot.providerQuotas}
+            subagentGuardrails={snapshot.subagentGuardrails}
+            onClearUsage={handleClearUsage}
+            onUpdateUsageBudgets={handleUpdateUsageBudgets}
+            onUpdateSubagentGuardrails={handleUpdateSubagentGuardrails}
+            onRefreshProviderQuotas={handleRefreshProviderQuotas}
+            onClose={handleCloseSettingsModal}
+            onSetDefaultIntegrationMode={handleSetDefaultIntegrationMode}
+            onSetAutoLandOnComplete={handleSetAutoLandOnComplete}
+            onSetProjectIntegrationMode={handleSetProjectIntegrationMode}
+            onChangePreferredLanguage={handleChangePreferredLanguage}
+            onSetVoiceReadbackEnabled={handleSetVoiceReadbackEnabled}
+            onSetVoiceAutoSend={updateVoiceAutoSend}
+            onSetRemoteAccessEnabled={handleSetRemoteAccessEnabled}
+            onSetRemoteAccessPort={handleSetRemoteAccessPort}
+            onRegenerateRemoteAccessToken={handleRegenerateRemoteAccessToken}
+            onRefreshRemoteAccessStatus={handleRefreshRemoteAccessStatus}
+            onSelectTailnetNode={handleSelectTailnetNode}
+            onUpsertTailnetNode={handleUpsertTailnetNode}
+            onRemoveTailnetNode={handleRemoveTailnetNode}
+            onCheckTailnetNodeHealth={handleCheckTailnetNodeHealth}
+            onCheckAllTailnetNodesHealth={handleCheckAllTailnetNodesHealth}
+            onDiscoverTailnetPeers={handleDiscoverTailnetPeers}
+            appUpdate={appUpdate}
+            onCheckForUpdates={handleCheckForUpdates}
+            onDownloadAndOpenUpdate={handleDownloadAndOpenUpdate}
+            onCancelUpdateDownload={handleCancelUpdateDownload}
+            onOpenDownloadedUpdate={handleOpenDownloadedUpdate}
+            onShowDownloadedUpdateInFolder={handleShowDownloadedUpdateInFolder}
+            onOpenUpdateReleasePage={handleOpenUpdateReleasePage}
+            onInstallAndRestartUpdate={handleInstallAndRestartUpdate}
+            onSetApplyUpdateOnQuit={handleSetApplyUpdateOnQuit}
+          />
+        </Suspense>
       )}
       {/* Generic Inbox & Scheduled Agent Jobs Modal (automatically hides WebContentsView while open) */}
       {inboxModalTab !== null && (
-        <InboxModal
-          items={snapshot.inboxItems ?? []}
-          jobs={snapshot.scheduledJobs ?? []}
-          projects={snapshot.projects}
-          tasks={snapshot.tasks}
-          providers={snapshot.providers}
-          locale={uiLocale}
-          initialTab={inboxModalTab}
-          onClose={() => setInboxModalTab(null)}
-          onUpsertInboxItem={(input) => window.conductor.upsertInboxItem?.(input)}
-          onUpdateInboxItem={(itemId, patch) => window.conductor.updateInboxItem?.(itemId, patch)}
-          onDeleteInboxItem={(itemId) => window.conductor.deleteInboxItem?.(itemId)}
-          onConvertInboxItemToTask={(itemId, options) =>
-            window.conductor.convertInboxItemToTask?.(itemId, options)
-          }
-          onOpenExternalUrl={(url) => window.conductor.openExternalUrl?.(url)}
-          onOpenInAppBrowser={(url) => {
-            setInboxModalTab(null);
-            void handleOpenUrlInBrowser(url);
-          }}
-          onOpenTask={(taskId) => {
-            setInboxModalTab(null);
-            setSelectedTaskId(taskId);
-          }}
-          onUpsertScheduledJob={(input) => window.conductor.upsertScheduledJob?.(input)}
-          onDeleteScheduledJob={(jobId) => window.conductor.deleteScheduledJob?.(jobId)}
-          onToggleScheduledJob={(jobId, enabled) =>
-            window.conductor.toggleScheduledJob?.(jobId, enabled)
-          }
-          onRunScheduledJobNow={(jobId) => window.conductor.runScheduledJobNow?.(jobId)}
-          onCancelScheduledJob={(jobId) => window.conductor.cancelScheduledJob?.(jobId)}
-        />
+        <Suspense fallback={null}>
+          <InboxModal
+            items={snapshot.inboxItems ?? EMPTY_INBOX_ITEMS}
+            jobs={snapshot.scheduledJobs ?? EMPTY_SCHEDULED_JOBS}
+            projects={snapshot.projects}
+            tasks={snapshot.tasks}
+            providers={snapshot.providers}
+            locale={uiLocale}
+            initialTab={inboxModalTab}
+            onClose={handleCloseInboxModal}
+            onUpsertInboxItem={handleUpsertInboxItem}
+            onUpdateInboxItem={handleUpdateInboxItem}
+            onDeleteInboxItem={handleDeleteInboxItem}
+            onConvertInboxItemToTask={handleConvertInboxItemToTask}
+            onOpenExternalUrl={handleInboxOpenExternalUrl}
+            onOpenInAppBrowser={handleInboxOpenInAppBrowser}
+            onOpenTask={handleInboxOpenTask}
+            onUpsertScheduledJob={handleUpsertScheduledJob}
+            onDeleteScheduledJob={handleDeleteScheduledJob}
+            onToggleScheduledJob={handleToggleScheduledJob}
+            onRunScheduledJobNow={handleRunScheduledJobNow}
+            onCancelScheduledJob={handleCancelScheduledJob}
+          />
+        </Suspense>
       )}
       {/* Center Image Lightbox Modal (automatically hides WebContentsView while open) */}
       {lightboxImage && (
-        <ImageLightboxModal
-          image={lightboxImage.tab}
-          locale={uiLocale}
-          onClose={handleCloseLightbox}
-          onOpenInRightPane={handleOpenLightboxInRightPane}
-          onRetryLoad={handleRetryLightboxImage}
-          onImageLoadError={handleLightboxImageLoadError}
-          onOpenUrl={(url) => void handleOpenUrlInBrowser(url)}
-          onRevealInFinder={handleRevealInFinder}
-        />
+        <Suspense fallback={null}>
+          <ImageLightboxModal
+            image={lightboxImage.tab}
+            locale={uiLocale}
+            onClose={handleCloseLightbox}
+            onOpenInRightPane={handleOpenLightboxInRightPane}
+            onRetryLoad={handleRetryLightboxImage}
+            onImageLoadError={handleLightboxImageLoadError}
+            onOpenUrl={handleOpenRightPaneUrl}
+            onRevealInFinder={handleRevealInFinder}
+          />
+        </Suspense>
       )}
       </div>
     </LinkContextMenuProvider>

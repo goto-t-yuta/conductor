@@ -1,4 +1,5 @@
-import React, { useEffect, useRef, useState } from "react";
+/// <reference types="vite/client" />
+import React, { Suspense, useEffect, useMemo, useRef, useState } from "react";
 import {
   FileCode2,
   FileText,
@@ -15,6 +16,7 @@ import {
 } from "lucide-react";
 import type { ProjectFileEntry } from "../../shared/types.js";
 import { t, type UiLocale } from "../../shared/i18n.js";
+import { useDragResize } from "../hooks/useDragResize.js";
 import { hideBrowserBounds } from "../lib/browser-bounds-client.js";
 import { isMarkdownPathOrUrl } from "../lib/markdown-utils.js";
 import type {
@@ -22,14 +24,36 @@ import type {
   ProjectSwitcherItem,
   UnifiedRightPaneTab,
 } from "../lib/right-pane-tabs.js";
-import { CodeViewerPane } from "./CodeViewerPane.js";
-import { ImageViewerPane } from "./ImageViewerPane.js";
+import type { CodeViewerPaneProps } from "./CodeViewerPane.js";
+import type { ImageViewerPaneProps } from "./ImageViewerPane.js";
 import { InAppBrowserPane } from "./InAppBrowserPane.js";
 import type { MarkdownOpenedImage } from "./MarkdownView.js";
-import { MarkdownViewerPane } from "./MarkdownViewerPane.js";
+import type { MarkdownViewerPaneProps } from "./MarkdownViewerPane.js";
 import { ProjectFileTree } from "./ProjectFileTree.js";
 import { RightPaneProjectSwitcher } from "./RightPaneProjectSwitcher.js";
-import { TerminalPane } from "./TerminalPane.js";
+import type { TerminalPaneProps } from "./TerminalPane.js";
+
+// In Vite browser builds, `import.meta.env.SSR` is statically folded to `false`, so Rollup
+// strips the SSR branch and splits each pane (including TerminalPane + xterm.js) into its
+// own on-demand chunk. In Vitest Node SSR tests using synchronous `renderToStaticMarkup`,
+// `import.meta.env.SSR` is `true` so the module resolves synchronously before rendering.
+const TerminalPane: React.ComponentType<TerminalPaneProps> = import.meta.env.SSR
+  ? (await import("./TerminalPane.js")).TerminalPane
+  : React.lazy(() => import("./TerminalPane.js").then((m) => ({ default: m.TerminalPane })));
+
+const MarkdownViewerPane: React.ComponentType<MarkdownViewerPaneProps> = import.meta.env.SSR
+  ? (await import("./MarkdownViewerPane.js")).MarkdownViewerPane
+  : React.lazy(() =>
+      import("./MarkdownViewerPane.js").then((m) => ({ default: m.MarkdownViewerPane })),
+    );
+
+const CodeViewerPane: React.ComponentType<CodeViewerPaneProps> = import.meta.env.SSR
+  ? (await import("./CodeViewerPane.js")).CodeViewerPane
+  : React.lazy(() => import("./CodeViewerPane.js").then((m) => ({ default: m.CodeViewerPane })));
+
+const ImageViewerPane: React.ComponentType<ImageViewerPaneProps> = import.meta.env.SSR
+  ? (await import("./ImageViewerPane.js")).ImageViewerPane
+  : React.lazy(() => import("./ImageViewerPane.js").then((m) => ({ default: m.ImageViewerPane })));
 
 export interface UnifiedRightPaneProps {
   activeProjectItem: ProjectSwitcherItem;
@@ -153,8 +177,20 @@ export const UnifiedRightPane: React.FC<UnifiedRightPaneProps> = React.memo(({
   const [projectMenuOpen, setProjectMenuOpen] = useState(false);
   const [showFileTree, setShowFileTree] = useState(initialShowFileTree);
   const [fileTreeWidth, setFileTreeWidth] = useState(216);
+  const fileTreeWidthRef = useRef(fileTreeWidth);
+  fileTreeWidthRef.current = fileTreeWidth;
+  const fileTreeResizeStartWidthRef = useRef(fileTreeWidth);
   const [isDraggingOver, setIsDraggingOver] = useState(false);
   const dragDepthRef = useRef(0);
+
+  const terminalTabs = useMemo(
+    () =>
+      tabs.filter(
+        (tab): tab is Extract<UnifiedRightPaneTab, { kind: "terminal" }> =>
+          tab.kind === "terminal",
+      ),
+    [tabs],
+  );
 
   const effectiveHideNativeView = hideNativeView || projectMenuOpen || isDraggingOver;
 
@@ -167,22 +203,15 @@ export const UnifiedRightPane: React.FC<UnifiedRightPaneProps> = React.memo(({
           ? (activeTab.imageTab.imagePath ?? null)
           : null;
 
-  const startFileTreeResize = (e: React.MouseEvent) => {
-    e.preventDefault();
-    const startX = e.clientX;
-    const startW = fileTreeWidth;
-
-    const onMove = (ev: MouseEvent) => {
-      const dx = ev.clientX - startX;
-      setFileTreeWidth(Math.min(360, Math.max(150, startW + dx)));
-    };
-    const onUp = () => {
-      window.removeEventListener("mousemove", onMove);
-      window.removeEventListener("mouseup", onUp);
-    };
-    window.addEventListener("mousemove", onMove);
-    window.addEventListener("mouseup", onUp);
-  };
+  const startFileTreeResize = useDragResize({
+    axis: "x",
+    onStart: () => {
+      fileTreeResizeStartWidthRef.current = fileTreeWidthRef.current;
+    },
+    onResize: (dx) => {
+      setFileTreeWidth(Math.min(360, Math.max(150, fileTreeResizeStartWidthRef.current + dx)));
+    },
+  });
 
   const handleClosePanel = () => {
     hideBrowserBounds();
@@ -605,69 +634,74 @@ export const UnifiedRightPane: React.FC<UnifiedRightPaneProps> = React.memo(({
               onOpenExternal={onBrowserOpenExternal}
             />
           ) : activeTab.kind === "markdown" ? (
-            <MarkdownViewerPane
-              activeTab={activeTab.markdownTab}
-              recentFiles={projectRecentMdFiles}
-              autoReload={mdAutoReload}
-              isWatching={mdIsWatching}
-              justReloadedAt={mdJustReloadedAt}
-              pendingAnchor={mdPendingAnchor}
-              locale={locale}
-              onClearPendingAnchor={onClearMdPendingAnchor}
-              onToggleAutoReload={onToggleMdAutoReload}
-              onOpenDialog={onOpenMarkdownDialog}
-              onOpenFile={onOpenMarkdownFile}
-              onRefreshActive={onRefreshActiveMd}
-              onRemoveRecent={onRemoveRecentMd}
-              onOpenUrl={onOpenUrl}
-              onOpenUrlNewTab={onOpenUrlNewTab}
-              onOpenImage={onOpenMarkdownImage}
-              onAttachFileToChat={onAttachMdFileToChat}
-              onRevealInFinder={onRevealInFinder}
-              onDraftChange={onMarkdownDraftChange}
-              onSaveActive={onSaveActiveMd}
-              onDiscardActive={onDiscardActiveMd}
-              onReloadExternalChange={onReloadExternalMdChange}
-              onDismissExternalChange={onDismissExternalMdChange}
-              onChangeViewMode={onChangeMdViewMode}
-            />
+            <Suspense fallback={null}>
+              <MarkdownViewerPane
+                activeTab={activeTab.markdownTab}
+                recentFiles={projectRecentMdFiles}
+                autoReload={mdAutoReload}
+                isWatching={mdIsWatching}
+                justReloadedAt={mdJustReloadedAt}
+                pendingAnchor={mdPendingAnchor}
+                locale={locale}
+                onClearPendingAnchor={onClearMdPendingAnchor}
+                onToggleAutoReload={onToggleMdAutoReload}
+                onOpenDialog={onOpenMarkdownDialog}
+                onOpenFile={onOpenMarkdownFile}
+                onRefreshActive={onRefreshActiveMd}
+                onRemoveRecent={onRemoveRecentMd}
+                onOpenUrl={onOpenUrl}
+                onOpenUrlNewTab={onOpenUrlNewTab}
+                onOpenImage={onOpenMarkdownImage}
+                onAttachFileToChat={onAttachMdFileToChat}
+                onRevealInFinder={onRevealInFinder}
+                onDraftChange={onMarkdownDraftChange}
+                onSaveActive={onSaveActiveMd}
+                onDiscardActive={onDiscardActiveMd}
+                onReloadExternalChange={onReloadExternalMdChange}
+                onDismissExternalChange={onDismissExternalMdChange}
+                onChangeViewMode={onChangeMdViewMode}
+              />
+            </Suspense>
           ) : activeTab.kind === "code" ? (
-            <CodeViewerPane
-              activeTab={activeTab.codeTab}
-              locale={locale}
-              onRefreshActive={() => onRefreshActiveCode?.()}
-              onRevealInFinder={onRevealInFinder}
-              onAttachFileToChat={onAttachCodeFileToChat}
-            />
+            <Suspense fallback={null}>
+              <CodeViewerPane
+                activeTab={activeTab.codeTab}
+                locale={locale}
+                onRefreshActive={() => onRefreshActiveCode?.()}
+                onRevealInFinder={onRevealInFinder}
+                onAttachFileToChat={onAttachCodeFileToChat}
+              />
+            </Suspense>
           ) : activeTab.kind === "image" ? (
-            <ImageViewerPane
-              activeTab={activeTab.imageTab}
-              locale={locale}
-              onCloseActiveTab={() => onCloseTab(activeTab)}
-              onRetryLoadTab={onRetryImageTab}
-              onImageLoadError={onImageLoadError}
-              onOpenUrl={onOpenUrl}
-              onRevealInFinder={onRevealInFinder}
-            />
+            <Suspense fallback={null}>
+              <ImageViewerPane
+                activeTab={activeTab.imageTab}
+                locale={locale}
+                onCloseActiveTab={() => onCloseTab(activeTab)}
+                onRetryLoadTab={onRetryImageTab}
+                onImageLoadError={onImageLoadError}
+                onOpenUrl={onOpenUrl}
+                onRevealInFinder={onRevealInFinder}
+              />
+            </Suspense>
           ) : null}
 
           {/* Keep open terminal tabs in this project mounted so switching tabs preserves xterm state */}
-          {tabs
-            .filter(
-              (tab): tab is Extract<UnifiedRightPaneTab, { kind: "terminal" }> =>
-                tab.kind === "terminal",
-            )
-            .map((tab) => (
-              <TerminalPane
-                key={tab.terminalTab.id}
-                tab={tab.terminalTab}
-                isVisible={activeTab?.kind === "terminal" && activeTab.id === tab.id}
-                locale={locale}
-                onRestart={onRestartTerminalTab}
-                onNewTerminalTab={onNewTerminalTab}
-                onRevealInFinder={onRevealInFinder}
-              />
-            ))}
+          {terminalTabs.length > 0 && (
+            <Suspense fallback={null}>
+              {terminalTabs.map((tab) => (
+                <TerminalPane
+                  key={tab.terminalTab.id}
+                  tab={tab.terminalTab}
+                  isVisible={activeTab?.kind === "terminal" && activeTab.id === tab.id}
+                  locale={locale}
+                  onRestart={onRestartTerminalTab}
+                  onNewTerminalTab={onNewTerminalTab}
+                  onRevealInFinder={onRevealInFinder}
+                />
+              ))}
+            </Suspense>
+          )}
         </div>
       </div>
 

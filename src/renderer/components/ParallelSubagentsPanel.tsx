@@ -15,6 +15,7 @@ import {
   Zap,
 } from "lucide-react";
 import { t, type UiLocale } from "../../shared/i18n.js";
+import { formatAgentProviderLabel } from "../../shared/provider-labels.js";
 import type {
   SubagentRealtimeEvent,
   TaskSubagentDetail,
@@ -71,9 +72,7 @@ function formatSubagentStatusLabel(status: TaskSubagentStatus, locale: UiLocale)
 }
 
 function formatProviderLabel(provider: TaskSubagentRun["provider"]): string {
-  if (provider === "agy") return "AGY";
-  if (provider === "claude") return "Claude";
-  return "Codex";
+  return formatAgentProviderLabel(provider);
 }
 
 function getStatusVisuals(status: TaskSubagentStatus): {

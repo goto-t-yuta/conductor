@@ -6,11 +6,12 @@ import path from "node:path";
 import { Readable } from "node:stream";
 import type { VideoReadResult } from "../shared/types.js";
 import {
-  isLeadingSlashWindowsDrivePath,
-  parseFileUrlToLocalPath,
-  resolveExecutableInPath,
-  stripLeadingSlashBeforeWindowsDrive,
-} from "./platform.js";
+  inspectLocalTypedFile,
+  resolveLocalTypedPath,
+  type LocalFileErrorCode,
+  type ResolvedLocalPath,
+} from "./local-path-resolver.js";
+import { resolveExecutableInPath } from "./platform.js";
 
 export const CONDUCTOR_MEDIA_PROTOCOL = "conductor-media";
 export const CONDUCTOR_MEDIA_HOST = "local";
@@ -49,16 +50,9 @@ export function buildConductorMediaUrl(filePath: string): string {
   return `${CONDUCTOR_MEDIA_PROTOCOL}://${CONDUCTOR_MEDIA_HOST}/video?path=${encodeURIComponent(filePath)}`;
 }
 
-export type ResolvedVideoPath =
-  | { ok: true; filePath: string }
-  | { ok: false; error: string };
+export type ResolvedVideoPath = ResolvedLocalPath;
 
-export type LocalVideoErrorCode =
-  | "invalid"
-  | "not_found"
-  | "forbidden"
-  | "too_large"
-  | "io_error";
+export type LocalVideoErrorCode = LocalFileErrorCode;
 
 export type InspectedLocalVideo =
   | {
@@ -389,284 +383,39 @@ export async function ensureCompatMp4ForVideo(
   }
 }
 
-function expandHomePath(rawPath: string): string {
-  if (rawPath === "~") {
-    return os.homedir();
-  }
-  if (rawPath.startsWith("~/") || rawPath.startsWith("~\\")) {
-    return path.join(os.homedir(), rawPath.slice(2));
-  }
-  return rawPath;
-}
-
-function resolveBaseDirectory(baseFilePath?: string): string | null {
-  const trimmed = baseFilePath?.trim();
-  if (!trimmed || trimmed.includes("\0")) return null;
-  let candidate: string;
-  if (/^file:\/\//i.test(trimmed)) {
-    const parsed = parseFileUrlToLocalPath(trimmed);
-    if (!parsed) return null;
-    candidate = path.resolve(parsed.filePath);
-  } else {
-    const expanded = expandHomePath(stripLeadingSlashBeforeWindowsDrive(trimmed));
-    if (!path.isAbsolute(expanded)) return null;
-    candidate = path.resolve(expanded);
-  }
-  try {
-    if (fs.statSync(candidate).isDirectory()) {
-      return candidate;
-    }
-  } catch {
-    // Non-existent path: treat as a file path and use its parent directory
-  }
-  return path.dirname(candidate);
-}
-
-function stripQueryAndHashIfNotLiteral(rawPath: string, baseDir: string | null): string {
-  const normalized = stripLeadingSlashBeforeWindowsDrive(rawPath);
-  const queryIdx = normalized.indexOf("?");
-  const hashIdx = normalized.indexOf("#");
-  const cutIndices = [queryIdx, hashIdx].filter((idx) => idx > 0);
-  if (cutIndices.length === 0) {
-    return normalized;
-  }
-
-  const expanded = expandHomePath(normalized);
-  const literalCandidate = path.isAbsolute(expanded)
-    ? path.resolve(expanded)
-    : baseDir
-      ? path.resolve(baseDir, expanded)
-      : null;
-
-  if (literalCandidate && fs.existsSync(literalCandidate)) {
-    return normalized;
-  }
-
-  return normalized.slice(0, Math.min(...cutIndices));
-}
-
-function resolveCandidatePath(rawPath: string, baseDir: string | null): string | null {
-  const expanded = expandHomePath(stripLeadingSlashBeforeWindowsDrive(rawPath));
-  if (path.isAbsolute(expanded)) {
-    return path.resolve(expanded);
-  }
-  if (baseDir) {
-    return path.resolve(baseDir, expanded);
-  }
-  return null;
-}
-
-function findGitRoot(startDir: string): string | null {
-  let current = path.resolve(startDir);
-  while (true) {
-    if (fs.existsSync(path.join(current, ".git"))) {
-      return current;
-    }
-    const parent = path.dirname(current);
-    if (parent === current) {
-      return null;
-    }
-    current = parent;
-  }
-}
-
-function resolveRepoRootFallback(rawInput: string, baseFilePath?: string): string | null {
-  const trimmed = rawInput.trim();
-  if (
-    !trimmed.startsWith("/") ||
-    trimmed.startsWith("//") ||
-    /^file:\/\//i.test(trimmed) ||
-    isLeadingSlashWindowsDrivePath(trimmed)
-  ) {
-    return null;
-  }
-  const baseDir = resolveBaseDirectory(baseFilePath);
-  if (!baseDir) return null;
-
-  const cleaned = stripQueryAndHashIfNotLiteral(trimmed, baseDir);
-  const relSegment = cleaned.replace(/^\/+/, "");
-  if (!relSegment) return null;
-
-  const candidateRoots: string[] = [];
-  const gitRoot = findGitRoot(baseDir);
-  if (gitRoot) candidateRoots.push(gitRoot);
-  if (!candidateRoots.includes(baseDir)) candidateRoots.push(baseDir);
-
-  for (const root of candidateRoots) {
-    const literalCandidate = path.resolve(root, relSegment);
-    let candidate = literalCandidate;
-    if (relSegment.includes("%") && !fs.existsSync(literalCandidate)) {
-      try {
-        const decoded = decodeURIComponent(relSegment);
-        if (!decoded.includes("\0")) {
-          candidate = path.resolve(root, decoded);
-        }
-      } catch {
-        // keep literal candidate
-      }
-    }
-    const relFromRoot = path.relative(root, candidate);
-    if (relFromRoot.startsWith("..") || path.isAbsolute(relFromRoot)) {
-      continue;
-    }
-    if (isAllowedVideoExtension(candidate) && fs.existsSync(candidate)) {
-      return candidate;
-    }
-  }
-  return null;
-}
-
 export function resolveLocalVideoPath(
   input: string,
   baseFilePath?: string,
 ): ResolvedVideoPath {
-  const trimmed = input.trim();
-  if (!trimmed) {
-    return { ok: false, error: "動画ファイルパスが空です。" };
-  }
-  if (trimmed.includes("\0")) {
-    return { ok: false, error: "不正なファイルパスです。" };
-  }
-
-  const baseDir = resolveBaseDirectory(baseFilePath);
-  let resolved: string | null = null;
-
-  if (/^file:\/\//i.test(trimmed)) {
-    const parsed = parseFileUrlToLocalPath(trimmed);
-    if (!parsed) {
-      return { ok: false, error: `file:// URL を解析できません: ${trimmed}` };
-    }
-    resolved = path.resolve(parsed.filePath);
-  } else {
-    const cleaned = stripQueryAndHashIfNotLiteral(trimmed, baseDir);
-    const literalResolved = resolveCandidatePath(cleaned, baseDir);
-    if (!literalResolved) {
-      return { ok: false, error: "絶対パスまたは file:// URL を指定してください。" };
-    }
-
-    if (cleaned.includes("%") && !fs.existsSync(literalResolved)) {
-      let decoded: string | null = null;
-      try {
-        decoded = decodeURIComponent(cleaned);
-      } catch {
-        decoded = null;
-      }
-      if (decoded !== null) {
-        if (decoded.includes("\0")) {
-          return { ok: false, error: "不正なファイルパスです。" };
-        }
-        const decodedResolved = resolveCandidatePath(decoded, baseDir);
-        resolved = decodedResolved ?? literalResolved;
-      } else {
-        resolved = literalResolved;
-      }
-    } else {
-      resolved = literalResolved;
-    }
-  }
-
-  if (!isAllowedVideoExtension(resolved)) {
-    return {
-      ok: false,
-      error: `対応していない動画形式です: ${path.basename(resolved)}`,
-    };
-  }
-
-  return { ok: true, filePath: resolved };
+  return resolveLocalTypedPath(input, {
+    baseFilePath,
+    emptyPathError: "動画ファイルパスが空です。",
+    isAllowedPath: isAllowedVideoExtension,
+    unsupportedFormatError: (filePath) =>
+      `対応していない動画形式です: ${path.basename(filePath)}`,
+  });
 }
 
 export function inspectLocalVideoFile(
   input: string,
   baseFilePath?: string,
 ): InspectedLocalVideo {
-  const resolved = resolveLocalVideoPath(input, baseFilePath);
-  if (!resolved.ok) {
-    return { ok: false, filePath: input, error: resolved.error, errorCode: "invalid" };
-  }
-
-  let targetPath = resolved.filePath;
-  let realPath: string;
-  try {
-    realPath = fs.realpathSync(targetPath);
-  } catch (err) {
-    const code = (err as NodeJS.ErrnoException)?.code;
-    if (code === "ENOENT") {
-      const repoFallback = resolveRepoRootFallback(input, baseFilePath);
-      if (repoFallback) {
-        targetPath = repoFallback;
-        try {
-          realPath = fs.realpathSync(targetPath);
-        } catch (fallbackErr) {
-          const fallbackCode = (fallbackErr as NodeJS.ErrnoException)?.code;
-          return {
-            ok: false,
-            filePath: targetPath,
-            error: `動画ファイルにアクセスできません: ${(fallbackErr as Error).message}`,
-            errorCode: fallbackCode === "EACCES" || fallbackCode === "EPERM" ? "forbidden" : "io_error",
-          };
-        }
-      } else {
-        return {
-          ok: false,
-          filePath: targetPath,
-          error: "動画ファイルが見つかりません。",
-          errorCode: "not_found",
-        };
-      }
-    } else {
-      return {
-        ok: false,
-        filePath: targetPath,
-        error: `動画ファイルにアクセスできません: ${(err as Error).message}`,
-        errorCode: code === "EACCES" || code === "EPERM" ? "forbidden" : "io_error",
-      };
-    }
-  }
-
-  // Defense in depth: block symlinks pointing to non-video files
-  const mimeType = getMimeTypeForVideoPath(realPath);
-  const playbackContentType = getPlaybackContentTypeForVideoPath(realPath);
-  if (!mimeType || !playbackContentType) {
-    return {
-      ok: false,
-      filePath: targetPath,
-      error: "リンク先が動画ファイルではないため読み込みを拒否しました。",
-      errorCode: "forbidden",
-    };
-  }
-
-  let stat: fs.Stats;
-  try {
-    stat = fs.statSync(realPath);
-  } catch (err) {
-    const code = (err as NodeJS.ErrnoException)?.code;
-    return {
-      ok: false,
-      filePath: targetPath,
-      error: `動画情報を取得できません: ${(err as Error).message}`,
-      errorCode: code === "EACCES" || code === "EPERM" ? "forbidden" : "io_error",
-    };
-  }
-
-  if (!stat.isFile()) {
-    return {
-      ok: false,
-      filePath: targetPath,
-      error: "指定されたパスは通常ファイルではありません。",
-      errorCode: "invalid",
-    };
-  }
-
-  return {
-    ok: true,
-    filePath: targetPath,
-    realPath,
-    fileName: path.basename(targetPath),
-    mimeType,
-    playbackContentType,
-    sizeBytes: stat.size,
-    mtimeMs: stat.mtimeMs,
-  };
+  return inspectLocalTypedFile(input, {
+    baseFilePath,
+    emptyPathError: "動画ファイルパスが空です。",
+    notFoundError: "動画ファイルが見つかりません。",
+    accessErrorPrefix: "動画ファイルにアクセスできません",
+    statErrorPrefix: "動画情報を取得できません",
+    invalidSymlinkError: "リンク先が動画ファイルではないため読み込みを拒否しました。",
+    isAllowedPath: isAllowedVideoExtension,
+    unsupportedFormatError: (filePath) =>
+      `対応していない動画形式です: ${path.basename(filePath)}`,
+    extractMeta: (realPath) => {
+      const mimeType = getMimeTypeForVideoPath(realPath);
+      const playbackContentType = getPlaybackContentTypeForVideoPath(realPath);
+      return mimeType && playbackContentType ? { mimeType, playbackContentType } : null;
+    },
+  });
 }
 
 export function readLocalVideoFile(

@@ -70,14 +70,19 @@ function parseIsoMs(iso: string | undefined | null): number {
   return Number.isNaN(parsed) ? 0 : parsed;
 }
 
-function sha256(content: string): string {
-  return crypto.createHash("sha256").update(content, "utf8").digest("hex");
+function sha256(content: string | Buffer): string {
+  return typeof content === "string"
+    ? crypto.createHash("sha256").update(content, "utf8").digest("hex")
+    : crypto.createHash("sha256").update(content).digest("hex");
+}
+
+function formatStatSig(stat: fs.Stats): string {
+  return `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`;
 }
 
 function readFileStatSig(filePath: string): string | null {
   try {
-    const stat = fs.statSync(filePath);
-    return `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`;
+    return formatStatSig(fs.statSync(filePath));
   } catch {
     return null;
   }
@@ -709,8 +714,15 @@ export class StateStore {
     contentHash: string;
     statSig: string | null;
   } {
-    const raw = fs.readFileSync(filePath, "utf8");
-    const statSig = readFileStatSig(filePath);
+    const fd = fs.openSync(filePath, "r");
+    let raw: string;
+    let statSig: string | null = null;
+    try {
+      statSig = formatStatSig(fs.fstatSync(fd));
+      raw = fs.readFileSync(fd, "utf8");
+    } finally {
+      fs.closeSync(fd);
+    }
     const parsed = this.parseRawState(raw);
     return {
       ...parsed,
@@ -827,10 +839,11 @@ export class StateStore {
    * `load()` or `save()`. Returns `null` on the hot path when unchanged.
    */
   public loadIfExternallyChanged(): PersistedState | null {
-    if (!this.hasExternalChange()) {
+    const currentSig = readFileStatSig(this.stateFile);
+    if (currentSig === null) {
       return null;
     }
-    if (!fs.existsSync(this.stateFile)) {
+    if (this.hasSyncedWithDisk && currentSig === this.lastKnownStatSig) {
       return null;
     }
     try {
@@ -847,16 +860,16 @@ export class StateStore {
   }
 
   load(): PersistedState {
-    const primaryExists = fs.existsSync(this.stateFile);
-    if (primaryExists) {
-      try {
-        const { state, needsSave, contentHash, statSig } = this.parseStateFile(this.stateFile);
-        this.recordKnownDiskState(state.stateRevision ?? 0, statSig, contentHash);
-        if (needsSave) {
-          return this.save(state).state;
-        }
-        return state;
-      } catch {
+    try {
+      const { state, needsSave, contentHash, statSig } = this.parseStateFile(this.stateFile);
+      this.recordKnownDiskState(state.stateRevision ?? 0, statSig, contentHash);
+      if (needsSave) {
+        return this.save(state).state;
+      }
+      return state;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | null)?.code;
+      if (code !== "ENOENT") {
         // Preserve the unreadable state file before falling back to backup so user history is never silently lost
         try {
           const corruptPath = `${this.stateFile}.corrupt.${Date.now()}`;
@@ -867,14 +880,12 @@ export class StateStore {
       }
     }
 
-    if (fs.existsSync(this.backupStateFile)) {
-      try {
-        const { state } = this.parseStateFile(this.backupStateFile);
-        this.recordKnownDiskState(state.stateRevision ?? 0, null, null);
-        return this.save(state).state;
-      } catch {
-        // fall through to default state
-      }
+    try {
+      const { state } = this.parseStateFile(this.backupStateFile);
+      this.recordKnownDiskState(state.stateRevision ?? 0, null, null);
+      return this.save(state).state;
+    } catch {
+      // fall through to default state
     }
 
     this.recordKnownDiskState(0, null, null);
@@ -947,13 +958,13 @@ export class StateStore {
       };
 
       const tmp = `${this.stateFile}.${process.pid}.${crypto.randomUUID()}.tmp`;
-      const serialized = JSON.stringify(finalState, null, 2);
-      const contentHash = sha256(serialized);
+      const serializedBuf = Buffer.from(JSON.stringify(finalState), "utf8");
+      const contentHash = sha256(serializedBuf);
 
       try {
         const fd = fs.openSync(tmp, "w", 0o600);
         try {
-          fs.writeFileSync(fd, serialized, "utf8");
+          fs.writeFileSync(fd, serializedBuf);
           try {
             fs.fsyncSync(fd);
           } catch {
@@ -963,7 +974,7 @@ export class StateStore {
           fs.closeSync(fd);
         }
 
-        if (diskHasValidPrimary && fs.existsSync(this.stateFile)) {
+        if (diskHasValidPrimary) {
           try {
             fs.copyFileSync(this.stateFile, this.backupStateFile);
           } catch {
@@ -1004,9 +1015,7 @@ export class StateStore {
         };
       } catch (err) {
         try {
-          if (fs.existsSync(tmp)) {
-            fs.unlinkSync(tmp);
-          }
+          fs.unlinkSync(tmp);
         } catch {
           // ignore cleanup errors
         }

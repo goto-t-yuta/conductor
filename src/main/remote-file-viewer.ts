@@ -7,6 +7,16 @@ import {
   MAX_TEXT_FILE_BYTES,
 } from "../shared/file-tree.js";
 import { getMimeTypeForImagePath } from "./image-viewer.js";
+import {
+  expandLocalHomePath,
+  findGitRoot,
+  resolveBaseDirectory,
+  resolveCandidatePath,
+  resolveRepoRootCandidate,
+  safeRealpath,
+  tryDecodePercentPath,
+  type LocalFileErrorCode,
+} from "./local-path-resolver.js";
 import { isAllowedMarkdownExtension } from "./markdown-viewer.js";
 import { getMimeTypeForVideoPath } from "./media-viewer.js";
 import {
@@ -84,12 +94,7 @@ function getMimeTypeForRawAsset(filePath: string): string {
   return RAW_ASSET_MIME_BY_EXT[ext] ?? "application/octet-stream";
 }
 
-export type RemoteFileErrorCode =
-  | "invalid"
-  | "not_found"
-  | "forbidden"
-  | "too_large"
-  | "io_error";
+export type RemoteFileErrorCode = LocalFileErrorCode;
 
 export type RemoteFileKind = "markdown" | "code" | "image" | "video" | "binary";
 
@@ -156,60 +161,8 @@ const SENSITIVE_HOME_SUBDIRS = [
   path.join("AppData", "Local", "Microsoft", "Vault"),
 ];
 
-function expandHomePath(rawPath: string, homeDir: string): string {
-  if (rawPath === "~") return homeDir;
-  if (rawPath.startsWith("~/") || rawPath.startsWith("~\\")) {
-    return path.join(homeDir, rawPath.slice(2));
-  }
-  return rawPath;
-}
-
 function isWithinDirectory(targetPath: string, rootDir: string): boolean {
   return isWithinDirectoryCrossPlatform(targetPath, rootDir);
-}
-
-function safeRealpath(candidate: string): string | null {
-  try {
-    return fs.realpathSync(candidate);
-  } catch {
-    return null;
-  }
-}
-
-function findGitRoot(startDir: string): string | null {
-  let current = path.resolve(startDir);
-  while (true) {
-    if (fs.existsSync(path.join(current, ".git"))) {
-      return current;
-    }
-    const parent = path.dirname(current);
-    if (parent === current) return null;
-    current = parent;
-  }
-}
-
-function resolveBaseDirectory(baseFilePath: string | undefined, homeDir: string): string | null {
-  const trimmed = baseFilePath?.trim();
-  if (!trimmed || trimmed.includes("\0")) return null;
-  let candidate: string;
-  if (/^file:\/\//i.test(trimmed)) {
-    const parsed = parseFileUrlToLocalPath(trimmed);
-    if (!parsed) return null;
-    candidate = path.resolve(parsed.filePath);
-  } else {
-    const expanded = expandHomePath(stripLeadingSlashBeforeWindowsDrive(trimmed), homeDir);
-    if (!path.isAbsolute(expanded)) return null;
-    candidate = path.resolve(expanded);
-  }
-
-  try {
-    if (fs.statSync(candidate).isDirectory()) {
-      return candidate;
-    }
-  } catch {
-    // Non-existent path (e.g. virtual /repo/__task_report__.md): use parent directory
-  }
-  return path.dirname(candidate);
 }
 
 export function parseLineRangeHash(hash: string | null | undefined): RemoteFileLineRange {
@@ -269,12 +222,7 @@ function extractPathAndFragment(
   const hashIdx = normalizedInput.indexOf("#");
   const queryIdx = normalizedInput.indexOf("?");
   if (hashIdx > 0 || queryIdx > 0) {
-    const expandedLiteral = expandHomePath(normalizedInput, homeDir);
-    const literalCandidate = path.isAbsolute(expandedLiteral)
-      ? path.resolve(expandedLiteral)
-      : baseDir
-        ? path.resolve(baseDir, expandedLiteral)
-        : null;
+    const literalCandidate = resolveCandidatePath(normalizedInput, baseDir, homeDir);
     if (!literalCandidate || !fs.existsSync(literalCandidate)) {
       if (hashIdx > 0) {
         lineRange = parseLineRangeHash(normalizedInput.slice(hashIdx + 1));
@@ -291,12 +239,7 @@ function extractPathAndFragment(
   const colonLineMatch = /^(.+?):(\d+)(?::(\d+))?$/.exec(pathPart);
   if (colonLineMatch && lineRange.startLine === null) {
     const withoutColon = colonLineMatch[1];
-    const expandedLiteral = expandHomePath(pathPart, homeDir);
-    const literalCandidate = path.isAbsolute(expandedLiteral)
-      ? path.resolve(expandedLiteral)
-      : baseDir
-        ? path.resolve(baseDir, expandedLiteral)
-        : null;
+    const literalCandidate = resolveCandidatePath(pathPart, baseDir, homeDir);
     if (!literalCandidate || !fs.existsSync(literalCandidate)) {
       const lineNum = Number.parseInt(colonLineMatch[2], 10);
       if (Number.isFinite(lineNum) && lineNum > 0) {
@@ -326,7 +269,7 @@ function collectAllowedRealRoots(options: InspectRemoteFileOptions, homeDir: str
   const addRoot = (raw: string | undefined | null) => {
     const trimmed = raw?.trim();
     if (!trimmed) return;
-    const expanded = expandHomePath(trimmed, homeDir);
+    const expanded = expandLocalHomePath(trimmed, homeDir);
     if (!path.isAbsolute(expanded)) return;
     const resolved = path.resolve(expanded);
     const real = safeRealpath(resolved) ?? resolved;
@@ -345,21 +288,25 @@ function collectAllowedRealRoots(options: InspectRemoteFileOptions, homeDir: str
   return Array.from(roots);
 }
 
-function tryDecodePercentPath(candidate: string): string | null {
-  if (!candidate.includes("%")) return null;
-  try {
-    const decoded = decodeURIComponent(candidate);
-    if (decoded.includes("\0")) return null;
-    return decoded;
-  } catch {
-    return null;
-  }
-}
+type GuardedRemoteFileResolution =
+  | {
+      ok: true;
+      targetPath: string;
+      realPath: string;
+      stat: fs.Stats;
+      lineRange: RemoteFileLineRange;
+    }
+  | {
+      ok: false;
+      filePath: string;
+      error: string;
+      errorCode: RemoteFileErrorCode;
+    };
 
-export function inspectAndReadRemoteFile(
+function resolveGuardedRemoteFile(
   rawInput: string,
-  options: InspectRemoteFileOptions = {},
-): RemoteFileReadResult {
+  options: InspectRemoteFileOptions,
+): GuardedRemoteFileResolution {
   const homeDir = path.resolve(options.homeDir ?? os.homedir());
   const tmpDir = path.resolve(options.tmpDir ?? os.tmpdir());
   const baseDir = resolveBaseDirectory(options.baseFilePath, homeDir);
@@ -370,7 +317,7 @@ export function inspectAndReadRemoteFile(
   }
 
   const { pathPart, isFileUrl, lineRange } = parsed;
-  const expanded = expandHomePath(pathPart, homeDir);
+  const expanded = expandLocalHomePath(pathPart, homeDir);
   const isAbsoluteInput = isFileUrl || path.isAbsolute(expanded);
 
   let targetPath: string;
@@ -397,17 +344,9 @@ export function inspectAndReadRemoteFile(
       !isLeadingSlashWindowsDrivePath(pathPart) &&
       baseDir
     ) {
-      const relSegment = pathPart.replace(/^\/+/, "");
-      const candidateRoots: string[] = [];
-      const gitRoot = findGitRoot(baseDir);
-      if (gitRoot) candidateRoots.push(gitRoot);
-      if (!candidateRoots.includes(baseDir)) candidateRoots.push(baseDir);
-      for (const root of candidateRoots) {
-        const repoCandidate = path.resolve(root, relSegment);
-        if (isWithinDirectory(repoCandidate, root) && fs.existsSync(repoCandidate)) {
-          candidate = repoCandidate;
-          break;
-        }
+      const repoCandidate = resolveRepoRootCandidate(pathPart, baseDir, { decodePercent: false });
+      if (repoCandidate) {
+        candidate = repoCandidate;
       }
     }
     targetPath = candidate;
@@ -510,8 +449,7 @@ export function inspectAndReadRemoteFile(
   }
 
   const allowedRealRoots = collectAllowedRealRoots(options, homeDir, tmpDir);
-  const withinAllowedRoot = allowedRealRoots.some((root) => isWithinDirectory(realPath, root));
-  if (!withinAllowedRoot) {
+  if (!allowedRealRoots.some((root) => isWithinDirectory(realPath, root))) {
     return {
       ok: false,
       filePath: targetPath,
@@ -541,6 +479,19 @@ export function inspectAndReadRemoteFile(
       errorCode: "invalid",
     };
   }
+
+  return { ok: true, targetPath, realPath, stat, lineRange };
+}
+
+export function inspectAndReadRemoteFile(
+  rawInput: string,
+  options: InspectRemoteFileOptions = {},
+): RemoteFileReadResult {
+  const guarded = resolveGuardedRemoteFile(rawInput, options);
+  if (!guarded.ok) {
+    return guarded;
+  }
+  const { targetPath, realPath, stat, lineRange } = guarded;
 
   const fileName = path.basename(targetPath);
 
@@ -685,181 +636,11 @@ export function inspectRemoteRawFile(
   rawInput: string,
   options: InspectRemoteFileOptions = {},
 ): RemoteRawAssetResult {
-  const homeDir = path.resolve(options.homeDir ?? os.homedir());
-  const tmpDir = path.resolve(options.tmpDir ?? os.tmpdir());
-  const baseDir = resolveBaseDirectory(options.baseFilePath, homeDir);
-
-  const parsed = extractPathAndFragment(rawInput, baseDir, homeDir);
-  if (!parsed.ok) {
-    return { ok: false, filePath: rawInput, error: parsed.error, errorCode: "invalid" };
+  const guarded = resolveGuardedRemoteFile(rawInput, options);
+  if (!guarded.ok) {
+    return guarded;
   }
-
-  const { pathPart, isFileUrl } = parsed;
-  const expanded = expandHomePath(pathPart, homeDir);
-  const isAbsoluteInput = isFileUrl || path.isAbsolute(expanded);
-
-  let targetPath: string;
-  let relativeBoundaryRoots: string[] | null = null;
-
-  if (isAbsoluteInput) {
-    let candidate = path.resolve(expanded);
-    if (!isFileUrl && !fs.existsSync(candidate)) {
-      const decodedRaw = tryDecodePercentPath(expanded);
-      const decoded = decodedRaw ? stripLeadingSlashBeforeWindowsDrive(decodedRaw) : null;
-      if (decoded && path.isAbsolute(decoded)) {
-        const decodedCandidate = path.resolve(decoded);
-        if (fs.existsSync(decodedCandidate)) {
-          candidate = decodedCandidate;
-        }
-      }
-    }
-    if (
-      !isFileUrl &&
-      !fs.existsSync(candidate) &&
-      pathPart.startsWith("/") &&
-      !pathPart.startsWith("//") &&
-      !isLeadingSlashWindowsDrivePath(pathPart) &&
-      baseDir
-    ) {
-      const relSegment = pathPart.replace(/^\/+/, "");
-      const candidateRoots: string[] = [];
-      const gitRoot = findGitRoot(baseDir);
-      if (gitRoot) candidateRoots.push(gitRoot);
-      if (!candidateRoots.includes(baseDir)) candidateRoots.push(baseDir);
-      for (const root of candidateRoots) {
-        const repoCandidate = path.resolve(root, relSegment);
-        if (isWithinDirectory(repoCandidate, root) && fs.existsSync(repoCandidate)) {
-          candidate = repoCandidate;
-          break;
-        }
-      }
-    }
-    targetPath = candidate;
-  } else {
-    if (!baseDir) {
-      return {
-        ok: false,
-        filePath: rawInput,
-        error: "相対ファイルパスを解決するための基準ディレクトリがありません。",
-        errorCode: "invalid",
-      };
-    }
-
-    const gitRoot = findGitRoot(baseDir);
-    const boundaryRoots: string[] = [];
-    if (gitRoot) boundaryRoots.push(safeRealpath(gitRoot) ?? gitRoot);
-    const realBaseDir = safeRealpath(baseDir) ?? baseDir;
-    if (!boundaryRoots.includes(realBaseDir)) boundaryRoots.push(realBaseDir);
-    relativeBoundaryRoots = boundaryRoots;
-
-    let candidate = path.resolve(baseDir, expanded);
-    if (!fs.existsSync(candidate)) {
-      const decoded = tryDecodePercentPath(expanded);
-      if (decoded) {
-        const decodedCandidate = path.resolve(baseDir, decoded);
-        if (fs.existsSync(decodedCandidate)) {
-          candidate = decodedCandidate;
-        }
-      }
-    }
-    if (!fs.existsSync(candidate) && gitRoot && gitRoot !== baseDir) {
-      const gitCandidate = path.resolve(gitRoot, expanded);
-      if (isWithinDirectory(gitCandidate, gitRoot) && fs.existsSync(gitCandidate)) {
-        candidate = gitCandidate;
-      }
-    }
-
-    const lexicalWithinBoundary =
-      isWithinDirectory(candidate, baseDir) ||
-      (gitRoot !== null && isWithinDirectory(candidate, gitRoot));
-    if (!lexicalWithinBoundary) {
-      return {
-        ok: false,
-        filePath: candidate,
-        error: "基準ディレクトリ外のパスにはアクセスできません。",
-        errorCode: "forbidden",
-      };
-    }
-
-    targetPath = candidate;
-  }
-
-  let realPath: string;
-  try {
-    realPath = fs.realpathSync(targetPath);
-  } catch (err) {
-    const code = (err as NodeJS.ErrnoException)?.code;
-    if (code === "ENOENT") {
-      return {
-        ok: false,
-        filePath: targetPath,
-        error: "ファイルが見つかりません。",
-        errorCode: "not_found",
-      };
-    }
-    return {
-      ok: false,
-      filePath: targetPath,
-      error: `ファイルにアクセスできません: ${(err as Error).message}`,
-      errorCode: code === "EACCES" || code === "EPERM" ? "forbidden" : "io_error",
-    };
-  }
-
-  if (relativeBoundaryRoots) {
-    const withinRelativeBoundary = relativeBoundaryRoots.some((root) =>
-      isWithinDirectory(realPath, root),
-    );
-    if (!withinRelativeBoundary) {
-      return {
-        ok: false,
-        filePath: targetPath,
-        error: "基準ディレクトリ外のリンク先ファイルにはアクセスできません。",
-        errorCode: "forbidden",
-      };
-    }
-  }
-
-  const realHomeDir = safeRealpath(homeDir) ?? homeDir;
-  if (isInsideSensitiveHomeDir(realPath, realHomeDir)) {
-    return {
-      ok: false,
-      filePath: targetPath,
-      error: "セキュリティ保護対象ディレクトリのファイルは閲覧できません。",
-      errorCode: "forbidden",
-    };
-  }
-
-  const allowedRealRoots = collectAllowedRealRoots(options, homeDir, tmpDir);
-  if (!allowedRealRoots.some((root) => isWithinDirectory(realPath, root))) {
-    return {
-      ok: false,
-      filePath: targetPath,
-      error: "許可されたディレクトリ外のファイルにはアクセスできません。",
-      errorCode: "forbidden",
-    };
-  }
-
-  let stat: fs.Stats;
-  try {
-    stat = fs.statSync(realPath);
-  } catch (err) {
-    const code = (err as NodeJS.ErrnoException)?.code;
-    return {
-      ok: false,
-      filePath: targetPath,
-      error: `ファイル情報を取得できません: ${(err as Error).message}`,
-      errorCode: code === "EACCES" || code === "EPERM" ? "forbidden" : "io_error",
-    };
-  }
-
-  if (!stat.isFile()) {
-    return {
-      ok: false,
-      filePath: targetPath,
-      error: "指定されたパスは通常のファイルではありません。",
-      errorCode: "invalid",
-    };
-  }
+  const { targetPath, realPath, stat } = guarded;
 
   return {
     ok: true,

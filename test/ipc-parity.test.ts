@@ -26,6 +26,16 @@ function parseSourceFile(relPath: string): ts.SourceFile {
   return ts.createSourceFile(fullPath, content, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
 }
 
+function listMainIpcModulePaths(): string[] {
+  const ipcDir = path.join(repoRoot, "src/main/ipc");
+  if (!fs.existsSync(ipcDir)) return [];
+  return fs
+    .readdirSync(ipcDir, { withFileTypes: true })
+    .filter((entry) => entry.isFile() && entry.name.endsWith(".ts"))
+    .map((entry) => path.posix.join("src/main/ipc", entry.name))
+    .sort();
+}
+
 function resolveChannelExpr(expr: ts.Expression | undefined, sf: ts.SourceFile): string | null {
   if (!expr) return null;
   if (ts.isStringLiteral(expr) || ts.isNoSubstitutionTemplateLiteral(expr)) {
@@ -98,23 +108,33 @@ describe("IPC handler registration & preload channel parity", () => {
     }
   });
 
-  it("maintains 100% channel parity between src/preload/index.ts and src/main/index.ts with no duplicates", () => {
+  it("maintains 100% channel parity between src/preload/index.ts and main IPC modules with no duplicates", () => {
     const mainSf = parseSourceFile("src/main/index.ts");
+    const appMenuSf = parseSourceFile("src/main/app-menu.ts");
+    const ipcModulePaths = listMainIpcModulePaths();
+    expect(ipcModulePaths.length).toBeGreaterThan(0);
+    const ipcModuleSfs = ipcModulePaths.map((relPath) => parseSourceFile(relPath));
     const preloadSf = parseSourceFile("src/preload/index.ts");
 
-    // Direct ipcMain.handle(...) registrations in src/main/index.ts
-    const directMainHandles = collectCallChannels(mainSf, (callee) => callee === "ipcMain.handle");
+    // Collect ipcMain.handle(...) registrations across src/main/index.ts and src/main/ipc/*.ts
+    const directMainHandles = [mainSf, ...ipcModuleSfs].flatMap((sf) =>
+      collectCallChannels(sf, (callee) => callee === "ipcMain.handle"),
+    );
 
-    // Verify registerProjectFileTreeIpcHandlers(ipcMain) is invoked inside registerIpcHandlers()
-    let callsFileTreeRegistration = false;
+    // Verify all domain IPC registrars & file-tree registrar are invoked inside registerIpcHandlers()
+    const requiredRegistrations = [
+      "registerConductorCoreIpcHandlers(ipcMain",
+      "registerChatAndVoiceIpcHandlers(ipcMain",
+      "registerTaskAndInboxIpcHandlers(ipcMain",
+      "registerWorkspaceToolsIpcHandlers(ipcMain",
+      "registerProjectFileTreeIpcHandlers(ipcMain)",
+    ];
+    let registerIpcBody = "";
     let registerIpcCalledBeforeCreateWindow = false;
 
     const visitMain = (node: ts.Node): void => {
       if (ts.isFunctionDeclaration(node) && node.name?.text === "registerIpcHandlers") {
-        const bodyText = node.getText(mainSf);
-        if (bodyText.includes("registerProjectFileTreeIpcHandlers(ipcMain)")) {
-          callsFileTreeRegistration = true;
-        }
+        registerIpcBody = node.getText(mainSf);
       }
       if (
         ts.isCallExpression(node) &&
@@ -130,7 +150,9 @@ describe("IPC handler registration & preload channel parity", () => {
     };
     visitMain(mainSf);
 
-    expect(callsFileTreeRegistration).toBe(true);
+    for (const registrationCall of requiredRegistrations) {
+      expect(registerIpcBody).toContain(registrationCall);
+    }
     expect(registerIpcCalledBeforeCreateWindow).toBe(true);
 
     // Collect runtime-registered file-tree channels from registerProjectFileTreeIpcHandlers
@@ -203,7 +225,12 @@ describe("IPC handler registration & preload channel parity", () => {
 
     // Main -> Renderer push event channel parity
     const mainEvents = new Set(
-      collectCallChannels(mainSf, (callee) => callee === "sendToRenderer"),
+      [mainSf, appMenuSf, ...ipcModuleSfs].flatMap((sf) =>
+        collectCallChannels(
+          sf,
+          (callee) => callee === "sendToRenderer" || callee.endsWith(".sendToRenderer"),
+        ),
+      ),
     );
     const preloadOnEvents = new Set(
       collectCallChannels(preloadSf, (callee) => callee === "ipcRenderer.on"),

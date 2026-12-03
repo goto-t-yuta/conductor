@@ -73,6 +73,16 @@ export function createInitialChatScrollState(): ChatScrollState {
   };
 }
 
+export function readScrollMetrics(
+  el: Readonly<ScrollMetrics>,
+): ScrollMetrics {
+  return {
+    scrollTop: el.scrollTop,
+    scrollHeight: el.scrollHeight,
+    clientHeight: el.clientHeight,
+  };
+}
+
 export function getDistanceFromBottom(metrics: ScrollMetrics): number {
   return Math.max(0, metrics.scrollHeight - metrics.scrollTop - metrics.clientHeight);
 }
@@ -88,14 +98,16 @@ export function isContainerScrollable(metrics: ScrollMetrics): boolean {
   return metrics.scrollHeight - metrics.clientHeight > 1;
 }
 
-function areToolChipsEqual(
+function areScrollableToolChipsEqual(
   a: readonly ScrollableToolChip[],
   b: readonly ScrollableToolChip[],
 ): boolean {
+  if (a === b) return true;
   if (a.length !== b.length) return false;
   for (let i = 0; i < a.length; i += 1) {
     const ca = a[i];
     const cb = b[i];
+    if (ca === cb) continue;
     if (
       ca.id !== cb.id ||
       ca.label !== cb.label ||
@@ -112,11 +124,12 @@ function didMessageRenderChange(
   prev: ScrollableChatMessage,
   next: ScrollableChatMessage,
 ): boolean {
+  if (prev === next) return false;
   return (
     prev.text !== next.text ||
     (prev.reasoningSummary ?? "") !== (next.reasoningSummary ?? "") ||
     prev.isStreaming !== next.isStreaming ||
-    !areToolChipsEqual(prev.toolChips, next.toolChips)
+    !areScrollableToolChipsEqual(prev.toolChips, next.toolChips)
   );
 }
 
@@ -130,6 +143,10 @@ export function classifyMessagesUpdate(
 
   if (prevMessages === null) {
     return "initial";
+  }
+
+  if (prevMessages === nextMessages) {
+    return "unchanged";
   }
 
   const prevById = new Map<string, ScrollableChatMessage>();

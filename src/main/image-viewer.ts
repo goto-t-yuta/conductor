@@ -1,12 +1,12 @@
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import type { ImageReadResult } from "../shared/types.js";
 import {
-  isLeadingSlashWindowsDrivePath,
-  parseFileUrlToLocalPath,
-  stripLeadingSlashBeforeWindowsDrive,
-} from "./platform.js";
+  inspectLocalTypedFile,
+  resolveLocalTypedPath,
+  type LocalFileErrorCode,
+  type ResolvedLocalPath,
+} from "./local-path-resolver.js";
 
 export const IMAGE_MIME_BY_EXTENSION: Record<string, string> = {
   ".png": "image/png",
@@ -34,16 +34,9 @@ export function isAllowedImageExtension(filePath: string): boolean {
   return getMimeTypeForImagePath(filePath) !== null;
 }
 
-export type ResolvedImagePath =
-  | { ok: true; filePath: string }
-  | { ok: false; error: string };
+export type ResolvedImagePath = ResolvedLocalPath;
 
-export type LocalImageErrorCode =
-  | "invalid"
-  | "not_found"
-  | "forbidden"
-  | "too_large"
-  | "io_error";
+export type LocalImageErrorCode = LocalFileErrorCode;
 
 export type InspectedLocalImage =
   | {
@@ -62,283 +55,38 @@ export type InspectedLocalImage =
       errorCode: LocalImageErrorCode;
     };
 
-function expandHomePath(rawPath: string): string {
-  if (rawPath === "~") {
-    return os.homedir();
-  }
-  if (rawPath.startsWith("~/") || rawPath.startsWith("~\\")) {
-    return path.join(os.homedir(), rawPath.slice(2));
-  }
-  return rawPath;
-}
-
-function resolveBaseDirectory(baseFilePath?: string): string | null {
-  const trimmed = baseFilePath?.trim();
-  if (!trimmed || trimmed.includes("\0")) return null;
-  let candidate: string;
-  if (/^file:\/\//i.test(trimmed)) {
-    const parsed = parseFileUrlToLocalPath(trimmed);
-    if (!parsed) return null;
-    candidate = path.resolve(parsed.filePath);
-  } else {
-    const expanded = expandHomePath(stripLeadingSlashBeforeWindowsDrive(trimmed));
-    if (!path.isAbsolute(expanded)) return null;
-    candidate = path.resolve(expanded);
-  }
-  try {
-    if (fs.statSync(candidate).isDirectory()) {
-      return candidate;
-    }
-  } catch {
-    // Non-existent path: treat as a file path and use its parent directory
-  }
-  return path.dirname(candidate);
-}
-
-function stripQueryAndHashIfNotLiteral(rawPath: string, baseDir: string | null): string {
-  const normalized = stripLeadingSlashBeforeWindowsDrive(rawPath);
-  const queryIdx = normalized.indexOf("?");
-  const hashIdx = normalized.indexOf("#");
-  const cutIndices = [queryIdx, hashIdx].filter((idx) => idx > 0);
-  if (cutIndices.length === 0) {
-    return normalized;
-  }
-
-  const expanded = expandHomePath(normalized);
-  const literalCandidate = path.isAbsolute(expanded)
-    ? path.resolve(expanded)
-    : baseDir
-      ? path.resolve(baseDir, expanded)
-      : null;
-
-  if (literalCandidate && fs.existsSync(literalCandidate)) {
-    return normalized;
-  }
-
-  return normalized.slice(0, Math.min(...cutIndices));
-}
-
-function resolveCandidatePath(rawPath: string, baseDir: string | null): string | null {
-  const expanded = expandHomePath(stripLeadingSlashBeforeWindowsDrive(rawPath));
-  if (path.isAbsolute(expanded)) {
-    return path.resolve(expanded);
-  }
-  if (baseDir) {
-    return path.resolve(baseDir, expanded);
-  }
-  return null;
-}
-
-function findGitRoot(startDir: string): string | null {
-  let current = path.resolve(startDir);
-  while (true) {
-    if (fs.existsSync(path.join(current, ".git"))) {
-      return current;
-    }
-    const parent = path.dirname(current);
-    if (parent === current) {
-      return null;
-    }
-    current = parent;
-  }
-}
-
-function resolveRepoRootFallback(rawInput: string, baseFilePath?: string): string | null {
-  const trimmed = rawInput.trim();
-  if (
-    !trimmed.startsWith("/") ||
-    trimmed.startsWith("//") ||
-    /^file:\/\//i.test(trimmed) ||
-    isLeadingSlashWindowsDrivePath(trimmed)
-  ) {
-    return null;
-  }
-  const baseDir = resolveBaseDirectory(baseFilePath);
-  if (!baseDir) return null;
-
-  const cleaned = stripQueryAndHashIfNotLiteral(trimmed, baseDir);
-  const relSegment = cleaned.replace(/^\/+/, "");
-  if (!relSegment) return null;
-
-  const candidateRoots: string[] = [];
-  const gitRoot = findGitRoot(baseDir);
-  if (gitRoot) candidateRoots.push(gitRoot);
-  if (!candidateRoots.includes(baseDir)) candidateRoots.push(baseDir);
-
-  for (const root of candidateRoots) {
-    const literalCandidate = path.resolve(root, relSegment);
-    let candidate = literalCandidate;
-    if (relSegment.includes("%") && !fs.existsSync(literalCandidate)) {
-      try {
-        const decoded = decodeURIComponent(relSegment);
-        if (!decoded.includes("\0")) {
-          candidate = path.resolve(root, decoded);
-        }
-      } catch {
-        // keep literal candidate
-      }
-    }
-    const relFromRoot = path.relative(root, candidate);
-    if (relFromRoot.startsWith("..") || path.isAbsolute(relFromRoot)) {
-      continue;
-    }
-    if (isAllowedImageExtension(candidate) && fs.existsSync(candidate)) {
-      return candidate;
-    }
-  }
-  return null;
-}
-
 export function resolveLocalImagePath(
   input: string,
   baseFilePath?: string,
 ): ResolvedImagePath {
-  const trimmed = input.trim();
-  if (!trimmed) {
-    return { ok: false, error: "画像ファイルパスが空です。" };
-  }
-  if (trimmed.includes("\0")) {
-    return { ok: false, error: "不正なファイルパスです。" };
-  }
-
-  const baseDir = resolveBaseDirectory(baseFilePath);
-  let resolved: string | null = null;
-
-  if (/^file:\/\//i.test(trimmed)) {
-    const parsed = parseFileUrlToLocalPath(trimmed);
-    if (!parsed) {
-      return { ok: false, error: `file:// URL を解析できません: ${trimmed}` };
-    }
-    resolved = path.resolve(parsed.filePath);
-  } else {
-    const cleaned = stripQueryAndHashIfNotLiteral(trimmed, baseDir);
-    const literalResolved = resolveCandidatePath(cleaned, baseDir);
-    if (!literalResolved) {
-      return { ok: false, error: "絶対パスまたは file:// URL を指定してください。" };
-    }
-
-    if (cleaned.includes("%") && !fs.existsSync(literalResolved)) {
-      let decoded: string | null = null;
-      try {
-        decoded = decodeURIComponent(cleaned);
-      } catch {
-        decoded = null;
-      }
-      if (decoded !== null) {
-        if (decoded.includes("\0")) {
-          return { ok: false, error: "不正なファイルパスです。" };
-        }
-        const decodedResolved = resolveCandidatePath(decoded, baseDir);
-        resolved = decodedResolved ?? literalResolved;
-      } else {
-        resolved = literalResolved;
-      }
-    } else {
-      resolved = literalResolved;
-    }
-  }
-
-  if (!isAllowedImageExtension(resolved)) {
-    return {
-      ok: false,
-      error: `対応していない画像形式です: ${path.basename(resolved)}`,
-    };
-  }
-
-  return { ok: true, filePath: resolved };
+  return resolveLocalTypedPath(input, {
+    baseFilePath,
+    emptyPathError: "画像ファイルパスが空です。",
+    isAllowedPath: isAllowedImageExtension,
+    unsupportedFormatError: (filePath) =>
+      `対応していない画像形式です: ${path.basename(filePath)}`,
+  });
 }
 
 export function inspectLocalImageFile(
   input: string,
   baseFilePath?: string,
 ): InspectedLocalImage {
-  const resolved = resolveLocalImagePath(input, baseFilePath);
-  if (!resolved.ok) {
-    return { ok: false, filePath: input, error: resolved.error, errorCode: "invalid" };
-  }
-
-  let targetPath = resolved.filePath;
-
-  let realPath: string;
-  try {
-    realPath = fs.realpathSync(targetPath);
-  } catch (err) {
-    const code = (err as NodeJS.ErrnoException)?.code;
-    if (code === "ENOENT") {
-      const repoFallback = resolveRepoRootFallback(input, baseFilePath);
-      if (repoFallback) {
-        targetPath = repoFallback;
-        try {
-          realPath = fs.realpathSync(targetPath);
-        } catch (fallbackErr) {
-          const fallbackCode = (fallbackErr as NodeJS.ErrnoException)?.code;
-          return {
-            ok: false,
-            filePath: targetPath,
-            error: `画像ファイルにアクセスできません: ${(fallbackErr as Error).message}`,
-            errorCode: fallbackCode === "EACCES" || fallbackCode === "EPERM" ? "forbidden" : "io_error",
-          };
-        }
-      } else {
-        return {
-          ok: false,
-          filePath: targetPath,
-          error: "画像ファイルが見つかりません。",
-          errorCode: "not_found",
-        };
-      }
-    } else {
-      return {
-        ok: false,
-        filePath: targetPath,
-        error: `画像ファイルにアクセスできません: ${(err as Error).message}`,
-        errorCode: code === "EACCES" || code === "EPERM" ? "forbidden" : "io_error",
-      };
-    }
-  }
-
-  // Defense in depth: block symlinks pointing to non-image files
-  const mimeType = getMimeTypeForImagePath(realPath);
-  if (!mimeType) {
-    return {
-      ok: false,
-      filePath: targetPath,
-      error: "リンク先が画像ファイルではないため読み込みを拒否しました。",
-      errorCode: "forbidden",
-    };
-  }
-
-  let stat: fs.Stats;
-  try {
-    stat = fs.statSync(realPath);
-  } catch (err) {
-    const code = (err as NodeJS.ErrnoException)?.code;
-    return {
-      ok: false,
-      filePath: targetPath,
-      error: `画像情報を取得できません: ${(err as Error).message}`,
-      errorCode: code === "EACCES" || code === "EPERM" ? "forbidden" : "io_error",
-    };
-  }
-
-  if (!stat.isFile()) {
-    return {
-      ok: false,
-      filePath: targetPath,
-      error: "指定されたパスは通常ファイルではありません。",
-      errorCode: "invalid",
-    };
-  }
-
-  return {
-    ok: true,
-    filePath: targetPath,
-    realPath,
-    fileName: path.basename(targetPath),
-    mimeType,
-    sizeBytes: stat.size,
-    mtimeMs: stat.mtimeMs,
-  };
+  return inspectLocalTypedFile(input, {
+    baseFilePath,
+    emptyPathError: "画像ファイルパスが空です。",
+    notFoundError: "画像ファイルが見つかりません。",
+    accessErrorPrefix: "画像ファイルにアクセスできません",
+    statErrorPrefix: "画像情報を取得できません",
+    invalidSymlinkError: "リンク先が画像ファイルではないため読み込みを拒否しました。",
+    isAllowedPath: isAllowedImageExtension,
+    unsupportedFormatError: (filePath) =>
+      `対応していない画像形式です: ${path.basename(filePath)}`,
+    extractMeta: (realPath) => {
+      const mimeType = getMimeTypeForImagePath(realPath);
+      return mimeType ? { mimeType } : null;
+    },
+  });
 }
 
 export function readLocalImageFile(

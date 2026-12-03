@@ -307,6 +307,7 @@ function areSubagentsEqual(
     if (
       x.id !== y.id ||
       x.parentTaskId !== y.parentTaskId ||
+      x.depth !== y.depth ||
       x.role !== y.role ||
       x.title !== y.title ||
       x.status !== y.status ||
@@ -735,6 +736,36 @@ function reconcileKeyedArray<T extends { id: string }>(
 ): T[] {
   if (prev === next) return prev;
   if (prev.length === 0 && next.length === 0) return prev;
+
+  // Fast path: when prev and next have the exact same length and IDs in identical order,
+  // avoid allocating Maps or result arrays unless at least one item actually changed.
+  // Because `prev` is already deduplicated, exact index-by-index ID equality guarantees
+  // `next` has no duplicate IDs either.
+  if (prev.length === next.length) {
+    let sameOrder = true;
+    let result: T[] | null = null;
+    for (let i = 0; i < next.length; i += 1) {
+      const prevItem = prev[i];
+      const nextItem = next[i];
+      if (prevItem.id !== nextItem.id) {
+        sameOrder = false;
+        break;
+      }
+      if (prevItem === nextItem || isEqual(prevItem, nextItem)) {
+        if (result !== null) {
+          result[i] = prevItem;
+        }
+      } else {
+        if (result === null) {
+          result = prev.slice();
+        }
+        result[i] = nextItem;
+      }
+    }
+    if (sameOrder) {
+      return result ?? prev;
+    }
+  }
 
   // Defensively deduplicate incoming items with identical IDs (keeping the latest entry)
   // so React keys never collide or glitch in chat/task lists.
