@@ -239,13 +239,6 @@ export const UI_STRINGS = {
     "chat.composerPlaceholder":
       "複数プロジェクトへの指示や質問を入力…（@ でプロジェクト/タスクを指定・応答中でも連投OK）",
     "chat.attachImage": "画像を添付",
-    "chat.screenshotBtn": "スクショ",
-    "chat.screenshotTitle": "右ブラウザのスクショを添付 (⌘⇧S)",
-    "chat.elementPickerBtn": "要素選択",
-    "chat.elementPickerTitle": "右ブラウザ上の要素を選択してチャットへ送る (⌘⇧P)",
-    "chat.attachUrlTitle": "現在のブラウザURLを添付",
-    "chat.errorsCountBtn": "エラー ({count})",
-    "chat.attachErrorsTitle": "右ブラウザのコンソール/通信エラーをチャットへ添付",
     "chat.sendTitle": "送信 (Enter) — 連投OK",
     "chat.welcomeHeading": "1つのチャットで、すべてのプロジェクトを動かす",
     "chat.welcomeSubtitle":
@@ -1299,13 +1292,6 @@ export const UI_STRINGS = {
     "chat.composerPlaceholder":
       "Ask a question or give instructions across projects… (@ to mention project/task · non-blocking)",
     "chat.attachImage": "Attach image",
-    "chat.screenshotBtn": "Screenshot",
-    "chat.screenshotTitle": "Attach browser screenshot (⌘⇧S)",
-    "chat.elementPickerBtn": "Pick Element",
-    "chat.elementPickerTitle": "Pick a page element to attach to chat (⌘⇧P)",
-    "chat.attachUrlTitle": "Attach current browser URL",
-    "chat.errorsCountBtn": "Errors ({count})",
-    "chat.attachErrorsTitle": "Attach browser console & network errors to chat",
     "chat.sendTitle": "Send (Enter) — non-blocking",
     "chat.welcomeHeading": "Orchestrate all your projects from one chat",
     "chat.welcomeSubtitle":

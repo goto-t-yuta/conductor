@@ -144,14 +144,12 @@ function makeSnapshot(overrides: Partial<AppSnapshot> = {}): AppSnapshot {
 
 function renderComposer(options: {
   snapshot?: Partial<AppSnapshot>;
-  isBrowserTabActive?: boolean;
 }): string {
   return renderToStaticMarkup(
     <UnifiedChat
       snapshot={makeSnapshot(options.snapshot)}
       composerText=""
       attachments={[]}
-      isBrowserTabActive={options.isBrowserTabActive}
       onComposerTextChange={vi.fn()}
       onRemoveAttachment={vi.fn()}
       onAddAttachment={vi.fn()}
@@ -168,10 +166,6 @@ function renderComposer(options: {
       onOpenUrl={vi.fn()}
       onOpenMarkdownFile={vi.fn()}
       onOpenTask={vi.fn()}
-      onToggleElementPicker={vi.fn()}
-      onCaptureScreenshot={vi.fn()}
-      onAttachCurrentUrl={vi.fn()}
-      onAttachConsoleErrors={vi.fn()}
       onPickLocalImages={vi.fn()}
       onPasteImage={vi.fn()}
       onReconnect={vi.fn()}
@@ -195,77 +189,36 @@ describe("isRightPaneBrowserTabActive helper", () => {
   });
 });
 
-describe("UnifiedChat composer browser-only button contextual visibility", () => {
-  it("hides all browser-only buttons when isBrowserTabActive is false while keeping image upload visible", () => {
-    const html = renderComposer({
+describe("UnifiedChat composer browser-action removal", () => {
+  it("omits all browser-only buttons from composer regardless of browser pane state while keeping image upload visible", () => {
+    const htmlClosed = renderComposer({
       snapshot: {
         showBrowserPane: false,
         browserTabs: [BROWSER_TAB_WITH_ERRORS],
         activeBrowserTabId: BROWSER_TAB_WITH_ERRORS.id,
       },
-      isBrowserTabActive: false,
     });
 
-    // Image file upload stays available regardless of browser state
-    expect(html).toContain('data-testid="composer-attach-image-btn"');
-    expect(html).toContain('title="画像を添付"');
+    const htmlOpenWithErrors = renderComposer({
+      snapshot: {
+        showBrowserPane: true,
+        browserTabs: [BROWSER_TAB_WITH_ERRORS],
+        activeBrowserTabId: BROWSER_TAB_WITH_ERRORS.id,
+        isPickingElement: true,
+      },
+    });
 
-    // Browser-only actions are completely hidden
-    expect(html).not.toContain('data-testid="composer-screenshot-btn"');
-    expect(html).not.toContain('data-testid="composer-element-picker-btn"');
-    expect(html).not.toContain('data-testid="composer-attach-url-btn"');
-    expect(html).not.toContain('data-testid="composer-attach-errors-btn"');
-  });
-
-  it("hides browser-only buttons when right pane is open on Markdown, Code, or Image tabs", () => {
-    for (const activeTab of [MARKDOWN_UNIFIED_TAB, CODE_UNIFIED_TAB, IMAGE_UNIFIED_TAB, null]) {
-      const html = renderComposer({
-        snapshot: {
-          showBrowserPane: true,
-          browserTabs: [BROWSER_TAB_WITH_ERRORS],
-          activeBrowserTabId: BROWSER_TAB_WITH_ERRORS.id,
-        },
-        isBrowserTabActive: isRightPaneBrowserTabActive(true, activeTab),
-      });
-
+    for (const html of [htmlClosed, htmlOpenWithErrors]) {
+      // Image file upload stays available in the composer
       expect(html).toContain('data-testid="composer-attach-image-btn"');
+      expect(html).toContain('title="画像を添付"');
+
+      // Browser-specific actions live exclusively in the browser pane toolbar
       expect(html).not.toContain('data-testid="composer-screenshot-btn"');
       expect(html).not.toContain('data-testid="composer-element-picker-btn"');
       expect(html).not.toContain('data-testid="composer-attach-url-btn"');
       expect(html).not.toContain('data-testid="composer-attach-errors-btn"');
     }
-  });
-
-  it("shows browser-only buttons when a browser tab is active in the open right pane", () => {
-    const htmlNoErrors = renderComposer({
-      snapshot: {
-        showBrowserPane: true,
-        browserTabs: [SAMPLE_BROWSER_TAB],
-        activeBrowserTabId: SAMPLE_BROWSER_TAB.id,
-      },
-      isBrowserTabActive: isRightPaneBrowserTabActive(true, BROWSER_UNIFIED_TAB),
-    });
-
-    expect(htmlNoErrors).toContain('data-testid="composer-attach-image-btn"');
-    expect(htmlNoErrors).toContain('data-testid="composer-screenshot-btn"');
-    expect(htmlNoErrors).toContain("スクショ");
-    expect(htmlNoErrors).toContain('data-testid="composer-element-picker-btn"');
-    expect(htmlNoErrors).toContain("要素選択");
-    expect(htmlNoErrors).toContain('data-testid="composer-attach-url-btn"');
-    expect(htmlNoErrors).toContain("URL");
-    expect(htmlNoErrors).not.toContain('data-testid="composer-attach-errors-btn"');
-
-    const htmlWithErrors = renderComposer({
-      snapshot: {
-        showBrowserPane: true,
-        browserTabs: [BROWSER_TAB_WITH_ERRORS],
-        activeBrowserTabId: BROWSER_TAB_WITH_ERRORS.id,
-      },
-      isBrowserTabActive: isRightPaneBrowserTabActive(true, BROWSER_UNIFIED_TAB),
-    });
-
-    expect(htmlWithErrors).toContain('data-testid="composer-attach-errors-btn"');
-    expect(htmlWithErrors).toContain("エラー (3)");
   });
 });
 

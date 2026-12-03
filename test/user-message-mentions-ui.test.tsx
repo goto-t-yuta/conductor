@@ -136,10 +136,6 @@ function renderUnifiedChat(messages: ChatMessage[], snapshotOverride?: AppSnapsh
       onOpenMarkdownFile={vi.fn()}
       onOpenImageAttachment={vi.fn()}
       onOpenTask={vi.fn()}
-      onToggleElementPicker={vi.fn()}
-      onCaptureScreenshot={vi.fn()}
-      onAttachCurrentUrl={vi.fn()}
-      onAttachConsoleErrors={vi.fn()}
       onPickLocalImages={vi.fn()}
       onPasteImage={vi.fn()}
       onReconnect={vi.fn()}

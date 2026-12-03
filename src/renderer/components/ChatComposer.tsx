@@ -2,10 +2,7 @@ import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useSta
 import {
   AlertTriangle,
   ArrowUp,
-  Camera,
-  Crosshair,
   Image as ImageIcon,
-  Link2,
   Mic,
   MicOff,
   Paperclip,
@@ -74,9 +71,6 @@ export interface ChatComposerProps {
   tasks: AgentTask[];
   locale: UiLocale;
   preferredLanguage?: PreferredLanguage;
-  isBrowserTabActive: boolean;
-  isPickingElement: boolean;
-  browserErrorCount: number;
   voiceAutoSend: boolean;
   chatUsage?: ChatSessionUsageSummary;
   onOpenUsage?: () => void;
@@ -93,10 +87,6 @@ export interface ChatComposerProps {
       draftMentions?: ExplicitMentionTarget[];
     },
   ) => void;
-  onToggleElementPicker: () => void;
-  onCaptureScreenshot: () => void;
-  onAttachCurrentUrl: () => void;
-  onAttachConsoleErrors: () => void;
   onPickLocalImages: () => void;
   onPasteImage: (base64: string) => void;
   onStopSpeaking?: () => void;
@@ -112,9 +102,6 @@ export const ChatComposer: React.FC<ChatComposerProps> = React.memo(({
   tasks,
   locale,
   preferredLanguage = "auto",
-  isBrowserTabActive,
-  isPickingElement,
-  browserErrorCount,
   voiceAutoSend,
   chatUsage,
   onOpenUsage,
@@ -124,10 +111,6 @@ export const ChatComposer: React.FC<ChatComposerProps> = React.memo(({
   onRemoveAttachment,
   onSend,
   onOpenImageAttachment,
-  onToggleElementPicker,
-  onCaptureScreenshot,
-  onAttachCurrentUrl,
-  onAttachConsoleErrors,
   onPickLocalImages,
   onPasteImage,
   onStopSpeaking,
@@ -950,70 +933,6 @@ export const ChatComposer: React.FC<ChatComposerProps> = React.memo(({
             >
               <Paperclip className="w-4 h-4" />
             </button>
-
-            {isBrowserTabActive && (
-              <>
-                <button
-                  type="button"
-                  data-testid="composer-screenshot-btn"
-                  onClick={onCaptureScreenshot}
-                  title={t(locale, "chat.screenshotTitle")}
-                  aria-label={t(locale, "chat.screenshotTitle")}
-                  className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11.5px] text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-100 hover:bg-zinc-200/60 dark:hover:bg-zinc-800 transition-colors cursor-pointer whitespace-nowrap shrink-0"
-                >
-                  <Camera className="w-3.5 h-3.5 shrink-0" />
-                  <span className="hidden @[480px]:inline">
-                    {t(locale, "chat.screenshotBtn")}
-                  </span>
-                </button>
-
-                <button
-                  type="button"
-                  data-testid="composer-element-picker-btn"
-                  onClick={onToggleElementPicker}
-                  title={t(locale, "chat.elementPickerTitle")}
-                  aria-label={t(locale, "chat.elementPickerTitle")}
-                  className={`inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11.5px] transition-colors cursor-pointer whitespace-nowrap shrink-0 ${
-                    isPickingElement
-                      ? "bg-indigo-500 text-white"
-                      : "text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-100 hover:bg-zinc-200/60 dark:hover:bg-zinc-800"
-                  }`}
-                >
-                  <Crosshair className="w-3.5 h-3.5 shrink-0" />
-                  <span className="hidden @[480px]:inline">
-                    {t(locale, "chat.elementPickerBtn")}
-                  </span>
-                </button>
-
-                <button
-                  type="button"
-                  data-testid="composer-attach-url-btn"
-                  onClick={onAttachCurrentUrl}
-                  title={t(locale, "chat.attachUrlTitle")}
-                  aria-label={t(locale, "chat.attachUrlTitle")}
-                  className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11.5px] text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-100 hover:bg-zinc-200/60 dark:hover:bg-zinc-800 transition-colors cursor-pointer whitespace-nowrap shrink-0"
-                >
-                  <Link2 className="w-3.5 h-3.5 shrink-0" />
-                  <span className="hidden @[480px]:inline">URL</span>
-                </button>
-
-                {browserErrorCount > 0 && (
-                  <button
-                    type="button"
-                    data-testid="composer-attach-errors-btn"
-                    onClick={onAttachConsoleErrors}
-                    title={t(locale, "chat.attachErrorsTitle")}
-                    aria-label={t(locale, "chat.attachErrorsTitle")}
-                    className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11.5px] font-medium bg-rose-500/15 text-rose-600 dark:text-rose-400 hover:bg-rose-500/25 transition-colors cursor-pointer whitespace-nowrap shrink-0"
-                  >
-                    <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
-                    <span>
-                      {t(locale, "chat.errorsCountBtn", { count: browserErrorCount })}
-                    </span>
-                  </button>
-                )}
-              </>
-            )}
           </div>
 
           <div className="flex items-center gap-1.5 shrink-0 ml-auto">
