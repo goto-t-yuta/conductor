@@ -16,10 +16,8 @@ import {
   stripLeadingSlashBeforeWindowsDrive,
 } from "./platform.js";
 
-export const MAX_REMOTE_TEXT_FILE_SCAN_BYTES = 5 * 1024 * 1024; // 5 MB max file read for preview (truncated to MAX_TEXT_FILE_BYTES)
-export const MAX_REMOTE_TEXT_PREVIEW_BYTES = MAX_TEXT_FILE_BYTES; // 512 KB
-export const MAX_REMOTE_HTML_PREVIEW_BYTES = MAX_REMOTE_TEXT_FILE_SCAN_BYTES; // 5 MB for self-contained HTML reports
-export const MAX_REMOTE_RAW_ASSET_BYTES = 10 * 1024 * 1024; // 10 MB for relative HTML preview subresources
+export const MAX_REMOTE_TEXT_PREVIEW_BYTES = MAX_TEXT_FILE_BYTES; // 512 KB snippet cap for JSON text preview
+const BINARY_PROBE_BYTES = 8 * 1024; // 8 KB probe for binary detection without reading huge files
 
 export function isHtmlFilePath(filePath: string): boolean {
   const ext = path.extname(filePath).toLowerCase();
@@ -118,6 +116,7 @@ export type RemoteFileReadResult =
       endLine?: number | null;
       hash?: string | null;
       mediaUrl?: string;
+      rawUrl?: string;
     }
   | {
       ok: false;
@@ -125,6 +124,8 @@ export type RemoteFileReadResult =
       error: string;
       errorCode: RemoteFileErrorCode;
     };
+
+export type RemoteFileContentMode = "full" | "preview" | "none";
 
 export interface InspectRemoteFileOptions {
   baseFilePath?: string;
@@ -134,6 +135,13 @@ export interface InspectRemoteFileOptions {
   homeDir?: string;
   /** Override temp directory (used in tests). */
   tmpDir?: string;
+  /**
+   * Controls how text/HTML file content is included in JSON responses:
+   * - `"full"` (default): full HTML content (no size cap); non-HTML text capped to 512 KB preview.
+   * - `"preview"`: caps JSON `content` to 512 KB even for HTML so large reports stream via `rawUrl`.
+   * - `"none"`: omits `content` (metadata + `rawUrl` only).
+   */
+  contentMode?: RemoteFileContentMode;
 }
 
 const SENSITIVE_HOME_SUBDIRS = [
@@ -568,23 +576,67 @@ export function inspectAndReadRemoteFile(
     };
   }
 
-  // 3. Text / Markdown / Code files
-  if (stat.size > MAX_REMOTE_TEXT_FILE_SCAN_BYTES) {
-    const mb = (stat.size / (1024 * 1024)).toFixed(1);
-    return {
-      ok: false,
-      filePath: targetPath,
-      error: `ファイルサイズが大きすぎます (${mb} MB / 上限 5.0 MB)。`,
-      errorCode: "too_large",
-    };
-  }
+  const rawParams = new URLSearchParams({ path: realPath });
+  const rawUrl = `/api/media/file-raw?${rawParams.toString()}`;
 
+  // 3. Text / Markdown / HTML / Code / Binary files (no file size upper limit)
   try {
     const isHtml = isHtmlFilePath(realPath);
-    const previewByteLimit = isHtml ? MAX_REMOTE_HTML_PREVIEW_BYTES : MAX_REMOTE_TEXT_PREVIEW_BYTES;
-    const readBytes = Math.min(stat.size, previewByteLimit);
-    const buf = Buffer.alloc(readBytes);
-    if (readBytes > 0) {
+    const contentMode = options.contentMode ?? "full";
+    const probeLen = Math.min(stat.size, BINARY_PROBE_BYTES);
+    const probeBuf = Buffer.alloc(probeLen);
+    if (probeLen > 0) {
+      const fd = fs.openSync(realPath, "r");
+      try {
+        fs.readSync(fd, probeBuf, 0, probeLen, 0);
+      } finally {
+        fs.closeSync(fd);
+      }
+    }
+
+    if (isBufferLikelyBinary(probeBuf)) {
+      return {
+        ok: true,
+        kind: "binary",
+        filePath: targetPath,
+        fileName,
+        sizeBytes: stat.size,
+        mtimeMs: stat.mtimeMs,
+        mimeType: getMimeTypeForRawAsset(realPath),
+        rawUrl,
+      };
+    }
+
+    const isMd = isAllowedMarkdownExtension(realPath);
+    if (contentMode === "none") {
+      return {
+        ok: true,
+        kind: isMd ? "markdown" : "code",
+        filePath: targetPath,
+        fileName,
+        sizeBytes: stat.size,
+        mtimeMs: stat.mtimeMs,
+        ...(isHtml ? { mimeType: "text/html; charset=utf-8" } : {}),
+        language: isMd ? "Markdown" : detectCodeLanguageLabel(fileName),
+        truncated: false,
+        startLine: lineRange.startLine,
+        endLine: lineRange.endLine,
+        hash: lineRange.hash,
+        rawUrl,
+      };
+    }
+
+    const shouldCapJsonContent = contentMode === "preview" || !isHtml;
+    const readBytes = shouldCapJsonContent
+      ? Math.min(stat.size, MAX_REMOTE_TEXT_PREVIEW_BYTES)
+      : stat.size;
+    let buf: Buffer;
+    if (readBytes <= probeLen) {
+      buf = probeBuf.subarray(0, readBytes);
+    } else if (readBytes === stat.size) {
+      buf = fs.readFileSync(realPath);
+    } else {
+      buf = Buffer.alloc(readBytes);
       const fd = fs.openSync(realPath, "r");
       try {
         fs.readSync(fd, buf, 0, readBytes, 0);
@@ -593,21 +645,9 @@ export function inspectAndReadRemoteFile(
       }
     }
 
-    if (isBufferLikelyBinary(buf)) {
-      return {
-        ok: true,
-        kind: "binary",
-        filePath: targetPath,
-        fileName,
-        sizeBytes: stat.size,
-        mtimeMs: stat.mtimeMs,
-      };
-    }
-
-    const truncated = stat.size > previewByteLimit;
+    const truncated = shouldCapJsonContent && stat.size > MAX_REMOTE_TEXT_PREVIEW_BYTES;
     const content = buf.toString("utf8");
     const lineCount = content.length === 0 ? 0 : content.split(/\r?\n/).length;
-    const isMd = isAllowedMarkdownExtension(realPath);
 
     return {
       ok: true,
@@ -624,6 +664,7 @@ export function inspectAndReadRemoteFile(
       startLine: lineRange.startLine,
       endLine: lineRange.endLine,
       hash: lineRange.hash,
+      rawUrl,
     };
   } catch (err) {
     return {
@@ -633,6 +674,202 @@ export function inspectAndReadRemoteFile(
       errorCode: "io_error",
     };
   }
+}
+
+/**
+ * Safely resolves an arbitrary local file (or `file://` URL) for raw streaming delivery
+ * via `/api/media/file-raw`, applying the exact same allowed-root, symlink-safe boundary,
+ * and sensitive-home-directory guards as `inspectAndReadRemoteFile` with NO file size limit.
+ */
+export function inspectRemoteRawFile(
+  rawInput: string,
+  options: InspectRemoteFileOptions = {},
+): RemoteRawAssetResult {
+  const homeDir = path.resolve(options.homeDir ?? os.homedir());
+  const tmpDir = path.resolve(options.tmpDir ?? os.tmpdir());
+  const baseDir = resolveBaseDirectory(options.baseFilePath, homeDir);
+
+  const parsed = extractPathAndFragment(rawInput, baseDir, homeDir);
+  if (!parsed.ok) {
+    return { ok: false, filePath: rawInput, error: parsed.error, errorCode: "invalid" };
+  }
+
+  const { pathPart, isFileUrl } = parsed;
+  const expanded = expandHomePath(pathPart, homeDir);
+  const isAbsoluteInput = isFileUrl || path.isAbsolute(expanded);
+
+  let targetPath: string;
+  let relativeBoundaryRoots: string[] | null = null;
+
+  if (isAbsoluteInput) {
+    let candidate = path.resolve(expanded);
+    if (!isFileUrl && !fs.existsSync(candidate)) {
+      const decodedRaw = tryDecodePercentPath(expanded);
+      const decoded = decodedRaw ? stripLeadingSlashBeforeWindowsDrive(decodedRaw) : null;
+      if (decoded && path.isAbsolute(decoded)) {
+        const decodedCandidate = path.resolve(decoded);
+        if (fs.existsSync(decodedCandidate)) {
+          candidate = decodedCandidate;
+        }
+      }
+    }
+    if (
+      !isFileUrl &&
+      !fs.existsSync(candidate) &&
+      pathPart.startsWith("/") &&
+      !pathPart.startsWith("//") &&
+      !isLeadingSlashWindowsDrivePath(pathPart) &&
+      baseDir
+    ) {
+      const relSegment = pathPart.replace(/^\/+/, "");
+      const candidateRoots: string[] = [];
+      const gitRoot = findGitRoot(baseDir);
+      if (gitRoot) candidateRoots.push(gitRoot);
+      if (!candidateRoots.includes(baseDir)) candidateRoots.push(baseDir);
+      for (const root of candidateRoots) {
+        const repoCandidate = path.resolve(root, relSegment);
+        if (isWithinDirectory(repoCandidate, root) && fs.existsSync(repoCandidate)) {
+          candidate = repoCandidate;
+          break;
+        }
+      }
+    }
+    targetPath = candidate;
+  } else {
+    if (!baseDir) {
+      return {
+        ok: false,
+        filePath: rawInput,
+        error: "相対ファイルパスを解決するための基準ディレクトリがありません。",
+        errorCode: "invalid",
+      };
+    }
+
+    const gitRoot = findGitRoot(baseDir);
+    const boundaryRoots: string[] = [];
+    if (gitRoot) boundaryRoots.push(safeRealpath(gitRoot) ?? gitRoot);
+    const realBaseDir = safeRealpath(baseDir) ?? baseDir;
+    if (!boundaryRoots.includes(realBaseDir)) boundaryRoots.push(realBaseDir);
+    relativeBoundaryRoots = boundaryRoots;
+
+    let candidate = path.resolve(baseDir, expanded);
+    if (!fs.existsSync(candidate)) {
+      const decoded = tryDecodePercentPath(expanded);
+      if (decoded) {
+        const decodedCandidate = path.resolve(baseDir, decoded);
+        if (fs.existsSync(decodedCandidate)) {
+          candidate = decodedCandidate;
+        }
+      }
+    }
+    if (!fs.existsSync(candidate) && gitRoot && gitRoot !== baseDir) {
+      const gitCandidate = path.resolve(gitRoot, expanded);
+      if (isWithinDirectory(gitCandidate, gitRoot) && fs.existsSync(gitCandidate)) {
+        candidate = gitCandidate;
+      }
+    }
+
+    const lexicalWithinBoundary =
+      isWithinDirectory(candidate, baseDir) ||
+      (gitRoot !== null && isWithinDirectory(candidate, gitRoot));
+    if (!lexicalWithinBoundary) {
+      return {
+        ok: false,
+        filePath: candidate,
+        error: "基準ディレクトリ外のパスにはアクセスできません。",
+        errorCode: "forbidden",
+      };
+    }
+
+    targetPath = candidate;
+  }
+
+  let realPath: string;
+  try {
+    realPath = fs.realpathSync(targetPath);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === "ENOENT") {
+      return {
+        ok: false,
+        filePath: targetPath,
+        error: "ファイルが見つかりません。",
+        errorCode: "not_found",
+      };
+    }
+    return {
+      ok: false,
+      filePath: targetPath,
+      error: `ファイルにアクセスできません: ${(err as Error).message}`,
+      errorCode: code === "EACCES" || code === "EPERM" ? "forbidden" : "io_error",
+    };
+  }
+
+  if (relativeBoundaryRoots) {
+    const withinRelativeBoundary = relativeBoundaryRoots.some((root) =>
+      isWithinDirectory(realPath, root),
+    );
+    if (!withinRelativeBoundary) {
+      return {
+        ok: false,
+        filePath: targetPath,
+        error: "基準ディレクトリ外のリンク先ファイルにはアクセスできません。",
+        errorCode: "forbidden",
+      };
+    }
+  }
+
+  const realHomeDir = safeRealpath(homeDir) ?? homeDir;
+  if (isInsideSensitiveHomeDir(realPath, realHomeDir)) {
+    return {
+      ok: false,
+      filePath: targetPath,
+      error: "セキュリティ保護対象ディレクトリのファイルは閲覧できません。",
+      errorCode: "forbidden",
+    };
+  }
+
+  const allowedRealRoots = collectAllowedRealRoots(options, homeDir, tmpDir);
+  if (!allowedRealRoots.some((root) => isWithinDirectory(realPath, root))) {
+    return {
+      ok: false,
+      filePath: targetPath,
+      error: "許可されたディレクトリ外のファイルにはアクセスできません。",
+      errorCode: "forbidden",
+    };
+  }
+
+  let stat: fs.Stats;
+  try {
+    stat = fs.statSync(realPath);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    return {
+      ok: false,
+      filePath: targetPath,
+      error: `ファイル情報を取得できません: ${(err as Error).message}`,
+      errorCode: code === "EACCES" || code === "EPERM" ? "forbidden" : "io_error",
+    };
+  }
+
+  if (!stat.isFile()) {
+    return {
+      ok: false,
+      filePath: targetPath,
+      error: "指定されたパスは通常のファイルではありません。",
+      errorCode: "invalid",
+    };
+  }
+
+  return {
+    ok: true,
+    realPath,
+    filePath: targetPath,
+    fileName: path.basename(targetPath),
+    sizeBytes: stat.size,
+    mtimeMs: stat.mtimeMs,
+    mimeType: getMimeTypeForRawAsset(realPath),
+  };
 }
 
 /**
@@ -774,15 +1011,6 @@ export function inspectRemoteRawAsset(
       filePath: candidate,
       error: "指定されたパスは通常のファイルではありません。",
       errorCode: "invalid",
-    };
-  }
-
-  if (stat.size > MAX_REMOTE_RAW_ASSET_BYTES) {
-    return {
-      ok: false,
-      filePath: candidate,
-      error: "アセットファイルサイズが大きすぎます（上限 10 MB）。",
-      errorCode: "too_large",
     };
   }
 

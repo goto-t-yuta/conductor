@@ -330,15 +330,6 @@ export function inspectLocalImageFile(
     };
   }
 
-  if (stat.size > MAX_IMAGE_FILE_BYTES) {
-    return {
-      ok: false,
-      filePath: targetPath,
-      error: `画像サイズが大きすぎます (上限 ${(MAX_IMAGE_FILE_BYTES / (1024 * 1024)).toFixed(0)}MB)。`,
-      errorCode: "too_large",
-    };
-  }
-
   return {
     ok: true,
     filePath: targetPath,

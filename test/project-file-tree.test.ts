@@ -214,12 +214,17 @@ describe("Project File Tree main-process FS service", () => {
       expect(binRes.ok).toBe(false);
       expect(binRes.isBinary).toBe(true);
 
-      // Size guard (> 512KB)
+      // Large text files (> 512KB) succeed by default (size limit removed)
       const largeFile = path.join(tmpRoot, "huge.txt");
       fs.writeFileSync(largeFile, "a".repeat(MAX_TEXT_FILE_BYTES + 1024), "utf8");
       const largeRes = readLocalTextFile(largeFile, { rootPath: tmpRoot });
-      expect(largeRes.ok).toBe(false);
-      expect(largeRes.isTooLarge).toBe(true);
+      expect(largeRes.ok).toBe(true);
+      expect(largeRes.document?.sizeBytes).toBe(MAX_TEXT_FILE_BYTES + 1024);
+
+      // Explicit caller-supplied maxBytes is still honored if provided
+      const cappedRes = readLocalTextFile(largeFile, { rootPath: tmpRoot, maxBytes: 1024 });
+      expect(cappedRes.ok).toBe(false);
+      expect(cappedRes.isTooLarge).toBe(true);
 
       // Missing file
       const missingRes = readLocalTextFile(path.join(tmpRoot, "missing.ts"), { rootPath: tmpRoot });

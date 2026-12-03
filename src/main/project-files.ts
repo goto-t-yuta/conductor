@@ -214,7 +214,10 @@ export function readLocalTextFile(
   }
 
   const targetPath = safe.resolvedPath;
-  const maxBytes = options?.maxBytes ?? MAX_TEXT_FILE_BYTES;
+  const maxBytes =
+    typeof options?.maxBytes === "number" && Number.isFinite(options.maxBytes) && options.maxBytes > 0
+      ? options.maxBytes
+      : null;
 
   let realPath: string;
   try {
@@ -265,7 +268,7 @@ export function readLocalTextFile(
     return { ok: false, filePath: targetPath, error: "指定されたパスは通常のファイルではありません。" };
   }
 
-  if (stat.size > maxBytes) {
+  if (maxBytes !== null && stat.size > maxBytes) {
     const kb = Math.round(stat.size / 1024);
     const limitKb = Math.round(maxBytes / 1024);
     return {
@@ -278,8 +281,17 @@ export function readLocalTextFile(
   }
 
   try {
-    const buf = fs.readFileSync(realPath);
-    if (isBufferLikelyBinary(buf)) {
+    const probeLen = Math.min(stat.size, 8 * 1024);
+    const probeBuf = Buffer.alloc(probeLen);
+    if (probeLen > 0) {
+      const fd = fs.openSync(realPath, "r");
+      try {
+        fs.readSync(fd, probeBuf, 0, probeLen, 0);
+      } finally {
+        fs.closeSync(fd);
+      }
+    }
+    if (isBufferLikelyBinary(probeBuf)) {
       return {
         ok: false,
         filePath: targetPath,
@@ -289,6 +301,7 @@ export function readLocalTextFile(
       };
     }
 
+    const buf = stat.size <= probeLen ? probeBuf : fs.readFileSync(realPath);
     const fileName = path.basename(targetPath);
     const content = buf.toString("utf8");
     return {

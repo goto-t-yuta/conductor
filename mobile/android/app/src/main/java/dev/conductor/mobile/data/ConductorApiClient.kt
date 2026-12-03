@@ -41,7 +41,9 @@ import okhttp3.Response
 import okhttp3.sse.EventSource
 import okhttp3.sse.EventSourceListener
 import okhttp3.sse.EventSources
+import java.io.FilterInputStream
 import java.io.IOException
+import java.io.InputStream
 import java.net.URLEncoder
 import java.util.Base64
 import java.util.concurrent.TimeUnit
@@ -296,6 +298,18 @@ data class ConnectionTestResult(
     val message: String,
 )
 
+data class StreamedRemoteResource(
+    val inputStream: InputStream,
+    val mimeType: String,
+    val charset: String?,
+    val contentLength: Long = -1L,
+)
+
+sealed interface RemoteRawStreamResult {
+    data class Success(val resource: StreamedRemoteResource) : RemoteRawStreamResult
+    data class Error(val statusCode: Int, val message: String) : RemoteRawStreamResult
+}
+
 class ApiHttpException(
     val statusCode: Int,
     val response: ApiActionResponse?,
@@ -341,13 +355,22 @@ class ConductorApiClient(
         .callTimeout(landReadTimeoutMs + restConnectTimeoutMs, TimeUnit.MILLISECONDS)
         .build()
 
-    // Dedicated client for fetching remote & companion-server media images.
+    // Dedicated client for fetching remote & companion-server media images (no total callTimeout for large images).
     private val mediaClient: OkHttpClient = OkHttpClient.Builder()
         .connectTimeout(restConnectTimeoutMs, TimeUnit.MILLISECONDS)
-        .readTimeout(30_000L, TimeUnit.MILLISECONDS)
-        .callTimeout(40_000L, TimeUnit.MILLISECONDS)
+        .readTimeout(60_000L, TimeUnit.MILLISECONDS)
         .retryOnConnectionFailure(true)
         .followRedirects(true)
+        .build()
+
+    // Dedicated streaming client for raw local files & HTML preview subresources (no size cap, no total callTimeout).
+    private val fileStreamClient: OkHttpClient = OkHttpClient.Builder()
+        .connectTimeout(restConnectTimeoutMs, TimeUnit.MILLISECONDS)
+        .readTimeout(60_000L, TimeUnit.MILLISECONDS)
+        .retryOnConnectionFailure(true)
+        .followRedirects(false)
+        .followSslRedirects(false)
+        .protocols(listOf(Protocol.HTTP_1_1))
         .build()
 
     // Streaming client for ExoPlayer video Range playback (no total callTimeout so long videos stream cleanly).
@@ -385,6 +408,7 @@ class ConductorApiClient(
         restClient.connectionPool.evictAll()
         healthClient.connectionPool.evictAll()
         mediaClient.connectionPool.evictAll()
+        fileStreamClient.connectionPool.evictAll()
         videoStreamClient.connectionPool.evictAll()
         sseClient.connectionPool.evictAll()
     }
@@ -431,9 +455,29 @@ class ConductorApiClient(
         config: ConnectionConfig,
         localPath: String,
         basePath: String? = null,
+        contentMode: String? = null,
     ): String {
         val base = baseUrl(config)
         val parsed = "$base/api/media/file".toHttpUrlOrNull()
+            ?: throw IllegalArgumentException("サーバー URL が不正です: $base")
+        val builder = parsed.newBuilder()
+            .addQueryParameter("path", localPath)
+        if (!basePath.isNullOrBlank()) {
+            builder.addQueryParameter("base", basePath)
+        }
+        if (!contentMode.isNullOrBlank()) {
+            builder.addQueryParameter("content", contentMode)
+        }
+        return builder.build().toString()
+    }
+
+    fun buildMediaRawFileUrl(
+        config: ConnectionConfig,
+        localPath: String,
+        basePath: String? = null,
+    ): String {
+        val base = baseUrl(config)
+        val parsed = "$base/api/media/file-raw".toHttpUrlOrNull()
             ?: throw IllegalArgumentException("サーバー URL が不正です: $base")
         val builder = parsed.newBuilder()
             .addQueryParameter("path", localPath)
@@ -458,16 +502,96 @@ class ConductorApiClient(
             .toString()
     }
 
+    private fun parseMimeAndCharset(rawContentType: String?): Pair<String, String?> {
+        val rawCt = rawContentType?.trim().orEmpty()
+        val mimeType = rawCt.substringBefore(';').trim().ifEmpty { "application/octet-stream" }
+        val charset = rawCt.split(';')
+            .drop(1)
+            .map { it.trim() }
+            .firstOrNull { it.startsWith("charset=", ignoreCase = true) }
+            ?.substringAfter('=')
+            ?.trim()
+            ?.trim('"', '\'')
+            ?.ifEmpty { null }
+        return mimeType to charset
+    }
+
     /**
-     * Synchronously fetches a relative subresource referenced by an HTML preview document
-     * over authenticated `/api/media/raw`. Intended to be called from WebView's background
-     * `shouldInterceptRequest` thread.
+     * Opens a streaming HTTP connection to `/api/media/file-raw` without buffering the
+     * response body into memory. Intended for WebView `shouldInterceptRequest` so multi-MB
+     * standalone HTML reports (8MB-100MB+) stream directly into Chromium.
      */
-    fun fetchRemoteRawAssetBlocking(
+    fun openRemoteRawFileStreamBlocking(
+        config: ConnectionConfig?,
+        localPath: String,
+        basePath: String? = null,
+    ): RemoteRawStreamResult {
+        if (config == null || !config.isConfigured) {
+            return RemoteRawStreamResult.Error(0, "サーバー未接続のためローカルファイルを開けません")
+        }
+        val cleanPath = localPath.trim()
+        if (cleanPath.isEmpty()) {
+            return RemoteRawStreamResult.Error(400, "ファイルパスが空です")
+        }
+        return try {
+            val url = buildMediaRawFileUrl(
+                config = config,
+                localPath = cleanPath,
+                basePath = basePath?.trim()?.ifBlank { null },
+            )
+            val req = Request.Builder()
+                .url(url)
+                .header("Authorization", "Bearer ${config.bearerToken.trim()}")
+                .get()
+                .build()
+            val res = fileStreamClient.newCall(req).execute()
+            if (!res.isSuccessful) {
+                val errBody = res.use { it.body?.string().orEmpty() }
+                val msg = when (res.code) {
+                    401 -> "認証エラー (401): 再接続してください"
+                    403 -> extractError(errBody, "ファイルへのアクセスが拒否されました (403)")
+                    404 -> extractError(errBody, "ファイルが見つかりません (404)")
+                    else -> extractError(errBody, "HTTP ${res.code}")
+                }
+                return RemoteRawStreamResult.Error(res.code, msg)
+            }
+            val body = res.body
+            if (body == null) {
+                res.close()
+                return RemoteRawStreamResult.Error(500, "ファイルレスポンスが空です")
+            }
+            val (mimeType, charset) = parseMimeAndCharset(res.header("Content-Type"))
+            val responseBoundStream = object : FilterInputStream(body.byteStream()) {
+                override fun close() {
+                    try {
+                        super.close()
+                    } finally {
+                        res.close()
+                    }
+                }
+            }
+            RemoteRawStreamResult.Success(
+                StreamedRemoteResource(
+                    inputStream = responseBoundStream,
+                    mimeType = mimeType,
+                    charset = charset,
+                    contentLength = body.contentLength(),
+                ),
+            )
+        } catch (err: Throwable) {
+            RemoteRawStreamResult.Error(0, err.message ?: "ローカルファイルの取得に失敗しました")
+        }
+    }
+
+    /**
+     * Opens a streaming HTTP connection to `/api/media/raw` for relative HTML subresources
+     * without buffering the entire asset in memory.
+     */
+    fun openRemoteRawAssetStreamBlocking(
         config: ConnectionConfig?,
         relativePath: String,
         basePath: String,
-    ): FetchedRawAsset? {
+    ): StreamedRemoteResource? {
         if (config == null || !config.isConfigured) return null
         val cleanRel = relativePath.trim()
         val cleanBase = basePath.trim()
@@ -479,24 +603,52 @@ class ConductorApiClient(
                 .header("Authorization", "Bearer ${config.bearerToken.trim()}")
                 .get()
                 .build()
-            restClient.newCall(req).execute().use { res ->
-                if (!res.isSuccessful) return@use null
-                val body = res.body ?: return@use null
-                val bytes = body.bytes()
-                val rawCt = res.header("Content-Type")?.trim().orEmpty()
-                val mimeType = rawCt.substringBefore(';').trim().ifEmpty { "application/octet-stream" }
-                val charset = rawCt.split(';')
-                    .drop(1)
-                    .map { it.trim() }
-                    .firstOrNull { it.startsWith("charset=", ignoreCase = true) }
-                    ?.substringAfter('=')
-                    ?.trim()
-                    ?.trim('"', '\'')
-                    ?.ifEmpty { null }
+            val res = fileStreamClient.newCall(req).execute()
+            if (!res.isSuccessful) {
+                res.close()
+                return@runCatching null
+            }
+            val body = res.body
+            if (body == null) {
+                res.close()
+                return@runCatching null
+            }
+            val (mimeType, charset) = parseMimeAndCharset(res.header("Content-Type"))
+            val responseBoundStream = object : FilterInputStream(body.byteStream()) {
+                override fun close() {
+                    try {
+                        super.close()
+                    } finally {
+                        res.close()
+                    }
+                }
+            }
+            StreamedRemoteResource(
+                inputStream = responseBoundStream,
+                mimeType = mimeType,
+                charset = charset,
+                contentLength = body.contentLength(),
+            )
+        }.getOrNull()
+    }
+
+    /**
+     * Synchronously fetches a relative subresource referenced by an HTML preview document
+     * over authenticated `/api/media/raw`. Intended to be called from WebView's background
+     * `shouldInterceptRequest` thread.
+     */
+    fun fetchRemoteRawAssetBlocking(
+        config: ConnectionConfig?,
+        relativePath: String,
+        basePath: String,
+    ): FetchedRawAsset? {
+        val streamed = openRemoteRawAssetStreamBlocking(config, relativePath, basePath) ?: return null
+        return runCatching {
+            streamed.inputStream.use { stream ->
                 FetchedRawAsset(
-                    bytes = bytes,
-                    mimeType = mimeType,
-                    charset = charset,
+                    bytes = stream.readBytes(),
+                    mimeType = streamed.mimeType,
+                    charset = streamed.charset,
                 )
             }
         }.getOrNull()
@@ -506,6 +658,7 @@ class ConductorApiClient(
         config: ConnectionConfig?,
         rawPath: String,
         basePath: String? = null,
+        contentMode: String? = null,
     ): Result<RemoteFileResponse> = withContext(Dispatchers.IO) {
         runCatching {
             if (config == null || !config.isConfigured) {
@@ -515,20 +668,20 @@ class ConductorApiClient(
                 config = config,
                 localPath = rawPath.trim(),
                 basePath = basePath?.trim()?.ifBlank { null },
+                contentMode = contentMode?.trim()?.ifBlank { null },
             )
             val req = Request.Builder()
                 .url(url)
                 .header("Authorization", "Bearer ${config.bearerToken.trim()}")
                 .get()
                 .build()
-            restClient.newCall(req).execute().use { res ->
+            fileStreamClient.newCall(req).execute().use { res ->
                 val body = res.body?.string().orEmpty()
                 if (!res.isSuccessful) {
                     val msg = when (res.code) {
                         401 -> "認証エラー (401): 再接続してください"
                         403 -> extractError(body, "ファイルへのアクセスが拒否されました (403)")
                         404 -> extractError(body, "ファイルが見つかりません (404)")
-                        413 -> extractError(body, "ファイルサイズが大きすぎます (413)")
                         else -> extractError(body, "HTTP ${res.code}")
                     }
                     throw IOException(msg)
@@ -618,7 +771,6 @@ class ConductorApiClient(
                 is ClassifiedImageSource.DataUrl -> {
                     val bytes = Base64.getDecoder().decode(classified.base64Data)
                     if (bytes.isEmpty()) throw IOException("画像データが空です")
-                    if (bytes.size > MAX_IMAGE_BYTES) throw IOException("画像サイズが大きすぎます (上限 30MB)")
                     FetchedImageBytes(
                         bytes = bytes,
                         contentType = classified.mimeType,
@@ -663,21 +815,13 @@ class ConductorApiClient(
                     401 -> "認証エラー (401)"
                     403 -> extractError(errBody, "アクセスが拒否されました (403)")
                     404 -> extractError(errBody, "画像ファイルが見つかりません (404)")
-                    413 -> extractError(errBody, "画像サイズが大きすぎます (413)")
                     else -> extractError(errBody, "HTTP ${res.code}")
                 }
                 throw IOException(msg)
             }
-            val contentLength = res.body?.contentLength() ?: -1L
-            if (contentLength > MAX_IMAGE_BYTES) {
-                throw IOException("画像サイズが大きすぎます (上限 30MB)")
-            }
             val bytes = res.body?.bytes() ?: throw IOException("画像データが空です")
             if (bytes.isEmpty()) {
                 throw IOException("画像データが空です")
-            }
-            if (bytes.size > MAX_IMAGE_BYTES) {
-                throw IOException("画像サイズが大きすぎます (上限 30MB)")
             }
             return FetchedImageBytes(
                 bytes = bytes,
@@ -685,10 +829,6 @@ class ConductorApiClient(
                 sourceLabel = sourceLabel,
             )
         }
-    }
-
-    companion object {
-        private const val MAX_IMAGE_BYTES = 30 * 1024 * 1024 // 30 MB
     }
 
     private fun baseUrl(config: ConnectionConfig): String =

@@ -657,15 +657,6 @@ export function inspectLocalVideoFile(
     };
   }
 
-  if (stat.size > MAX_VIDEO_FILE_BYTES) {
-    return {
-      ok: false,
-      filePath: targetPath,
-      error: `動画サイズが大きすぎます (上限 ${(MAX_VIDEO_FILE_BYTES / (1024 * 1024)).toFixed(0)}MB)。`,
-      errorCode: "too_large",
-    };
-  }
-
   return {
     ok: true,
     filePath: targetPath,
@@ -792,7 +783,7 @@ export async function handleConductorMediaRequest(
     return new Response("Not Found", { status: 404 });
   }
 
-  if (!stat.isFile() || stat.size > MAX_VIDEO_FILE_BYTES) {
+  if (!stat.isFile()) {
     return new Response("Forbidden", { status: 403 });
   }
 

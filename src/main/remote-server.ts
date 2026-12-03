@@ -24,6 +24,8 @@ import {
 import {
   inspectAndReadRemoteFile,
   inspectRemoteRawAsset,
+  inspectRemoteRawFile,
+  type RemoteFileContentMode,
   type RemoteFileErrorCode,
 } from "./remote-file-viewer.js";
 import {
@@ -1804,6 +1806,11 @@ export class RemoteBridgeServer {
       return;
     }
 
+    if ((method === "GET" || method === "HEAD") && pathname === "/api/media/file-raw") {
+      this.handleLocalRawFile(method, parsedUrl, req, res);
+      return;
+    }
+
     if ((method === "GET" || method === "HEAD") && pathname === "/api/media/raw") {
       this.handleLocalRawAsset(method, parsedUrl, req, res);
       return;
@@ -2518,6 +2525,9 @@ export class RemoteBridgeServer {
   ): void {
     const rawPath = parsedUrl.searchParams.get("path")?.trim() ?? "";
     const rawBase = parsedUrl.searchParams.get("base")?.trim() || undefined;
+    const rawContentMode = parsedUrl.searchParams.get("content")?.trim().toLowerCase() ?? "";
+    const contentMode: RemoteFileContentMode =
+      rawContentMode === "preview" || rawContentMode === "none" ? rawContentMode : "full";
     if (!rawPath) {
       this.sendJson(res, 400, { ok: false, error: "path query parameter is required" }, req);
       return;
@@ -2528,6 +2538,7 @@ export class RemoteBridgeServer {
     const result = inspectAndReadRemoteFile(effectivePath, {
       baseFilePath: effectiveBase,
       allowedRoots: this.collectAllowedFileRoots(),
+      contentMode,
     });
     if (!result.ok) {
       this.sendJson(
@@ -2540,6 +2551,66 @@ export class RemoteBridgeServer {
     }
 
     this.sendJson(res, 200, result, req);
+  }
+
+  private handleLocalRawFile(
+    method: string,
+    parsedUrl: URL,
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+  ): void {
+    const rawPath = parsedUrl.searchParams.get("path")?.trim() ?? "";
+    const rawBase = parsedUrl.searchParams.get("base")?.trim() || undefined;
+    if (!rawPath) {
+      this.sendJson(res, 400, { ok: false, error: "path query parameter is required" }, req);
+      return;
+    }
+
+    const effectivePath = this.resolveFallbackPathOrUrl(rawPath);
+    const effectiveBase = rawBase ? this.resolveFallbackPathOrUrl(rawBase) : undefined;
+    const inspected = inspectRemoteRawFile(effectivePath, {
+      baseFilePath: effectiveBase,
+      allowedRoots: this.collectAllowedFileRoots(),
+    });
+    if (!inspected.ok) {
+      this.sendJson(
+        res,
+        this.mapMediaErrorToHttpStatus(inspected.errorCode),
+        { ok: false, error: inspected.error, filePath: inspected.filePath },
+        req,
+      );
+      return;
+    }
+
+    this.applyCorsHeaders(res);
+    res.writeHead(200, {
+      "Content-Type": inspected.mimeType,
+      "Content-Length": inspected.sizeBytes,
+      "Content-Disposition": "inline",
+      "Cache-Control": "private, no-store",
+      "X-Content-Type-Options": "nosniff",
+      "Content-Security-Policy": "default-src 'none'; sandbox",
+    });
+
+    if (method === "HEAD") {
+      res.end();
+      return;
+    }
+
+    const stream = fs.createReadStream(inspected.realPath);
+    stream.on("error", () => {
+      if (!res.headersSent) {
+        this.sendJson(res, 500, { ok: false, error: "Failed to stream raw file" }, req);
+      } else {
+        res.destroy();
+      }
+    });
+    res.on("close", () => {
+      if (!stream.destroyed) {
+        stream.destroy();
+      }
+    });
+    stream.pipe(res);
   }
 
   private handleLocalRawAsset(
@@ -5234,7 +5305,82 @@ export function renderMobileFallbackHtml(): string {
       mode: "preview", // "preview" | "source" (for markdown / html)
       wrapLines: false,
       previewNonce: 0,
+      blobUrl: null,
+      previewFetchId: 0,
     };
+
+    function revokeFileViewerBlobUrl() {
+      if (fileViewerState.blobUrl) {
+        try { URL.revokeObjectURL(fileViewerState.blobUrl); } catch {}
+        fileViewerState.blobUrl = null;
+      }
+    }
+
+    function buildViewportPatchedHtmlBlob(arrayBuffer, contentType) {
+      const mime = (contentType || "text/html; charset=utf-8").split(";")[0].trim() || "text/html";
+      const bytes = new Uint8Array(arrayBuffer);
+      const headScanLen = Math.min(bytes.length, 8192);
+      const decoder = new TextDecoder("utf-8", { fatal: false });
+      const headChunk = decoder.decode(bytes.subarray(0, headScanLen));
+      if (/<meta\\b[^>]*name\\s*=\\s*["']?viewport["']?/i.test(headChunk)) {
+        return new Blob([bytes], { type: mime + "; charset=utf-8" });
+      }
+      const viewportMeta = '<meta name="viewport" content="width=device-width, initial-scale=1.0" />';
+      const headMatch = /<head\\b[^>]*>/i.exec(headChunk);
+      if (headMatch) {
+        const prefixStr = headChunk.slice(0, headMatch.index + headMatch[0].length);
+        const prefixByteLen = new TextEncoder().encode(prefixStr).length;
+        return new Blob(
+          [prefixStr + "\\n" + viewportMeta, bytes.subarray(prefixByteLen)],
+          { type: mime + "; charset=utf-8" },
+        );
+      }
+      const htmlMatch = /<html\\b[^>]*>/i.exec(headChunk);
+      if (htmlMatch) {
+        const prefixStr = headChunk.slice(0, htmlMatch.index + htmlMatch[0].length);
+        const prefixByteLen = new TextEncoder().encode(prefixStr).length;
+        return new Blob(
+          [prefixStr + "\\n<head>" + viewportMeta + "</head>", bytes.subarray(prefixByteLen)],
+          { type: mime + "; charset=utf-8" },
+        );
+      }
+      return new Blob(
+        ['<!DOCTYPE html><html><head><meta charset="utf-8" />' + viewportMeta + "</head><body>", bytes, "</body></html>"],
+        { type: mime + "; charset=utf-8" },
+      );
+    }
+
+    async function loadStreamedHtmlPreview(frame, doc) {
+      const fetchId = ++fileViewerState.previewFetchId;
+      try {
+        const headers = token ? { Authorization: "Bearer " + token } : {};
+        const res = await fetch(doc.rawUrl, { headers, credentials: "same-origin" });
+        if (!fileViewerState.open || fileViewerState.previewFetchId !== fetchId) return;
+        if (!res.ok) {
+          let errMsg = "HTTP " + res.status;
+          try {
+            const errData = await res.json();
+            if (errData && errData.error) errMsg = errData.error;
+          } catch {}
+          throw new Error(errMsg);
+        }
+        const buf = await res.arrayBuffer();
+        if (!fileViewerState.open || fileViewerState.previewFetchId !== fetchId) return;
+        const ct = res.headers.get("Content-Type") || "text/html; charset=utf-8";
+        const blob = buildViewportPatchedHtmlBlob(buf, ct);
+        revokeFileViewerBlobUrl();
+        const blobUrl = URL.createObjectURL(blob);
+        fileViewerState.blobUrl = blobUrl;
+        const currentFrame = document.getElementById("fvHtmlPreviewFrame");
+        if (currentFrame && currentFrame === frame) {
+          currentFrame.src = blobUrl;
+        }
+      } catch (err) {
+        if (!fileViewerState.open || fileViewerState.previewFetchId !== fetchId) return;
+        fileViewerState.error = err && err.message ? err.message : "HTML プレビューの読み込みに失敗しました";
+        renderFileViewer();
+      }
+    }
 
     function isHtmlFilePathOrName(raw) {
       const cleaned = String(raw || "").trim().split("#")[0].split("?")[0].toLowerCase();
@@ -5344,7 +5490,7 @@ export function renderMobileFallbackHtml(): string {
       renderFileViewer();
 
       try {
-        const params = new URLSearchParams({ path: rawTarget });
+        const params = new URLSearchParams({ path: rawTarget, content: "preview" });
         if (basePath) params.set("base", basePath);
         const res = await apiFetch("/api/media/file?" + params.toString());
         if (!fileViewerState.open || fileViewerState.rawTarget !== rawTarget) return;
@@ -5374,6 +5520,8 @@ export function renderMobileFallbackHtml(): string {
 
     function closeFileViewer() {
       fileViewerState.open = false;
+      fileViewerState.previewFetchId += 1;
+      revokeFileViewerBlobUrl();
       const modal = document.getElementById("fileViewerModal");
       if (modal) modal.classList.remove("open");
       const sheet = document.getElementById("fileViewerSheet");
@@ -5396,9 +5544,18 @@ export function renderMobileFallbackHtml(): string {
 
     async function copyFileViewerText(mode) {
       const doc = fileViewerState.doc;
-      const text = mode === "path"
+      let text = mode === "path"
         ? ((doc && doc.filePath) || fileViewerState.rawTarget || "")
         : ((doc && typeof doc.content === "string") ? doc.content : ((doc && doc.filePath) || ""));
+      if (mode !== "path" && doc && doc.truncated && doc.rawUrl) {
+        try {
+          const headers = token ? { Authorization: "Bearer " + token } : {};
+          const rawRes = await fetch(doc.rawUrl, { headers, credentials: "same-origin" });
+          if (rawRes.ok) {
+            text = await rawRes.text();
+          }
+        } catch {}
+      }
       if (!text) return;
       try {
         if (navigator.clipboard && navigator.clipboard.writeText) {
@@ -5481,16 +5638,16 @@ export function renderMobileFallbackHtml(): string {
           );
         } else if (isHtmlDoc) {
           if (fileViewerState.mode === "preview") {
-            bodyHtml = truncNotice +
+            bodyHtml =
               '<iframe id="fvHtmlPreviewFrame" class="fv-html-frame" data-testid="mobile-file-viewer-html-preview" data-preview-nonce="' + escAttr(fileViewerState.previewNonce) + '" sandbox="allow-scripts allow-forms allow-popups" referrerpolicy="no-referrer" title="HTML Preview"></iframe>';
           } else {
             const rawSource = String(doc.content || "");
-            const sourceTrimmed = rawSource.length > MOBILE_HTML_SOURCE_CHAR_LIMIT;
+            const sourceTrimmed = Boolean(doc.truncated) || rawSource.length > MOBILE_HTML_SOURCE_CHAR_LIMIT;
             const sourceNotice = sourceTrimmed
-              ? '<div class="step-banner" style="padding:7px 10px;font-size:11.5px;">ソース表示は高速化のため先頭 512 KB のみ表示しています（プレビュー・コピーは全量対応）</div>'
+              ? '<div class="step-banner" style="padding:7px 10px;font-size:11.5px;">ソース表示は高速化のため先頭 512 KB のみ表示しています（全体: ' + esc(formatFileSize(doc.sizeBytes)) + " / プレビューは全量対応）</div>"
               : "";
-            const displaySource = sourceTrimmed ? rawSource.slice(0, MOBILE_HTML_SOURCE_CHAR_LIMIT) : rawSource;
-            bodyHtml = truncNotice + sourceNotice + renderFileCodeHtml(displaySource, doc.language || "HTML", doc.startLine, doc.endLine, fileViewerState.wrapLines);
+            const displaySource = rawSource.length > MOBILE_HTML_SOURCE_CHAR_LIMIT ? rawSource.slice(0, MOBILE_HTML_SOURCE_CHAR_LIMIT) : rawSource;
+            bodyHtml = sourceNotice + renderFileCodeHtml(displaySource, doc.language || "HTML", doc.startLine, doc.endLine, fileViewerState.wrapLines);
           }
         } else if (doc.kind === "code") {
           bodyHtml = truncNotice + renderFileCodeHtml(doc.content || "", doc.language, doc.startLine, doc.endLine, fileViewerState.wrapLines);
@@ -5528,7 +5685,11 @@ export function renderMobileFallbackHtml(): string {
       if (isHtmlPreviewMode && doc) {
         const frame = document.getElementById("fvHtmlPreviewFrame");
         if (frame) {
-          frame.srcdoc = prepareHtmlForMobilePreview(doc.content || "");
+          if (doc.rawUrl) {
+            loadStreamedHtmlPreview(frame, doc);
+          } else {
+            frame.srcdoc = prepareHtmlForMobilePreview(doc.content || "");
+          }
         }
       }
     }
@@ -6524,14 +6685,42 @@ export function renderMobileFallbackHtml(): string {
     }
 
     // --- Mobile Web UI Browser / Local Proxy Preview ---
+    const BROWSER_DEFAULT_SANDBOX = "allow-scripts allow-same-origin allow-forms allow-popups allow-modals allow-downloads";
+    const BROWSER_LOCAL_FILE_SANDBOX = "allow-scripts allow-forms allow-popups";
     const browserState = {
       selectedTabId: null,
       customUrl: null,
       loadedFrameSrc: "",
       currentDisplayUrl: "",
       isProxied: false,
+      isLocalFile: false,
       userPinned: false,
+      localFileBlobUrl: null,
+      localFileFetchId: 0,
     };
+
+    function revokeBrowserLocalFileBlobUrl() {
+      if (browserState.localFileBlobUrl) {
+        try { URL.revokeObjectURL(browserState.localFileBlobUrl); } catch {}
+        browserState.localFileBlobUrl = null;
+      }
+    }
+
+    function isLocalFilePreviewUrl(rawUrl) {
+      return /^file:\\/\\//i.test(String(rawUrl || "").trim());
+    }
+
+    function formatBrowserTabDisplayLabel(tab) {
+      const title = String((tab && tab.title) || "").trim();
+      if (title && title.toLowerCase() !== "new tab") return title;
+      const url = String((tab && tab.url) || "").trim();
+      if (isLocalFilePreviewUrl(url)) {
+        const cleaned = url.split("#")[0].split("?")[0];
+        const seg = cleaned.split("/").filter(Boolean).pop() || url;
+        try { return decodeURIComponent(seg); } catch { return seg; }
+      }
+      return url || "Tab";
+    }
 
     function isLoopbackHostName(host) {
       const h = String(host || "").trim().toLowerCase().replace(/^\\[|\\]$/g, "").replace(/\\.+$/, "");
@@ -6551,6 +6740,8 @@ export function renderMobileFallbackHtml(): string {
     function normalizeBrowserInputUrl(raw) {
       const trimmed = String(raw || "").trim();
       if (!trimmed) return "";
+      if (/^file:\\/\\//i.test(trimmed)) return trimmed;
+      if (trimmed.startsWith("/") && !trimmed.startsWith("//")) return "file://" + trimmed;
       if (/^https?:\\/\\//i.test(trimmed)) return trimmed;
       const hostCandidate = trimmed.split("/")[0].split("?")[0].split(":")[0];
       const scheme = isLoopbackHostName(hostCandidate) ? "http://" : "https://";
@@ -6560,6 +6751,14 @@ export function renderMobileFallbackHtml(): string {
     function buildProxyFrameSrc(rawUrl) {
       const normalized = normalizeBrowserInputUrl(rawUrl);
       if (!normalized) return null;
+      if (isLocalFilePreviewUrl(normalized)) {
+        return {
+          displayUrl: normalized,
+          frameSrc: "/api/media/file-raw?path=" + encodeURIComponent(normalized),
+          isProxied: true,
+          isLocalFile: true,
+        };
+      }
       try {
         const u = new URL(normalized);
         if (u.protocol !== "http:" && u.protocol !== "https:") return null;
@@ -6572,9 +6771,10 @@ export function renderMobileFallbackHtml(): string {
             displayUrl: normalized,
             frameSrc: "/proxy/" + scheme + "/" + hostSeg + "/" + port + p + u.search + u.hash,
             isProxied: true,
+            isLocalFile: false,
           };
         }
-        return { displayUrl: normalized, frameSrc: normalized, isProxied: false };
+        return { displayUrl: normalized, frameSrc: normalized, isProxied: false, isLocalFile: false };
       } catch {
         return null;
       }
@@ -6586,9 +6786,13 @@ export function renderMobileFallbackHtml(): string {
       browserState.loadedFrameSrc = "";
       browserState.currentDisplayUrl = "";
       browserState.isProxied = false;
+      browserState.isLocalFile = false;
       browserState.userPinned = false;
+      browserState.localFileFetchId += 1;
+      revokeBrowserLocalFileBlobUrl();
       const frame = document.getElementById("browserFrame");
       if (frame) {
+        frame.setAttribute("sandbox", BROWSER_DEFAULT_SANDBOX);
         frame.removeAttribute("src");
         frame.classList.remove("visible");
       }
@@ -6637,7 +6841,7 @@ export function renderMobileFallbackHtml(): string {
       for (const tab of tabs) {
         const isSelected = !browserState.customUrl && browserState.selectedTabId === tab.id;
         const isMacActive = macActiveId === tab.id;
-        const label = (tab.title || tab.url || "Tab").trim();
+        const label = formatBrowserTabDisplayLabel(tab);
         parts.push(
           '<button type="button" class="browser-tab-pill' + (isSelected ? " active" : "") + '" data-browser-tab-id="' + escAttr(tab.id) + '" onclick="selectMobileBrowserTab(\\'' + escAttr(tab.id) + '\\')">' +
             (isMacActive ? '<span class="browser-tab-mac-dot" title="Mac でアクティブ"></span>' : "") +
@@ -6654,6 +6858,38 @@ export function renderMobileFallbackHtml(): string {
       }
     }
 
+    async function loadBrowserLocalFile(frame, resolved) {
+      const fetchId = ++browserState.localFileFetchId;
+      try {
+        const headers = token ? { Authorization: "Bearer " + token } : {};
+        const res = await fetch(resolved.frameSrc, { headers, credentials: "same-origin" });
+        if (browserState.localFileFetchId !== fetchId) return;
+        if (!res.ok) {
+          let errMsg = "HTTP " + res.status;
+          try {
+            const errData = await res.json();
+            if (errData && errData.error) errMsg = errData.error;
+          } catch {}
+          throw new Error(errMsg);
+        }
+        const buf = await res.arrayBuffer();
+        if (browserState.localFileFetchId !== fetchId) return;
+        const ct = res.headers.get("Content-Type") || "application/octet-stream";
+        const isHtml = ct.toLowerCase().indexOf("text/html") >= 0 || isHtmlFilePathOrName(resolved.displayUrl);
+        const blob = isHtml
+          ? buildViewportPatchedHtmlBlob(buf, ct)
+          : new Blob([buf], { type: ct });
+        revokeBrowserLocalFileBlobUrl();
+        const blobUrl = URL.createObjectURL(blob);
+        browserState.localFileBlobUrl = blobUrl;
+        frame.setAttribute("sandbox", BROWSER_LOCAL_FILE_SANDBOX);
+        frame.src = blobUrl;
+      } catch (err) {
+        if (browserState.localFileFetchId !== fetchId) return;
+        showToast("ファイルを表示できませんでした: " + ((err && err.message) || "読み込みエラー"));
+      }
+    }
+
     function loadMobileBrowserUrl(rawUrl, forceReload) {
       const frame = document.getElementById("browserFrame");
       const empty = document.getElementById("browserEmpty");
@@ -6667,6 +6903,10 @@ export function renderMobileFallbackHtml(): string {
         browserState.loadedFrameSrc = "";
         browserState.currentDisplayUrl = "";
         browserState.isProxied = false;
+        browserState.isLocalFile = false;
+        browserState.localFileFetchId += 1;
+        revokeBrowserLocalFileBlobUrl();
+        frame.setAttribute("sandbox", BROWSER_DEFAULT_SANDBOX);
         frame.removeAttribute("src");
         frame.classList.remove("visible");
         empty.style.display = "flex";
@@ -6677,23 +6917,31 @@ export function renderMobileFallbackHtml(): string {
 
       browserState.currentDisplayUrl = resolved.displayUrl;
       browserState.isProxied = resolved.isProxied;
+      browserState.isLocalFile = Boolean(resolved.isLocalFile);
       if (urlInput && document.activeElement !== urlInput) {
         urlInput.value = resolved.displayUrl;
       }
       if (badge) {
         badge.style.display = "inline-block";
-        badge.textContent = resolved.isProxied ? "Mac経由" : "Web";
+        badge.textContent = resolved.isLocalFile ? "Mac File" : (resolved.isProxied ? "Mac経由" : "Web");
         badge.className = "browser-mode-badge" + (resolved.isProxied ? "" : " direct");
       }
       if (extBtn) {
-        extBtn.style.display = "inline-flex";
+        extBtn.style.display = resolved.isLocalFile ? "none" : "inline-flex";
       }
       empty.style.display = "none";
       frame.classList.add("visible");
 
       if (forceReload || browserState.loadedFrameSrc !== resolved.frameSrc) {
         browserState.loadedFrameSrc = resolved.frameSrc;
-        frame.src = resolved.frameSrc;
+        if (resolved.isLocalFile) {
+          loadBrowserLocalFile(frame, resolved);
+        } else {
+          browserState.localFileFetchId += 1;
+          revokeBrowserLocalFileBlobUrl();
+          frame.setAttribute("sandbox", BROWSER_DEFAULT_SANDBOX);
+          frame.src = resolved.frameSrc;
+        }
       }
     }
 
@@ -6741,6 +6989,10 @@ export function renderMobileFallbackHtml(): string {
 
     function browserReload() {
       const frame = document.getElementById("browserFrame");
+      if (browserState.isLocalFile && browserState.currentDisplayUrl) {
+        loadMobileBrowserUrl(browserState.currentDisplayUrl, true);
+        return;
+      }
       if (frame && browserState.loadedFrameSrc) {
         try {
           frame.contentWindow.location.reload();

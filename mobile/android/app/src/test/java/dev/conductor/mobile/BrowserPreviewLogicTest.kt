@@ -1,9 +1,12 @@
 package dev.conductor.mobile
 
+import dev.conductor.mobile.model.AgentTask
 import dev.conductor.mobile.model.BrowserPreviewLogic
 import dev.conductor.mobile.model.BrowserTab
 import dev.conductor.mobile.model.ConnectionConfig
+import dev.conductor.mobile.model.HtmlFilePreviewLogic
 import dev.conductor.mobile.model.PreviewLoadTarget
+import dev.conductor.mobile.model.Project
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -147,5 +150,113 @@ class BrowserPreviewLogicTest {
                 BrowserTab(id = "t4", title = "", url = "http://127.0.0.1:8789/panel"),
             ),
         )
+    }
+
+    @Test
+    fun resolvesFileUrlsForBrowserTabAndFormatsFileDisplayLabels() {
+        val reportUrl =
+            "file:///Users/yutagoto/Documents/imbalance-forecast/analysis/mizuho-20261202/reports/mizuho-kyushu-imbalance-risk.html#summary"
+        assertTrue(BrowserPreviewLogic.isLocalFileUrl(reportUrl))
+        assertEquals(
+            "/Users/yutagoto/Documents/imbalance-forecast/analysis/mizuho-20261202/reports/mizuho-kyushu-imbalance-risk.html",
+            BrowserPreviewLogic.extractLocalFilePath(reportUrl),
+        )
+
+        val target = BrowserPreviewLogic.resolveLoadTarget(config, reportUrl)
+        assertTrue(target is PreviewLoadTarget.LocalFile)
+        target as PreviewLoadTarget.LocalFile
+        assertEquals(reportUrl, target.originalUrl)
+        assertEquals(
+            "/Users/yutagoto/Documents/imbalance-forecast/analysis/mizuho-20261202/reports/mizuho-kyushu-imbalance-risk.html",
+            target.localPath,
+        )
+        assertTrue(HtmlFilePreviewLogic.isVirtualPreviewEntryUrl(target.virtualLoadUrl))
+        assertTrue(target.virtualLoadUrl.endsWith("#summary"))
+
+        // Unconfigured server rejects file:// with helpful message
+        val unconfigured = BrowserPreviewLogic.resolveLoadTarget(null, reportUrl)
+        assertTrue(unconfigured is PreviewLoadTarget.Invalid)
+
+        // Bare POSIX path normalizes to file://
+        assertEquals(
+            "file:///Users/dev/report.html",
+            BrowserPreviewLogic.normalizeUserInputUrl("/Users/dev/report.html"),
+        )
+
+        // Relative navigation from a file:// document resolves cleanly
+        assertEquals(
+            "file:///Users/yutagoto/Documents/imbalance-forecast/analysis/mizuho-20261202/reports/detail.html#s2",
+            BrowserPreviewLogic.resolveRelativeLocalFileUrl(
+                currentLocalPath = target.localPath,
+                relativePath = "./detail.html",
+                fragment = "s2",
+            ),
+        )
+
+        // Display title extracts filename for file:// tabs when title is empty / New Tab
+        assertEquals(
+            "mizuho-kyushu-imbalance-risk.html",
+            BrowserPreviewLogic.formatTabDisplayTitle(
+                BrowserTab(id = "f1", title = "New Tab", url = reportUrl),
+            ),
+        )
+        assertEquals(
+            ".../mizuho-20261202/reports/mizuho-kyushu-imbalance-risk.html",
+            BrowserPreviewLogic.formatTabSubtitle(
+                BrowserTab(id = "f1", title = "", url = reportUrl),
+            ),
+        )
+    }
+
+    @Test
+    fun groupsBrowserTabsByProjectWithPathInferenceAndOtherFallback() {
+        val projects = listOf(
+            Project(id = "p-conductor", name = "conductor", path = "/Users/yutagoto/Documents/conductor", colorHex = "#6366F1"),
+            Project(id = "p-imbalance", name = "imbalance-forecast", path = "/Users/yutagoto/Documents/imbalance-forecast", colorHex = "#0EA5E9"),
+        )
+        val tasks = listOf(
+            AgentTask(
+                id = "task-1",
+                taskNumber = 1,
+                title = "Dev server",
+                projectId = "p-conductor",
+                projectName = "conductor",
+                previewURL = "http://127.0.0.1:5173/",
+            ),
+        )
+        val tabs = listOf(
+            BrowserTab(id = "t-explicit", title = "Conductor UI", url = "http://127.0.0.1:8789/", projectId = "p-conductor"),
+            BrowserTab(
+                id = "t-inferred-file",
+                title = "Mizuho Report",
+                url = "file:///Users/yutagoto/Documents/imbalance-forecast/analysis/mizuho-20261202/reports/mizuho-kyushu-imbalance-risk.html",
+                projectId = null,
+            ),
+            BrowserTab(id = "t-inferred-task", title = "Vite App", url = "http://127.0.0.1:5173/", projectId = null),
+            BrowserTab(id = "t-other", title = "GitHub", url = "https://github.com", projectId = null),
+        )
+
+        val groups = BrowserPreviewLogic.groupTabsByProject(
+            tabs = tabs,
+            projects = projects,
+            tasks = tasks,
+            macActiveTabId = "t-inferred-file",
+        )
+
+        assertEquals(3, groups.size)
+        // Ordered by projects list, with "その他" last
+        assertEquals("p-conductor", groups[0].projectId)
+        assertEquals("conductor", groups[0].projectName)
+        assertEquals(listOf("t-explicit", "t-inferred-task"), groups[0].tabs.map { it.id })
+        assertFalse(groups[0].hasMacActiveTab)
+
+        assertEquals("p-imbalance", groups[1].projectId)
+        assertEquals("imbalance-forecast", groups[1].projectName)
+        assertEquals(listOf("t-inferred-file"), groups[1].tabs.map { it.id })
+        assertTrue(groups[1].hasMacActiveTab)
+
+        assertEquals(BrowserPreviewLogic.OTHER_PROJECT_GROUP_KEY, groups[2].groupKey)
+        assertEquals("その他", groups[2].projectName)
+        assertEquals(listOf("t-other"), groups[2].tabs.map { it.id })
     }
 }

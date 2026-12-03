@@ -1,6 +1,11 @@
 package dev.conductor.mobile.model
 
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
+import java.io.InputStream
+import java.io.SequenceInputStream
 import java.net.URI
+import java.nio.charset.Charset
 
 enum class FileViewerMode {
     PREVIEW,
@@ -84,6 +89,112 @@ object HtmlFilePreviewLogic {
             )
         }
         return """<!DOCTYPE html><html><head><meta charset="utf-8" />$viewportMeta</head><body>$rawHtml</body></html>"""
+    }
+
+    /**
+     * Checks whether a WebView URL corresponds to the synthetic preview entry document
+     * (`https://conductor-html-preview.invalid/__conductor_local__/` with optional query/hash).
+     */
+    fun isVirtualPreviewEntryUrl(requestUrl: String?): Boolean {
+        val raw = requestUrl?.trim().orEmpty()
+        if (raw.isEmpty()) return false
+        val withoutFragment = raw.substringBefore('#').substringBefore('?')
+        return withoutFragment == VIRTUAL_PREVIEW_BASE_URL ||
+            withoutFragment == VIRTUAL_PREVIEW_BASE_URL.removeSuffix("/")
+    }
+
+    /**
+     * Wraps a streamed HTML [InputStream] so that if `<meta name="viewport">` is absent in
+     * the leading chunk, it is injected cleanly without buffering multi-MB documents in RAM.
+     * Closing the returned stream always closes [source].
+     */
+    fun wrapHtmlStreamWithViewportMeta(
+        source: InputStream,
+        charsetName: String? = "UTF-8",
+        headScanBytes: Int = 8 * 1024,
+    ): InputStream {
+        val charset = runCatching {
+            if (charsetName.isNullOrBlank()) Charsets.UTF_8 else Charset.forName(charsetName)
+        }.getOrDefault(Charsets.UTF_8)
+
+        val headOut = ByteArrayOutputStream(headScanBytes.coerceAtMost(16 * 1024))
+        val buf = ByteArray(2048)
+        var reachedEof = false
+        while (headOut.size() < headScanBytes) {
+            val want = (headScanBytes - headOut.size()).coerceAtMost(buf.size)
+            val n = source.read(buf, 0, want)
+            if (n <= 0) {
+                reachedEof = true
+                break
+            }
+            headOut.write(buf, 0, n)
+        }
+        val headBytes = headOut.toByteArray()
+        val headText = String(headBytes, charset)
+
+        if (VIEWPORT_META_REGEX.containsMatchIn(headText)) {
+            if (reachedEof) {
+                runCatching { source.close() }
+                return ByteArrayInputStream(headBytes)
+            }
+            return ClosingSequenceInputStream(ByteArrayInputStream(headBytes), source)
+        }
+
+        val viewportMeta = """<meta name="viewport" content="width=device-width, initial-scale=1.0" />"""
+        val headMatch = HEAD_OPEN_REGEX.find(headText)
+        if (headMatch != null) {
+            val patchedHead = headText.replaceRange(
+                headMatch.range,
+                "${headMatch.value}\n$viewportMeta",
+            ).toByteArray(charset)
+            if (reachedEof) {
+                runCatching { source.close() }
+                return ByteArrayInputStream(patchedHead)
+            }
+            return ClosingSequenceInputStream(ByteArrayInputStream(patchedHead), source)
+        }
+
+        val htmlMatch = HTML_OPEN_REGEX.find(headText)
+        if (htmlMatch != null) {
+            val patchedHtml = headText.replaceRange(
+                htmlMatch.range,
+                "${htmlMatch.value}\n<head>$viewportMeta</head>",
+            ).toByteArray(charset)
+            if (reachedEof) {
+                runCatching { source.close() }
+                return ByteArrayInputStream(patchedHtml)
+            }
+            return ClosingSequenceInputStream(ByteArrayInputStream(patchedHtml), source)
+        }
+
+        val prefix = """<!DOCTYPE html><html><head><meta charset="utf-8" />$viewportMeta</head><body>"""
+            .toByteArray(charset)
+        if (reachedEof) {
+            runCatching { source.close() }
+            val suffix = "</body></html>".toByteArray(charset)
+            val combined = ByteArray(prefix.size + headBytes.size + suffix.size)
+            System.arraycopy(prefix, 0, combined, 0, prefix.size)
+            System.arraycopy(headBytes, 0, combined, prefix.size, headBytes.size)
+            System.arraycopy(suffix, 0, combined, prefix.size + headBytes.size, suffix.size)
+            return ByteArrayInputStream(combined)
+        }
+        val lead = ByteArray(prefix.size + headBytes.size)
+        System.arraycopy(prefix, 0, lead, 0, prefix.size)
+        System.arraycopy(headBytes, 0, lead, prefix.size, headBytes.size)
+        return ClosingSequenceInputStream(ByteArrayInputStream(lead), source)
+    }
+
+    private class ClosingSequenceInputStream(
+        first: InputStream,
+        private val underlying: InputStream,
+    ) : SequenceInputStream(first, underlying) {
+        override fun close() {
+            try {
+                super.close()
+            } finally {
+                runCatching { underlying.close() }
+            }
+        }
     }
 
     /**

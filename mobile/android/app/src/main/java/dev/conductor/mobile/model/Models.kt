@@ -141,6 +141,7 @@ data class RemoteFileResponse(
     val endLine: Int? = null,
     val hash: String? = null,
     val mediaUrl: String? = null,
+    val rawUrl: String? = null,
     val error: String? = null,
 )
 
