@@ -416,14 +416,15 @@ object MarkdownParser {
                 }
             }
 
-            // Markdown link: [label](url) (also handles linked image [![alt](img)](href))
+            // Markdown link: [label](url) (also handles linked image [![alt](img)](href) and optional title)
             if (text[i] == '[') {
                 val closeBracket = findMatchingBracket(text, i)
                 if (closeBracket > i + 1 && closeBracket + 1 < n && text[closeBracket + 1] == '(') {
                     val closeParen = findMatchingLinkDestinationEnd(text, closeBracket + 1)
                     if (closeParen > closeBracket + 2) {
                         val label = text.substring(i + 1, closeBracket)
-                        val url = unwrapAngleBrackets(text.substring(closeBracket + 2, closeParen).trim())
+                        val rawDest = text.substring(closeBracket + 2, closeParen).trim()
+                        val (url, _) = parseDestinationAndTitle(rawDest)
                         if (url.isNotEmpty()) {
                             val nestedImg = parseStandaloneImageLine(label.trim())
                             if (nestedImg != null) {
@@ -447,17 +448,36 @@ object MarkdownParser {
                 }
             }
 
+            // Angle-bracket autolink: <file:///path with spaces/report.html> or <https://...>
+            if (text[i] == '<' && (
+                    text.startsWith("<file://", i, ignoreCase = true) ||
+                        text.startsWith("<https://", i, ignoreCase = true) ||
+                        text.startsWith("<http://", i, ignoreCase = true)
+                    )
+            ) {
+                val closeAngle = text.indexOf('>', startIndex = i + 1)
+                if (closeAngle > i + 8) {
+                    val candidate = text.substring(i + 1, closeAngle).trim()
+                    if (candidate.isNotEmpty() && !candidate.contains('\n') && !candidate.contains('\r')) {
+                        flushPlain()
+                        result.add(InlineNode.Link(label = candidate, url = candidate))
+                        i = closeAngle + 1
+                        continue
+                    }
+                }
+            }
+
             // Autolink: https://..., http://..., or file:///...
-            if (text.startsWith("https://", i) ||
-                text.startsWith("http://", i) ||
+            if (text.startsWith("https://", i, ignoreCase = true) ||
+                text.startsWith("http://", i, ignoreCase = true) ||
                 text.startsWith("file://", i, ignoreCase = true)
             ) {
                 var end = i
-                while (end < n && !text[end].isWhitespace() && text[end] !in "<>()[]{}\"") {
+                while (end < n && !text[end].isWhitespace() && text[end] !in "<>()[]{}\"'「」『』【】（）") {
                     end++
                 }
                 var url = text.substring(i, end)
-                while (url.isNotEmpty() && url.last() in ".,;:!?") {
+                while (url.length > 8 && url.last() in ".,;:!?。、’") {
                     url = url.dropLast(1)
                     end--
                 }

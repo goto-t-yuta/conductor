@@ -1550,22 +1550,31 @@ export class TailnetConnectionManager {
     }
   }
 
-  public async readRemoteMarkdownFile(filePathOrUrl: string): Promise<MarkdownReadResult> {
+  public async readRemoteMarkdownFile(
+    filePathOrUrl: string,
+    baseFilePath?: string,
+  ): Promise<MarkdownReadResult> {
     const node = this.requireActiveRemoteNode();
     try {
+      const params = new URLSearchParams({ path: filePathOrUrl });
+      if (baseFilePath?.trim()) {
+        params.set("base", baseFilePath.trim());
+      }
       const res = await this.requestNodeJson<{
         ok?: boolean;
+        filePath?: string;
         path?: string;
         fileName?: string;
         content?: string;
         sizeBytes?: number;
+        mtimeMs?: number;
         error?: string;
       }>(node, {
         method: "GET",
-        path: `/api/media/file?path=${encodeURIComponent(filePathOrUrl)}`,
+        path: `/api/media/file?${params.toString()}`,
       });
       if (res.status === 200 && res.data?.ok && typeof res.data.content === "string") {
-        const resolvedPath = res.data.path || filePathOrUrl;
+        const resolvedPath = res.data.filePath || res.data.path || filePathOrUrl;
         return {
           ok: true,
           filePath: resolvedPath,
@@ -1573,7 +1582,7 @@ export class TailnetConnectionManager {
             filePath: resolvedPath,
             fileName: res.data.fileName || resolvedPath.split(/[\\/]/).pop() || resolvedPath,
             content: res.data.content,
-            mtimeMs: Date.now(),
+            mtimeMs: typeof res.data.mtimeMs === "number" ? res.data.mtimeMs : Date.now(),
             sizeBytes: res.data.sizeBytes ?? Buffer.byteLength(res.data.content, "utf8"),
           },
         };

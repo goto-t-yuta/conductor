@@ -1,5 +1,18 @@
 package dev.conductor.mobile.ui.components
 
+import android.annotation.SuppressLint
+import android.content.Intent
+import android.graphics.Color as AndroidColor
+import android.net.Uri
+import android.view.ViewGroup
+import android.webkit.CookieManager
+import android.webkit.WebChromeClient
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
+import android.webkit.WebSettings
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -11,6 +24,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -33,26 +47,31 @@ import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.Image
+import androidx.compose.material.icons.filled.Language
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
@@ -63,14 +82,19 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import dev.conductor.mobile.data.ConductorApiClient
 import dev.conductor.mobile.data.ImageSourceClassifier
 import dev.conductor.mobile.model.ConnectionConfig
+import dev.conductor.mobile.model.FileViewerMode
+import dev.conductor.mobile.model.HtmlFilePreviewLogic
+import dev.conductor.mobile.model.HtmlPreviewNavigationAction
 import dev.conductor.mobile.model.RemoteFileResponse
 import dev.conductor.mobile.ui.theme.ConductorColors
 import dev.conductor.mobile.ui.theme.ConductorTheme
+import java.io.ByteArrayInputStream
 import kotlinx.coroutines.delay
 
 data class FileViewerRequest(
@@ -191,12 +215,14 @@ fun ConductorFileViewerDialog(
     config: ConnectionConfig?,
     onDismiss: () -> Unit,
     onOpenNestedFile: (FileViewerRequest) -> Unit = {},
+    onOpenUrl: (String) -> Unit = {},
 ) {
     val colors = ConductorTheme.colors
     val clipboard = LocalClipboardManager.current
     var retryNonce by remember(request) { mutableIntStateOf(0) }
     var uiState by remember(request, retryNonce) { mutableStateOf<FileViewerUiState>(FileViewerUiState.Loading) }
-    var markdownSourceMode by remember(request) { mutableStateOf(false) }
+    var viewerMode by remember(request, retryNonce) { mutableStateOf(FileViewerMode.PREVIEW) }
+    var htmlReloadNonce by remember(request, retryNonce) { mutableIntStateOf(0) }
     var wrapLines by remember(request) { mutableStateOf(false) }
     var copiedContent by remember(request) { mutableStateOf(false) }
     var copiedPath by remember(request) { mutableStateOf(false) }
@@ -223,21 +249,26 @@ fun ConductorFileViewerDialog(
             basePath = request.basePath,
         )
         uiState = result.fold(
-            onSuccess = { FileViewerUiState.Loaded(it) },
+            onSuccess = { loaded ->
+                viewerMode = HtmlFilePreviewLogic.defaultViewerMode(loaded)
+                FileViewerUiState.Loaded(loaded)
+            },
             onFailure = { err -> FileViewerUiState.Error(err.message ?: "ファイルを読み込めませんでした") },
         )
     }
 
     val loadedFile = (uiState as? FileViewerUiState.Loaded)?.file
+    val isHtmlLoadedFile = HtmlFilePreviewLogic.isHtmlFile(loadedFile)
     val displayTitle = loadedFile?.fileName?.ifBlank { null }
         ?: ImageSourceClassifier.extractDisplayFileName(request.target).ifBlank { "ファイル" }
     val displayPath = loadedFile?.filePath?.ifBlank { null } ?: request.target
     val badgeText = loadedFile?.let { f ->
-        f.language?.takeIf { it.isNotBlank() } ?: when (f.kind) {
-            "image" -> "IMAGE"
-            "video" -> "VIDEO"
-            "markdown" -> "Markdown"
-            "binary" -> "BINARY"
+        f.language?.takeIf { it.isNotBlank() } ?: when {
+            isHtmlLoadedFile -> "HTML"
+            f.kind == "image" -> "IMAGE"
+            f.kind == "video" -> "VIDEO"
+            f.kind == "markdown" -> "Markdown"
+            f.kind == "binary" -> "BINARY"
             else -> "TEXT"
         }
     }
@@ -245,11 +276,12 @@ fun ConductorFileViewerDialog(
         loadedFile?.startLine,
         loadedFile?.endLine,
     )
-    val headerIcon = when (loadedFile?.kind) {
-        "image" -> Icons.Default.Image
-        "video" -> Icons.Default.Videocam
-        "markdown" -> Icons.Default.Description
-        "code" -> Icons.Default.Code
+    val headerIcon = when {
+        isHtmlLoadedFile -> Icons.Default.Language
+        loadedFile?.kind == "image" -> Icons.Default.Image
+        loadedFile?.kind == "video" -> Icons.Default.Videocam
+        loadedFile?.kind == "markdown" -> Icons.Default.Description
+        loadedFile?.kind == "code" -> Icons.Default.Code
         else -> Icons.AutoMirrored.Filled.InsertDriveFile
     }
 
@@ -535,13 +567,16 @@ fun ConductorFileViewerDialog(
 
                     is FileViewerUiState.Loaded -> {
                         val file = state.file
+                        val isHtmlFile = HtmlFilePreviewLogic.isHtmlFile(file)
+                        val supportsPreview = HtmlFilePreviewLogic.supportsPreview(file)
+                        val isSourceVisible = !supportsPreview || viewerMode == FileViewerMode.SOURCE
                         Column(
                             modifier = Modifier
                                 .weight(1f)
                                 .fillMaxWidth(),
                         ) {
-                            // Toolbar for Markdown / Code views
-                            if (file.kind == "markdown" || file.kind == "code") {
+                            // Toolbar for Markdown / HTML / Code views
+                            if (file.kind == "markdown" || file.kind == "code" || file.kind == "html") {
                                 Row(
                                     modifier = Modifier
                                         .fillMaxWidth()
@@ -550,18 +585,18 @@ fun ConductorFileViewerDialog(
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                                 ) {
-                                    if (file.kind == "markdown") {
+                                    if (supportsPreview) {
                                         ViewerTogglePill(
                                             label = "プレビュー",
-                                            selected = !markdownSourceMode,
+                                            selected = viewerMode == FileViewerMode.PREVIEW,
                                             colors = colors,
-                                            onClick = { markdownSourceMode = false },
+                                            onClick = { viewerMode = FileViewerMode.PREVIEW },
                                         )
                                         ViewerTogglePill(
                                             label = "ソース",
-                                            selected = markdownSourceMode,
+                                            selected = viewerMode == FileViewerMode.SOURCE,
                                             colors = colors,
-                                            onClick = { markdownSourceMode = true },
+                                            onClick = { viewerMode = FileViewerMode.SOURCE },
                                         )
                                     } else {
                                         Text(
@@ -571,7 +606,22 @@ fun ConductorFileViewerDialog(
                                         )
                                     }
                                     Spacer(modifier = Modifier.weight(1f))
-                                    if (file.kind == "code" || markdownSourceMode) {
+                                    if (isHtmlFile && viewerMode == FileViewerMode.PREVIEW) {
+                                        ViewerTogglePill(
+                                            label = "再読み込み",
+                                            selected = false,
+                                            colors = colors,
+                                            onClick = { htmlReloadNonce++ },
+                                        )
+                                    }
+                                    if (isSourceVisible) {
+                                        if (supportsPreview && (file.lineCount ?: 0) > 0) {
+                                            Text(
+                                                text = "${file.lineCount} 行",
+                                                fontSize = 11.sp,
+                                                color = colors.textMuted,
+                                            )
+                                        }
                                         ViewerTogglePill(
                                             label = "折り返し",
                                             selected = wrapLines,
@@ -589,7 +639,7 @@ fun ConductorFileViewerDialog(
                                     modifier = Modifier.fillMaxWidth(),
                                 ) {
                                     Text(
-                                        text = "サイズが大きいため先頭 512 KB のみ表示しています（全体: ${FileViewerFormatting.formatFileSize(file.sizeBytes)}）",
+                                        text = "サイズが大きいため先頭部分のみ表示しています（全体: ${FileViewerFormatting.formatFileSize(file.sizeBytes)}）",
                                         fontSize = 11.sp,
                                         color = colors.amberText,
                                         modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
@@ -597,8 +647,8 @@ fun ConductorFileViewerDialog(
                                 }
                             }
 
-                            when (file.kind) {
-                                "image" -> {
+                            when {
+                                file.kind == "image" -> {
                                     Box(
                                         modifier = Modifier
                                             .weight(1f)
@@ -614,7 +664,7 @@ fun ConductorFileViewerDialog(
                                     }
                                 }
 
-                                "video" -> {
+                                file.kind == "video" -> {
                                     Box(
                                         modifier = Modifier
                                             .weight(1f)
@@ -630,8 +680,8 @@ fun ConductorFileViewerDialog(
                                     }
                                 }
 
-                                "markdown" -> {
-                                    if (markdownSourceMode) {
+                                file.kind == "markdown" -> {
+                                    if (viewerMode == FileViewerMode.SOURCE) {
                                         SyntaxHighlightedCodeView(
                                             content = file.content.orEmpty(),
                                             language = "Markdown",
@@ -667,7 +717,53 @@ fun ConductorFileViewerDialog(
                                     }
                                 }
 
-                                "code" -> {
+                                isHtmlFile -> {
+                                    if (viewerMode == FileViewerMode.PREVIEW) {
+                                        HtmlPreviewWebView(
+                                            htmlContent = file.content.orEmpty(),
+                                            filePath = file.filePath,
+                                            api = api,
+                                            config = config,
+                                            reloadNonce = htmlReloadNonce,
+                                            colors = colors,
+                                            onOpenNestedFile = onOpenNestedFile,
+                                            onOpenUrl = onOpenUrl,
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .fillMaxWidth(),
+                                        )
+                                    } else {
+                                        val (displaySource, sourceTrimmed) = remember(file.content) {
+                                            HtmlFilePreviewLogic.truncateSourceForCodeView(file.content.orEmpty())
+                                        }
+                                        if (sourceTrimmed) {
+                                            Surface(
+                                                color = colors.amberBg,
+                                                modifier = Modifier.fillMaxWidth(),
+                                            ) {
+                                                Text(
+                                                    text = "ソース表示は高速化のため先頭 512 KB のみ表示しています（プレビュー・コピーは全量対応）",
+                                                    fontSize = 11.sp,
+                                                    color = colors.amberText,
+                                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                                                )
+                                            }
+                                        }
+                                        SyntaxHighlightedCodeView(
+                                            content = displaySource,
+                                            language = file.language ?: "HTML",
+                                            startLine = file.startLine,
+                                            endLine = file.endLine,
+                                            wrapLines = wrapLines,
+                                            colors = colors,
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .fillMaxWidth(),
+                                        )
+                                    }
+                                }
+
+                                file.kind == "code" -> {
                                     SyntaxHighlightedCodeView(
                                         content = file.content.orEmpty(),
                                         language = file.language,
@@ -825,5 +921,224 @@ private fun SyntaxHighlightedCodeView(
                 )
             }
         }
+    }
+}
+
+@SuppressLint("SetJavaScriptEnabled")
+@Composable
+private fun HtmlPreviewWebView(
+    htmlContent: String,
+    filePath: String,
+    api: ConductorApiClient,
+    config: ConnectionConfig?,
+    reloadNonce: Int,
+    colors: ConductorColors,
+    onOpenNestedFile: (FileViewerRequest) -> Unit,
+    onOpenUrl: (String) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val context = LocalContext.current
+    val preparedHtml = remember(htmlContent) {
+        HtmlFilePreviewLogic.prepareHtmlForPreview(htmlContent)
+    }
+    var webViewRef by remember { mutableStateOf<WebView?>(null) }
+    var lastLoadedKey by remember { mutableStateOf("") }
+    var loadProgress by remember { mutableIntStateOf(0) }
+    var isLoading by remember { mutableStateOf(true) }
+    var canGoBack by remember { mutableStateOf(false) }
+
+    val latestConfig by rememberUpdatedState(config)
+    val latestFilePath by rememberUpdatedState(filePath)
+    val latestOnOpenNestedFile by rememberUpdatedState(onOpenNestedFile)
+    val latestOnOpenUrl by rememberUpdatedState(onOpenUrl)
+
+    BackHandler(enabled = canGoBack) {
+        webViewRef?.goBack()
+    }
+
+    LaunchedEffect(webViewRef, preparedHtml, filePath, reloadNonce) {
+        val wv = webViewRef ?: return@LaunchedEffect
+        val key = "${filePath}:${preparedHtml.hashCode()}:$reloadNonce"
+        if (lastLoadedKey != key) {
+            lastLoadedKey = key
+            isLoading = true
+            loadProgress = 15
+            wv.loadDataWithBaseURL(
+                HtmlFilePreviewLogic.VIRTUAL_PREVIEW_BASE_URL,
+                preparedHtml,
+                "text/html",
+                "UTF-8",
+                null,
+            )
+        }
+    }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            webViewRef?.let { wv ->
+                wv.stopLoading()
+                wv.loadUrl("about:blank")
+                wv.clearHistory()
+                wv.destroy()
+            }
+            webViewRef = null
+        }
+    }
+
+    Column(modifier = modifier) {
+        if (isLoading && loadProgress in 1..99) {
+            LinearProgressIndicator(
+                progress = { loadProgress / 100f },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(2.dp),
+                color = colors.indigo,
+                trackColor = colors.surfaceSubtle,
+            )
+        }
+        AndroidView(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth(),
+            factory = { ctx ->
+                WebView(ctx).apply {
+                    val currentWebView = this
+                    layoutParams = ViewGroup.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                    )
+                    // Default to white canvas so HTML reports without explicit body background remain legible in dark theme
+                    setBackgroundColor(AndroidColor.WHITE)
+                    CookieManager.getInstance().setAcceptThirdPartyCookies(currentWebView, false)
+                    settings.apply {
+                        javaScriptEnabled = true
+                        domStorageEnabled = false
+                        allowFileAccess = false
+                        allowContentAccess = false
+                        @Suppress("DEPRECATION")
+                        allowFileAccessFromFileURLs = false
+                        @Suppress("DEPRECATION")
+                        allowUniversalAccessFromFileURLs = false
+                        @Suppress("DEPRECATION")
+                        saveFormData = false
+                        setGeolocationEnabled(false)
+                        useWideViewPort = true
+                        loadWithOverviewMode = true
+                        setSupportZoom(true)
+                        builtInZoomControls = true
+                        displayZoomControls = false
+                        layoutAlgorithm = WebSettings.LayoutAlgorithm.TEXT_AUTOSIZING
+                        mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+                    }
+                    webChromeClient = object : WebChromeClient() {
+                        override fun onProgressChanged(view: WebView?, newProgress: Int) {
+                            loadProgress = newProgress
+                            isLoading = newProgress in 1..99
+                        }
+                    }
+                    webViewClient = object : WebViewClient() {
+                        override fun shouldInterceptRequest(
+                            view: WebView?,
+                            request: WebResourceRequest?,
+                        ): WebResourceResponse? {
+                            val reqUrl = request?.url?.toString() ?: return null
+                            if (HtmlFilePreviewLogic.isSameOriginAsServer(reqUrl, latestConfig?.serverUrl)) {
+                                return WebResourceResponse(
+                                    "text/plain",
+                                    "UTF-8",
+                                    403,
+                                    "Forbidden",
+                                    emptyMap(),
+                                    ByteArrayInputStream(ByteArray(0)),
+                                )
+                            }
+                            val relPath = HtmlFilePreviewLogic.extractVirtualRelativeAssetPath(reqUrl)
+                            if (relPath != null) {
+                                val fetched = api.fetchRemoteRawAssetBlocking(
+                                    config = latestConfig,
+                                    relativePath = relPath,
+                                    basePath = latestFilePath,
+                                )
+                                return if (fetched != null) {
+                                    WebResourceResponse(
+                                        fetched.mimeType,
+                                        fetched.charset,
+                                        ByteArrayInputStream(fetched.bytes),
+                                    )
+                                } else {
+                                    WebResourceResponse(
+                                        "text/plain",
+                                        "UTF-8",
+                                        404,
+                                        "Not Found",
+                                        emptyMap(),
+                                        ByteArrayInputStream(ByteArray(0)),
+                                    )
+                                }
+                            }
+                            return super.shouldInterceptRequest(view, request)
+                        }
+
+                        override fun shouldOverrideUrlLoading(
+                            view: WebView?,
+                            request: WebResourceRequest?,
+                        ): Boolean {
+                            val reqUrl = request?.url?.toString() ?: return true
+                            return when (
+                                val action = HtmlFilePreviewLogic.classifyWebViewNavigation(
+                                    requestUrl = reqUrl,
+                                    conductorServerUrl = latestConfig?.serverUrl,
+                                )
+                            ) {
+                                HtmlPreviewNavigationAction.AllowInWebView -> false
+                                is HtmlPreviewNavigationAction.OpenLocalFile -> {
+                                    latestOnOpenNestedFile(
+                                        FileViewerRequest(
+                                            target = action.target,
+                                            basePath = latestFilePath,
+                                        ),
+                                    )
+                                    true
+                                }
+
+                                is HtmlPreviewNavigationAction.OpenExternalOrBrowser -> {
+                                    latestOnOpenUrl(action.url)
+                                    true
+                                }
+
+                                is HtmlPreviewNavigationAction.OpenExternalScheme -> {
+                                    runCatching {
+                                        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(action.url)))
+                                    }
+                                    true
+                                }
+
+                                is HtmlPreviewNavigationAction.Block -> true
+                            }
+                        }
+
+                        override fun onPageFinished(view: WebView?, url: String?) {
+                            isLoading = false
+                            loadProgress = 100
+                            canGoBack = view?.canGoBack() == true
+                        }
+
+                        override fun doUpdateVisitedHistory(
+                            view: WebView?,
+                            url: String?,
+                            isReload: Boolean,
+                        ) {
+                            canGoBack = view?.canGoBack() == true
+                        }
+                    }
+                    webViewRef = this
+                }
+            },
+            update = { wv ->
+                if (webViewRef !== wv) {
+                    webViewRef = wv
+                }
+            },
+        )
     }
 }

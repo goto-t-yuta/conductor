@@ -485,4 +485,189 @@ describe("Remote local file viewer API (/api/media/file) & security guards", () 
     expect(highlighted).toContain("tok-str");
     expect(highlighted).toContain("tok-cmt");
   });
+
+  it("serves full HTML reports (>512 KB) via /api/media/file, guards /api/media/raw strictly, and supports sandboxed HTML preview & file:// links in Mobile Web UI", async () => {
+    const tmpDir = makeTempDir("conductor-html-preview-api-");
+    const subDir = path.join(tmpDir, "reports");
+    const assetsDir = path.join(subDir, "assets");
+    const outsideDir = path.join(tmpDir, "outside");
+    fs.mkdirSync(assetsDir, { recursive: true });
+    fs.mkdirSync(outsideDir, { recursive: true });
+
+    const largePadding = "<!-- " + "x".repeat(600 * 1024) + " -->";
+    const htmlFile = path.join(subDir, "surplus-report.html");
+    const htmFile = path.join(subDir, "legacy.htm");
+    const cssFile = path.join(assetsDir, "styles.css");
+    const largeTxtFile = path.join(subDir, "big.txt");
+    const outsideSecret = path.join(outsideDir, "secret.css");
+    const escapeLink = path.join(subDir, "escape.css");
+
+    fs.writeFileSync(
+      htmlFile,
+      `<!DOCTYPE html><html><head><title>PV Surplus</title><link rel="stylesheet" href="./assets/styles.css"></head><body><h1>Report</h1>${largePadding}<script>window.__ok = true;</script></body></html>`,
+    );
+    fs.writeFileSync(htmFile, "<h1>Legacy HTM</h1>");
+    fs.writeFileSync(cssFile, "h1 { color: #4f46e5; }");
+    fs.writeFileSync(largeTxtFile, "A".repeat(600 * 1024));
+    fs.writeFileSync(outsideSecret, "/* secret */");
+    fs.symlinkSync(outsideSecret, escapeLink);
+
+    const srv = new RemoteBridgeServer(
+      createMockController({
+        projects: [
+          {
+            id: "p-html",
+            name: "reports",
+            path: tmpDir,
+            colorHex: "#6366F1",
+            gitBranch: "main",
+            addedAt: "2026-12-03T00:00:00Z",
+          },
+        ],
+      }),
+      {
+        host: "127.0.0.1",
+        port: 0,
+        token: "html-preview-token-123456",
+        detectNetwork: () => ({ tailscaleIp: null, magicDnsName: null, lanIp: "127.0.0.1" }),
+      },
+    );
+    activeServers.push(srv);
+    await srv.start();
+    const baseUrl = `http://127.0.0.1:${srv.getPort()}`;
+    const authHeaders = { Authorization: "Bearer html-preview-token-123456" };
+
+    // 1. HTML > 512 KB is served in full (not truncated) with mimeType text/html
+    const htmlRes = await fetch(
+      `${baseUrl}/api/media/file?path=${encodeURIComponent(`file://${htmlFile}`)}`,
+      { headers: authHeaders },
+    );
+    expect(htmlRes.status).toBe(200);
+    const htmlJson = (await htmlRes.json()) as Record<string, unknown>;
+    expect(htmlJson.ok).toBe(true);
+    expect(htmlJson.kind).toBe("code");
+    expect(htmlJson.language).toBe("HTML");
+    expect(htmlJson.mimeType).toBe("text/html; charset=utf-8");
+    expect(htmlJson.truncated).toBe(false);
+    expect(String(htmlJson.content)).toContain("window.__ok = true;");
+
+    // Non-HTML > 512 KB remains truncated at 512 KB
+    const txtRes = await fetch(
+      `${baseUrl}/api/media/file?path=${encodeURIComponent(largeTxtFile)}`,
+      { headers: authHeaders },
+    );
+    expect(txtRes.status).toBe(200);
+    const txtJson = (await txtRes.json()) as Record<string, unknown>;
+    expect(txtJson.truncated).toBe(true);
+
+    // 2. /api/media/raw enforces strict Bearer auth and serves relative subresources with sandbox CSP
+    const sessionRes = await fetch(`${baseUrl}/api/media/session`, { method: "POST", headers: authHeaders });
+    const cookiePair = (sessionRes.headers.get("set-cookie") ?? "").split(";")[0]!;
+    const { mediaSig } = (await sessionRes.json()) as { mediaSig: string };
+
+    const rawUrl = `${baseUrl}/api/media/raw?path=${encodeURIComponent("assets/styles.css")}&base=${encodeURIComponent(htmlFile)}`;
+    expect((await fetch(rawUrl)).status).toBe(401);
+    expect((await fetch(`${rawUrl}&token=html-preview-token-123456`)).status).toBe(401);
+    expect((await fetch(rawUrl, { headers: { Cookie: cookiePair } })).status).toBe(401);
+    expect((await fetch(`${rawUrl}&sig=${encodeURIComponent(mediaSig)}`)).status).toBe(401);
+
+    const rawOk = await fetch(rawUrl, { headers: authHeaders });
+    expect(rawOk.status).toBe(200);
+    expect(rawOk.headers.get("content-type")).toBe("text/css; charset=utf-8");
+    expect(rawOk.headers.get("x-content-type-options")).toBe("nosniff");
+    expect(rawOk.headers.get("content-security-policy")).toContain("sandbox");
+    expect(await rawOk.text()).toBe("h1 { color: #4f46e5; }");
+
+    // Traversal, absolute path, symlink escape, and missing base must all be rejected
+    expect(
+      (
+        await fetch(
+          `${baseUrl}/api/media/raw?path=${encodeURIComponent("../outside/secret.css")}&base=${encodeURIComponent(htmlFile)}`,
+          { headers: authHeaders },
+        )
+      ).status,
+    ).toBe(403);
+    expect(
+      (
+        await fetch(
+          `${baseUrl}/api/media/raw?path=${encodeURIComponent(outsideSecret)}&base=${encodeURIComponent(htmlFile)}`,
+          { headers: authHeaders },
+        )
+      ).status,
+    ).toBe(403);
+    expect(
+      (
+        await fetch(
+          `${baseUrl}/api/media/raw?path=${encodeURIComponent("escape.css")}&base=${encodeURIComponent(htmlFile)}`,
+          { headers: authHeaders },
+        )
+      ).status,
+    ).toBe(403);
+    expect(
+      (
+        await fetch(`${baseUrl}/api/media/raw?path=${encodeURIComponent("assets/styles.css")}`, {
+          headers: authHeaders,
+        })
+      ).status,
+    ).toBe(400);
+
+    // 3. Mobile Web UI supports sandboxed HTML preview (without allow-same-origin) & all file:// formats
+    const mobileHtml = await (await fetch(`${baseUrl}/`)).text();
+    const scriptMatch = /<script>([\s\S]*?)<\/script>/.exec(mobileHtml);
+    expect(scriptMatch).not.toBeNull();
+    const scriptBody = scriptMatch![1]!;
+    expect(() => new Function(scriptBody)).not.toThrow();
+
+    const bootIdx = scriptBody.indexOf("// Auto-extract token");
+    const trimmedScript = scriptBody
+      .slice(0, bootIdx)
+      .replace(/document\.addEventListener\([\s\S]*?\}\);/g, "")
+      .replace(/\(function initMobileTerminalListeners[\s\S]*?\}\)\(\);/g, "");
+    const loadHelpers = new Function(
+      "localStorage",
+      `${trimmedScript}\nreturn { renderMarkdown, renderInlineMd, isHtmlFileDoc, prepareHtmlForMobilePreview, buildChatMessageHtml };`,
+    ) as (ls: { getItem: (k: string) => string | null }) => {
+      renderMarkdown: (md: string, base: string) => string;
+      renderInlineMd: (raw: string, base: string) => string;
+      isHtmlFileDoc: (doc: Record<string, unknown>) => boolean;
+      prepareHtmlForMobilePreview: (raw: string) => string;
+      buildChatMessageHtml: (m: Record<string, unknown>, tasksById: Map<string, unknown>) => string;
+    };
+    const helpers = loadHelpers({ getItem: () => null });
+
+    expect(helpers.isHtmlFileDoc({ kind: "code", fileName: "report.html", language: "HTML" })).toBe(true);
+    expect(helpers.isHtmlFileDoc({ kind: "code", fileName: "legacy.HTM", language: "Plain Text" })).toBe(true);
+    expect(helpers.isHtmlFileDoc({ kind: "code", fileName: "App.tsx", language: "TSX" })).toBe(false);
+
+    const prepared = helpers.prepareHtmlForMobilePreview("<html><head><title>T</title></head><body>Hi</body></html>");
+    expect(prepared).toContain('name="viewport"');
+    const alreadyViewport = '<html><head><meta name="viewport" content="width=640"></head><body>Hi</body></html>';
+    expect(helpers.prepareHtmlForMobilePreview(alreadyViewport)).toBe(alreadyViewport);
+
+    // HTML preview iframe sandbox must allow scripts/forms/popups but NEVER allow-same-origin
+    const fvIframeMatch = /<iframe\b[^>]*id="fvHtmlPreviewFrame"[^>]*>/.exec(mobileHtml);
+    expect(fvIframeMatch).not.toBeNull();
+    expect(fvIframeMatch![0]).toContain('sandbox="allow-scripts allow-forms allow-popups"');
+    expect(fvIframeMatch![0]).not.toContain("allow-same-origin");
+
+    // Angle-bracket spaced file://, CJK-punctuated bare file://, inline-code file://, and user message file://
+    const mdHtml = helpers.renderMarkdown(
+      [
+        "角度括弧: <file:///Users/dev/my folder/report.html>",
+        "日本語括弧（file:///Users/dev/legacy.htm。）",
+        "インラインコード: `file:///Users/dev/inline-report.html`",
+      ].join("\n\n"),
+      "/Users/dev",
+    );
+    expect(mdHtml).toContain('data-file-target="file:///Users/dev/my folder/report.html"');
+    expect(mdHtml).toContain('data-file-target="file:///Users/dev/legacy.htm"');
+    expect(mdHtml).toContain('data-file-target="file:///Users/dev/inline-report.html"');
+
+    const userMsgHtml = helpers.buildChatMessageHtml(
+      { id: "u-file-1", role: "user", text: "確認して: file:///Users/dev/report.html" },
+      new Map(),
+    );
+    expect(userMsgHtml).toContain('class="file-link"');
+    expect(userMsgHtml).toContain('data-file-target="file:///Users/dev/report.html"');
+  });
 });

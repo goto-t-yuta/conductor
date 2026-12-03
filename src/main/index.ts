@@ -726,7 +726,7 @@ function registerIpcHandlers(): void {
     "markdown:readFile",
     (_e, filePathOrUrl: string, baseFilePath?: string) =>
       controller?.isRemoteTailnetActive()
-        ? controller.getTailnetManager().readRemoteMarkdownFile(filePathOrUrl)
+        ? controller.getTailnetManager().readRemoteMarkdownFile(filePathOrUrl, baseFilePath)
         : readLocalMarkdownFile(
             resolveFallbackFilePathOrUrl(filePathOrUrl),
             baseFilePath ? resolveFallbackFilePathOrUrl(baseFilePath) : baseFilePath,

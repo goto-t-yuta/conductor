@@ -147,6 +147,12 @@ data class FetchedImageBytes(
     val sourceLabel: String,
 )
 
+data class FetchedRawAsset(
+    val bytes: ByteArray,
+    val mimeType: String,
+    val charset: String?,
+)
+
 object VideoSourceClassifier {
     private val windowsDriveRegex = Regex("""^[A-Za-z]:[\\/]""")
     private val urlSchemeRegex = Regex("""^[A-Za-z][A-Za-z0-9+.-]*:""")
@@ -435,6 +441,65 @@ class ConductorApiClient(
             builder.addQueryParameter("base", basePath)
         }
         return builder.build().toString()
+    }
+
+    fun buildMediaRawAssetUrl(
+        config: ConnectionConfig,
+        relativePath: String,
+        basePath: String,
+    ): String {
+        val base = baseUrl(config)
+        val parsed = "$base/api/media/raw".toHttpUrlOrNull()
+            ?: throw IllegalArgumentException("サーバー URL が不正です: $base")
+        return parsed.newBuilder()
+            .addQueryParameter("path", relativePath)
+            .addQueryParameter("base", basePath)
+            .build()
+            .toString()
+    }
+
+    /**
+     * Synchronously fetches a relative subresource referenced by an HTML preview document
+     * over authenticated `/api/media/raw`. Intended to be called from WebView's background
+     * `shouldInterceptRequest` thread.
+     */
+    fun fetchRemoteRawAssetBlocking(
+        config: ConnectionConfig?,
+        relativePath: String,
+        basePath: String,
+    ): FetchedRawAsset? {
+        if (config == null || !config.isConfigured) return null
+        val cleanRel = relativePath.trim()
+        val cleanBase = basePath.trim()
+        if (cleanRel.isEmpty() || cleanBase.isEmpty()) return null
+        return runCatching {
+            val url = buildMediaRawAssetUrl(config, cleanRel, cleanBase)
+            val req = Request.Builder()
+                .url(url)
+                .header("Authorization", "Bearer ${config.bearerToken.trim()}")
+                .get()
+                .build()
+            restClient.newCall(req).execute().use { res ->
+                if (!res.isSuccessful) return@use null
+                val body = res.body ?: return@use null
+                val bytes = body.bytes()
+                val rawCt = res.header("Content-Type")?.trim().orEmpty()
+                val mimeType = rawCt.substringBefore(';').trim().ifEmpty { "application/octet-stream" }
+                val charset = rawCt.split(';')
+                    .drop(1)
+                    .map { it.trim() }
+                    .firstOrNull { it.startsWith("charset=", ignoreCase = true) }
+                    ?.substringAfter('=')
+                    ?.trim()
+                    ?.trim('"', '\'')
+                    ?.ifEmpty { null }
+                FetchedRawAsset(
+                    bytes = bytes,
+                    mimeType = mimeType,
+                    charset = charset,
+                )
+            }
+        }.getOrNull()
     }
 
     suspend fun fetchRemoteFile(

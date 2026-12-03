@@ -111,4 +111,24 @@ class MarkdownSelectionTest {
         assertTrue(annotated.text.contains("inline_code"))
         assertTrue(annotated.getLinkAnnotations(0, annotated.length).isEmpty())
     }
+
+    @Test
+    fun makesInlineCodeFileUrlsClickableWhilePreservingCodeFormatting() {
+        val openedUrls = mutableListOf<String>()
+        val nodes = MarkdownParser.parseInline(
+            "レポートは `file:///Users/dev/report.html` です（通常の `npm test` は非リンク）。",
+        )
+        val annotated = buildMarkdownAnnotatedString(
+            nodes = nodes,
+            colors = testColors,
+            isUserBubble = false,
+            onOpenUrl = { openedUrls.add(it) },
+        )
+
+        val linkRanges = annotated.getLinkAnnotations(0, annotated.length)
+        assertEquals(1, linkRanges.size)
+        val clickable = linkRanges[0].item as LinkAnnotation.Clickable
+        clickable.linkInteractionListener?.onClick(clickable)
+        assertEquals(listOf("file:///Users/dev/report.html"), openedUrls)
+    }
 }

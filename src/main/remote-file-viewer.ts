@@ -18,6 +18,73 @@ import {
 
 export const MAX_REMOTE_TEXT_FILE_SCAN_BYTES = 5 * 1024 * 1024; // 5 MB max file read for preview (truncated to MAX_TEXT_FILE_BYTES)
 export const MAX_REMOTE_TEXT_PREVIEW_BYTES = MAX_TEXT_FILE_BYTES; // 512 KB
+export const MAX_REMOTE_HTML_PREVIEW_BYTES = MAX_REMOTE_TEXT_FILE_SCAN_BYTES; // 5 MB for self-contained HTML reports
+export const MAX_REMOTE_RAW_ASSET_BYTES = 10 * 1024 * 1024; // 10 MB for relative HTML preview subresources
+
+export function isHtmlFilePath(filePath: string): boolean {
+  const ext = path.extname(filePath).toLowerCase();
+  return ext === ".html" || ext === ".htm";
+}
+
+export type RemoteRawAssetResult =
+  | {
+      ok: true;
+      realPath: string;
+      filePath: string;
+      fileName: string;
+      sizeBytes: number;
+      mtimeMs: number;
+      mimeType: string;
+    }
+  | {
+      ok: false;
+      filePath: string;
+      error: string;
+      errorCode: RemoteFileErrorCode;
+    };
+
+const RAW_ASSET_MIME_BY_EXT: Record<string, string> = {
+  ".html": "text/html; charset=utf-8",
+  ".htm": "text/html; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".js": "application/javascript; charset=utf-8",
+  ".mjs": "application/javascript; charset=utf-8",
+  ".cjs": "application/javascript; charset=utf-8",
+  ".json": "application/json; charset=utf-8",
+  ".map": "application/json; charset=utf-8",
+  ".svg": "image/svg+xml",
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".gif": "image/gif",
+  ".webp": "image/webp",
+  ".avif": "image/avif",
+  ".ico": "image/x-icon",
+  ".bmp": "image/bmp",
+  ".woff": "font/woff",
+  ".woff2": "font/woff2",
+  ".ttf": "font/ttf",
+  ".otf": "font/otf",
+  ".eot": "application/vnd.ms-fontobject",
+  ".txt": "text/plain; charset=utf-8",
+  ".csv": "text/csv; charset=utf-8",
+  ".xml": "application/xml; charset=utf-8",
+  ".wasm": "application/wasm",
+  ".mp4": "video/mp4",
+  ".webm": "video/webm",
+  ".mp3": "audio/mpeg",
+  ".wav": "audio/wav",
+  ".ogg": "audio/ogg",
+};
+
+function getMimeTypeForRawAsset(filePath: string): string {
+  const imageMime = getMimeTypeForImagePath(filePath);
+  if (imageMime) return imageMime;
+  const videoMime = getMimeTypeForVideoPath(filePath);
+  if (videoMime) return videoMime;
+  const ext = path.extname(filePath).toLowerCase();
+  return RAW_ASSET_MIME_BY_EXT[ext] ?? "application/octet-stream";
+}
 
 export type RemoteFileErrorCode =
   | "invalid"
@@ -513,7 +580,9 @@ export function inspectAndReadRemoteFile(
   }
 
   try {
-    const readBytes = Math.min(stat.size, MAX_REMOTE_TEXT_PREVIEW_BYTES);
+    const isHtml = isHtmlFilePath(realPath);
+    const previewByteLimit = isHtml ? MAX_REMOTE_HTML_PREVIEW_BYTES : MAX_REMOTE_TEXT_PREVIEW_BYTES;
+    const readBytes = Math.min(stat.size, previewByteLimit);
     const buf = Buffer.alloc(readBytes);
     if (readBytes > 0) {
       const fd = fs.openSync(realPath, "r");
@@ -535,7 +604,7 @@ export function inspectAndReadRemoteFile(
       };
     }
 
-    const truncated = stat.size > MAX_REMOTE_TEXT_PREVIEW_BYTES;
+    const truncated = stat.size > previewByteLimit;
     const content = buf.toString("utf8");
     const lineCount = content.length === 0 ? 0 : content.split(/\r?\n/).length;
     const isMd = isAllowedMarkdownExtension(realPath);
@@ -547,6 +616,7 @@ export function inspectAndReadRemoteFile(
       fileName,
       sizeBytes: stat.size,
       mtimeMs: stat.mtimeMs,
+      ...(isHtml ? { mimeType: "text/html; charset=utf-8" } : {}),
       language: isMd ? "Markdown" : detectCodeLanguageLabel(fileName),
       content,
       lineCount,
@@ -563,4 +633,166 @@ export function inspectAndReadRemoteFile(
       errorCode: "io_error",
     };
   }
+}
+
+/**
+ * Safely resolves a relative subresource path referenced from a previewed HTML document.
+ * Restricts resolution strictly to files within `baseFilePath`'s directory (no traversal,
+ * no absolute paths, no symlink escapes, no sensitive home subdirectories).
+ */
+export function inspectRemoteRawAsset(
+  rawRelativePath: string,
+  options: InspectRemoteFileOptions = {},
+): RemoteRawAssetResult {
+  const homeDir = path.resolve(options.homeDir ?? os.homedir());
+  const tmpDir = path.resolve(options.tmpDir ?? os.tmpdir());
+  const baseDir = resolveBaseDirectory(options.baseFilePath, homeDir);
+
+  if (!baseDir) {
+    return {
+      ok: false,
+      filePath: rawRelativePath,
+      error: "相対アセットを解決するための基準ファイルパスが必要です。",
+      errorCode: "invalid",
+    };
+  }
+
+  const trimmed = rawRelativePath.trim();
+  if (!trimmed || trimmed.includes("\0")) {
+    return {
+      ok: false,
+      filePath: rawRelativePath,
+      error: "不正なアセットパスです。",
+      errorCode: "invalid",
+    };
+  }
+
+  const stripped = trimmed.split("#")[0]!.split("?")[0]!.trim();
+  if (
+    !stripped ||
+    stripped.startsWith("/") ||
+    stripped.startsWith("\\") ||
+    stripped.startsWith("~") ||
+    /^[a-zA-Z]:[\\/]/.test(stripped) ||
+    /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(stripped)
+  ) {
+    return {
+      ok: false,
+      filePath: rawRelativePath,
+      error: "アセットパスは基準ディレクトリ配下の相対パスのみ許可されます。",
+      errorCode: "forbidden",
+    };
+  }
+
+  const realBaseDir = safeRealpath(baseDir) ?? baseDir;
+  let candidate = path.resolve(baseDir, stripped);
+  if (!fs.existsSync(candidate)) {
+    const decoded = tryDecodePercentPath(stripped);
+    if (decoded && !decoded.startsWith("/") && !decoded.startsWith("\\") && !/^[a-zA-Z]:[\\/]/.test(decoded)) {
+      const decodedCandidate = path.resolve(baseDir, decoded);
+      if (fs.existsSync(decodedCandidate)) {
+        candidate = decodedCandidate;
+      }
+    }
+  }
+
+  if (!isWithinDirectory(candidate, baseDir)) {
+    return {
+      ok: false,
+      filePath: candidate,
+      error: "基準ディレクトリ外のパスにはアクセスできません。",
+      errorCode: "forbidden",
+    };
+  }
+
+  let realPath: string;
+  try {
+    realPath = fs.realpathSync(candidate);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === "ENOENT") {
+      return {
+        ok: false,
+        filePath: candidate,
+        error: "ファイルが見つかりません。",
+        errorCode: "not_found",
+      };
+    }
+    return {
+      ok: false,
+      filePath: candidate,
+      error: `ファイルにアクセスできません: ${(err as Error).message}`,
+      errorCode: code === "EACCES" || code === "EPERM" ? "forbidden" : "io_error",
+    };
+  }
+
+  if (!isWithinDirectory(realPath, realBaseDir)) {
+    return {
+      ok: false,
+      filePath: candidate,
+      error: "基準ディレクトリ外のリンク先ファイルにはアクセスできません。",
+      errorCode: "forbidden",
+    };
+  }
+
+  const realHomeDir = safeRealpath(homeDir) ?? homeDir;
+  if (isInsideSensitiveHomeDir(realPath, realHomeDir)) {
+    return {
+      ok: false,
+      filePath: candidate,
+      error: "セキュリティ保護対象ディレクトリのファイルは閲覧できません。",
+      errorCode: "forbidden",
+    };
+  }
+
+  const allowedRealRoots = collectAllowedRealRoots(options, homeDir, tmpDir);
+  if (!allowedRealRoots.some((root) => isWithinDirectory(realPath, root))) {
+    return {
+      ok: false,
+      filePath: candidate,
+      error: "許可されたディレクトリ外のファイルにはアクセスできません。",
+      errorCode: "forbidden",
+    };
+  }
+
+  let stat: fs.Stats;
+  try {
+    stat = fs.statSync(realPath);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    return {
+      ok: false,
+      filePath: candidate,
+      error: `ファイル情報を取得できません: ${(err as Error).message}`,
+      errorCode: code === "EACCES" || code === "EPERM" ? "forbidden" : "io_error",
+    };
+  }
+
+  if (!stat.isFile()) {
+    return {
+      ok: false,
+      filePath: candidate,
+      error: "指定されたパスは通常のファイルではありません。",
+      errorCode: "invalid",
+    };
+  }
+
+  if (stat.size > MAX_REMOTE_RAW_ASSET_BYTES) {
+    return {
+      ok: false,
+      filePath: candidate,
+      error: "アセットファイルサイズが大きすぎます（上限 10 MB）。",
+      errorCode: "too_large",
+    };
+  }
+
+  return {
+    ok: true,
+    realPath,
+    filePath: candidate,
+    fileName: path.basename(candidate),
+    sizeBytes: stat.size,
+    mtimeMs: stat.mtimeMs,
+    mimeType: getMimeTypeForRawAsset(realPath),
+  };
 }
