@@ -26,6 +26,7 @@ export interface ChatJumpRequest {
 export interface UseChatScrollParams {
   activeChatSessionId: string;
   messages: readonly ChatMessage[];
+  renderedMessageCount?: number;
   jumpRequest?: ChatJumpRequest | null;
   unreadReplyIds?: ReadonlySet<string>;
   onMarkMessagesRead?: (messageIds: string[]) => void;
@@ -51,6 +52,7 @@ export interface UseChatScrollResult {
 export function useChatScroll({
   activeChatSessionId,
   messages,
+  renderedMessageCount,
   jumpRequest,
   unreadReplyIds,
   onMarkMessagesRead,
@@ -335,7 +337,7 @@ export function useChatScroll({
     }, 1800);
 
     return () => window.clearTimeout(timer);
-  }, [jumpRequest, syncScrollToBottomVisibility]);
+  }, [jumpRequest, renderedMessageCount, syncScrollToBottomVisibility]);
 
   useLayoutEffect(() => {
     const container = scrollContainerRef.current;

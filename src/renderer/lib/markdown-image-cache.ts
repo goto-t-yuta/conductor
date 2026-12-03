@@ -36,16 +36,18 @@ export class MarkdownImageCache extends MediaLruCache<CachedMarkdownImage, Image
         mimeType: cached.mimeType,
         sizeBytes: cached.sizeBytes,
       }),
-      fromLoaderResult: (res, target) =>
-        res.ok && res.dataUrl
+      fromLoaderResult: (res, target) => {
+        const resolvedUrl = res.mediaUrl || res.dataUrl;
+        return res.ok && resolvedUrl
           ? {
-              dataUrl: res.dataUrl,
+              dataUrl: resolvedUrl,
               filePath: res.filePath || target,
               fileName: res.fileName,
               mimeType: res.mimeType,
               sizeBytes: res.sizeBytes,
             }
-          : null,
+          : null;
+      },
       toErrorResult: (target, message, res) => ({
         ok: false,
         filePath: res?.filePath || target,

@@ -13,6 +13,7 @@ import http from "node:http";
 import https from "node:https";
 import os from "node:os";
 import zlib from "node:zlib";
+import { readLocalImageFile } from "./image-viewer.js";
 import {
   LOCAL_TAILNET_NODE_ID,
   MAX_TAILNET_NODES,
@@ -1285,11 +1286,24 @@ export class TailnetConnectionManager {
       typeof this.remoteSnapshotRaw?.activeChatSessionId === "string"
         ? this.remoteSnapshotRaw.activeChatSessionId
         : undefined;
-    const attachments: ChatAttachment[] = (payload.attachments ?? []).map((att) => ({
-      ...att,
-      // Do not forward local-machine filesystem paths to remote nodes; imageDataUrl is transferred instead
-      ...(att.kind === "image" ? { imagePath: undefined } : {}),
-    }));
+    const attachments: ChatAttachment[] = (payload.attachments ?? []).map((att) => {
+      if (att.kind === "image") {
+        let imageDataUrl = att.imageDataUrl;
+        if (!imageDataUrl && att.imagePath) {
+          const loaded = readLocalImageFile(att.imagePath);
+          if (loaded.ok && loaded.dataUrl) {
+            imageDataUrl = loaded.dataUrl;
+          }
+        }
+        return {
+          ...att,
+          // Do not forward local-machine filesystem paths to remote nodes; imageDataUrl is transferred instead
+          imagePath: undefined,
+          ...(imageDataUrl ? { imageDataUrl } : {}),
+        };
+      }
+      return att;
+    });
 
     const res = await this.requestNodeJson<{
       ok?: boolean;

@@ -41,7 +41,10 @@ import {
   clampComposerTextareaHeight,
   planComposerTextareaResize,
 } from "../lib/composer-perf.js";
-import { isViewableImageAttachment } from "../lib/image-viewer.js";
+import {
+  isViewableImageAttachment,
+  resolveAttachmentThumbnailSrc,
+} from "../lib/image-viewer.js";
 import {
   getSpeechRecognitionConstructor,
   type BrowserSpeechRecognition,
@@ -664,6 +667,7 @@ export const ChatComposer: React.FC<ChatComposerProps> = React.memo(({
             {attachments.map((att) => {
               const viewableImage =
                 isViewableImageAttachment(att) && Boolean(onOpenImageAttachment);
+              const thumbSrc = resolveAttachmentThumbnailSrc(att);
               return (
                 <div
                   key={att.id}
@@ -686,10 +690,15 @@ export const ChatComposer: React.FC<ChatComposerProps> = React.memo(({
                       })}
                       className="group inline-flex items-center gap-1.5 min-w-0 rounded hover:text-indigo-600 dark:hover:text-indigo-400 transition-colors cursor-pointer"
                     >
-                      {att.imageDataUrl ? (
+                      {thumbSrc ? (
                         <img
-                          src={att.imageDataUrl}
+                          src={thumbSrc}
                           alt={att.label}
+                          loading="lazy"
+                          decoding="async"
+                          onError={(e) => {
+                            e.currentTarget.style.display = "none";
+                          }}
                           className="w-5 h-5 rounded object-cover ring-1 ring-transparent group-hover:ring-indigo-500/70 group-hover:scale-105 transition-all shrink-0"
                         />
                       ) : (
@@ -699,10 +708,15 @@ export const ChatComposer: React.FC<ChatComposerProps> = React.memo(({
                     </button>
                   ) : (
                     <>
-                      {att.imageDataUrl && (
+                      {thumbSrc && (
                         <img
-                          src={att.imageDataUrl}
+                          src={thumbSrc}
                           alt={att.label}
+                          loading="lazy"
+                          decoding="async"
+                          onError={(e) => {
+                            e.currentTarget.style.display = "none";
+                          }}
                           className="w-5 h-5 rounded object-cover"
                         />
                       )}

@@ -7,10 +7,12 @@ import type {
   AgentTask,
   AgentTaskStatus,
   AppSnapshot,
+  AppSnapshotDelta,
   ChatAttachment,
   ChatMessage,
   ChatMessageMentionRef,
   ChatSession,
+  ChatSessionSummary,
   ChatTaskEventKind,
   ConvertInboxItemToTaskOptions,
   ConvertInboxItemToTaskResult,
@@ -97,6 +99,7 @@ import {
   deriveChatSessionPreview,
   deriveChatSessionTitle,
   normalizeChatSessions,
+  stripInlineImageDataUrlFromAttachment,
   toChatSessionSummary,
 } from "../shared/chat-sessions.js";
 import {
@@ -198,7 +201,11 @@ import {
   resolveClaudeExecutable,
   resolveCodexExecutable,
 } from "./shell-env.js";
-import { mergePersistedStates, type StateStore } from "./state-store.js";
+import {
+  compactCompletedTaskForSnapshot,
+  mergePersistedStates,
+  type StateStore,
+} from "./state-store.js";
 import {
   ScheduledJobScheduler,
   buildScheduledJobSystemInstructions,
@@ -481,6 +488,7 @@ export class ConductorController {
   };
   private readonly hasCustomAgyWorkerRunner: boolean;
   private readonly subagentManager: SubagentManager;
+  private readonly emitSnapshotDelta?: (delta: AppSnapshotDelta) => void;
   private readonly emitSubagentEvent?: (event: SubagentRealtimeEvent) => void;
   private readonly workerClaudeMcpConfigPaths = new Map<string, string>();
   private readonly activeCodexSubagentTurns = new Map<
@@ -518,6 +526,7 @@ export class ConductorController {
   private readonly now: () => number;
   private readonly orchestratorMetricsLogger: OrchestratorMetricsLogger;
   private agyPrewarmPromise: Promise<void> | null = null;
+  private agyWorkerIdleTimer: NodeJS.Timeout | null = null;
   private isShuttingDown = false;
   private pendingAutoResumeTaskIds: string[] = [];
   private activeCliResponders = new Map<string, RunningCliTurn>();
@@ -530,14 +539,24 @@ export class ConductorController {
   private readonly agyBrainBaseDir: string;
   private readonly maxIdleLanes = 2;
   private snapshotTimer: NodeJS.Timeout | null = null;
+  private fullSnapshotPending = false;
+  private readonly pendingDeltaMessageIds = new Set<string>();
+  private readonly pendingDeltaTaskIds = new Set<string>();
   private persistTimer: NodeJS.Timeout | null = null;
   private persistDirty = false;
+  private persistAsyncInFlight = false;
   private lastPersistedBrowserKey: string | null = null;
+  private activeChatSessionDirty = false;
+  private cachedChatSessionsRef: ChatSession[] | null = null;
+  private cachedChatSessionSummaries: ChatSessionSummary[] = [];
+  private cachedTasksRef: AgentTask[] | null = null;
+  private cachedSnapshotTasks: AgentTask[] = [];
 
   constructor(options: {
     store: StateStore;
     browser: BrowserManager;
     onSnapshot: (snapshot: AppSnapshot) => void;
+    onSnapshotDelta?: (delta: AppSnapshotDelta) => void;
     onSubagentEvent?: (event: SubagentRealtimeEvent) => void;
     orchestratorClient?: CodexAppServerClient;
     agyOrchestratorClient?: AgyAcpClient;
@@ -563,6 +582,7 @@ export class ConductorController {
     this.store = options.store;
     this.browser = options.browser;
     this.emitSnapshot = options.onSnapshot;
+    this.emitSnapshotDelta = options.onSnapshotDelta;
     this.emitSubagentEvent = options.onSubagentEvent;
     this.orchestratorClient = options.orchestratorClient ?? new CodexAppServerClient("orchestrator");
     this.agyOrchestratorClient = options.agyOrchestratorClient ?? new AgyAcpClient("orchestrator");
@@ -613,7 +633,7 @@ export class ConductorController {
           if (persist) {
             this.schedulePersist();
           }
-          this.scheduleBroadcast();
+          this.scheduleDeltaBroadcast("task", taskId);
         },
         onSubagentEvent: (event) => {
           this.emitSubagentEvent?.(event);
@@ -655,7 +675,7 @@ export class ConductorController {
       onJobStarted: (jobId, startedAtIso) => {
         this.jobRunUpsertCounts.set(jobId, 0);
         this.scheduledJobs = markScheduledJobStartedOp(this.scheduledJobs, jobId, startedAtIso);
-        this.persist();
+        this.schedulePersist();
         this.broadcastSnapshot();
       },
       onJobFinished: (jobId, res) => {
@@ -667,7 +687,7 @@ export class ConductorController {
           res,
           upsertedCount,
         );
-        this.persist();
+        this.schedulePersist();
         this.broadcastSnapshot();
       },
       now: this.now,
@@ -742,6 +762,33 @@ export class ConductorController {
     return this.tasks.filter((t) => t.status === "running");
   }
 
+  private getSnapshotTasks(): AgentTask[] {
+    if (this.cachedTasksRef === this.tasks) {
+      return this.cachedSnapshotTasks;
+    }
+    this.cachedTasksRef = this.tasks;
+    this.cachedSnapshotTasks = this.tasks.map((t) => compactCompletedTaskForSnapshot(t));
+    return this.cachedSnapshotTasks;
+  }
+
+  private getChatSessionSummaries(): ChatSessionSummary[] {
+    if (this.cachedChatSessionsRef === this.chatSessions && !this.activeChatSessionDirty) {
+      return this.cachedChatSessionSummaries;
+    }
+    if (this.activeChatSessionDirty) {
+      this.syncActiveChatSession(false);
+    }
+    this.cachedChatSessionsRef = this.chatSessions;
+    this.cachedChatSessionSummaries = this.chatSessions.map((s) => toChatSessionSummary(s));
+    return this.cachedChatSessionSummaries;
+  }
+
+  public getTaskDetail(taskId: string): AgentTask | null {
+    const task = this.tasks.find((t) => t.id === taskId);
+    if (!task) return null;
+    return this.store.hydrateTaskWithArchive(task);
+  }
+
   public getSnapshot(): AppSnapshot {
     const activeCodexLanes = this.responderLanes.filter((l) => l.activeAssistantMessageId !== null).length;
     const activeAgyLanes = this.agyResponderLanes.filter((l) => l.activeAssistantMessageId !== null).length;
@@ -750,11 +797,11 @@ export class ConductorController {
       snapshotVersion: this.snapshotVersion,
       projects: this.projects,
       scanRoots: this.scanRoots,
-      tasks: this.tasks,
+      tasks: this.getSnapshotTasks(),
       messages: this.messages,
       activeChatSessionId: this.activeChatSessionId,
       activeChatUsage: this.getActiveChatUsageSummary(),
-      chatSessions: this.chatSessions.map((s) => toChatSessionSummary(s)),
+      chatSessions: this.getChatSessionSummaries(),
       browserTabs: this.browser.getTabs(),
       activeBrowserTabId: this.browser.getActiveTabId(),
       isPickingElement: this.browser.isPickingElement(),
@@ -795,7 +842,8 @@ export class ConductorController {
     if (shouldPersist) {
       const nextBrowserKey = this.computePersistedBrowserKey();
       if (nextBrowserKey !== this.lastPersistedBrowserKey) {
-        this.persist();
+        this.lastPersistedBrowserKey = nextBrowserKey;
+        this.schedulePersist();
       }
       this.broadcastSnapshot();
       return;
@@ -1125,7 +1173,7 @@ export class ConductorController {
       excludePaths: [this.store.baseDir],
       resolveGitBranchForTopN: 25,
     });
-    this.persist();
+    this.schedulePersist();
   }
 
   public scanDirectoryAndRegisterProjects(dirPath: string): Project[] {
@@ -1175,7 +1223,7 @@ export class ConductorController {
         excludePaths: [this.store.baseDir],
         resolveGitBranchForTopN: 30,
       });
-      this.persist();
+      this.schedulePersist();
       this.broadcastSnapshot();
     } catch {
       // non-fatal if thread/list is unavailable
@@ -1240,6 +1288,16 @@ export class ConductorController {
     this.claudeResponderLanes = [];
     this.activeTurnMetrics.clear();
     this.agyPrewarmPromise = null;
+    this.clearAgyWorkerIdleTimer();
+    for (const sid of this.activeJobAgySessions.keys()) {
+      this.agyOrchestratorClient.cancelSession(sid);
+      void this.agyOrchestratorClient.closeSession(sid);
+    }
+    for (const sid of this.activeAgyWorkerSessions.keys()) {
+      this.agyWorkerClient.cancelSession(sid);
+      void this.agyWorkerClient.closeSession(sid);
+    }
+    this.activeAgyWorkerSessions.clear();
     this.agyOrchestratorClient.stop();
     this.agyWorkerClient.stop();
     this.orchestratorClient.stop();
@@ -1268,7 +1326,7 @@ export class ConductorController {
   public setLayout(patch: { showTaskSidebar?: boolean; showBrowserPane?: boolean }): void {
     if (typeof patch.showTaskSidebar === "boolean") this.showTaskSidebar = patch.showTaskSidebar;
     if (typeof patch.showBrowserPane === "boolean") this.showBrowserPane = patch.showBrowserPane;
-    this.persist();
+    this.schedulePersist();
     this.broadcastSnapshot();
   }
 
@@ -1796,6 +1854,7 @@ export class ConductorController {
   }
 
   private syncActiveChatSession(touchUpdatedAt = false): void {
+    this.activeChatSessionDirty = false;
     const active = this.getActiveChatSession();
     const cappedMessages = this.messages.slice(-MAX_MESSAGES_PER_SESSION);
     if (cappedMessages.length !== this.messages.length) {
@@ -1947,14 +2006,13 @@ export class ConductorController {
         const parsed = parseImageDataUrl(att.imageDataUrl, MAX_IMAGE_FILE_BYTES);
         if (parsed.ok) {
           const saved = this.store.saveImageBuffer(parsed.buffer, parsed.mimeType, "mobile");
-          return {
+          return stripInlineImageDataUrlFromAttachment({
             ...att,
             imagePath: saved.imagePath,
-            imageDataUrl: saved.imageDataUrl,
-          };
+          });
         }
       }
-      return att;
+      return stripInlineImageDataUrlFromAttachment(att);
     });
     const explicitMentions = Array.isArray(payload.mentions) ? payload.mentions : [];
     if (!trimmed && attachments.length === 0) return;
@@ -2659,7 +2717,7 @@ export class ConductorController {
         this.updateMessage(args.assistantMessageId, (m) => {
           m.text += delta;
         });
-        this.scheduleBroadcast();
+        this.scheduleDeltaBroadcast("message", args.assistantMessageId);
       },
       onReasoningDelta: (delta: string) => {
         if (isStaleClaudeCallback()) return;
@@ -2668,7 +2726,7 @@ export class ConductorController {
         this.updateMessage(args.assistantMessageId, (m) => {
           m.reasoningSummary = (m.reasoningSummary ?? "") + delta;
         });
-        this.scheduleBroadcast();
+        this.scheduleDeltaBroadcast("message", args.assistantMessageId);
       },
       onToolEvent: (ev: {
         id: string;
@@ -2692,7 +2750,7 @@ export class ConductorController {
           Boolean(ev.isError),
           cleanName,
         );
-        this.scheduleBroadcast();
+        this.scheduleDeltaBroadcast("message", args.assistantMessageId);
       },
       onRateLimit: (window: ProviderQuotaWindow) => {
         this.recordClaudeRateLimitWindow(window);
@@ -2706,7 +2764,7 @@ export class ConductorController {
           exactCostUsd: liveUsage.costUsd,
           isLive: true,
         });
-        this.scheduleBroadcast();
+        this.scheduleDeltaBroadcast("message", args.assistantMessageId);
       },
       onComplete: (outcome: {
         ok: boolean;
@@ -2789,7 +2847,7 @@ export class ConductorController {
             this.releaseClaudeLane(lane, { discard: true });
           }
         }
-        this.persist();
+        this.schedulePersist();
         this.broadcastSnapshot();
       },
     };
@@ -3342,7 +3400,7 @@ export class ConductorController {
         this.updateMessage(messageId, (m) => {
           m.text += parsed.text;
         });
-        this.scheduleBroadcast();
+        this.scheduleDeltaBroadcast("message", messageId);
         break;
 
       case "reasoningDelta":
@@ -3350,7 +3408,7 @@ export class ConductorController {
         this.updateMessage(messageId, (m) => {
           m.reasoningSummary = (m.reasoningSummary ?? "") + parsed.text;
         });
-        this.scheduleBroadcast();
+        this.scheduleDeltaBroadcast("message", messageId);
         break;
 
       case "toolEvent": {
@@ -3375,7 +3433,7 @@ export class ConductorController {
         if (parsed.completed) {
           lane.pendingTools.delete(toolId);
         }
-        this.scheduleBroadcast();
+        this.scheduleDeltaBroadcast("message", messageId);
         break;
       }
 
@@ -3388,7 +3446,7 @@ export class ConductorController {
           exactCostUsd: parsed.usage.costUsd,
           isLive: true,
         });
-        this.scheduleBroadcast();
+        this.scheduleDeltaBroadcast("message", messageId);
         break;
 
       default:
@@ -3650,7 +3708,7 @@ export class ConductorController {
     }
     this.responderLanes = kept;
 
-    this.persist();
+    this.schedulePersist();
     this.broadcastSnapshot();
   }
 
@@ -3818,7 +3876,7 @@ export class ConductorController {
           }
           m.text += delta;
         });
-        this.scheduleBroadcast();
+        this.scheduleDeltaBroadcast("message", messageId);
         break;
       }
 
@@ -3829,7 +3887,7 @@ export class ConductorController {
         this.updateMessage(messageId, (m) => {
           m.reasoningSummary = (m.reasoningSummary ?? "") + delta;
         });
-        this.scheduleBroadcast();
+        this.scheduleDeltaBroadcast("message", messageId);
         break;
       }
 
@@ -3839,7 +3897,7 @@ export class ConductorController {
         const item = asRecord(notification.params.item);
         if (item) {
           this.handleOrchestratorItem(messageId, item, completed, lane);
-          this.scheduleBroadcast();
+          this.scheduleDeltaBroadcast("message", messageId);
         }
         break;
       }
@@ -3861,7 +3919,7 @@ export class ConductorController {
               tokens: lane.pendingUsage,
               isLive: true,
             });
-            this.scheduleBroadcast();
+            this.scheduleDeltaBroadcast("message", messageId);
           }
         }
         break;
@@ -4693,7 +4751,7 @@ export class ConductorController {
       }
     }
     if (updatedCount > 0) {
-      this.persist();
+      this.schedulePersist();
       this.broadcastSnapshot();
     }
     return updatedCount;
@@ -4815,7 +4873,7 @@ export class ConductorController {
       }
 
       if (updatedTaskIds.length > 0) {
-        this.persist();
+        this.schedulePersist();
         this.broadcastSnapshot();
       }
     } finally {
@@ -5060,6 +5118,7 @@ export class ConductorController {
       });
     }
     this.tasks = this.tasks.filter((t) => t.id !== taskId);
+    this.store.deleteTaskArchive(taskId);
     this.persist();
     this.broadcastSnapshot();
   }
@@ -6321,7 +6380,7 @@ export class ConductorController {
           }
           t.updatedAt = now;
         });
-        this.scheduleBroadcast();
+        this.scheduleDeltaBroadcast("task", taskId);
         break;
       }
 
@@ -6418,7 +6477,7 @@ export class ConductorController {
           }
           t.updatedAt = now;
         });
-        this.scheduleBroadcast();
+        this.scheduleDeltaBroadcast("task", taskId);
         break;
       }
 
@@ -7318,7 +7377,7 @@ export class ConductorController {
             context,
           );
         }
-        this.persist();
+        this.schedulePersist();
         this.broadcastSnapshot();
         return { text: JSON.stringify({ opened, new_tab: args.new_tab === true }) };
       }
@@ -7831,6 +7890,7 @@ export class ConductorController {
           mcpToken &&
           this.agyOrchestratorClient.isAvailable()
         ) {
+          let createdJobSessionId: string | null = null;
           try {
             await this.agyOrchestratorClient.connect();
             if (cancelled) return { ok: false, cancelled: true };
@@ -7845,10 +7905,13 @@ export class ConductorController {
               ],
               systemPromptAppend: context.systemInstructions,
             });
+            createdJobSessionId = session.sessionId;
             activeSessionId = session.sessionId;
+            if (cancelled) return { ok: false, cancelled: true };
             if (effectiveModel) {
               await this.agyOrchestratorClient.setModel(session.sessionId, effectiveModel).catch(() => {});
             }
+            if (cancelled) return { ok: false, cancelled: true };
             const tracker = { jobId: job.id, accumulated: "" };
             this.activeJobAgySessions.set(session.sessionId, tracker);
             try {
@@ -7868,6 +7931,10 @@ export class ConductorController {
             if (cancelled) return { ok: false, cancelled: true };
             const msg = err instanceof Error ? err.message : String(err);
             return { ok: false, errorMessage: msg };
+          } finally {
+            if (createdJobSessionId) {
+              void this.agyOrchestratorClient.closeSession(createdJobSessionId);
+            }
           }
         }
 
@@ -8262,18 +8329,18 @@ export class ConductorController {
   }
 
   private updateMessage(id: string, mutate: (m: ChatMessage) => void): void {
-    let touchedActive = false;
-    this.messages = this.messages.map((m) => {
-      if (m.id !== id) return m;
-      touchedActive = true;
-      const copy: ChatMessage = { ...m, toolChips: m.toolChips.map((c) => ({ ...c })) };
+    const activeIdx = this.messages.findIndex((m) => m.id === id);
+    if (activeIdx !== -1) {
+      const prev = this.messages[activeIdx];
+      const copy: ChatMessage = { ...prev, toolChips: prev.toolChips.map((c) => ({ ...c })) };
       mutate(copy);
-      return copy;
-    });
-
-    if (touchedActive) {
+      const next = this.messages.slice();
+      next[activeIdx] = copy;
+      this.messages = next;
       this.snapshotVersion += 1;
-      this.syncActiveChatSession(false);
+      // Defer expensive syncActiveChatSession (title/preview/usage/sorting across 50 sessions)
+      // until persist / session switch / full snapshot instead of running on every streaming delta.
+      this.activeChatSessionDirty = true;
       return;
     }
 
@@ -8971,7 +9038,7 @@ export class ConductorController {
           }
           t.updatedAt = new Date().toISOString();
         });
-        this.scheduleBroadcast();
+        this.scheduleDeltaBroadcast("task", args.taskId);
       },
       onTurnBoundary: () => {
         if (this.isShuttingDown || !this.isCurrentCliWorkerGeneration(args.taskId, generation)) {
@@ -8986,7 +9053,7 @@ export class ConductorController {
           t.latestOutput = "";
           t.updatedAt = now;
         });
-        this.scheduleBroadcast();
+        this.scheduleDeltaBroadcast("task", args.taskId);
       },
       onToolEvent: (ev: {
         id: string;
@@ -9022,7 +9089,7 @@ export class ConductorController {
           }
           t.updatedAt = now;
         });
-        this.scheduleBroadcast();
+        this.scheduleDeltaBroadcast("task", args.taskId);
       },
       onRateLimit: (window: ProviderQuotaWindow) => {
         if (args.provider === "claude") {
@@ -9375,6 +9442,7 @@ export class ConductorController {
   }): RunningCliTurn {
     let cancelled = false;
     let activeSessionId: string | null = null;
+    let closedSession = false;
     let fallbackTurn: RunningCliTurn | null = null;
     const acpCollector = new WorkerOutputCollector();
     let resolveDone!: () => void;
@@ -9382,7 +9450,18 @@ export class ConductorController {
       resolveDone = resolve;
     });
 
+    const closeWorkerSessionOnce = (sessionId: string | null): void => {
+      if (!sessionId || closedSession) return;
+      closedSession = true;
+      this.activeAgyWorkerSessions.delete(sessionId);
+      void this.agyWorkerClient.closeSession(sessionId);
+      this.scheduleAgyWorkerIdleShutdown();
+    };
+
+    this.clearAgyWorkerIdleTimer();
+
     void (async () => {
+      let createdSessionId: string | null = null;
       try {
         await this.agyWorkerClient.connect();
         if (cancelled) {
@@ -9417,8 +9496,10 @@ export class ConductorController {
               mcpServers,
               systemPromptAppend: args.workerInstructions || undefined,
             });
+        createdSessionId = session.sessionId;
 
         if (cancelled) {
+          closeWorkerSessionOnce(createdSessionId);
           args.callbacks.onComplete({ ok: false, finalText: "", interrupted: true });
           resolveDone();
           return;
@@ -9449,7 +9530,7 @@ export class ConductorController {
           sessionId: session.sessionId,
           text: args.prompt,
         });
-        this.activeAgyWorkerSessions.delete(session.sessionId);
+        closeWorkerSessionOnce(session.sessionId);
         const stopReason = promptRes.stopReason ?? "end_turn";
         const normalizedUsage = promptRes.usage
           ? normalizeRawTokenUsage(promptRes.usage, "agy")
@@ -9468,9 +9549,7 @@ export class ConductorController {
         });
         resolveDone();
       } catch {
-        if (activeSessionId) {
-          this.activeAgyWorkerSessions.delete(activeSessionId);
-        }
+        closeWorkerSessionOnce(activeSessionId ?? createdSessionId);
         if (cancelled) {
           const finalized = acpCollector.finalize({ ok: false, interrupted: true });
           args.callbacks.onComplete({
@@ -9514,12 +9593,32 @@ export class ConductorController {
           return;
         }
         if (activeSessionId) {
-          this.activeAgyWorkerSessions.delete(activeSessionId);
           this.agyWorkerClient.cancelSession(activeSessionId);
+          closeWorkerSessionOnce(activeSessionId);
         }
       },
       waitForExit: () => donePromise,
     };
+  }
+
+  private clearAgyWorkerIdleTimer(): void {
+    if (this.agyWorkerIdleTimer) {
+      clearTimeout(this.agyWorkerIdleTimer);
+      this.agyWorkerIdleTimer = null;
+    }
+  }
+
+  private scheduleAgyWorkerIdleShutdown(idleMs = 5 * 60_000): void {
+    this.clearAgyWorkerIdleTimer();
+    if (this.isShuttingDown || this.activeAgyWorkerSessions.size > 0) return;
+    if (!this.agyWorkerClient.isConnected()) return;
+    this.agyWorkerIdleTimer = setTimeout(() => {
+      this.agyWorkerIdleTimer = null;
+      if (this.activeAgyWorkerSessions.size === 0 && this.agyWorkerClient.isConnected()) {
+        this.agyWorkerClient.stop();
+      }
+    }, idleMs);
+    this.agyWorkerIdleTimer.unref?.();
   }
 
   private handleAgyWorkerSessionUpdate(update: AgyAcpSessionUpdate): void {
@@ -10068,19 +10167,50 @@ export class ConductorController {
     return true;
   }
 
-  private schedulePersist(delayMs = 300): void {
+  private schedulePersist(delayMs = 400): void {
     if (this.isShuttingDown) {
       this.persist();
       return;
     }
     this.persistDirty = true;
-    if (this.persistTimer) return;
+    if (this.persistTimer || this.persistAsyncInFlight) return;
     this.persistTimer = setTimeout(() => {
       this.persistTimer = null;
       if (this.persistDirty) {
-        this.persist();
+        void this.persistAsync();
       }
     }, delayMs);
+    this.persistTimer.unref?.();
+  }
+
+  private async persistAsync(): Promise<void> {
+    if (this.isShuttingDown) {
+      this.persist();
+      return;
+    }
+    if (this.persistAsyncInFlight) {
+      this.persistDirty = true;
+      return;
+    }
+    this.persistAsyncInFlight = true;
+    try {
+      while (this.persistDirty && !this.isShuttingDown) {
+        this.persistDirty = false;
+        this.syncActiveChatSession(false);
+        this.lastPersistedBrowserKey = this.computePersistedBrowserKey();
+        const result = await this.store.saveAsync(this.buildPersistedState());
+        if (this.isShuttingDown) break;
+        if (result.ok && result.mergedExternalChanges) {
+          this.applyMergedExternalState(result.state);
+          this.scheduleBroadcast();
+        }
+      }
+    } finally {
+      this.persistAsyncInFlight = false;
+      if (this.persistDirty && !this.isShuttingDown && !this.persistTimer) {
+        this.schedulePersist();
+      }
+    }
   }
 
   private flushPendingPersist(): void {
@@ -10108,13 +10238,91 @@ export class ConductorController {
     }
   }
 
-  private scheduleBroadcast(): void {
+  private scheduleDeltaBroadcast(kind: "message" | "task", id: string): void {
+    if (!id) {
+      this.scheduleBroadcast();
+      return;
+    }
+    if (!this.emitSnapshotDelta || this.tailnetManager.isRemoteActive()) {
+      this.scheduleBroadcast();
+      return;
+    }
+    if (kind === "message") {
+      this.pendingDeltaMessageIds.add(id);
+    } else {
+      this.pendingDeltaTaskIds.add(id);
+    }
     if (this.snapshotTimer) return;
     const delayMs = this.subagentManager.getRunningCountGlobal() > 0 ? 120 : 50;
     this.snapshotTimer = setTimeout(() => {
       this.snapshotTimer = null;
-      this.broadcastSnapshot();
+      this.flushScheduledBroadcast();
     }, delayMs);
+  }
+
+  private scheduleBroadcast(): void {
+    this.fullSnapshotPending = true;
+    if (this.snapshotTimer) return;
+    const delayMs = this.subagentManager.getRunningCountGlobal() > 0 ? 120 : 50;
+    this.snapshotTimer = setTimeout(() => {
+      this.snapshotTimer = null;
+      this.flushScheduledBroadcast();
+    }, delayMs);
+  }
+
+  private flushScheduledBroadcast(): void {
+    if (
+      this.fullSnapshotPending ||
+      !this.emitSnapshotDelta ||
+      this.tailnetManager.isRemoteActive() ||
+      (this.pendingDeltaMessageIds.size === 0 && this.pendingDeltaTaskIds.size === 0)
+    ) {
+      this.broadcastSnapshot();
+      return;
+    }
+
+    const msgIds = [...this.pendingDeltaMessageIds];
+    const taskIds = [...this.pendingDeltaTaskIds];
+    this.pendingDeltaMessageIds.clear();
+    this.pendingDeltaTaskIds.clear();
+
+    const updatedMessages: ChatMessage[] = [];
+    for (const id of msgIds) {
+      const found = this.messages.find((m) => m.id === id);
+      if (found) updatedMessages.push(found);
+    }
+    const updatedTasks: AgentTask[] = [];
+    for (const id of taskIds) {
+      const found = this.tasks.find((t) => t.id === id);
+      if (found) updatedTasks.push(compactCompletedTaskForSnapshot(found));
+    }
+
+    if (updatedMessages.length === 0 && updatedTasks.length === 0) {
+      return;
+    }
+
+    this.snapshotVersion += 1;
+    const activeCodexLanes = this.responderLanes.filter((l) => l.activeAssistantMessageId !== null).length;
+    const activeAgyLanes = this.agyResponderLanes.filter((l) => l.activeAssistantMessageId !== null).length;
+    const delta: AppSnapshotDelta = {
+      snapshotEpoch: this.snapshotEpoch,
+      snapshotVersion: this.snapshotVersion,
+      activeChatSessionId: this.activeChatSessionId,
+      ...(updatedMessages.length > 0
+        ? {
+            updatedMessages,
+            activeResponderCount:
+              activeCodexLanes + activeAgyLanes + this.activeCliResponders.size,
+            activeChatUsage: this.getActiveChatUsageSummary(),
+          }
+        : {}),
+      ...(updatedTasks.length > 0 ? { updatedTasks } : {}),
+    };
+    this.emitSnapshotDelta(delta);
+
+    if (this.remoteServer?.hasActiveSseClients()) {
+      this.remoteServer.publishSnapshot(this.getSnapshot());
+    }
   }
 
   private broadcastSnapshot(): void {
@@ -10122,10 +10330,15 @@ export class ConductorController {
       clearTimeout(this.snapshotTimer);
       this.snapshotTimer = null;
     }
+    this.fullSnapshotPending = false;
+    this.pendingDeltaMessageIds.clear();
+    this.pendingDeltaTaskIds.clear();
     this.snapshotVersion += 1;
     const localSnapshot = this.getSnapshot();
     const desktopSnapshot = this.tailnetManager.composeSnapshot(localSnapshot);
     this.emitSnapshot(desktopSnapshot);
-    this.remoteServer?.publishSnapshot(localSnapshot);
+    if (this.remoteServer?.hasActiveSseClients()) {
+      this.remoteServer.publishSnapshot(localSnapshot);
+    }
   }
 }

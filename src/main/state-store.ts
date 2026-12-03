@@ -1,5 +1,6 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
+import fsp from "node:fs/promises";
 import path from "node:path";
 import {
   MAX_CHAT_SESSIONS,
@@ -10,6 +11,7 @@ import {
   extractBackendSessionIdsFromMessages,
   normalizeChatSessions,
   sanitizeChatMessages,
+  stripInlineImageDataUrlsFromAttachments,
 } from "../shared/chat-sessions.js";
 import {
   mergeInboxItems,
@@ -27,6 +29,7 @@ import type {
   ChatSessionBackendIds,
   PersistedState,
   Project,
+  TaskArchivedDetails,
   UsageRecord,
 } from "../shared/types.js";
 import {
@@ -51,6 +54,114 @@ const DEFAULT_REMOTE_ACCESS_PORT = 4789;
 const STATE_LOCK_MAX_WAIT_MS = 800;
 const STATE_LOCK_POLL_MS = 10;
 const STATE_LOCK_STALE_MS = 10_000;
+const ARCHIVED_SUBAGENT_PREVIEW_MAX_CHARS = 200;
+const ARCHIVED_TASK_PROMPT_INLINE_MAX_CHARS = 512;
+
+function isCompletedTaskStatus(status: AgentTask["status"]): boolean {
+  return status === "done";
+}
+
+function sanitizeTaskArchiveFileName(taskId: string): string {
+  const safe = taskId.replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, 120);
+  return `${safe || "task"}.json`;
+}
+
+function hasHeavyCompletedTaskDetails(task: AgentTask): boolean {
+  if (!isCompletedTaskStatus(task.status)) return false;
+  if (Array.isArray(task.activities) && task.activities.length > 0) return true;
+  if (Array.isArray(task.progressMessages) && task.progressMessages.length > 0) return true;
+  if (
+    typeof task.workerPrompt === "string" &&
+    task.workerPrompt.length > ARCHIVED_TASK_PROMPT_INLINE_MAX_CHARS
+  ) {
+    return true;
+  }
+  if (
+    typeof task.lastWorkerPrompt === "string" &&
+    task.lastWorkerPrompt.length > ARCHIVED_TASK_PROMPT_INLINE_MAX_CHARS
+  ) {
+    return true;
+  }
+  if (
+    Array.isArray(task.subagents) &&
+    task.subagents.some(
+      (sub) =>
+        (Array.isArray(sub.recentActivities) && sub.recentActivities.length > 0) ||
+        (typeof sub.outputPreview === "string" &&
+          sub.outputPreview.length > ARCHIVED_SUBAGENT_PREVIEW_MAX_CHARS),
+    )
+  ) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Produces a lightweight representation of a completed (`done` / `cancelled`) task for
+ * `state.json` and IPC snapshots. Verbose logs are stored in `task-archives/<taskId>.json`
+ * and hydrated on demand via `getTaskDetail()`.
+ */
+export function compactCompletedTaskForSnapshot(task: AgentTask): AgentTask {
+  if (!isCompletedTaskStatus(task.status)) return task;
+  const heavy = hasHeavyCompletedTaskDetails(task);
+  if (!heavy && !task.hasArchivedDetails) return task;
+
+  const archivedActivityCount =
+    Array.isArray(task.activities) && task.activities.length > 0
+      ? task.activities.length
+      : task.archivedActivityCount;
+
+  const compactSubagents =
+    Array.isArray(task.subagents) && task.subagents.length > 0
+      ? task.subagents.map((sub) => ({
+          ...sub,
+          outputPreview:
+            typeof sub.outputPreview === "string" &&
+            sub.outputPreview.length > ARCHIVED_SUBAGENT_PREVIEW_MAX_CHARS
+              ? sub.outputPreview.slice(-ARCHIVED_SUBAGENT_PREVIEW_MAX_CHARS)
+              : sub.outputPreview ?? "",
+          recentActivities: [],
+        }))
+      : task.subagents;
+
+  const compacted: AgentTask = {
+    ...task,
+    activities: [],
+    hasArchivedDetails: true,
+    ...(archivedActivityCount !== undefined ? { archivedActivityCount } : {}),
+    ...(compactSubagents !== undefined ? { subagents: compactSubagents } : {}),
+  };
+  delete compacted.progressMessages;
+  delete compacted.workerPrompt;
+  delete compacted.lastWorkerPrompt;
+  return compacted;
+}
+
+function stripInlineImageDataFromMessages(messages: readonly ChatMessage[]): ChatMessage[] {
+  let changed = false;
+  const next = messages.map((m) => {
+    const cleaned = stripInlineImageDataUrlsFromAttachments(m.attachments);
+    if (cleaned === m.attachments) return m;
+    changed = true;
+    return { ...m, attachments: cleaned };
+  });
+  return changed ? next : (messages as ChatMessage[]);
+}
+
+function restoreHydratedTaskDefaults(task: AgentTask): AgentTask {
+  let next = task;
+  if (
+    typeof task.finalReport === "string" &&
+    task.finalReport.length > 0 &&
+    (!task.latestOutput || task.latestOutput.length === 0)
+  ) {
+    next = { ...next, latestOutput: task.finalReport };
+  }
+  if (!Array.isArray(next.activities)) {
+    next = { ...next, activities: [] };
+  }
+  return next;
+}
 
 function generateRemoteAccessToken(): string {
   return crypto.randomBytes(24).toString("hex");
@@ -178,10 +289,14 @@ function pickPreferredTask(
   if (diskSubs !== incomingSubs) {
     return sanitizeTaskSubagentsForPersistence(diskSubs > incomingSubs ? diskTask : incomingTask);
   }
-  const diskActivities = Array.isArray(diskTask.activities) ? diskTask.activities.length : 0;
-  const incomingActivities = Array.isArray(incomingTask.activities)
-    ? incomingTask.activities.length
-    : 0;
+  const diskActivities = Math.max(
+    Array.isArray(diskTask.activities) ? diskTask.activities.length : 0,
+    diskTask.archivedActivityCount ?? 0,
+  );
+  const incomingActivities = Math.max(
+    Array.isArray(incomingTask.activities) ? incomingTask.activities.length : 0,
+    incomingTask.archivedActivityCount ?? 0,
+  );
   if (diskActivities !== incomingActivities) {
     return sanitizeTaskSubagentsForPersistence(
       diskActivities > incomingActivities ? diskTask : incomingTask,
@@ -612,12 +727,16 @@ export class StateStore {
   public readonly lockFile: string;
   public readonly attachmentsDir: string;
   public readonly worktreesDir: string;
+  public readonly taskArchivesDir: string;
   public readonly writerId: string;
 
   private lastKnownRevision = 0;
   private lastKnownStatSig: string | null = null;
   private lastKnownContentHash: string | null = null;
   private hasSyncedWithDisk = false;
+  private writeGeneration = 0;
+  private asyncSaveQueue: Promise<unknown> = Promise.resolve();
+  private readonly archivedTaskVersions = new Map<string, string>();
 
   constructor(baseDir: string, options?: { writerId?: string }) {
     this.baseDir = baseDir;
@@ -626,11 +745,174 @@ export class StateStore {
     this.lockFile = path.join(baseDir, "state.json.lock");
     this.attachmentsDir = path.join(baseDir, "attachments");
     this.worktreesDir = path.join(baseDir, "worktrees");
+    this.taskArchivesDir = path.join(baseDir, "task-archives");
     this.writerId =
       options?.writerId?.trim() || `pid-${process.pid}-${crypto.randomUUID().slice(0, 8)}`;
     fs.mkdirSync(this.baseDir, { recursive: true });
     fs.mkdirSync(this.attachmentsDir, { recursive: true });
     fs.mkdirSync(this.worktreesDir, { recursive: true });
+    fs.mkdirSync(this.taskArchivesDir, { recursive: true });
+  }
+
+  private getTaskArchivePath(taskId: string): string {
+    return path.join(this.taskArchivesDir, sanitizeTaskArchiveFileName(taskId));
+  }
+
+  public saveTaskArchiveSync(task: AgentTask): void {
+    if (!task.id || !hasHeavyCompletedTaskDetails(task)) return;
+    const versionKey = `${task.updatedAt}:${task.activities.length}:${task.progressMessages?.length ?? 0}`;
+    if (this.archivedTaskVersions.get(task.id) === versionKey) return;
+    const archivePath = this.getTaskArchivePath(task.id);
+    const payload: TaskArchivedDetails = {
+      taskId: task.id,
+      updatedAt: task.updatedAt,
+      activities: task.activities,
+      ...(task.progressMessages ? { progressMessages: task.progressMessages } : {}),
+      ...(task.workerPrompt !== undefined ? { workerPrompt: task.workerPrompt } : {}),
+      ...(task.lastWorkerPrompt !== undefined ? { lastWorkerPrompt: task.lastWorkerPrompt } : {}),
+      ...(task.finalReport !== undefined ? { finalReport: task.finalReport } : {}),
+      ...(task.latestOutput ? { latestOutput: task.latestOutput } : {}),
+      ...(task.subagents ? { subagents: task.subagents } : {}),
+    };
+    try {
+      const tmp = `${archivePath}.${process.pid}.${crypto.randomUUID().slice(0, 8)}.tmp`;
+      fs.writeFileSync(tmp, JSON.stringify(payload), { encoding: "utf8", mode: 0o600 });
+      fs.renameSync(tmp, archivePath);
+      this.archivedTaskVersions.set(task.id, versionKey);
+    } catch {
+      // non-fatal best-effort archive
+    }
+  }
+
+  public async saveTaskArchiveAsync(task: AgentTask): Promise<void> {
+    if (!task.id || !hasHeavyCompletedTaskDetails(task)) return;
+    const versionKey = `${task.updatedAt}:${task.activities.length}:${task.progressMessages?.length ?? 0}`;
+    if (this.archivedTaskVersions.get(task.id) === versionKey) return;
+    const archivePath = this.getTaskArchivePath(task.id);
+    const payload: TaskArchivedDetails = {
+      taskId: task.id,
+      updatedAt: task.updatedAt,
+      activities: task.activities,
+      ...(task.progressMessages ? { progressMessages: task.progressMessages } : {}),
+      ...(task.workerPrompt !== undefined ? { workerPrompt: task.workerPrompt } : {}),
+      ...(task.lastWorkerPrompt !== undefined ? { lastWorkerPrompt: task.lastWorkerPrompt } : {}),
+      ...(task.finalReport !== undefined ? { finalReport: task.finalReport } : {}),
+      ...(task.latestOutput ? { latestOutput: task.latestOutput } : {}),
+      ...(task.subagents ? { subagents: task.subagents } : {}),
+    };
+    const tmp = `${archivePath}.${process.pid}.${crypto.randomUUID().slice(0, 8)}.tmp`;
+    try {
+      await fsp.writeFile(tmp, JSON.stringify(payload), { encoding: "utf8", mode: 0o600 });
+      await fsp.rename(tmp, archivePath);
+      this.archivedTaskVersions.set(task.id, versionKey);
+    } catch {
+      await fsp.unlink(tmp).catch(() => {});
+    }
+  }
+
+  public loadTaskArchive(taskId: string): TaskArchivedDetails | null {
+    if (!taskId) return null;
+    try {
+      const raw = fs.readFileSync(this.getTaskArchivePath(taskId), "utf8");
+      const parsed = JSON.parse(raw) as Partial<TaskArchivedDetails>;
+      if (!parsed || typeof parsed !== "object") return null;
+      return {
+        taskId: typeof parsed.taskId === "string" ? parsed.taskId : taskId,
+        updatedAt: typeof parsed.updatedAt === "string" ? parsed.updatedAt : "",
+        activities: Array.isArray(parsed.activities) ? parsed.activities : [],
+        ...(Array.isArray(parsed.progressMessages)
+          ? { progressMessages: parsed.progressMessages }
+          : {}),
+        ...(parsed.workerPrompt !== undefined ? { workerPrompt: parsed.workerPrompt } : {}),
+        ...(parsed.lastWorkerPrompt !== undefined
+          ? { lastWorkerPrompt: parsed.lastWorkerPrompt }
+          : {}),
+        ...(parsed.finalReport !== undefined ? { finalReport: parsed.finalReport } : {}),
+        ...(typeof parsed.latestOutput === "string" ? { latestOutput: parsed.latestOutput } : {}),
+        ...(Array.isArray(parsed.subagents) ? { subagents: parsed.subagents } : {}),
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  public deleteTaskArchive(taskId: string): void {
+    if (!taskId) return;
+    this.archivedTaskVersions.delete(taskId);
+    try {
+      fs.unlinkSync(this.getTaskArchivePath(taskId));
+    } catch {
+      // ignore if archive does not exist
+    }
+  }
+
+  public hydrateTaskWithArchive(task: AgentTask): AgentTask {
+    if (!task.hasArchivedDetails && task.activities.length > 0) {
+      return task;
+    }
+    const archive = this.loadTaskArchive(task.id);
+    if (!archive) return task;
+    return {
+      ...task,
+      activities: task.activities.length > 0 ? task.activities : archive.activities,
+      ...(task.progressMessages && task.progressMessages.length > 0
+        ? {}
+        : archive.progressMessages
+          ? { progressMessages: archive.progressMessages }
+          : {}),
+      ...(task.workerPrompt !== undefined
+        ? {}
+        : archive.workerPrompt !== undefined
+          ? { workerPrompt: archive.workerPrompt }
+          : {}),
+      ...(task.lastWorkerPrompt !== undefined
+        ? {}
+        : archive.lastWorkerPrompt !== undefined
+          ? { lastWorkerPrompt: archive.lastWorkerPrompt }
+          : {}),
+      ...(archive.subagents && archive.subagents.length > 0 ? { subagents: archive.subagents } : {}),
+    };
+  }
+
+  private buildDiskSerializableState(
+    finalState: PersistedState,
+    options?: { skipArchiveWrite?: boolean },
+  ): Record<string, unknown> {
+    const compactedTasks = finalState.tasks.map((task) => {
+      if (hasHeavyCompletedTaskDetails(task)) {
+        if (!options?.skipArchiveWrite) {
+          this.saveTaskArchiveSync(task);
+        }
+      }
+      const compacted = compactCompletedTaskForSnapshot(task);
+      // Deduplicate latestOutput on disk when identical to finalReport (restored transparently on load)
+      if (
+        typeof compacted.finalReport === "string" &&
+        compacted.finalReport.length > 0 &&
+        compacted.latestOutput === compacted.finalReport
+      ) {
+        return { ...compacted, latestOutput: "" };
+      }
+      return compacted;
+    });
+
+    const sanitizedSessions = (finalState.chatSessions ?? []).map((session) => {
+      const cleanedMessages = stripInlineImageDataFromMessages(session.messages ?? []);
+      return cleanedMessages === session.messages
+        ? session
+        : { ...session, messages: cleanedMessages };
+    });
+
+    const { messages: _redundantTopLevelMessages, ...rest } = finalState;
+    return {
+      ...rest,
+      tasks: compactedTasks,
+      chatSessions: sanitizedSessions,
+      // Omit duplicate top-level `messages` when `chatSessions` holds all sessions (legacy readers fall back cleanly)
+      ...(sanitizedSessions.length === 0
+        ? { messages: stripInlineImageDataFromMessages(finalState.messages ?? []) }
+        : {}),
+    };
   }
 
   public getLastKnownRevision(): number {
@@ -646,7 +928,9 @@ export class StateStore {
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
       throw new Error("Persisted state root must be a JSON object");
     }
-    const rawTasks = Array.isArray(parsed.tasks) ? parsed.tasks : [];
+    const rawTasks = Array.isArray(parsed.tasks)
+      ? parsed.tasks.map((t) => restoreHydratedTaskDefaults(t))
+      : [];
     const normalized = normalizeTaskNumbers(rawTasks, parsed.nextTaskNumber);
     const normalizedChats = normalizeChatSessions({
       chatSessions: parsed.chatSessions,
@@ -896,6 +1180,7 @@ export class StateStore {
   }
 
   save(state: PersistedState): SaveStateResult {
+    this.writeGeneration += 1;
     return this.withStateFileLock(() => {
       let stateToWrite: PersistedState = state;
       let mergedExternalChanges = false;
@@ -958,7 +1243,8 @@ export class StateStore {
       };
 
       const tmp = `${this.stateFile}.${process.pid}.${crypto.randomUUID()}.tmp`;
-      const serializedBuf = Buffer.from(JSON.stringify(finalState), "utf8");
+      const diskPayload = this.buildDiskSerializableState(finalState);
+      const serializedBuf = Buffer.from(JSON.stringify(diskPayload), "utf8");
       const contentHash = sha256(serializedBuf);
 
       try {
@@ -1028,6 +1314,267 @@ export class StateStore {
         };
       }
     });
+  }
+
+  private async withStateFileLockAsync<T>(fn: () => Promise<T>): Promise<T> {
+    const token = `${this.writerId}:${crypto.randomUUID().slice(0, 8)}`;
+    const payload = JSON.stringify({
+      pid: process.pid,
+      token,
+      createdAt: Date.now(),
+    });
+    const deadline = Date.now() + STATE_LOCK_MAX_WAIT_MS;
+    let locked = false;
+
+    while (Date.now() <= deadline) {
+      try {
+        const fh = await fsp.open(this.lockFile, "wx", 0o600);
+        try {
+          await fh.writeFile(payload, "utf8");
+        } finally {
+          await fh.close();
+        }
+        locked = true;
+        break;
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException | null)?.code;
+        if (code !== "EEXIST") {
+          break;
+        }
+        let shouldRemoveStale = false;
+        try {
+          const raw = await fsp.readFile(this.lockFile, "utf8");
+          const parsed = JSON.parse(raw) as { pid?: number; createdAt?: number };
+          const pidDead =
+            typeof parsed.pid === "number" &&
+            parsed.pid !== process.pid &&
+            !defaultIsProcessAlive(parsed.pid);
+          const expired =
+            typeof parsed.createdAt === "number" &&
+            Date.now() - parsed.createdAt > STATE_LOCK_STALE_MS;
+          if (pidDead || expired) {
+            shouldRemoveStale = true;
+          }
+        } catch {
+          try {
+            const stat = await fsp.stat(this.lockFile);
+            if (Date.now() - stat.mtimeMs > STATE_LOCK_STALE_MS) {
+              shouldRemoveStale = true;
+            }
+          } catch {
+            continue;
+          }
+        }
+
+        if (shouldRemoveStale) {
+          await fsp.unlink(this.lockFile).catch(() => {});
+          continue;
+        }
+
+        await new Promise((r) => setTimeout(r, STATE_LOCK_POLL_MS));
+      }
+    }
+
+    try {
+      return await fn();
+    } finally {
+      if (locked) {
+        try {
+          const raw = await fsp.readFile(this.lockFile, "utf8");
+          if (raw.includes(token)) {
+            await fsp.unlink(this.lockFile);
+          }
+        } catch {
+          // ignore cleanup error
+        }
+      }
+    }
+  }
+
+  /**
+   * Non-blocking asynchronous atomic state persistence using `fs.promises`.
+   * Serialized per `StateStore` instance and guarded by `writeGeneration` so a newer
+   * synchronous `save()` (e.g. during shutdown) can never be overwritten by an older async write.
+   */
+  public saveAsync(state: PersistedState): Promise<SaveStateResult> {
+    const run = async (): Promise<SaveStateResult> => {
+      const myGen = ++this.writeGeneration;
+      return this.withStateFileLockAsync(async () => {
+        if (myGen !== this.writeGeneration) {
+          return {
+            ok: true,
+            state,
+            revision: this.lastKnownRevision,
+            mergedExternalChanges: false,
+          };
+        }
+
+        let stateToWrite: PersistedState = state;
+        let mergedExternalChanges = false;
+        let baseRevision = this.lastKnownRevision;
+        let diskHasValidPrimary = false;
+
+        let currentDiskSig: string | null = null;
+        try {
+          currentDiskSig = formatStatSig(await fsp.stat(this.stateFile));
+        } catch {
+          currentDiskSig = null;
+        }
+
+        if (currentDiskSig !== null) {
+          const statDiffers = !this.hasSyncedWithDisk || currentDiskSig !== this.lastKnownStatSig;
+          if (statDiffers) {
+            try {
+              const raw = await fsp.readFile(this.stateFile, "utf8");
+              const diskParsed = this.parseRawState(raw);
+              diskHasValidPrimary = true;
+              const diskRev = diskParsed.state.stateRevision ?? 0;
+              const diskWriterId = diskParsed.state.stateWriterId;
+              const contentChanged = diskParsed.contentHash !== this.lastKnownContentHash;
+              const isExternal =
+                contentChanged &&
+                (!this.hasSyncedWithDisk ||
+                  diskWriterId !== this.writerId ||
+                  diskRev > this.lastKnownRevision);
+
+              if (isExternal) {
+                const diskUpdatedMs = parseIsoMs(diskParsed.state.stateUpdatedAt);
+                const incomingUpdatedMs = parseIsoMs(state.stateUpdatedAt);
+                const preferDiskScalars =
+                  diskRev > this.lastKnownRevision ||
+                  (diskWriterId !== undefined &&
+                    diskWriterId !== this.writerId &&
+                    diskUpdatedMs > incomingUpdatedMs);
+
+                stateToWrite = mergePersistedStates(diskParsed.state, state, {
+                  preferDiskScalars,
+                });
+                mergedExternalChanges = true;
+                baseRevision = Math.max(this.lastKnownRevision, diskRev);
+              } else {
+                baseRevision = Math.max(this.lastKnownRevision, diskRev);
+              }
+            } catch {
+              diskHasValidPrimary = false;
+            }
+          } else {
+            diskHasValidPrimary = true;
+          }
+        }
+
+        // Persist any new completed-task archives asynchronously before writing state.json
+        for (const task of stateToWrite.tasks) {
+          if (hasHeavyCompletedTaskDetails(task)) {
+            await this.saveTaskArchiveAsync(task);
+          }
+        }
+
+        if (myGen !== this.writeGeneration) {
+          return {
+            ok: true,
+            state: stateToWrite,
+            revision: this.lastKnownRevision,
+            mergedExternalChanges: false,
+          };
+        }
+
+        const nextRevision =
+          Math.max(
+            baseRevision,
+            typeof stateToWrite.stateRevision === "number" ? stateToWrite.stateRevision : 0,
+          ) + 1;
+
+        const finalState: PersistedState = {
+          ...stateToWrite,
+          stateRevision: nextRevision,
+          stateUpdatedAt: new Date().toISOString(),
+          stateWriterId: this.writerId,
+        };
+
+        const tmp = `${this.stateFile}.${process.pid}.${crypto.randomUUID()}.tmp`;
+        const diskPayload = this.buildDiskSerializableState(finalState, { skipArchiveWrite: true });
+        const serializedBuf = Buffer.from(JSON.stringify(diskPayload), "utf8");
+        const contentHash = sha256(serializedBuf);
+
+        try {
+          const fh = await fsp.open(tmp, "w", 0o600);
+          try {
+            await fh.writeFile(serializedBuf);
+            await fh.datasync().catch(() => {});
+          } finally {
+            await fh.close();
+          }
+
+          if (myGen !== this.writeGeneration) {
+            await fsp.unlink(tmp).catch(() => {});
+            return {
+              ok: true,
+              state: finalState,
+              revision: this.lastKnownRevision,
+              mergedExternalChanges: false,
+            };
+          }
+
+          if (diskHasValidPrimary) {
+            await fsp.copyFile(this.stateFile, this.backupStateFile).catch(() => {});
+          }
+
+          let renameErr: unknown = null;
+          for (let attempt = 0; attempt < 4; attempt += 1) {
+            try {
+              await fsp.rename(tmp, this.stateFile);
+              renameErr = null;
+              break;
+            } catch (err) {
+              const code = (err as NodeJS.ErrnoException | null)?.code;
+              renameErr = err;
+              if (
+                process.platform === "win32" &&
+                (code === "EPERM" || code === "EACCES" || code === "EBUSY") &&
+                attempt < 3
+              ) {
+                await new Promise((r) => setTimeout(r, 20 * (attempt + 1)));
+                continue;
+              }
+              break;
+            }
+          }
+          if (renameErr) {
+            throw renameErr;
+          }
+
+          let nextStatSig: string | null = null;
+          try {
+            nextStatSig = formatStatSig(await fsp.stat(this.stateFile));
+          } catch {
+            nextStatSig = null;
+          }
+          this.recordKnownDiskState(nextRevision, nextStatSig, contentHash);
+          return {
+            ok: true,
+            state: finalState,
+            revision: nextRevision,
+            mergedExternalChanges,
+          };
+        } catch (err) {
+          await fsp.unlink(tmp).catch(() => {});
+          return {
+            ok: false,
+            state: finalState,
+            revision: this.lastKnownRevision,
+            mergedExternalChanges,
+            error: err instanceof Error ? err.message : String(err),
+          };
+        }
+      });
+    };
+
+    const queued = this.asyncSaveQueue.then(run, run);
+    this.asyncSaveQueue = queued.then(
+      () => {},
+      () => {},
+    );
+    return queued;
   }
 
   savePngBuffer(buffer: Buffer, prefix = "capture"): { imagePath: string; imageDataUrl: string } {

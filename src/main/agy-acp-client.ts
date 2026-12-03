@@ -291,6 +291,7 @@ export class AgyAcpClient {
   private lastUptimeMs = 0;
   private cachedModels: ModelOption[] = [];
   private sessionResumeSupported = false;
+  private activeSessionIds = new Set<string>();
 
   private updateListeners = new Set<(update: AgyAcpSessionUpdate) => void>();
   private disconnectListeners = new Set<(reason: string) => void>();
@@ -334,6 +335,10 @@ export class AgyAcpClient {
 
   public supportsSessionResume(): boolean {
     return this.sessionResumeSupported;
+  }
+
+  public getActiveSessionCount(): number {
+    return this.activeSessionIds.size;
   }
 
   public onSessionUpdate(listener: (update: AgyAcpSessionUpdate) => void): () => void {
@@ -408,6 +413,7 @@ export class AgyAcpClient {
       this.connected = false;
       this.proc = null;
       this.connectedAtMs = 0;
+      this.activeSessionIds.clear();
       const tail = this.stderrTail.trim();
       const reason = `AGY ACP (${this.label}) exited (code=${code ?? "null"}, signal=${signal ?? "null"})${tail ? `: ${tail}` : ""}`;
       this.rejectAllPending(new Error(reason));
@@ -431,6 +437,7 @@ export class AgyAcpClient {
       this.connected = false;
       this.proc = null;
       this.connectedAtMs = 0;
+      this.activeSessionIds.clear();
       this.rejectAllPending(err);
       if (wasConnected && !wasIntentional) {
         const reason = `AGY ACP (${this.label}) error: ${err.message}`;
@@ -486,6 +493,7 @@ export class AgyAcpClient {
     this.connected = false;
     this.connectedAtMs = 0;
     this.connectPromise = null;
+    this.activeSessionIds.clear();
     const proc = this.proc;
     this.proc = null;
     this.rejectAllPending(new Error(`AGY ACP (${this.label}) stopped`));
@@ -535,7 +543,9 @@ export class AgyAcpClient {
     }
 
     const res = asRecord(await this.request("session/new", params, this.requestTimeoutMs));
-    return this.parseSessionResponse(res, "session/new");
+    const parsed = this.parseSessionResponse(res, "session/new");
+    this.activeSessionIds.add(parsed.sessionId);
+    return parsed;
   }
 
   public async resumeSession(options: {
@@ -577,7 +587,9 @@ export class AgyAcpClient {
     const res = asRecord(
       await this.request("session/resume", params, Math.min(this.requestTimeoutMs, 15_000)),
     );
-    return this.parseSessionResponse(res, "session/resume", options.sessionId);
+    const parsed = this.parseSessionResponse(res, "session/resume", options.sessionId);
+    this.activeSessionIds.add(parsed.sessionId);
+    return parsed;
   }
 
   private parseSessionResponse(
@@ -706,12 +718,23 @@ export class AgyAcpClient {
   }
 
   public async closeSession(sessionId: string): Promise<void> {
+    if (!sessionId) return;
+    this.activeSessionIds.delete(sessionId);
     if (!this.isConnected()) return;
     try {
       await this.request("session/close", { sessionId }, 10_000);
     } catch {
       // non-fatal if session already closed or process disconnected
     }
+  }
+
+  public async closeAllSessions(): Promise<void> {
+    const ids = [...this.activeSessionIds];
+    this.activeSessionIds.clear();
+    if (!this.isConnected() || ids.length === 0) return;
+    await Promise.allSettled(
+      ids.map((id) => this.request("session/close", { sessionId: id }, 5_000)),
+    );
   }
 
   private request(

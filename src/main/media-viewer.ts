@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { Readable } from "node:stream";
 import type { VideoReadResult } from "../shared/types.js";
+import { inspectLocalImageFile } from "./image-viewer.js";
 import {
   inspectLocalTypedFile,
   resolveLocalTypedPath,
@@ -473,7 +474,8 @@ export function parseHttpByteRange(
 
 /**
  * Electron `protocol.handle("conductor-media", ...)` handler that streams validated local video
- * files with HTTP `Range` (`206 Partial Content`) support so `<video controls>` can seek smoothly.
+ * files (with HTTP `Range` `206 Partial Content` support) and local image files directly from disk
+ * without base64-encoding through IPC.
  */
 export async function handleConductorMediaRequest(
   request: Request,
@@ -493,7 +495,7 @@ export async function handleConductorMediaRequest(
   if (
     parsedUrl.protocol.toLowerCase() !== `${CONDUCTOR_MEDIA_PROTOCOL}:` ||
     parsedUrl.hostname.toLowerCase() !== CONDUCTOR_MEDIA_HOST ||
-    parsedUrl.pathname !== "/video"
+    (parsedUrl.pathname !== "/video" && parsedUrl.pathname !== "/image")
   ) {
     return new Response("Not Found", { status: 404 });
   }
@@ -506,6 +508,37 @@ export async function handleConductorMediaRequest(
   const effectivePath = options?.resolvePathFallback
     ? options.resolvePathFallback(rawPath)
     : rawPath;
+
+  if (parsedUrl.pathname === "/image") {
+    const inspected = inspectLocalImageFile(effectivePath);
+    if (!inspected.ok) {
+      const status =
+        inspected.errorCode === "not_found"
+          ? 404
+          : inspected.errorCode === "invalid"
+            ? 400
+            : 403;
+      return new Response(inspected.error, { status });
+    }
+    const headers: Record<string, string> = {
+      "Content-Type": inspected.mimeType,
+      "Content-Length": String(inspected.sizeBytes),
+      "Cache-Control": parsedUrl.searchParams.has("v")
+        ? "private, max-age=300"
+        : "no-cache",
+    };
+    if (request.method === "HEAD") {
+      return new Response(null, { status: 200, headers });
+    }
+    const stream = fs.createReadStream(inspected.realPath);
+    return new Response(
+      Readable.toWeb(stream) as unknown as ConstructorParameters<typeof Response>[0],
+      {
+        status: 200,
+        headers,
+      },
+    );
+  }
 
   const resolved = resolveLocalVideoPath(effectivePath);
   if (!resolved.ok) {

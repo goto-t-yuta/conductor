@@ -151,6 +151,40 @@ export function resolveImageSource(
   return { directSrc, localPathToLoad };
 }
 
+export function buildConductorImageUrl(filePath: string): string {
+  return `conductor-media://local/image?path=${encodeURIComponent(filePath)}`;
+}
+
+/**
+ * Resolves a lightweight thumbnail `src` for a `ChatAttachment`:
+ * - Uses `att.imageDataUrl` if explicitly present (e.g. inline data/blob URLs or tests)
+ * - Otherwise uses `conductor-media://local/image?path=...` for local `att.imagePath` on Electron desktop
+ *   so thumbnails render directly from disk without base64 IPC or state bloat.
+ */
+export function resolveAttachmentThumbnailSrc(
+  attachment: Pick<ChatAttachment, "kind" | "imageDataUrl" | "imagePath" | "url">,
+  options?: { allowConductorMediaProtocol?: boolean },
+): string | null {
+  const dataUrl = attachment.imageDataUrl?.trim();
+  if (dataUrl && isDirectRenderableImageUrl(dataUrl)) {
+    return dataUrl;
+  }
+  const imagePath = attachment.imagePath?.trim();
+  if (imagePath) {
+    if (isDirectRenderableImageUrl(imagePath)) {
+      return imagePath;
+    }
+    const g = globalThis as { window?: { conductor?: { platform?: string } } };
+    const allowProtocol =
+      options?.allowConductorMediaProtocol ??
+      typeof g.window?.conductor?.platform === "string";
+    if (allowProtocol && isLocalImagePathOrFileUrl(imagePath)) {
+      return buildConductorImageUrl(imagePath);
+    }
+  }
+  return null;
+}
+
 export function isViewableImageAttachment(
   attachment: Pick<ChatAttachment, "kind" | "imageDataUrl" | "imagePath" | "url">,
 ): boolean {

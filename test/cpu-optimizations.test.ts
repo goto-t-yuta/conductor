@@ -309,12 +309,13 @@ describe("ConductorController.notifyBrowserChanged throttling and persist skippi
     }
   });
 
-  it("coalesces transient browser notifications without writing state.json", () => {
+  it("coalesces transient browser notifications without writing state.json", async () => {
     vi.useFakeTimers();
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "conductor-cpu-test-"));
     tempDirs.push(dir);
     const store = new StateStore(dir);
     const saveSpy = vi.spyOn(store, "save");
+    const saveAsyncSpy = vi.spyOn(store, "saveAsync");
 
     const tabs: BrowserTab[] = [
       {
@@ -344,6 +345,7 @@ describe("ConductorController.notifyBrowserChanged throttling and persist skippi
     });
 
     saveSpy.mockClear();
+    saveAsyncSpy.mockClear();
     snapshots.length = 0;
 
     // Rapid transient updates (e.g., loading/console error bursts)
@@ -352,18 +354,23 @@ describe("ConductorController.notifyBrowserChanged throttling and persist skippi
     controller.notifyBrowserChanged({ persist: false });
 
     expect(saveSpy).not.toHaveBeenCalled();
+    expect(saveAsyncSpy).not.toHaveBeenCalled();
     expect(snapshots).toHaveLength(0);
 
     vi.advanceTimersByTime(60);
     expect(snapshots).toHaveLength(1);
     expect(saveSpy).not.toHaveBeenCalled();
+    expect(saveAsyncSpy).not.toHaveBeenCalled();
 
-    // Persistent update writes once; repeating with identical tab metadata skips redundant disk write
+    // Persistent update schedules one non-blocking async save; repeating with identical tab metadata skips redundant writes
     tabs[0].title = "Updated Title";
     controller.notifyBrowserChanged({ persist: true });
-    expect(saveSpy).toHaveBeenCalledTimes(1);
+    expect(saveSpy).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(450);
+    expect(saveAsyncSpy).toHaveBeenCalledTimes(1);
 
     controller.notifyBrowserChanged({ persist: true });
-    expect(saveSpy).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(450);
+    expect(saveAsyncSpy).toHaveBeenCalledTimes(1);
   });
 });

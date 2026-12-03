@@ -3,7 +3,12 @@ import https from "node:https";
 import net from "node:net";
 import type { Duplex } from "node:stream";
 import tls from "node:tls";
+import { promisify } from "node:util";
 import zlib from "node:zlib";
+
+const gunzipAsync = promisify(zlib.gunzip);
+const inflateAsync = promisify(zlib.inflate);
+const brotliDecompressAsync = promisify(zlib.brotliDecompress);
 
 export const PROXY_ROUTE_PREFIX = "/proxy";
 export const PROXY_AUTH_COOKIE_NAME = "conductor_proxy_auth";
@@ -27,7 +32,8 @@ const HOP_BY_HOP_HEADERS: ReadonlySet<string> = new Set([
   "upgrade",
 ]);
 
-const MAX_REWRITABLE_HTML_BYTES = 64 * 1024 * 1024; // 64 MiB (above this, streams unmodified pass-through)
+export const MAX_REWRITABLE_HTML_BYTES = 8 * 1024 * 1024; // 8 MiB (above this, streams unmodified pass-through)
+const MAX_DECOMPRESSED_HTML_BYTES = MAX_REWRITABLE_HTML_BYTES * 2; // 16 MiB cap against decompression bombs
 const UPSTREAM_CONNECT_TIMEOUT_MS = 10_000;
 const UPSTREAM_REQUEST_TIMEOUT_MS = 60_000;
 
@@ -742,33 +748,47 @@ export async function proxyHttpToLoopback(
               done();
               return;
             }
-            try {
-              let rawBuf = Buffer.concat(chunks);
-              if (rawEncoding === "gzip" || rawEncoding === "x-gzip") {
-                rawBuf = zlib.gunzipSync(rawBuf);
-                delete outHeaders["content-encoding"];
-              } else if (rawEncoding === "deflate") {
-                rawBuf = zlib.inflateSync(rawBuf);
-                delete outHeaders["content-encoding"];
-              } else if (rawEncoding === "br") {
-                rawBuf = zlib.brotliDecompressSync(rawBuf);
-                delete outHeaders["content-encoding"];
+            const origBuf = Buffer.concat(chunks);
+            chunks.length = 0;
+            void (async () => {
+              try {
+                let rawBuf = origBuf;
+                if (rawEncoding === "gzip" || rawEncoding === "x-gzip") {
+                  rawBuf = await gunzipAsync(rawBuf, {
+                    maxOutputLength: MAX_DECOMPRESSED_HTML_BYTES,
+                  });
+                  delete outHeaders["content-encoding"];
+                } else if (rawEncoding === "deflate") {
+                  rawBuf = await inflateAsync(rawBuf, {
+                    maxOutputLength: MAX_DECOMPRESSED_HTML_BYTES,
+                  });
+                  delete outHeaders["content-encoding"];
+                } else if (rawEncoding === "br") {
+                  rawBuf = await brotliDecompressAsync(rawBuf, {
+                    maxOutputLength: MAX_DECOMPRESSED_HTML_BYTES,
+                  });
+                  delete outHeaders["content-encoding"];
+                }
+                const html = rawBuf.toString("utf8");
+                const rewritten = rewriteProxiedHtml(html, target, { selfPort });
+                const outBuf = Buffer.from(rewritten, "utf8");
+                delete outHeaders["transfer-encoding"];
+                outHeaders["content-length"] = outBuf.length;
+                if (!res.writableEnded && !res.destroyed) {
+                  res.writeHead(statusCode, outHeaders);
+                  res.end(outBuf);
+                }
+              } catch {
+                // Fallback: send original payload unmodified
+                if (!res.writableEnded && !res.destroyed) {
+                  outHeaders["content-length"] = origBuf.length;
+                  res.writeHead(statusCode, outHeaders);
+                  res.end(origBuf);
+                }
+              } finally {
+                done();
               }
-              const html = rawBuf.toString("utf8");
-              const rewritten = rewriteProxiedHtml(html, target, { selfPort });
-              const outBuf = Buffer.from(rewritten, "utf8");
-              delete outHeaders["transfer-encoding"];
-              outHeaders["content-length"] = outBuf.length;
-              res.writeHead(statusCode, outHeaders);
-              res.end(outBuf);
-            } catch {
-              // Fallback: send original payload unmodified
-              const origBuf = Buffer.concat(chunks);
-              outHeaders["content-length"] = origBuf.length;
-              res.writeHead(statusCode, outHeaders);
-              res.end(origBuf);
-            }
-            done();
+            })();
           });
 
           upstreamRes.on("error", () => {

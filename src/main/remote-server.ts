@@ -166,6 +166,7 @@ export interface RemoteBridgeController {
   ): TaskStatusUpdateResult;
   stopTaskWorker(taskId: string): Promise<void>;
   deleteTask?(taskId: string): void;
+  getTaskDetail?(taskId: string): AgentTask | null;
   landTask(taskId: string, options?: { createPr?: boolean }): Promise<LandTaskResult>;
   syncTaskLandStatus?(taskId: string, options?: SyncTaskLandStatusOptions): SyncTaskLandStatusResult;
   getTaskGitStatus(taskId: string): string | null;
@@ -888,6 +889,10 @@ export class RemoteBridgeServer {
     }
 
     return this.getStatus(false);
+  }
+
+  public hasActiveSseClients(): boolean {
+    return this.sseClients.size > 0;
   }
 
   public publishSnapshot(snapshot: AppSnapshot): void {
@@ -1814,12 +1819,13 @@ export class RemoteBridgeServer {
           includeGitParam === "false";
         const worktreeStatus = skipGit ? null : this.controller.getTaskWorktreeStatus(task.id);
         const gitStatus = skipGit ? null : this.controller.getTaskGitStatus(task.id);
+        const detailedTask = this.controller.getTaskDetail?.(task.id) ?? task;
         this.sendJson(
           res,
           200,
           {
             ok: true,
-            task,
+            task: detailedTask,
             worktreeStatus,
             gitStatus,
           },

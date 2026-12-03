@@ -228,6 +228,27 @@ export function countInboxHeaderBadges(
   return { openCount, highOpenCount };
 }
 
+export const INITIAL_VISIBLE_CHAT_MESSAGES = 60;
+export const CHAT_HISTORY_PAGE_SIZE = 60;
+
+export function computeVisibleChatMessagesWindow<T>(
+  messages: readonly T[],
+  visibleCount: number,
+): { visibleMessages: readonly T[]; hiddenCount: number } {
+  const safeLimit = Math.max(1, visibleCount);
+  if (messages.length <= safeLimit) {
+    return {
+      visibleMessages: messages,
+      hiddenCount: 0,
+    };
+  }
+  const hiddenCount = messages.length - safeLimit;
+  return {
+    visibleMessages: messages.slice(hiddenCount),
+    hiddenCount,
+  };
+}
+
 export function countRunningScheduledJobs(
   scheduledJobs: readonly ScheduledJob[] | undefined,
 ): number {

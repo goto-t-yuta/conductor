@@ -76,7 +76,7 @@ import {
 import { extractHash, isMarkdownPathOrUrl } from "./lib/markdown-utils.js";
 import { reconcileUnreadReplies, type QuestionItem } from "./lib/questions.js";
 import { stabilizeMentionTasks } from "./lib/composer-perf.js";
-import { reconcileAppSnapshot } from "./lib/snapshot-reconcile.js";
+import { applyAppSnapshotDelta, reconcileAppSnapshot } from "./lib/snapshot-reconcile.js";
 import {
   activateTabInWorkspace,
   buildProjectSwitcherItems,
@@ -474,6 +474,17 @@ export const App: React.FC = () => {
       setSnapshot((prev) => reconcileAppSnapshot(prev, incoming));
     };
     const unsubSnap = window.conductor.onSnapshot(applyIncomingSnapshot);
+    const unsubSnapDelta = window.conductor.onSnapshotDelta?.((delta) => {
+      let needsRefresh = false;
+      setSnapshot((prev) => {
+        const applied = applyAppSnapshotDelta(prev, delta);
+        needsRefresh = applied.needsFullRefresh;
+        return applied.snapshot;
+      });
+      if (needsRefresh) {
+        void window.conductor.getSnapshot().then(applyIncomingSnapshot);
+      }
+    });
     void window.conductor.getSnapshot().then(applyIncomingSnapshot);
     const unsubAtt = window.conductor.onAttachmentFromBrowser((att) => {
       updateAttachments((prev) => [...prev, att]);
@@ -508,6 +519,7 @@ export const App: React.FC = () => {
     return () => {
       window.removeEventListener("beforeunload", closeAllTerminals);
       unsubSnap();
+      unsubSnapDelta?.();
       unsubAtt();
       unsubTermData?.();
       unsubTermExit?.();

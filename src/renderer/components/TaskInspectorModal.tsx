@@ -110,6 +110,7 @@ export const TaskInspectorModal: React.FC<TaskInspectorModalProps> = React.memo(
     const [syncLandFeedback, setSyncLandFeedback] = useState<string | null>(null);
     const [isUpdatingStatus, setIsUpdatingStatus] = useState(false);
     const [statusUpdateError, setStatusUpdateError] = useState<string | null>(null);
+    const [hydratedDetail, setHydratedDetail] = useState<AgentTask | null>(null);
     const isUpdatingStatusRef = useRef(false);
     const autoSyncedErrorTaskIdRef = useRef<string | null>(null);
     const mountedRef = useRef(true);
@@ -120,6 +121,32 @@ export const TaskInspectorModal: React.FC<TaskInspectorModalProps> = React.memo(
         mountedRef.current = false;
       };
     }, []);
+
+    useEffect(() => {
+      setHydratedDetail(null);
+      if (
+        !task.hasArchivedDetails ||
+        task.activities.length > 0 ||
+        typeof window === "undefined" ||
+        !window.conductor?.getTaskDetail
+      ) {
+        return;
+      }
+      let cancelled = false;
+      void window.conductor
+        .getTaskDetail(task.id)
+        .then((detail) => {
+          if (!cancelled && mountedRef.current && detail && detail.id === task.id) {
+            setHydratedDetail(detail);
+          }
+        })
+        .catch(() => {
+          // non-fatal; compacted task summary remains visible
+        });
+      return () => {
+        cancelled = true;
+      };
+    }, [task.id, task.hasArchivedDetails, task.activities.length]);
 
     useEffect(() => {
       setStatusUpdateError(null);
@@ -261,13 +288,29 @@ export const TaskInspectorModal: React.FC<TaskInspectorModalProps> = React.memo(
         });
     }, [onSyncLandStatus, task]);
 
-    const subagents = task.subagents ?? [];
-    const isRunning = task.status === "running";
-    const finalReportText = useMemo(() => resolveTaskFinalReport(task), [task]);
-    const liveProgressText = useMemo(() => resolveTaskLiveProgressText(task), [task]);
+    const effectiveTask = useMemo(() => {
+      if (!hydratedDetail || hydratedDetail.id !== task.id) return task;
+      return {
+        ...task,
+        activities: task.activities.length > 0 ? task.activities : hydratedDetail.activities,
+        progressMessages:
+          task.progressMessages && task.progressMessages.length > 0
+            ? task.progressMessages
+            : hydratedDetail.progressMessages,
+        subagents:
+          hydratedDetail.subagents && hydratedDetail.subagents.length > 0
+            ? hydratedDetail.subagents
+            : task.subagents,
+      };
+    }, [task, hydratedDetail]);
+
+    const subagents = effectiveTask.subagents ?? [];
+    const isRunning = effectiveTask.status === "running";
+    const finalReportText = useMemo(() => resolveTaskFinalReport(effectiveTask), [effectiveTask]);
+    const liveProgressText = useMemo(() => resolveTaskLiveProgressText(effectiveTask), [effectiveTask]);
     const progressMessages = useMemo(
-      () => getTaskProgressMessages(task),
-      [task.progressMessages],
+      () => getTaskProgressMessages(effectiveTask),
+      [effectiveTask.progressMessages],
     );
 
     const effectiveMode =
@@ -555,8 +598,8 @@ export const TaskInspectorModal: React.FC<TaskInspectorModalProps> = React.memo(
             />
 
             <InspectorActivitySection
-              taskId={task.id}
-              activities={task.activities}
+              taskId={effectiveTask.id}
+              activities={effectiveTask.activities}
               subagents={subagents}
               locale={locale}
               defaultToolLogExpanded={defaultToolLogExpanded}

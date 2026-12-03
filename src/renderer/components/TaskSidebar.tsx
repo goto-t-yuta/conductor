@@ -17,13 +17,16 @@ import { getEffectiveProjectMode } from "../lib/integration-mode.js";
 import { isMacDesktopPlatform } from "../lib/platform.js";
 import type { QuestionItem } from "../lib/questions.js";
 import {
+  COMPLETED_TASKS_PAGE_SIZE,
   countTasksByProjectGroup,
   filterCompletedTasks,
   formatCompletedCountBadge,
   groupTasksByProject,
+  INITIAL_VISIBLE_COMPLETED_TASKS,
   loadCollapsedProjectGroups,
   loadTaskGroupByProject,
   makeProjectGroupCollapseKey,
+  paginateCompletedTasks,
   partitionSidebarTasks,
   saveCollapsedProjectGroups,
   saveTaskGroupByProject,
@@ -117,6 +120,9 @@ export const TaskSidebar: React.FC<TaskSidebarProps> = React.memo(function TaskS
 }) {
   const [completedExpanded, setCompletedExpanded] = useState(defaultCompletedExpanded);
   const [completedSearch, setCompletedSearch] = useState(defaultCompletedSearch);
+  const [completedVisibleLimit, setCompletedVisibleLimit] = useState<number>(
+    INITIAL_VISIBLE_COMPLETED_TASKS,
+  );
   const [needsInputOnly, setNeedsInputOnly] = useState(defaultNeedsInputOnly);
   const [groupByProject, setGroupByProject] = useState<boolean>(() =>
     defaultGroupByProject !== undefined ? defaultGroupByProject : loadTaskGroupByProject(),
@@ -197,6 +203,10 @@ export const TaskSidebar: React.FC<TaskSidebarProps> = React.memo(function TaskS
     () => filterCompletedTasks(completedTasks, completedSearch),
     [completedTasks, completedSearch],
   );
+  const { items: visibleCompletedTasks, remainingCount: remainingCompletedCount } = useMemo(
+    () => paginateCompletedTasks(filteredCompletedTasks, completedVisibleLimit, hasCompletedQuery),
+    [filteredCompletedTasks, completedVisibleLimit, hasCompletedQuery],
+  );
   const completedBadgeText = formatCompletedCountBadge(
     filteredCompletedTasks.length,
     completedTasks.length,
@@ -207,13 +217,34 @@ export const TaskSidebar: React.FC<TaskSidebarProps> = React.memo(function TaskS
     [visibleActiveTasks, projects, locale],
   );
   const completedProjectGroups = useMemo(
-    () => groupTasksByProject(filteredCompletedTasks, projects, locale),
-    [filteredCompletedTasks, projects, locale],
+    () => groupTasksByProject(visibleCompletedTasks, projects, locale),
+    [visibleCompletedTasks, projects, locale],
   );
   const completedTotalByGroup = useMemo(
     () => countTasksByProjectGroup(completedTasks, projects),
     [completedTasks, projects],
   );
+
+  useEffect(() => {
+    setCompletedVisibleLimit(INITIAL_VISIBLE_COMPLETED_TASKS);
+  }, [selectedProjectId]);
+
+  const handleToggleCompletedExpanded = useCallback(() => {
+    setCompletedExpanded((prev) => {
+      if (prev) {
+        setCompletedVisibleLimit(INITIAL_VISIBLE_COMPLETED_TASKS);
+      }
+      return !prev;
+    });
+  }, []);
+
+  const handleLoadMoreCompleted = useCallback(() => {
+    setCompletedVisibleLimit((prev) => prev + COMPLETED_TASKS_PAGE_SIZE);
+  }, []);
+
+  const handleShowAllCompleted = useCallback(() => {
+    setCompletedVisibleLimit(filteredCompletedTasks.length);
+  }, [filteredCompletedTasks.length]);
 
   const handleToggleGroupByProject = useCallback(() => {
     setGroupByProject((prev) => {
@@ -436,7 +467,7 @@ export const TaskSidebar: React.FC<TaskSidebarProps> = React.memo(function TaskS
                 <button
                   type="button"
                   aria-expanded={completedExpanded}
-                  onClick={() => setCompletedExpanded((v) => !v)}
+                  onClick={handleToggleCompletedExpanded}
                   className="w-full flex items-center justify-between px-1 py-0.5 rounded-md text-zinc-500 hover:text-zinc-800 dark:hover:text-zinc-200 hover:bg-zinc-200/40 dark:hover:bg-zinc-800/40 transition-colors cursor-pointer"
                 >
                   <span className="inline-flex items-center gap-1 text-[10px] font-semibold tracking-wider uppercase">
@@ -543,7 +574,35 @@ export const TaskSidebar: React.FC<TaskSidebarProps> = React.memo(function TaskS
                         })}
                       </div>
                     ) : (
-                      filteredCompletedTasks.map(renderFlatTaskCard)
+                      visibleCompletedTasks.map(renderFlatTaskCard)
+                    )}
+
+                    {remainingCompletedCount > 0 && (
+                      <div
+                        data-testid="completed-pagination-bar"
+                        className="flex items-center justify-center gap-1.5 pt-1"
+                      >
+                        <button
+                          type="button"
+                          data-testid="completed-load-more-btn"
+                          onClick={handleLoadMoreCompleted}
+                          className="flex-1 px-2.5 py-1.5 rounded-md text-[11px] font-medium bg-zinc-200/70 dark:bg-zinc-800/80 hover:bg-zinc-200 dark:hover:bg-zinc-700/80 text-zinc-700 dark:text-zinc-300 transition-colors cursor-pointer"
+                        >
+                          {t(locale, "sidebar.loadMoreCompleted", {
+                            count: remainingCompletedCount,
+                          })}
+                        </button>
+                        {remainingCompletedCount > COMPLETED_TASKS_PAGE_SIZE && (
+                          <button
+                            type="button"
+                            data-testid="completed-show-all-btn"
+                            onClick={handleShowAllCompleted}
+                            className="px-2 py-1.5 rounded-md text-[10.5px] font-medium text-zinc-500 hover:text-zinc-800 dark:text-zinc-400 dark:hover:text-zinc-200 hover:bg-zinc-200/60 dark:hover:bg-zinc-800/70 transition-colors cursor-pointer shrink-0"
+                          >
+                            {t(locale, "sidebar.showAllCompleted")}
+                          </button>
+                        )}
+                      </div>
                     )}
                   </div>
                 )}

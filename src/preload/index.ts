@@ -3,6 +3,7 @@ import { PROJECT_FILE_TREE_IPC_CHANNELS } from "../shared/file-tree.js";
 import type {
   AgentTaskStatus,
   AppSnapshot,
+  AppSnapshotDelta,
   AppUpdateState,
   BrowserBounds,
   ChatAttachment,
@@ -34,6 +35,11 @@ const api: ConductorAPI = {
     const handler = (_event: Electron.IpcRendererEvent, snapshot: AppSnapshot) => listener(snapshot);
     ipcRenderer.on("conductor:snapshot", handler);
     return () => ipcRenderer.off("conductor:snapshot", handler);
+  },
+  onSnapshotDelta: (listener) => {
+    const handler = (_event: Electron.IpcRendererEvent, delta: AppSnapshotDelta) => listener(delta);
+    ipcRenderer.on("conductor:snapshotDelta", handler);
+    return () => ipcRenderer.off("conductor:snapshotDelta", handler);
   },
   onAttachmentFromBrowser: (listener) => {
     const handler = (_event: Electron.IpcRendererEvent, attachment: ChatAttachment) => listener(attachment);
@@ -119,6 +125,7 @@ const api: ConductorAPI = {
     ipcRenderer.invoke("conductor:updateTaskStatus", taskId, status, options),
   stopTaskWorker: (taskId) => ipcRenderer.invoke("conductor:stopTaskWorker", taskId),
   deleteTask: (taskId) => ipcRenderer.invoke("conductor:deleteTask", taskId),
+  getTaskDetail: (taskId) => ipcRenderer.invoke("conductor:getTaskDetail", taskId),
   getTaskGitStatus: (taskId) => ipcRenderer.invoke("conductor:getTaskGitStatus", taskId),
   getTaskWorktreeStatus: (taskId) => ipcRenderer.invoke("conductor:getTaskWorktreeStatus", taskId),
   landTask: (taskId, options) => ipcRenderer.invoke("conductor:landTask", taskId, options),

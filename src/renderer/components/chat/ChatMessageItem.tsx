@@ -19,7 +19,10 @@ import type {
 import { resolveMessageMentionBadges } from "../../../shared/mentions.js";
 import { formatAgentProviderLabel } from "../../../shared/provider-labels.js";
 import { t, type UiLocale } from "../../../shared/i18n.js";
-import { isViewableImageAttachment } from "../../lib/image-viewer.js";
+import {
+  isViewableImageAttachment,
+  resolveAttachmentThumbnailSrc,
+} from "../../lib/image-viewer.js";
 import { MarkdownView, type MarkdownOpenedImage } from "../MarkdownView.js";
 import { UserMessageMentionBadges } from "../MentionBadges.js";
 import { MessageRenderErrorBoundary } from "./MessageRenderErrorBoundary.js";
@@ -173,6 +176,7 @@ const MessageRow: React.FC<MessageRowProps> = React.memo(({
             {safeAttachments.map((att) => {
               const viewableImage =
                 isViewableImageAttachment(att) && Boolean(onOpenImageAttachment);
+              const thumbSrc = resolveAttachmentThumbnailSrc(att);
               if (viewableImage) {
                 return (
                   <button
@@ -183,10 +187,15 @@ const MessageRow: React.FC<MessageRowProps> = React.memo(({
                     aria-label={t(locale, "chat.openImageAria", { label: att.label })}
                     className="group inline-flex items-center gap-1.5 px-2 py-1 rounded-lg bg-zinc-100 dark:bg-zinc-800 hover:bg-zinc-200/80 dark:hover:bg-zinc-700/80 border border-transparent hover:border-indigo-500/40 text-[11px] text-zinc-600 dark:text-zinc-300 hover:text-indigo-600 dark:hover:text-indigo-300 transition-all cursor-pointer"
                   >
-                    {att.imageDataUrl ? (
+                    {thumbSrc ? (
                       <img
-                        src={att.imageDataUrl}
+                        src={thumbSrc}
                         alt={att.label}
+                        loading="lazy"
+                        decoding="async"
+                        onError={(e) => {
+                          e.currentTarget.style.display = "none";
+                        }}
                         className="w-6 h-6 rounded object-cover ring-1 ring-transparent group-hover:ring-indigo-500/70 group-hover:scale-105 transition-all shrink-0"
                       />
                     ) : (
@@ -201,10 +210,15 @@ const MessageRow: React.FC<MessageRowProps> = React.memo(({
                   key={att.id}
                   className="inline-flex items-center gap-1.5 px-2 py-1 rounded-lg bg-zinc-100 dark:bg-zinc-800 text-[11px] text-zinc-600 dark:text-zinc-300"
                 >
-                  {att.imageDataUrl && (
+                  {thumbSrc && (
                     <img
-                      src={att.imageDataUrl}
+                      src={thumbSrc}
                       alt={att.label}
+                      loading="lazy"
+                      decoding="async"
+                      onError={(e) => {
+                        e.currentTarget.style.display = "none";
+                      }}
                       className="w-6 h-6 rounded object-cover"
                     />
                   )}

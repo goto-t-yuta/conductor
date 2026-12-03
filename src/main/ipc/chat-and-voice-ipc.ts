@@ -80,7 +80,6 @@ export function registerChatAndVoiceIpcHandlers(
       kind: "image" as const,
       label: path.basename(filePath),
       imagePath: filePath,
-      imageDataUrl: activeStateStore.imageFileToDataUrl(filePath),
     }));
   });
 
@@ -96,7 +95,6 @@ export function registerChatAndVoiceIpcHandlers(
         kind: "image",
         label: "Pasted Image",
         imagePath: saved.imagePath,
-        imageDataUrl: saved.imageDataUrl,
       };
     } catch {
       return null;

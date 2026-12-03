@@ -450,6 +450,10 @@ export interface AgentTask {
    */
   progressMessages?: WorkerProgressEntry[];
   activities: WorkerActivityEntry[];
+  /** True when verbose logs (`activities`, `progressMessages`, `workerPrompt`, etc.) are offloaded to per-task archive files for completed tasks. */
+  hasArchivedDetails?: boolean;
+  /** Number of archived activity entries stored off-snapshot for completed tasks. */
+  archivedActivityCount?: number;
   subagents?: TaskSubagentRun[];
   subagentSummary?: TaskSubagentSummaryCounts;
   worktreePath?: string | null;
@@ -661,6 +665,7 @@ export interface ImageReadResult {
   filePath: string;
   fileName?: string;
   dataUrl?: string;
+  mediaUrl?: string;
   mimeType?: string;
   sizeBytes?: number;
   error?: string;
@@ -778,6 +783,28 @@ export interface AppSnapshot {
   lastErrorBanner: string | null;
 }
 
+export interface TaskArchivedDetails {
+  taskId: string;
+  updatedAt: string;
+  activities: WorkerActivityEntry[];
+  progressMessages?: WorkerProgressEntry[];
+  workerPrompt?: string | null;
+  lastWorkerPrompt?: string | null;
+  finalReport?: string | null;
+  latestOutput?: string;
+  subagents?: TaskSubagentRun[];
+}
+
+export interface AppSnapshotDelta {
+  snapshotEpoch: string;
+  snapshotVersion: number;
+  activeChatSessionId: string;
+  updatedMessages?: ChatMessage[];
+  updatedTasks?: AgentTask[];
+  activeResponderCount?: number;
+  activeChatUsage?: ChatSessionUsageSummary;
+}
+
 export interface PersistedState {
   stateRevision?: number;
   stateUpdatedAt?: string;
@@ -849,6 +876,7 @@ export interface ConductorAPI {
   platform?: NodeJS.Platform;
   getSnapshot(): Promise<AppSnapshot>;
   onSnapshot(listener: (snapshot: AppSnapshot) => void): () => void;
+  onSnapshotDelta?(listener: (delta: AppSnapshotDelta) => void): () => void;
   onAttachmentFromBrowser(listener: (attachment: ChatAttachment) => void): () => void;
   onShortcut(listener: (action: string) => void): () => void;
 
@@ -917,6 +945,7 @@ export interface ConductorAPI {
   ): Promise<TaskStatusUpdateResult>;
   stopTaskWorker(taskId: string): Promise<void>;
   deleteTask(taskId: string): Promise<void>;
+  getTaskDetail?(taskId: string): Promise<AgentTask | null>;
   getTaskGitStatus(taskId: string): Promise<string | null>;
   getTaskWorktreeStatus(taskId: string): Promise<TaskWorktreeStatus | null>;
   landTask(taskId: string, options?: { createPr?: boolean }): Promise<LandTaskResult>;
