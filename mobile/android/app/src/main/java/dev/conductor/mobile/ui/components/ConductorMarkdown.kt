@@ -823,18 +823,49 @@ internal fun buildMarkdownAnnotatedStringWithMath(
                     }
 
                     is InlineNode.Code -> {
+                        val trimmedCode = node.code.trim()
+                        val isClickableFileUrl = trimmedCode.startsWith("file://", ignoreCase = true) &&
+                            trimmedCode.length > 8 &&
+                            !trimmedCode.contains('\n') &&
+                            !trimmedCode.contains('\r')
                         val start = length
-                        append("\u00A0${node.code}\u00A0")
-                        addStyle(
-                            SpanStyle(
+                        if (isClickableFileUrl) {
+                            val codeLinkStyle = SpanStyle(
                                 fontFamily = FontFamily.Monospace,
                                 fontSize = 12.5.sp,
                                 background = if (isUserBubble) colors.userInlineCodeBg else colors.inlineCodeBg,
-                                color = if (isUserBubble) colors.userInlineCodeText else colors.textPrimary,
-                            ),
-                            start,
-                            length,
-                        )
+                                color = colors.indigoText,
+                                textDecoration = TextDecoration.Underline,
+                                fontWeight = FontWeight.Medium,
+                            )
+                            withLink(
+                                LinkAnnotation.Clickable(
+                                    tag = URL_TAG,
+                                    styles = TextLinkStyles(style = codeLinkStyle),
+                                    linkInteractionListener = { onOpenUrl(trimmedCode) },
+                                ),
+                            ) {
+                                append("\u00A0${node.code}\u00A0")
+                            }
+                            addStringAnnotation(
+                                tag = URL_TAG,
+                                annotation = trimmedCode,
+                                start = start,
+                                end = length,
+                            )
+                        } else {
+                            append("\u00A0${node.code}\u00A0")
+                            addStyle(
+                                SpanStyle(
+                                    fontFamily = FontFamily.Monospace,
+                                    fontSize = 12.5.sp,
+                                    background = if (isUserBubble) colors.userInlineCodeBg else colors.inlineCodeBg,
+                                    color = if (isUserBubble) colors.userInlineCodeText else colors.textPrimary,
+                                ),
+                                start,
+                                length,
+                            )
+                        }
                     }
 
                     is InlineNode.Math -> {

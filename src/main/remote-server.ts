@@ -23,6 +23,7 @@ import {
 } from "./media-viewer.js";
 import {
   inspectAndReadRemoteFile,
+  inspectRemoteRawAsset,
   type RemoteFileErrorCode,
 } from "./remote-file-viewer.js";
 import {
@@ -160,6 +161,7 @@ export interface RemoteBridgeController {
   syncTaskLandStatus?(taskId: string, options?: SyncTaskLandStatusOptions): SyncTaskLandStatusResult;
   getTaskGitStatus(taskId: string): string | null;
   getTaskWorktreeStatus(taskId: string): TaskWorktreeStatus | null;
+  resolveDeletedWorktreePathOrUrl?(pathOrUrl: string): string;
   getSubagentDetail?(taskId: string, subagentId: string): unknown | null;
   listInboxItems?(filter?: InboxFilterCriteria): InboxItem[];
   upsertInboxItem?(input: UpsertInboxItemInput): UpsertInboxItemResult;
@@ -1802,6 +1804,11 @@ export class RemoteBridgeServer {
       return;
     }
 
+    if ((method === "GET" || method === "HEAD") && pathname === "/api/media/raw") {
+      this.handleLocalRawAsset(method, parsedUrl, req, res);
+      return;
+    }
+
     if (method === "POST" && pathname === "/api/chat/send") {
       this.controller.syncExternalState?.();
       const parsed = await this.readJsonBody(req);
@@ -2500,6 +2507,10 @@ export class RemoteBridgeServer {
     return Array.from(roots);
   }
 
+  private resolveFallbackPathOrUrl(rawPath: string): string {
+    return this.controller.resolveDeletedWorktreePathOrUrl?.(rawPath) ?? rawPath;
+  }
+
   private handleLocalFileRead(
     parsedUrl: URL,
     req: http.IncomingMessage,
@@ -2512,8 +2523,10 @@ export class RemoteBridgeServer {
       return;
     }
 
-    const result = inspectAndReadRemoteFile(rawPath, {
-      baseFilePath: rawBase,
+    const effectivePath = this.resolveFallbackPathOrUrl(rawPath);
+    const effectiveBase = rawBase ? this.resolveFallbackPathOrUrl(rawBase) : undefined;
+    const result = inspectAndReadRemoteFile(effectivePath, {
+      baseFilePath: effectiveBase,
       allowedRoots: this.collectAllowedFileRoots(),
     });
     if (!result.ok) {
@@ -2529,6 +2542,70 @@ export class RemoteBridgeServer {
     this.sendJson(res, 200, result, req);
   }
 
+  private handleLocalRawAsset(
+    method: string,
+    parsedUrl: URL,
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+  ): void {
+    const rawPath = parsedUrl.searchParams.get("path")?.trim() ?? "";
+    const rawBase = parsedUrl.searchParams.get("base")?.trim() ?? "";
+    if (!rawPath || !rawBase) {
+      this.sendJson(
+        res,
+        400,
+        { ok: false, error: "path and base query parameters are required" },
+        req,
+      );
+      return;
+    }
+
+    const effectiveBase = this.resolveFallbackPathOrUrl(rawBase);
+    const inspected = inspectRemoteRawAsset(rawPath, {
+      baseFilePath: effectiveBase,
+      allowedRoots: this.collectAllowedFileRoots(),
+    });
+    if (!inspected.ok) {
+      this.sendJson(
+        res,
+        this.mapMediaErrorToHttpStatus(inspected.errorCode),
+        { ok: false, error: inspected.error, filePath: inspected.filePath },
+        req,
+      );
+      return;
+    }
+
+    this.applyCorsHeaders(res);
+    res.writeHead(200, {
+      "Content-Type": inspected.mimeType,
+      "Content-Length": inspected.sizeBytes,
+      "Content-Disposition": "inline",
+      "Cache-Control": "private, no-store",
+      "X-Content-Type-Options": "nosniff",
+      "Content-Security-Policy": "default-src 'none'; sandbox",
+    });
+
+    if (method === "HEAD") {
+      res.end();
+      return;
+    }
+
+    const stream = fs.createReadStream(inspected.realPath);
+    stream.on("error", () => {
+      if (!res.headersSent) {
+        this.sendJson(res, 500, { ok: false, error: "Failed to stream raw asset" }, req);
+      } else {
+        res.destroy();
+      }
+    });
+    res.on("close", () => {
+      if (!stream.destroyed) {
+        stream.destroy();
+      }
+    });
+    stream.pipe(res);
+  }
+
   private handleLocalImageMedia(
     method: string,
     parsedUrl: URL,
@@ -2542,7 +2619,9 @@ export class RemoteBridgeServer {
       return;
     }
 
-    const inspected = inspectLocalImageFile(rawPath, rawBase);
+    const effectivePath = this.resolveFallbackPathOrUrl(rawPath);
+    const effectiveBase = rawBase ? this.resolveFallbackPathOrUrl(rawBase) : undefined;
+    const inspected = inspectLocalImageFile(effectivePath, effectiveBase);
     if (!inspected.ok) {
       this.sendJson(
         res,
@@ -2611,7 +2690,9 @@ export class RemoteBridgeServer {
       return;
     }
 
-    const inspected = inspectLocalVideoFile(rawPath, rawBase);
+    const effectivePath = this.resolveFallbackPathOrUrl(rawPath);
+    const effectiveBase = rawBase ? this.resolveFallbackPathOrUrl(rawBase) : undefined;
+    const inspected = inspectLocalVideoFile(effectivePath, effectiveBase);
     if (!inspected.ok) {
       this.sendJson(
         res,
@@ -3831,6 +3912,15 @@ export function renderMobileFallbackHtml(): string {
       flex: 1; min-height: 0; overflow-y: auto; -webkit-overflow-scrolling: touch;
       padding: 12px 14px; display: flex; flex-direction: column; gap: 10px;
     }
+    .fv-body.fv-html-mode {
+      padding: 0; overflow: hidden; gap: 0;
+    }
+    .fv-html-frame {
+      width: 100%; height: 100%; flex: 1; min-height: 0; border: 0; background: #ffffff;
+      display: block;
+    }
+    .msg.user .md { font-size: 14px; }
+    .msg.user .md a.file-link { color: #c7d2fe; }
     .fv-code-wrap {
       background: #0c0e14; border: 1px solid var(--border); border-radius: 10px;
       overflow: auto; -webkit-overflow-scrolling: touch; font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
@@ -4896,9 +4986,17 @@ export function renderMobileFallbackHtml(): string {
     function renderInlineMd(raw, basePath) {
       const tokens = [];
       let text = String(raw || "");
-      // Extract inline code first
+      // Extract inline code first (clickable if it is a standalone file:// URL)
       text = text.replace(/\`([^\`]+)\`/g, (_, code) => {
         const idx = tokens.length;
+        const trimmedCode = String(code || "").trim();
+        if (/^file:\\/\\/\\S+$/i.test(trimmedCode)) {
+          const codeIdx = tokens.length;
+          tokens.push("<code>" + esc(code) + "</code>");
+          const linkIdx = tokens.length;
+          tokens.push(renderMarkdownLinkHtml("\\u0000T" + codeIdx + "\\u0000", trimmedCode, basePath));
+          return "\\u0000T" + linkIdx + "\\u0000";
+        }
         tokens.push("<code>" + esc(code) + "</code>");
         return "\\u0000T" + idx + "\\u0000";
       });
@@ -4939,11 +5037,26 @@ export function renderMobileFallbackHtml(): string {
       });
       // Extract Markdown links (https://, http://, file:///, absolute & relative local files)
       text = extractMarkdownLinks(text, basePath, tokens);
-      // Extract bare file:/// autolinks
-      text = text.replace(/(^|[\\s(])(file:\\/\\/[^\\s<>)"']+)/gi, (full, lead, fileUrl) => {
+      // Extract angle-bracket autolinks: <file:///path with spaces/report.html> or <https://...>
+      text = text.replace(/<((?:file|https?):\\/\\/[^<>\\r\\n]+)>/gi, (_, rawUrl) => {
+        const url = String(rawUrl || "").trim();
+        if (!url) return "";
+        const idx = tokens.length;
+        const label = /^file:\\/\\//i.test(url) ? extractMediaFileName(url) : url;
+        tokens.push(renderMarkdownLinkHtml(label, url, basePath));
+        return "\\u0000T" + idx + "\\u0000";
+      });
+      // Extract bare file:/// autolinks (including after CJK punctuation / full-width brackets)
+      text = text.replace(/(^|[\\s(\\[（「『【:：、。])(file:\\/\\/[^\\s<>)"'」』】）]+)/gi, (full, lead, rawFileUrl) => {
+        let fileUrl = rawFileUrl;
+        let trail = "";
+        while (fileUrl.length > 8 && /[.,;:!?。、）」』】'"\\]]$/.test(fileUrl)) {
+          trail = fileUrl.slice(-1) + trail;
+          fileUrl = fileUrl.slice(0, -1);
+        }
         const idx = tokens.length;
         tokens.push(renderMarkdownLinkHtml(extractMediaFileName(fileUrl), fileUrl, basePath));
-        return lead + "\\u0000T" + idx + "\\u0000";
+        return lead + "\\u0000T" + idx + "\\u0000" + trail;
       });
       let html = esc(text);
       html = html.replace(/\\*\\*([^*]+)\\*\\*/g, "<strong>$1</strong>");
@@ -5109,6 +5222,7 @@ export function renderMobileFallbackHtml(): string {
     }
 
     // --- In-App File Viewer Modal ---
+    const MOBILE_HTML_SOURCE_CHAR_LIMIT = 512 * 1024;
     const fileViewerState = {
       open: false,
       loading: false,
@@ -5117,9 +5231,43 @@ export function renderMobileFallbackHtml(): string {
       displayLabel: "",
       doc: null,
       error: null,
-      mode: "preview", // "preview" | "source" (for markdown)
+      mode: "preview", // "preview" | "source" (for markdown / html)
       wrapLines: false,
+      previewNonce: 0,
     };
+
+    function isHtmlFilePathOrName(raw) {
+      const cleaned = String(raw || "").trim().split("#")[0].split("?")[0].toLowerCase();
+      return cleaned.endsWith(".html") || cleaned.endsWith(".htm");
+    }
+
+    function isHtmlFileDoc(doc) {
+      if (!doc) return false;
+      if (doc.kind !== "code" && doc.kind !== "html") return false;
+      if (String(doc.language || "").trim().toLowerCase() === "html") return true;
+      if (String(doc.mimeType || "").trim().toLowerCase().startsWith("text/html")) return true;
+      return isHtmlFilePathOrName(doc.fileName || "") || isHtmlFilePathOrName(doc.filePath || "");
+    }
+
+    function prepareHtmlForMobilePreview(rawHtml) {
+      const html = String(rawHtml ?? "");
+      if (/<meta\\b[^>]*name\\s*=\\s*["']?viewport["']?/i.test(html)) {
+        return html;
+      }
+      const viewportMeta = '<meta name="viewport" content="width=device-width, initial-scale=1.0" />';
+      if (/<head\\b[^>]*>/i.test(html)) {
+        return html.replace(/<head\\b[^>]*>/i, (m) => m + "\\n" + viewportMeta);
+      }
+      if (/<html\\b[^>]*>/i.test(html)) {
+        return html.replace(/<html\\b[^>]*>/i, (m) => m + "\\n<head>" + viewportMeta + "</head>");
+      }
+      return "<!DOCTYPE html><html><head><meta charset=\\"utf-8\\" />" + viewportMeta + "</head><body>" + html + "</body></html>";
+    }
+
+    function reloadHtmlPreviewFrame() {
+      fileViewerState.previewNonce += 1;
+      renderFileViewer();
+    }
 
     function formatFileSize(bytes) {
       if (typeof bytes !== "number" || !Number.isFinite(bytes)) return "";
@@ -5202,7 +5350,11 @@ export function renderMobileFallbackHtml(): string {
         if (!fileViewerState.open || fileViewerState.rawTarget !== rawTarget) return;
         fileViewerState.loading = false;
         fileViewerState.doc = res;
-        fileViewerState.mode = res.kind === "markdown" ? "preview" : "source";
+        const hasLineRange = typeof res.startLine === "number" && res.startLine > 0;
+        fileViewerState.mode = (res.kind === "markdown" || isHtmlFileDoc(res)) && !hasLineRange
+          ? "preview"
+          : "source";
+        fileViewerState.previewNonce += 1;
         renderFileViewer();
         if (typeof res.startLine === "number" && res.startLine > 0) {
           setTimeout(() => {
@@ -5281,15 +5433,19 @@ export function renderMobileFallbackHtml(): string {
         : "";
       const canCopyContent = Boolean(doc && typeof doc.content === "string");
 
+      const isHtmlDoc = isHtmlFileDoc(doc);
+      const isHtmlPreviewMode = Boolean(isHtmlDoc && fileViewerState.mode === "preview");
       let tabsHtml = "";
-      if (doc && doc.kind === "markdown") {
+      if (doc && (doc.kind === "markdown" || isHtmlDoc)) {
         tabsHtml =
           '<div class="fv-tabs">' +
-            '<button type="button" class="fv-tab' + (fileViewerState.mode === "preview" ? " active" : "") + '" onclick="setFileViewerMode(\\'preview\\')">プレビュー</button>' +
-            '<button type="button" class="fv-tab' + (fileViewerState.mode === "source" ? " active" : "") + '" onclick="setFileViewerMode(\\'source\\')">ソース</button>' +
+            '<button type="button" class="fv-tab' + (fileViewerState.mode === "preview" ? " active" : "") + '" data-testid="mobile-fv-tab-preview" onclick="setFileViewerMode(\\'preview\\')">プレビュー</button>' +
+            '<button type="button" class="fv-tab' + (fileViewerState.mode === "source" ? " active" : "") + '" data-testid="mobile-fv-tab-source" onclick="setFileViewerMode(\\'source\\')">ソース</button>' +
             (fileViewerState.mode === "source"
               ? '<button type="button" class="fv-tab' + (fileViewerState.wrapLines ? " active" : "") + '" style="margin-left:auto;" onclick="toggleFileViewerWrap()">折り返し</button>'
-              : "") +
+              : (isHtmlDoc
+                ? '<button type="button" class="fv-tab" style="margin-left:auto;" onclick="reloadHtmlPreviewFrame()">再読み込み</button>'
+                : "")) +
           "</div>";
       } else if (doc && doc.kind === "code") {
         tabsHtml =
@@ -5311,7 +5467,7 @@ export function renderMobileFallbackHtml(): string {
           "</div>";
       } else if (doc) {
         const truncNotice = doc.truncated
-          ? '<div class="step-banner" style="padding:7px 10px;font-size:11.5px;">ファイルサイズが大きいため先頭 512 KB のみ表示しています（全体: ' + esc(formatFileSize(doc.sizeBytes)) + "）</div>"
+          ? '<div class="step-banner" style="padding:7px 10px;font-size:11.5px;">ファイルサイズが大きいため先頭部分のみ表示しています（全体: ' + esc(formatFileSize(doc.sizeBytes)) + "）</div>"
           : "";
         if (doc.kind === "image") {
           bodyHtml = renderImageCardHtml(doc.fileName, doc.filePath, "");
@@ -5323,6 +5479,19 @@ export function renderMobileFallbackHtml(): string {
               ? renderFileCodeHtml(doc.content || "", "Markdown", doc.startLine, doc.endLine, fileViewerState.wrapLines)
               : '<div class="panel-box" data-testid="mobile-file-viewer-markdown">' + renderMarkdown(doc.content || "", doc.filePath) + "</div>"
           );
+        } else if (isHtmlDoc) {
+          if (fileViewerState.mode === "preview") {
+            bodyHtml = truncNotice +
+              '<iframe id="fvHtmlPreviewFrame" class="fv-html-frame" data-testid="mobile-file-viewer-html-preview" data-preview-nonce="' + escAttr(fileViewerState.previewNonce) + '" sandbox="allow-scripts allow-forms allow-popups" referrerpolicy="no-referrer" title="HTML Preview"></iframe>';
+          } else {
+            const rawSource = String(doc.content || "");
+            const sourceTrimmed = rawSource.length > MOBILE_HTML_SOURCE_CHAR_LIMIT;
+            const sourceNotice = sourceTrimmed
+              ? '<div class="step-banner" style="padding:7px 10px;font-size:11.5px;">ソース表示は高速化のため先頭 512 KB のみ表示しています（プレビュー・コピーは全量対応）</div>'
+              : "";
+            const displaySource = sourceTrimmed ? rawSource.slice(0, MOBILE_HTML_SOURCE_CHAR_LIMIT) : rawSource;
+            bodyHtml = truncNotice + sourceNotice + renderFileCodeHtml(displaySource, doc.language || "HTML", doc.startLine, doc.endLine, fileViewerState.wrapLines);
+          }
         } else if (doc.kind === "code") {
           bodyHtml = truncNotice + renderFileCodeHtml(doc.content || "", doc.language, doc.startLine, doc.endLine, fileViewerState.wrapLines);
         } else {
@@ -5354,7 +5523,14 @@ export function renderMobileFallbackHtml(): string {
           '<button type="button" class="btn sm" style="padding:2px 7px;font-size:10.5px;" onclick="copyFileViewerText(\\'path\\')">パス</button>' +
         "</div>" +
         tabsHtml +
-        '<div class="fv-body">' + bodyHtml + "</div>";
+        '<div class="fv-body' + (isHtmlPreviewMode ? " fv-html-mode" : "") + '">' + bodyHtml + "</div>";
+
+      if (isHtmlPreviewMode && doc) {
+        const frame = document.getElementById("fvHtmlPreviewFrame");
+        if (frame) {
+          frame.srcdoc = prepareHtmlForMobilePreview(doc.content || "");
+        }
+      }
     }
 
     function normalizeActivityToolName(title) {
@@ -5657,7 +5833,7 @@ export function renderMobileFallbackHtml(): string {
       const rawText = String(m.text || "");
       const bodyText = rawText || (m.isStreaming ? "..." : "");
       const bodyHtml = m.role === "user"
-        ? '<div class="msg-body user-text">' + esc(bodyText) + "</div>"
+        ? '<div class="msg-body user-text">' + String(bodyText).replace(/\\r\\n/g, "\\n").split("\\n").map((line) => renderInlineMd(line, basePath)).join("\\n") + "</div>"
         : renderMarkdown(bodyText, basePath);
       const hasCopyableText = rawText.trim().length > 0;
       const copyBtnHtml = hasCopyableText

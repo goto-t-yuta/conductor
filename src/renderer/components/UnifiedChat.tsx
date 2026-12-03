@@ -155,6 +155,7 @@ interface UnifiedChatProps {
   onToggleMarkdownViewer: () => void;
   onAddProject: () => void;
   onOpenUrl: (url: string, context?: { message?: ChatMessage }) => void;
+  onOpenUrlNewTab?: (url: string, context?: { message?: ChatMessage }) => void;
   onOpenMarkdownFile: (
     target: string,
     baseFilePath?: string,
@@ -235,6 +236,7 @@ export const UnifiedChat: React.FC<UnifiedChatProps> = React.memo(({
   onToggleMarkdownViewer,
   onAddProject,
   onOpenUrl,
+  onOpenUrlNewTab,
   onOpenMarkdownFile,
   onOpenImageAttachment,
   onOpenMarkdownImage,
@@ -954,6 +956,7 @@ export const UnifiedChat: React.FC<UnifiedChatProps> = React.memo(({
                 highlightedMessageId={highlightedMessageId}
                 registerMessageEl={registerMessageEl}
                 onOpenUrl={onOpenUrl}
+                onOpenUrlNewTab={onOpenUrlNewTab}
                 onOpenMarkdownFile={onOpenMarkdownFile}
                 onOpenImageAttachment={onOpenImageAttachment}
                 onOpenMarkdownImage={onOpenMarkdownImage}
@@ -1832,6 +1835,7 @@ const ChatMessageItem: React.FC<{
   isHighlighted: boolean;
   registerMessageEl: (messageId: string, el: HTMLDivElement | null) => void;
   onOpenUrl: (url: string, context?: { message?: ChatMessage }) => void;
+  onOpenUrlNewTab?: (url: string, context?: { message?: ChatMessage }) => void;
   onOpenMarkdownFile: (
     target: string,
     baseFilePath?: string,
@@ -1862,6 +1866,7 @@ const ChatMessageItem: React.FC<{
   isHighlighted,
   registerMessageEl,
   onOpenUrl,
+  onOpenUrlNewTab,
   onOpenMarkdownFile,
   onOpenImageAttachment,
   onOpenMarkdownImage,
@@ -1881,6 +1886,11 @@ const ChatMessageItem: React.FC<{
   const handleOpenUrl = useCallback(
     (url: string) => onOpenUrl(url, { message }),
     [onOpenUrl, message],
+  );
+
+  const handleOpenUrlNewTab = useMemo(
+    () => (onOpenUrlNewTab ? (url: string) => onOpenUrlNewTab(url, { message }) : undefined),
+    [onOpenUrlNewTab, message],
   );
 
   const handleOpenMarkdownFile = useCallback(
@@ -1922,6 +1932,7 @@ const ChatMessageItem: React.FC<{
         defaultIntegrationMode={defaultIntegrationMode}
         locale={locale}
         onOpenUrl={handleOpenUrl}
+        onOpenUrlNewTab={handleOpenUrlNewTab}
         onOpenMarkdownFile={handleOpenMarkdownFile}
         onOpenImageAttachment={onOpenImageAttachment ? handleOpenImage : undefined}
         onOpenMarkdownImage={onOpenMarkdownImage ? handleOpenMarkdownImg : undefined}
@@ -1945,6 +1956,7 @@ const ChatMessageList: React.FC<{
   highlightedMessageId: string | null;
   registerMessageEl: (messageId: string, el: HTMLDivElement | null) => void;
   onOpenUrl: (url: string, context?: { message?: ChatMessage }) => void;
+  onOpenUrlNewTab?: (url: string, context?: { message?: ChatMessage }) => void;
   onOpenMarkdownFile: (
     target: string,
     baseFilePath?: string,
@@ -1974,6 +1986,7 @@ const ChatMessageList: React.FC<{
   highlightedMessageId,
   registerMessageEl,
   onOpenUrl,
+  onOpenUrlNewTab,
   onOpenMarkdownFile,
   onOpenImageAttachment,
   onOpenMarkdownImage,
@@ -2004,6 +2017,7 @@ const ChatMessageList: React.FC<{
               isHighlighted={highlightedMessageId === msg.id}
               registerMessageEl={registerMessageEl}
               onOpenUrl={onOpenUrl}
+              onOpenUrlNewTab={onOpenUrlNewTab}
               onOpenMarkdownFile={onOpenMarkdownFile}
               onOpenImageAttachment={onOpenImageAttachment}
               onOpenMarkdownImage={onOpenMarkdownImage}
@@ -2033,6 +2047,7 @@ const ChatMessageList: React.FC<{
             isHighlighted={highlightedMessageId === msg.id}
             registerMessageEl={registerMessageEl}
             onOpenUrl={onOpenUrl}
+            onOpenUrlNewTab={onOpenUrlNewTab}
             onOpenMarkdownFile={onOpenMarkdownFile}
             onOpenImageAttachment={onOpenImageAttachment}
             onOpenMarkdownImage={onOpenMarkdownImage}
@@ -2174,6 +2189,7 @@ export interface TaskEventCardProps {
   defaultIntegrationMode?: IntegrationMode;
   locale?: UiLocale;
   onOpenUrl: (url: string) => void;
+  onOpenUrlNewTab?: (url: string) => void;
   onOpenMarkdownFile: (target: string, baseFilePath?: string) => void;
   onOpenImage?: (image: MarkdownOpenedImage) => void;
   onOpenTask: (taskId: string) => void;
@@ -2193,6 +2209,7 @@ export const TaskEventCard: React.FC<TaskEventCardProps> = ({
   defaultIntegrationMode = "feature-branch",
   locale = "ja",
   onOpenUrl,
+  onOpenUrlNewTab,
   onOpenMarkdownFile,
   onOpenImage,
   onOpenTask,
@@ -2447,6 +2464,7 @@ export const TaskEventCard: React.FC<TaskEventCardProps> = ({
               locale={locale}
               baseFilePath={taskBaseFilePath}
               onOpenUrl={onOpenUrl}
+              onOpenUrlNewTab={onOpenUrlNewTab}
               onOpenMarkdownFile={onOpenMarkdownFile}
               onOpenImage={onOpenImage}
               imageCache={imageCache}
@@ -2479,6 +2497,7 @@ export const TaskEventCard: React.FC<TaskEventCardProps> = ({
                 locale={locale}
                 baseFilePath={taskBaseFilePath}
                 onOpenUrl={onOpenUrl}
+                onOpenUrlNewTab={onOpenUrlNewTab}
                 onOpenMarkdownFile={onOpenMarkdownFile}
                 onOpenImage={onOpenImage}
                 imageCache={imageCache}
@@ -2513,6 +2532,7 @@ const MessageRow: React.FC<{
   defaultIntegrationMode?: IntegrationMode;
   locale: UiLocale;
   onOpenUrl: (url: string) => void;
+  onOpenUrlNewTab?: (url: string) => void;
   onOpenMarkdownFile: (target: string, baseFilePath?: string) => void;
   onOpenImageAttachment?: (attachment: ChatAttachment) => void;
   onOpenMarkdownImage?: (image: MarkdownOpenedImage) => void;
@@ -2530,6 +2550,7 @@ const MessageRow: React.FC<{
   defaultIntegrationMode,
   locale,
   onOpenUrl,
+  onOpenUrlNewTab,
   onOpenMarkdownFile,
   onOpenImageAttachment,
   onOpenMarkdownImage,
@@ -2636,6 +2657,7 @@ const MessageRow: React.FC<{
               variant="user"
               locale={locale}
               onOpenUrl={onOpenUrl}
+              onOpenUrlNewTab={onOpenUrlNewTab}
               onOpenMarkdownFile={onOpenMarkdownFile}
               onOpenImage={onOpenMarkdownImage}
               mentionContext={userMentionContext}
@@ -2657,6 +2679,7 @@ const MessageRow: React.FC<{
         defaultIntegrationMode={defaultIntegrationMode}
         locale={locale}
         onOpenUrl={onOpenUrl}
+        onOpenUrlNewTab={onOpenUrlNewTab}
         onOpenMarkdownFile={onOpenMarkdownFile}
         onOpenImage={onOpenMarkdownImage}
         onOpenTask={onOpenTask}
@@ -2738,6 +2761,7 @@ const MessageRow: React.FC<{
               content={message.text}
               locale={locale}
               onOpenUrl={onOpenUrl}
+              onOpenUrlNewTab={onOpenUrlNewTab}
               onOpenMarkdownFile={onOpenMarkdownFile}
               onOpenImage={onOpenMarkdownImage}
             />

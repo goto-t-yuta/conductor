@@ -49,6 +49,7 @@ export interface MarkdownViewerPaneProps {
   onRefreshActive: () => void;
   onRemoveRecent: (filePath: string) => void;
   onOpenUrl: (url: string) => void;
+  onOpenUrlNewTab?: (url: string) => void;
   onOpenImage?: (image: MarkdownOpenedImage) => void;
   onAttachFileToChat: (filePath: string, fileName: string) => void;
   onRevealInFinder: (filePath: string) => void;
@@ -78,6 +79,7 @@ export const MarkdownViewerPane: React.FC<MarkdownViewerPaneProps> = React.memo(
   onRefreshActive,
   onRemoveRecent,
   onOpenUrl,
+  onOpenUrlNewTab,
   onOpenImage,
   onAttachFileToChat,
   onRevealInFinder,
@@ -683,6 +685,7 @@ export const MarkdownViewerPane: React.FC<MarkdownViewerPaneProps> = React.memo(
                         headingIdPrefix={HEADING_ID_PREFIX}
                         imageReloadVersion={imageReloadVersion}
                         onOpenUrl={onOpenUrl}
+                        onOpenUrlNewTab={onOpenUrlNewTab}
                         onOpenMarkdownFile={onOpenFile}
                         onOpenImage={onOpenImage}
                         onScrollToHeading={scrollToHeading}

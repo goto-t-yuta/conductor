@@ -52,12 +52,14 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.view.WindowCompat
 import dev.conductor.mobile.model.AppUpdateStatus
+import dev.conductor.mobile.model.BrowserPreviewLogic
 import dev.conductor.mobile.model.TailnetNode
 import dev.conductor.mobile.model.TerminalConnectionState
 import dev.conductor.mobile.ui.ConductorViewModel
@@ -323,6 +325,7 @@ private fun ConductorMobileApp(viewModel: ConductorViewModel) {
     )
 
     var activeFileViewerRequest by remember { mutableStateOf<FileViewerRequest?>(null) }
+    val uriHandler = LocalUriHandler.current
 
     val openPreviewAndSwitchTab: (String, String?) -> Unit = remember(viewModel) {
         { url, title ->
@@ -708,6 +711,14 @@ private fun ConductorMobileApp(viewModel: ConductorViewModel) {
             config = state.config.takeIf { it.isConfigured },
             onDismiss = { activeFileViewerRequest = null },
             onOpenNestedFile = { nextReq -> activeFileViewerRequest = nextReq },
+            onOpenUrl = { url ->
+                if (BrowserPreviewLogic.isLoopbackUrl(url)) {
+                    activeFileViewerRequest = null
+                    openPreviewAndSwitchTab(url, null)
+                } else {
+                    runCatching { uriHandler.openUri(url) }
+                }
+            },
         )
     }
     }

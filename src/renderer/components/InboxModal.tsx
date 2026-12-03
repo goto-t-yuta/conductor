@@ -59,6 +59,7 @@ import {
 import { t, type UiLocale } from "../../shared/i18n.js";
 import { formatTaskCode } from "../../shared/mentions.js";
 import type { AgentProvider, AgentTask, Project, ProviderStatus } from "../../shared/types.js";
+import { ProjectBranchBadge } from "./ProjectBranchBadge.js";
 
 export type InboxModalTab = "inbox" | "jobs";
 
@@ -1476,10 +1477,24 @@ export const InboxModal: React.FC<InboxModalProps> = ({
                                   <option value="">{t(locale, "inbox.projectGeneral")}</option>
                                   {projects.map((proj) => (
                                     <option key={proj.id} value={proj.id}>
-                                      {proj.name}
+                                      {proj.gitBranch ? `${proj.name} (${proj.gitBranch})` : proj.name}
                                     </option>
                                   ))}
                                 </select>
+                                {(() => {
+                                  const selectedProj = chosenProjectId
+                                    ? projects.find((p) => p.id === chosenProjectId)
+                                    : null;
+                                  return selectedProj?.gitBranch ? (
+                                    <ProjectBranchBadge
+                                      branch={selectedProj.gitBranch}
+                                      locale={locale}
+                                      size="xs"
+                                      maxWidthClass="max-w-[110px]"
+                                      testId={`inbox-project-branch-${item.id}`}
+                                    />
+                                  ) : null;
+                                })()}
 
                                 <button
                                   type="button"
@@ -1916,7 +1931,7 @@ export const InboxModal: React.FC<InboxModalProps> = ({
                         <option value="">{t(locale, "inbox.projectGeneral")}</option>
                         {projects.map((proj) => (
                           <option key={proj.id} value={proj.id}>
-                            {proj.name}
+                            {proj.gitBranch ? `${proj.name} (${proj.gitBranch})` : proj.name}
                           </option>
                         ))}
                       </select>

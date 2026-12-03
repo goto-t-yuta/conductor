@@ -401,6 +401,25 @@ function areProgressMessagesEqual(
   return true;
 }
 
+function areDefaultBranchSyncEqual(
+  a: AgentTask["defaultBranchSync"],
+  b: AgentTask["defaultBranchSync"],
+): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return (
+    a.status === b.status &&
+    a.reason === b.reason &&
+    a.branch === b.branch &&
+    a.remote === b.remote &&
+    a.remoteRef === b.remoteRef &&
+    a.beforeCommit === b.beforeCommit &&
+    a.afterCommit === b.afterCommit &&
+    a.detail === b.detail &&
+    a.syncedAt === b.syncedAt
+  );
+}
+
 export function areAgentTasksEqual(a: AgentTask, b: AgentTask): boolean {
   if (a === b) return true;
   return (
@@ -428,6 +447,7 @@ export function areAgentTasksEqual(a: AgentTask, b: AgentTask): boolean {
     a.worktreeBranch === b.worktreeBranch &&
     a.baseBranch === b.baseBranch &&
     a.baseCommit === b.baseCommit &&
+    areDefaultBranchSyncEqual(a.defaultBranchSync, b.defaultBranchSync) &&
     a.landStatus === b.landStatus &&
     a.landedBranch === b.landedBranch &&
     a.landedCommit === b.landedCommit &&

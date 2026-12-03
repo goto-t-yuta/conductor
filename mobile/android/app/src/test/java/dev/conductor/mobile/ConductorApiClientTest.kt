@@ -971,4 +971,42 @@ class ConductorApiClientTest {
             client.close()
         }
     }
+
+    @Test
+    fun fetchRemoteRawAssetBlockingSendsBearerAuthAndParsesMimeAndCharset() {
+        val seenRequests = mutableListOf<Pair<String, String?>>()
+        server.handler = { reqLine, headers, out, _ ->
+            seenRequests.add(reqLine to headers["authorization"])
+            if (reqLine.contains("styles.css")) {
+                val css = "body { color: #111; }".toByteArray(Charsets.UTF_8)
+                val head = "HTTP/1.1 200 OK\r\nContent-Type: text/css; charset=utf-8\r\nContent-Length: ${css.size}\r\nConnection: close\r\n\r\n"
+                out.write(head.toByteArray(Charsets.UTF_8))
+                out.write(css)
+                out.flush()
+            } else {
+                val err = """{"ok":false,"error":"Not found"}""".toByteArray(Charsets.UTF_8)
+                val head = "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: ${err.size}\r\nConnection: close\r\n\r\n"
+                out.write(head.toByteArray(Charsets.UTF_8))
+                out.write(err)
+                out.flush()
+            }
+        }
+
+        val client = ConductorApiClient()
+        val cfg = ConnectionConfig(serverUrl = server.baseUrl, bearerToken = token)
+        try {
+            val css = client.fetchRemoteRawAssetBlocking(cfg, "styles.css", "/Users/dev/report/index.html")
+            assertNotNull(css)
+            assertEquals("text/css", css!!.mimeType)
+            assertEquals("utf-8", css.charset)
+            assertEquals("body { color: #111; }", css.bytes.toString(Charsets.UTF_8))
+            assertEquals("Bearer $token", seenRequests[0].second)
+            assertTrue(seenRequests[0].first.startsWith("GET /api/media/raw?"))
+
+            val missing = client.fetchRemoteRawAssetBlocking(cfg, "missing.js", "/Users/dev/report/index.html")
+            assertEquals(null, missing)
+        } finally {
+            client.close()
+        }
+    }
 }

@@ -5,6 +5,8 @@ import type { AgentTask, Project } from "../src/shared/types.js";
 import { SettingsModal } from "../src/renderer/components/SettingsModal.js";
 import { TaskInspectorModal } from "../src/renderer/components/TaskInspectorModal.js";
 import { TaskCard } from "../src/renderer/components/TaskSidebar.js";
+import { DraftMentionContextBar } from "../src/renderer/components/MentionChips.js";
+import { MentionPopover } from "../src/renderer/components/MentionPopover.js";
 
 function findElementByTestId(
   node: unknown,
@@ -121,6 +123,9 @@ describe("Worktree & Settings UI", () => {
       />,
     );
 
+    expect(html).toMatch(
+      /data-testid="task-card-current-branch"[^>]*data-branch="main"[^>]*data-non-default-branch="false"/,
+    );
     expect(html).toContain('data-testid="task-worktree-badge"');
     expect(html).toContain("conductor/task-wt1");
     expect(html).toContain('data-testid="task-quick-land"');
@@ -239,5 +244,121 @@ describe("Worktree & Settings UI", () => {
       />,
     );
     expect(unlandedHtml).not.toContain('data-testid="inspector-ai-resolve-conflict-btn"');
+  });
+
+  it("renders current project branch badge and defaultBranchSync summary in TaskInspectorModal and mention UI", () => {
+    const syncedTask: AgentTask = {
+      ...sampleWorktreeTask,
+      defaultBranchSync: {
+        status: "updated",
+        reason: "fast_forwarded",
+        branch: "main",
+        remote: "origin",
+        remoteRef: "origin/main",
+        beforeCommit: "1111111aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        afterCommit: "2222222bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        syncedAt: "2026-12-02T05:00:00.000Z",
+      },
+    };
+
+    const jaHtml = renderToStaticMarkup(
+      <TaskInspectorModal
+        task={syncedTask}
+        project={sampleProject}
+        projectColorHex="#3B82F6"
+        defaultIntegrationMode="feature-branch"
+        locale="ja"
+        onClose={vi.fn()}
+        onUpdateStatus={vi.fn()}
+        onOpenPreviewUrl={vi.fn()}
+        onMentionInChat={vi.fn()}
+        onStopWorker={vi.fn()}
+      />,
+    );
+
+    expect(jaHtml).toMatch(
+      /data-testid="inspector-current-project-branch"[^>]*data-branch="conductor\/add-worktree"[^>]*data-non-default-branch="true"/,
+    );
+    expect(jaHtml).toContain('data-testid="inspector-default-branch-sync"');
+    expect(jaHtml).toContain("自動同期: main (1111111 → 2222222)");
+
+    const skippedEnHtml = renderToStaticMarkup(
+      <TaskInspectorModal
+        task={{
+          ...sampleWorktreeTask,
+          defaultBranchSync: {
+            status: "skipped",
+            reason: "dirty_working_tree",
+            branch: "main",
+            syncedAt: "2026-12-02T05:00:00.000Z",
+          },
+        }}
+        project={{ ...sampleProject, gitBranch: "main" }}
+        projectColorHex="#3B82F6"
+        defaultIntegrationMode="feature-branch"
+        locale="en"
+        onClose={vi.fn()}
+        onUpdateStatus={vi.fn()}
+        onOpenPreviewUrl={vi.fn()}
+        onMentionInChat={vi.fn()}
+        onStopWorker={vi.fn()}
+      />,
+    );
+    expect(skippedEnHtml).toMatch(
+      /data-testid="inspector-current-project-branch"[^>]*data-branch="main"[^>]*data-non-default-branch="false"/,
+    );
+    expect(skippedEnHtml).toContain("Auto-sync skipped (dirty working tree)");
+    expect(skippedEnHtml).not.toMatch(/[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff]/);
+
+    // Draft mention chip and mention popover both distinguish non-default working branch
+    const chipHtml = renderToStaticMarkup(
+      <DraftMentionContextBar
+        chips={[
+          {
+            kind: "project",
+            key: "project:proj-1",
+            project: sampleProject,
+            projectName: sampleProject.name,
+            projectColorHex: sampleProject.colorHex,
+            rawMentions: ["@conductor"],
+          },
+        ]}
+        locale="ja"
+        onRemoveChip={vi.fn()}
+      />,
+    );
+    expect(chipHtml).toMatch(
+      /data-testid="draft-mention-branch-proj-1"[^>]*data-branch="conductor\/add-worktree"[^>]*data-non-default-branch="true"/,
+    );
+
+    const popoverHtml = renderToStaticMarkup(
+      <MentionPopover
+        query={{
+          mode: "all",
+          rawQuery: "cond",
+          projectQuery: "cond",
+          taskQuery: "",
+          start: 0,
+          end: 5,
+        }}
+        suggestions={[
+          {
+            id: "project:proj-1",
+            kind: "project",
+            project: sampleProject,
+            taskCount: 2,
+            insertText: "@conductor",
+          },
+        ]}
+        scopedProject={null}
+        activeIndex={0}
+        locale="ja"
+        onHoverIndex={vi.fn()}
+        onSelect={vi.fn()}
+      />,
+    );
+    expect(popoverHtml).toMatch(
+      /data-testid="mention-popover-branch-proj-1"[^>]*data-branch="conductor\/add-worktree"[^>]*data-non-default-branch="true"/,
+    );
   });
 });

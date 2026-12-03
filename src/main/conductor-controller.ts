@@ -61,6 +61,7 @@ import type {
   UsageRecord,
   UsageSource,
   WorkerActivityEntry,
+  DefaultBranchSyncResult,
 } from "../shared/types.js";
 import { normalizePersistedTailnetNodes } from "../shared/tailnet.js";
 import {
@@ -182,6 +183,11 @@ import {
   type WorktreeLandEvaluation,
 } from "./git-worktree.js";
 import {
+  resolveDeletedWorktreeFallback,
+  rewriteWorktreePathsInText,
+  rewriteWorktreePathsOnTask,
+} from "./worktree-path-rewrite.js";
+import {
   LocalMCPServer,
   conductorMCPTools,
   workerMCPTools,
@@ -213,6 +219,7 @@ import { TailnetConnectionManager } from "./tailnet-manager.js";
 import {
   canonicalDirectory,
   getGitBranch,
+  getGitBranchFast,
   getGitStatusSummary,
   resolveClaudeExecutable,
   resolveCodexExecutable,
@@ -937,6 +944,7 @@ export class ConductorController {
   private readonly repoLandLocks = new Map<string, Promise<unknown>>();
   private readonly activeProjectReconcileRepos = new Set<string>();
   private lastFocusReconcileAtMs = 0;
+  private lastProjectBranchRefreshAtMs = 0;
   private readonly activeConflictResolveTaskIds = new Set<string>();
   private readonly pendingUserActionTaskIds = new Set<string>();
 
@@ -2329,6 +2337,7 @@ export class ConductorController {
     if (existing) {
       existing.source = "manual";
       existing.lastActiveAt = now;
+      existing.gitBranch = getGitBranchFast(canonical);
       this.persist();
       this.broadcastSnapshot();
       return existing;
@@ -4817,6 +4826,9 @@ export class ConductorController {
       };
     }
 
+    const previousWorktreePath = task.worktreePath ?? null;
+    const targetRootPath = landEval.repoRoot ?? this.resolveWorktreeTargetRoot(task.projectPath);
+
     removeTaskWorktree({
       parentPath: landEval.repoRoot,
       worktreePath: task.worktreePath,
@@ -4857,6 +4869,7 @@ export class ConductorController {
           ? `Landed → ${targetBranch}`
           : "Landed"
         : "変更なし (Worktree 削除済み)";
+      rewriteWorktreePathsOnTask(t, previousWorktreePath, targetRootPath);
       t.activities.push({
         id: crypto.randomUUID(),
         kind: "system",
@@ -4866,6 +4879,7 @@ export class ConductorController {
       });
       t.updatedAt = now;
     });
+    this.rewriteTaskEventMessagesWorktreePaths(taskId, previousWorktreePath, targetRootPath);
 
     if (task.projectPath) {
       const refreshedBranch = getGitBranch(task.projectPath);
@@ -4891,6 +4905,104 @@ export class ConductorController {
 
   private resolveRepoLockKey(projectPath: string): string {
     return getGitRepoRoot(projectPath) ?? canonicalDirectory(projectPath) ?? path.resolve(projectPath);
+  }
+
+  private resolveWorktreeTargetRoot(projectPath: string | null | undefined): string | null {
+    const trimmed = projectPath?.trim();
+    if (!trimmed) return null;
+    return getGitRepoRoot(trimmed) ?? canonicalDirectory(trimmed) ?? trimmed;
+  }
+
+  public resolveDeletedWorktreePathOrUrl(pathOrUrl: string): string {
+    return resolveDeletedWorktreeFallback(pathOrUrl, {
+      worktreesBaseDir: this.store.worktreesDir,
+      projects: this.projects,
+      tasks: this.tasks,
+    });
+  }
+
+  private rewriteSingleTaskEventMessage(
+    msg: ChatMessage,
+    taskId: string,
+    worktreePath: string,
+    targetRootPath: string,
+  ): ChatMessage {
+    if (msg.role !== "taskEvent" || msg.relatedTaskId !== taskId) {
+      return msg;
+    }
+    const nextText = rewriteWorktreePathsInText(msg.text, worktreePath, targetRootPath);
+    let attachmentsChanged = false;
+    const nextAttachments = msg.attachments.map((att) => {
+      const nextUrl =
+        typeof att.url === "string"
+          ? rewriteWorktreePathsInText(att.url, worktreePath, targetRootPath)
+          : att.url;
+      const nextImagePath =
+        typeof att.imagePath === "string"
+          ? rewriteWorktreePathsInText(att.imagePath, worktreePath, targetRootPath)
+          : att.imagePath;
+      if (nextUrl === att.url && nextImagePath === att.imagePath) {
+        return att;
+      }
+      attachmentsChanged = true;
+      return {
+        ...att,
+        ...(nextUrl !== undefined ? { url: nextUrl } : {}),
+        ...(nextImagePath !== undefined ? { imagePath: nextImagePath } : {}),
+      };
+    });
+    if (nextText === msg.text && !attachmentsChanged) {
+      return msg;
+    }
+    return {
+      ...msg,
+      text: nextText,
+      ...(attachmentsChanged ? { attachments: nextAttachments } : {}),
+    };
+  }
+
+  private rewriteTaskEventMessagesWorktreePaths(
+    taskId: string,
+    worktreePath: string | null | undefined,
+    targetRootPath: string | null | undefined,
+  ): boolean {
+    if (!worktreePath || !targetRootPath) return false;
+
+    let activeChanged = false;
+    const nextActiveMessages = this.messages.map((msg) => {
+      const next = this.rewriteSingleTaskEventMessage(msg, taskId, worktreePath, targetRootPath);
+      if (next !== msg) activeChanged = true;
+      return next;
+    });
+    if (activeChanged) {
+      this.messages = nextActiveMessages;
+      this.syncActiveChatSession(false);
+    }
+
+    let otherSessionChanged = false;
+    this.chatSessions = this.chatSessions.map((session) => {
+      if (session.id === this.activeChatSessionId) return session;
+      let sessionMutated = false;
+      const nextMessages = session.messages.map((msg) => {
+        const next = this.rewriteSingleTaskEventMessage(msg, taskId, worktreePath, targetRootPath);
+        if (next !== msg) sessionMutated = true;
+        return next;
+      });
+      if (!sessionMutated) return session;
+      otherSessionChanged = true;
+      return {
+        ...session,
+        messages: nextMessages,
+        title: deriveChatSessionTitle(nextMessages),
+        preview: deriveChatSessionPreview(nextMessages),
+      };
+    });
+
+    if (activeChanged || otherSessionChanged) {
+      this.snapshotVersion += 1;
+      return true;
+    }
+    return false;
   }
 
   private tryRetryErroredTaskLandSync(
@@ -4964,6 +5076,8 @@ export class ConductorController {
 
     if (result.action === "landed" || result.action === "noop") {
       mutated = true;
+      const previousWorktreePath = task.worktreePath ?? null;
+      const targetRootPath = preEval.repoRoot ?? this.resolveWorktreeTargetRoot(task.projectPath);
       this.updateTask(taskId, (t) => {
         t.landStatus = "landed";
         t.landedBranch = result.targetBranch ?? null;
@@ -4981,6 +5095,7 @@ export class ConductorController {
             : result.targetBranch
               ? `Landed → ${result.targetBranch}`
               : "Landed";
+        rewriteWorktreePathsOnTask(t, previousWorktreePath, targetRootPath);
         t.activities.push({
           id: crypto.randomUUID(),
           kind: "system",
@@ -4993,6 +5108,7 @@ export class ConductorController {
         });
         t.updatedAt = now;
       });
+      this.rewriteTaskEventMessagesWorktreePaths(taskId, previousWorktreePath, targetRootPath);
       const refreshedBranch = getGitBranch(task.projectPath);
       this.projects = this.projects.map((p) =>
         p.path === task.projectPath || (task.projectId && p.id === task.projectId)
@@ -5391,8 +5507,34 @@ export class ConductorController {
     return { reconciledCount, retriedLandCount, updatedTaskIds };
   }
 
+  public refreshProjectBranches(options?: { force?: boolean }): boolean {
+    if (this.isShuttingDown || this.projects.length === 0) return false;
+    const nowMs = this.now();
+    if (!options?.force && nowMs - this.lastProjectBranchRefreshAtMs < 3_000) {
+      return false;
+    }
+    this.lastProjectBranchRefreshAtMs = nowMs;
+    let changed = false;
+    const nextProjects = this.projects.map((p) => {
+      if (!p.path || !fs.existsSync(p.path)) return p;
+      const latestBranch = getGitBranchFast(p.path);
+      if (latestBranch !== p.gitBranch) {
+        changed = true;
+        return { ...p, gitBranch: latestBranch };
+      }
+      return p;
+    });
+    if (changed) {
+      this.projects = nextProjects;
+      this.persist();
+      this.broadcastSnapshot();
+    }
+    return changed;
+  }
+
   public reconcileStaleTasksOnFocus(): void {
     if (this.isShuttingDown) return;
+    this.refreshProjectBranches();
     const nowMs = this.now();
     if (nowMs - this.lastFocusReconcileAtMs < 5_000) {
       return;
@@ -5576,6 +5718,37 @@ export class ConductorController {
     });
   }
 
+  private formatDefaultBranchSyncActivity(sync: DefaultBranchSyncResult): {
+    title: string;
+    detail: string | null;
+  } {
+    const branchLabel = sync.branch ?? "HEAD";
+    const beforeShort = sync.beforeCommit ? sync.beforeCommit.slice(0, 7) : "?";
+    const afterShort = sync.afterCommit ? sync.afterCommit.slice(0, 7) : "?";
+    if (sync.status === "updated") {
+      return {
+        title: `デフォルトブランチ自動同期: ${branchLabel} (${beforeShort} → ${afterShort})`,
+        detail: sync.remoteRef ? `${sync.remoteRef} から fast-forward 更新しました。` : null,
+      };
+    }
+    if (sync.status === "up_to_date") {
+      return {
+        title: `デフォルトブランチ確認: ${branchLabel} は最新 (${afterShort})`,
+        detail: sync.remoteRef ? `${sync.remoteRef} と一致しています。` : null,
+      };
+    }
+    return {
+      title: `デフォルトブランチ自動同期スキップ (${sync.reason})`,
+      detail: [
+        sync.branch ? `branch=${sync.branch}` : null,
+        sync.remoteRef ? `remote=${sync.remoteRef}` : null,
+        sync.detail ?? null,
+      ]
+        .filter(Boolean)
+        .join(" / ") || null,
+    };
+  }
+
   public provisionWorktreeForTask(
     taskId: string,
     project: Project,
@@ -5584,6 +5757,7 @@ export class ConductorController {
     created: boolean;
     worktreePath: string | null;
     worktreeBranch: string | null;
+    defaultBranchSync?: DefaultBranchSyncResult;
   } {
     const existing = this.tasks.find((t) => t.id === taskId);
     if (existing?.worktreePath && fs.existsSync(existing.worktreePath)) {
@@ -5592,6 +5766,7 @@ export class ConductorController {
         created: false,
         worktreePath: existing.worktreePath,
         worktreeBranch: existing.worktreeBranch ?? null,
+        defaultBranchSync: existing.defaultBranchSync ?? undefined,
       };
     }
 
@@ -5603,12 +5778,41 @@ export class ConductorController {
       taskNumber: existing?.taskNumber,
     });
 
+    if (res.defaultBranchSync) {
+      const s = res.defaultBranchSync;
+      console.info(
+        `[Conductor] Default branch sync (${project.name}): status=${s.status} reason=${s.reason}` +
+          `${s.branch ? ` branch=${s.branch}` : ""}` +
+          `${s.remoteRef ? ` remoteRef=${s.remoteRef}` : ""}` +
+          `${s.beforeCommit && s.afterCommit && s.beforeCommit !== s.afterCommit ? ` ${s.beforeCommit.slice(0, 7)}->${s.afterCommit.slice(0, 7)}` : ""}` +
+          `${s.detail ? ` detail=${s.detail}` : ""}`,
+      );
+    }
+
+    if (res.baseBranch !== undefined) {
+      const nextBranch = res.baseBranch ?? null;
+      let projectBranchChanged = false;
+      this.projects = this.projects.map((p) => {
+        if (p.id !== project.id && p.path !== project.path) return p;
+        if (p.gitBranch === nextBranch) return p;
+        projectBranchChanged = true;
+        return { ...p, gitBranch: nextBranch };
+      });
+      if (projectBranchChanged) {
+        this.persist();
+      }
+    }
+
     if (res.created && res.worktreePath && res.worktreeBranch) {
+      const syncActivity = res.defaultBranchSync
+        ? this.formatDefaultBranchSyncActivity(res.defaultBranchSync)
+        : null;
       this.updateTask(taskId, (t) => {
         t.worktreePath = res.worktreePath;
         t.worktreeBranch = res.worktreeBranch;
         t.baseBranch = res.baseBranch ?? null;
         t.baseCommit = res.baseCommit ?? null;
+        t.defaultBranchSync = res.defaultBranchSync ?? null;
         t.landStatus = "unlanded";
         t.landedBranch = null;
         t.landedCommit = null;
@@ -5618,12 +5822,22 @@ export class ConductorController {
         t.conflictParentHead = null;
         t.conflictTargetBranch = null;
         t.autoResolveConflictAttempts = undefined;
+        if (syncActivity) {
+          t.activities.push({
+            id: crypto.randomUUID(),
+            kind: "system",
+            title: syncActivity.title,
+            detail: syncActivity.detail,
+            timestamp: res.defaultBranchSync?.syncedAt ?? new Date().toISOString(),
+          });
+        }
       });
       return {
         cwd: res.cwd,
         created: true,
         worktreePath: res.worktreePath,
         worktreeBranch: res.worktreeBranch,
+        defaultBranchSync: res.defaultBranchSync,
       };
     }
 
@@ -5632,12 +5846,14 @@ export class ConductorController {
       t.worktreeBranch = null;
       t.baseBranch = null;
       t.baseCommit = null;
+      t.defaultBranchSync = res.defaultBranchSync ?? null;
     });
     return {
       cwd: project.path,
       created: false,
       worktreePath: null,
       worktreeBranch: null,
+      defaultBranchSync: res.defaultBranchSync,
     };
   }
 
@@ -5651,6 +5867,8 @@ export class ConductorController {
       task.landStatus === "landed" ||
       task.landStatus === "pushed" ||
       task.landStatus === "pr_created";
+    const previousWorktreePath = task.worktreePath ?? null;
+    const targetRootPath = this.resolveWorktreeTargetRoot(task.projectPath);
     const res = removeTaskWorktree({
       parentPath: task.projectPath,
       worktreePath: task.worktreePath,
@@ -5669,8 +5887,10 @@ export class ConductorController {
           t.conflictTargetBranch = null;
           t.autoResolveConflictAttempts = undefined;
         }
+        rewriteWorktreePathsOnTask(t, previousWorktreePath, targetRootPath);
         t.updatedAt = new Date().toISOString();
       });
+      this.rewriteTaskEventMessagesWorktreePaths(taskId, previousWorktreePath, targetRootPath);
       this.persist();
       this.broadcastSnapshot();
     }
@@ -5790,6 +6010,9 @@ export class ConductorController {
       });
       this.broadcastSnapshot();
 
+      const previousWorktreePath = task.worktreePath ?? null;
+      const targetRootPath = this.resolveWorktreeTargetRoot(task.projectPath);
+
       const result = landTaskWorktree({
         parentPath: task.projectPath,
         worktreePath: task.worktreePath ?? "",
@@ -5805,6 +6028,7 @@ export class ConductorController {
       });
 
       const now = new Date().toISOString();
+      const worktreeRemoved = result.action === "landed" || result.action === "noop";
       this.updateTask(taskId, (t) => {
         if (result.action === "landed") {
           t.landStatus = "landed";
@@ -5819,6 +6043,7 @@ export class ConductorController {
           t.autoResolveConflictAttempts = undefined;
           t.status = "done";
           t.currentStep = result.targetBranch ? `Landed → ${result.targetBranch}` : "Landed";
+          rewriteWorktreePathsOnTask(t, previousWorktreePath, targetRootPath);
         } else if (result.action === "noop") {
           t.landStatus = "landed";
           t.landedBranch = result.targetBranch ?? null;
@@ -5832,6 +6057,7 @@ export class ConductorController {
           t.autoResolveConflictAttempts = undefined;
           t.status = "done";
           t.currentStep = "変更なし (Worktree 削除済み)";
+          rewriteWorktreePathsOnTask(t, previousWorktreePath, targetRootPath);
         } else if (result.action === "pushed") {
           t.landStatus = "pushed";
           t.landedBranch = result.targetBranch ?? t.worktreeBranch ?? null;
@@ -5883,6 +6109,10 @@ export class ConductorController {
         });
         t.updatedAt = now;
       });
+
+      if (worktreeRemoved) {
+        this.rewriteTaskEventMessagesWorktreePaths(taskId, previousWorktreePath, targetRootPath);
+      }
 
       // Refresh parent project's active gitBranch so sidebar & settings immediately reflect branch changes
       if (task.projectPath) {
@@ -6466,6 +6696,8 @@ export class ConductorController {
 
     if (result.action === "landed" || result.action === "noop") {
       let updatedTask: AgentTask | undefined;
+      const previousWorktreePath = latestTask.worktreePath ?? null;
+      const targetRootPath = this.resolveWorktreeTargetRoot(latestTask.projectPath);
       const resolvedAfterConflict =
         options.wasConflictResolveTurn || (latestTask.autoResolveConflictAttempts ?? 0) > 0;
       this.updateTask(taskId, (tTask) => {
@@ -6486,6 +6718,7 @@ export class ConductorController {
             : result.targetBranch
               ? t(locale, "taskStep.completedLandedBranch", { branch: result.targetBranch })
               : t(locale, "taskStep.completedLanded");
+        rewriteWorktreePathsOnTask(tTask, previousWorktreePath, targetRootPath);
         tTask.activities.push({
           id: crypto.randomUUID(),
           kind: "system",
@@ -6503,6 +6736,7 @@ export class ConductorController {
         tTask.updatedAt = now;
         updatedTask = tTask;
       });
+      this.rewriteTaskEventMessagesWorktreePaths(taskId, previousWorktreePath, targetRootPath);
 
       if (updatedTask) {
         const targetLabel = result.targetBranch ?? t(locale, "taskEvent.noChangesLabel");
@@ -6512,7 +6746,12 @@ export class ConductorController {
             : resolvedAfterConflict
               ? t(locale, "taskEvent.autoLandResolved", { target: targetLabel })
               : t(locale, "taskEvent.autoLandSuccess", { target: targetLabel });
-        const body = `${landSummaryLine}\n${options.completionExcerpt || t(locale, "taskEvent.noOutput")}`;
+        const rewrittenExcerpt = rewriteWorktreePathsInText(
+          options.completionExcerpt,
+          previousWorktreePath,
+          targetRootPath,
+        );
+        const body = `${landSummaryLine}\n${rewrittenExcerpt || t(locale, "taskEvent.noOutput")}`;
         this.appendTaskEventMessage(
           updatedTask,
           t(locale, "taskEvent.completedReview"),

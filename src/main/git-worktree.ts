@@ -2,6 +2,7 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import type {
+  DefaultBranchSyncResult,
   IntegrationMode,
   LandTaskResult,
   TaskWorktreeStatus,
@@ -29,6 +30,7 @@ interface ExecResult {
   stdout: string;
   stderr: string;
   exitCode: number;
+  timedOut?: boolean;
 }
 
 function runGitRaw(
@@ -41,17 +43,23 @@ function runGitRaw(
     const stdout = execFileSync(resolveGitExecutable(), ["-C", cwd, ...args], {
       encoding: "utf8",
       timeout: timeoutMs,
-      env: enrichedEnvironment({ GIT_TERMINAL_PROMPT: "0" }),
+      env: enrichedEnvironment({
+        GIT_TERMINAL_PROMPT: "0",
+        GCM_INTERACTIVE: "never",
+      }),
       windowsHide: true,
       ...(input !== undefined ? { input } : {}),
       stdio: [input !== undefined ? "pipe" : "ignore", "pipe", "pipe"],
     });
-    return { ok: true, stdout, stderr: "", exitCode: 0 };
+    return { ok: true, stdout, stderr: "", exitCode: 0, timedOut: false };
   } catch (err: unknown) {
     const e = err as {
       stdout?: string | Buffer;
       stderr?: string | Buffer;
       status?: number;
+      code?: string;
+      killed?: boolean;
+      signal?: string | null;
       message?: string;
     };
     const stdout = typeof e.stdout === "string" ? e.stdout : e.stdout?.toString("utf8") ?? "";
@@ -59,11 +67,13 @@ function runGitRaw(
       typeof e.stderr === "string"
         ? e.stderr
         : e.stderr?.toString("utf8") ?? e.message ?? "git command failed";
+    const timedOut = e.code === "ETIMEDOUT" || Boolean(e.killed && e.signal === "SIGTERM");
     return {
       ok: false,
       stdout,
       stderr: stderr.trim(),
       exitCode: typeof e.status === "number" ? e.status : 1,
+      timedOut,
     };
   }
 }
@@ -534,6 +544,292 @@ function pickUniqueWorktreePath(worktreesBaseDir: string, projectName: string, s
   return `${base}-${Date.now().toString(36)}`;
 }
 
+export const DEFAULT_BRANCH_SYNC_FETCH_TIMEOUT_MS = 4_000;
+
+function getGitRemotes(repoRoot: string): string[] {
+  const res = runGit(repoRoot, ["remote"], 5_000);
+  if (!res.ok || !res.stdout.trim()) return [];
+  return res.stdout
+    .split("\n")
+    .map((line) => line.trim())
+    .filter(Boolean);
+}
+
+function resolveSyncRemote(repoRoot: string, currentBranch: string, remotes: string[]): string {
+  const configured = runGit(repoRoot, ["config", "--get", `branch.${currentBranch}.remote`], 5_000);
+  const configuredRemote = configured.ok ? configured.stdout.trim() : "";
+  if (configuredRemote && remotes.includes(configuredRemote)) {
+    return configuredRemote;
+  }
+  if (remotes.includes("origin")) {
+    return "origin";
+  }
+  return remotes[0]!;
+}
+
+function resolveRemoteHeadBranch(repoRoot: string, remote: string): string | null {
+  const primary = runGit(
+    repoRoot,
+    ["symbolic-ref", "--short", `refs/remotes/${remote}/HEAD`],
+    5_000,
+  );
+  if (primary.ok) {
+    const ref = primary.stdout.trim();
+    const prefix = `${remote}/`;
+    const name = ref.startsWith(prefix) ? ref.slice(prefix.length) : ref;
+    if (name) return name;
+  }
+  if (remote !== "origin") {
+    const fallback = runGit(
+      repoRoot,
+      ["symbolic-ref", "--short", "refs/remotes/origin/HEAD"],
+      5_000,
+    );
+    if (fallback.ok) {
+      const ref = fallback.stdout.trim();
+      const name = ref.startsWith("origin/") ? ref.slice("origin/".length) : ref;
+      if (name) return name;
+    }
+  }
+  return null;
+}
+
+function isDefaultBranchForSync(
+  repoRoot: string,
+  remote: string,
+  currentBranch: string,
+): boolean {
+  const remoteDefault = resolveRemoteHeadBranch(repoRoot, remote);
+  if (remoteDefault) {
+    return currentBranch === remoteDefault;
+  }
+  return currentBranch === "main" || currentBranch === "master";
+}
+
+function resolveUpstreamBranchName(repoRoot: string, currentBranch: string): string {
+  const mergeConfig = runGit(
+    repoRoot,
+    ["config", "--get", `branch.${currentBranch}.merge`],
+    5_000,
+  );
+  if (mergeConfig.ok) {
+    const raw = mergeConfig.stdout.trim();
+    if (raw.startsWith("refs/heads/")) {
+      const stripped = raw.slice("refs/heads/".length).trim();
+      if (stripped) return stripped;
+    } else if (raw) {
+      return raw;
+    }
+  }
+  return currentBranch;
+}
+
+/**
+ * Safely fast-forwards the parent repository's default branch from its remote
+ * right before creating a task worktree. Only mutates HEAD when ALL conditions hold:
+ * 1. A remote exists and `git fetch` completes within a short timeout.
+ * 2. The currently checked-out branch is the default branch (`origin/HEAD` or `main` / `master`).
+ * 3. The parent working tree is completely clean with no in-progress git operation.
+ * 4. `git merge --ff-only` can advance cleanly without diverging commits.
+ *
+ * Never throws and never blocks worktree creation on offline/error/skip conditions.
+ */
+export function syncDefaultBranchBeforeWorktree(
+  repoRoot: string,
+  options?: { fetchTimeoutMs?: number },
+): DefaultBranchSyncResult {
+  const syncedAt = new Date().toISOString();
+  const beforeCommit = getHeadCommit(repoRoot);
+  const currentBranch = getCurrentBranch(repoRoot);
+
+  if (!currentBranch) {
+    return {
+      status: "skipped",
+      reason: "detached_head",
+      branch: null,
+      remote: null,
+      remoteRef: null,
+      beforeCommit,
+      afterCommit: beforeCommit,
+      syncedAt,
+    };
+  }
+
+  const remotes = getGitRemotes(repoRoot);
+  if (remotes.length === 0) {
+    return {
+      status: "skipped",
+      reason: "no_remote",
+      branch: currentBranch,
+      remote: null,
+      remoteRef: null,
+      beforeCommit,
+      afterCommit: beforeCommit,
+      syncedAt,
+    };
+  }
+
+  const remote = resolveSyncRemote(repoRoot, currentBranch, remotes);
+  if (!isDefaultBranchForSync(repoRoot, remote, currentBranch)) {
+    return {
+      status: "skipped",
+      reason: "not_default_branch",
+      branch: currentBranch,
+      remote,
+      remoteRef: null,
+      beforeCommit,
+      afterCommit: beforeCommit,
+      syncedAt,
+    };
+  }
+
+  const inProgress = isRepoInProgressOperation(repoRoot);
+  if (inProgress) {
+    return {
+      status: "skipped",
+      reason: "operation_in_progress",
+      branch: currentBranch,
+      remote,
+      remoteRef: null,
+      beforeCommit,
+      afterCommit: beforeCommit,
+      detail: inProgress,
+      syncedAt,
+    };
+  }
+
+  const dirty = getParentDirtyEntries(repoRoot);
+  if (!dirty.ok || dirty.entries.length > 0) {
+    return {
+      status: "skipped",
+      reason: "dirty_working_tree",
+      branch: currentBranch,
+      remote,
+      remoteRef: null,
+      beforeCommit,
+      afterCommit: beforeCommit,
+      detail: dirty.ok
+        ? `${dirty.entries.length} uncommitted change(s)`
+        : dirty.error ?? "git status failed",
+      syncedAt,
+    };
+  }
+
+  const upstreamBranch = resolveUpstreamBranchName(repoRoot, currentBranch);
+  const remoteRefShort = `${remote}/${upstreamBranch}`;
+  const remoteRefFull = `refs/remotes/${remote}/${upstreamBranch}`;
+  const fetchTimeoutMs = Math.max(
+    100,
+    options?.fetchTimeoutMs ?? DEFAULT_BRANCH_SYNC_FETCH_TIMEOUT_MS,
+  );
+
+  const fetchRes = runGit(
+    repoRoot,
+    [
+      "fetch",
+      "--no-tags",
+      remote,
+      `+refs/heads/${upstreamBranch}:${remoteRefFull}`,
+    ],
+    fetchTimeoutMs,
+  );
+  if (!fetchRes.ok) {
+    return {
+      status: "skipped",
+      reason: fetchRes.timedOut ? "fetch_timeout" : "fetch_failed",
+      branch: currentBranch,
+      remote,
+      remoteRef: remoteRefShort,
+      beforeCommit,
+      afterCommit: beforeCommit,
+      detail:
+        fetchRes.stderr ||
+        (fetchRes.timedOut ? `git fetch timed out after ${fetchTimeoutMs}ms` : "git fetch failed"),
+      syncedAt,
+    };
+  }
+
+  const remoteHead = resolveRefCommit(repoRoot, remoteRefFull);
+  if (!remoteHead) {
+    return {
+      status: "skipped",
+      reason: "remote_ref_missing",
+      branch: currentBranch,
+      remote,
+      remoteRef: remoteRefShort,
+      beforeCommit,
+      afterCommit: beforeCommit,
+      syncedAt,
+    };
+  }
+
+  if (beforeCommit && remoteHead === beforeCommit) {
+    return {
+      status: "up_to_date",
+      reason: "already_up_to_date",
+      branch: currentBranch,
+      remote,
+      remoteRef: remoteRefShort,
+      beforeCommit,
+      afterCommit: beforeCommit,
+      syncedAt,
+    };
+  }
+
+  if (beforeCommit && isCommitAncestor(repoRoot, remoteHead, beforeCommit)) {
+    return {
+      status: "skipped",
+      reason: "local_ahead",
+      branch: currentBranch,
+      remote,
+      remoteRef: remoteRefShort,
+      beforeCommit,
+      afterCommit: beforeCommit,
+      syncedAt,
+    };
+  }
+
+  if (!beforeCommit || !isCommitAncestor(repoRoot, beforeCommit, remoteHead)) {
+    return {
+      status: "skipped",
+      reason: "diverged",
+      branch: currentBranch,
+      remote,
+      remoteRef: remoteRefShort,
+      beforeCommit,
+      afterCommit: beforeCommit,
+      syncedAt,
+    };
+  }
+
+  const mergeRes = runGit(repoRoot, ["merge", "--ff-only", "--quiet", remoteRefFull], 10_000);
+  if (!mergeRes.ok) {
+    return {
+      status: "skipped",
+      reason: "ff_merge_failed",
+      branch: currentBranch,
+      remote,
+      remoteRef: remoteRefShort,
+      beforeCommit,
+      afterCommit: getHeadCommit(repoRoot) ?? beforeCommit,
+      detail: mergeRes.stderr || "git merge --ff-only failed",
+      syncedAt,
+    };
+  }
+
+  const afterCommit = getHeadCommit(repoRoot) ?? remoteHead;
+  return {
+    status: "updated",
+    reason: "fast_forwarded",
+    branch: currentBranch,
+    remote,
+    remoteRef: remoteRefShort,
+    beforeCommit,
+    afterCommit,
+    syncedAt,
+  };
+}
+
 export interface CreateWorktreeResult {
   created: boolean;
   reason?: "not_git_repo" | "no_commits" | "worktree_add_failed";
@@ -544,6 +840,7 @@ export interface CreateWorktreeResult {
   worktreeBranch?: string;
   baseBranch?: string | null;
   baseCommit?: string;
+  defaultBranchSync?: DefaultBranchSyncResult;
 }
 
 export function createTaskWorktree(options: {
@@ -552,6 +849,7 @@ export function createTaskWorktree(options: {
   worktreesBaseDir: string;
   taskId: string;
   taskNumber?: number;
+  syncFetchTimeoutMs?: number;
 }): CreateWorktreeResult {
   const canonicalProject = canonicalDirectory(options.projectPath) ?? options.projectPath;
   const repoRoot = getRepoRoot(canonicalProject);
@@ -559,11 +857,16 @@ export function createTaskWorktree(options: {
     return { created: false, reason: "not_git_repo", cwd: canonicalProject };
   }
 
-  const baseCommit = getHeadCommit(repoRoot);
-  if (!baseCommit) {
+  const initialHead = getHeadCommit(repoRoot);
+  if (!initialHead) {
     return { created: false, reason: "no_commits", cwd: canonicalProject };
   }
 
+  const defaultBranchSync = syncDefaultBranchBeforeWorktree(repoRoot, {
+    fetchTimeoutMs: options.syncFetchTimeoutMs,
+  });
+
+  const baseCommit = getHeadCommit(repoRoot) ?? initialHead;
   const baseBranch = getCurrentBranch(repoRoot);
   const shortId = options.taskId.replace(/[^a-zA-Z0-9]/g, "").slice(0, 8).toLowerCase() || "wt";
   const worktreeBranch = pickUniqueTaskBranch(repoRoot, shortId);
@@ -577,6 +880,7 @@ export function createTaskWorktree(options: {
       reason: "worktree_add_failed",
       error: addRes.stderr || "git worktree add failed",
       cwd: canonicalProject,
+      defaultBranchSync,
     };
   }
 
@@ -595,6 +899,7 @@ export function createTaskWorktree(options: {
     worktreeBranch,
     baseBranch,
     baseCommit,
+    defaultBranchSync,
   };
 }
 

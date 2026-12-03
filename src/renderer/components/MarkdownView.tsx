@@ -31,6 +31,11 @@ import {
 } from "../lib/markdown-utils.js";
 import { isMermaidLanguage } from "../lib/mermaid-renderer.js";
 import { t, type UiLocale } from "../../shared/i18n.js";
+import {
+  handleExternalLinkContextMenu,
+  useLinkContextMenu,
+  type OpenLinkContextMenuRequest,
+} from "./LinkContextMenu.js";
 import { MermaidBlock } from "./MermaidBlock.js";
 
 export interface MarkdownOpenedImage {
@@ -49,6 +54,9 @@ interface MarkdownViewProps {
   content: string;
   locale?: UiLocale;
   onOpenUrl: (url: string) => void;
+  onOpenUrlNewTab?: (url: string) => void;
+  onOpenExternalUrl?: (url: string) => void;
+  onLinkContextMenu?: (request: OpenLinkContextMenuRequest) => void;
   onOpenMarkdownFile?: (target: string, baseFilePath?: string) => void;
   onOpenImage?: (image: MarkdownOpenedImage) => void;
   baseFilePath?: string;
@@ -959,6 +967,9 @@ const CodeBlock = React.memo(function CodeBlock({
 
 interface MarkdownRenderHandlers {
   onOpenUrl: (url: string) => void;
+  onOpenUrlNewTab?: (url: string) => void;
+  onOpenExternalUrl?: (url: string) => void;
+  onLinkContextMenu?: (request: OpenLinkContextMenuRequest) => void;
   onOpenMarkdownFile?: (target: string, baseFilePath?: string) => void;
   onOpenImage?: (image: MarkdownOpenedImage) => void;
   onScrollToHeading?: (id: string) => void;
@@ -1185,6 +1196,7 @@ const StableMarkdownAnchor: React.FC<{ href?: string; children?: React.ReactNode
   children,
 }) => {
   const ctx = useContext(MarkdownRenderContext);
+  const linkMenuCtx = useLinkContextMenu();
   const classified = classifyLinkHref(href, ctx.baseFilePath);
   const isLocalMd = classified.kind === "markdown" && ctx.hasOnOpenMarkdownFile;
   const isLocalHtml = classified.kind === "localHtml";
@@ -1213,6 +1225,20 @@ const StableMarkdownAnchor: React.FC<{ href?: string; children?: React.ReactNode
           onOpenImage: handlers.onOpenImage,
           onScrollToHeading: handlers.onScrollToHeading,
           imageCache: ctx.imageCache,
+        });
+      }}
+      onContextMenu={(e) => {
+        const handlers = ctx.handlersRef.current;
+        const openMenu = handlers.onLinkContextMenu ?? linkMenuCtx?.openLinkContextMenu;
+        if (!openMenu) return;
+        handleExternalLinkContextMenu(e, {
+          href,
+          baseFilePath: ctx.baseFilePath,
+          linkText: extractNodeText(children),
+          onLinkContextMenu: openMenu,
+          onOpenInAppBrowser: handlers.onOpenUrl,
+          onOpenInAppBrowserNewTab: handlers.onOpenUrlNewTab,
+          onOpenExternalUrl: handlers.onOpenExternalUrl,
         });
       }}
     >
@@ -1316,6 +1342,9 @@ export const MarkdownView: React.FC<MarkdownViewProps> = React.memo(({
   content,
   locale = "ja",
   onOpenUrl,
+  onOpenUrlNewTab,
+  onOpenExternalUrl,
+  onLinkContextMenu,
   onOpenMarkdownFile,
   onOpenImage,
   baseFilePath,
@@ -1337,6 +1366,9 @@ export const MarkdownView: React.FC<MarkdownViewProps> = React.memo(({
 
   const handlersRef = useRef<MarkdownRenderHandlers>({
     onOpenUrl,
+    onOpenUrlNewTab,
+    onOpenExternalUrl,
+    onLinkContextMenu,
     onOpenMarkdownFile,
     onOpenImage,
     onScrollToHeading,
@@ -1346,6 +1378,9 @@ export const MarkdownView: React.FC<MarkdownViewProps> = React.memo(({
   });
   handlersRef.current = {
     onOpenUrl,
+    onOpenUrlNewTab,
+    onOpenExternalUrl,
+    onLinkContextMenu,
     onOpenMarkdownFile,
     onOpenImage,
     onScrollToHeading,

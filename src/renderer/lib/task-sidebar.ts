@@ -153,6 +153,7 @@ export interface TaskProjectGroup {
   projectName: string;
   projectId: string | null;
   colorHex: string;
+  gitBranch?: string | null;
   tasks: AgentTask[];
   needsInputCount: number;
   runningCount: number;
@@ -272,6 +273,7 @@ export function groupTasksByProject(
         projectName: displayName,
         projectId: matchedProject?.id ?? task.projectId ?? null,
         colorHex,
+        gitBranch: matchedProject?.gitBranch ?? null,
         tasks: [],
         needsInputCount: 0,
         runningCount: 0,
@@ -285,6 +287,9 @@ export function groupTasksByProject(
     } else {
       if (!group.projectId && (matchedProject?.id ?? task.projectId)) {
         group.projectId = matchedProject?.id ?? task.projectId ?? null;
+      }
+      if (!group.gitBranch && matchedProject?.gitBranch) {
+        group.gitBranch = matchedProject.gitBranch;
       }
       if (group.colorHex === "#6366F1" && matchedProject?.colorHex) {
         group.colorHex = matchedProject.colorHex;
@@ -531,7 +536,7 @@ export function filterProjectFilterEntries(
   }
 
   const matches = (entry: ProjectFilterEntry) => {
-    const haystack = `${entry.project.name}\n${entry.project.path}`.toLowerCase();
+    const haystack = `${entry.project.name}\n${entry.project.path}\n${entry.project.gitBranch ?? ""}`.toLowerCase();
     return tokens.every((token) => haystack.includes(token));
   };
 

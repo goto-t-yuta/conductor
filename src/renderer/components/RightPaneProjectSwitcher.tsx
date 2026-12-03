@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import { Check, ChevronDown, FileCode2, FileText, Globe, Image as ImageIcon, Search, Terminal, X } from "lucide-react";
 import { t, type UiLocale } from "../../shared/i18n.js";
 import type { ProjectScopeKey, ProjectSwitcherItem } from "../lib/right-pane-tabs.js";
+import { ProjectBranchBadge } from "./ProjectBranchBadge.js";
 
 export interface RightPaneProjectSwitcherProps {
   activeItem: ProjectSwitcherItem;
@@ -96,7 +97,17 @@ export const RightPaneProjectSwitcher: React.FC<RightPaneProjectSwitcherProps> =
         style={{ backgroundColor: item.colorHex }}
       />
       <div className="min-w-0 flex-1">
-        <div className="text-[12px] font-medium truncate leading-tight">{item.name}</div>
+        <div className="flex items-center gap-1.5 min-w-0">
+          <div className="text-[12px] font-medium truncate leading-tight">{item.name}</div>
+          {item.project?.gitBranch && (
+            <ProjectBranchBadge
+              branch={item.project.gitBranch}
+              locale={locale}
+              size="xs"
+              maxWidthClass="max-w-[92px]"
+            />
+          )}
+        </div>
         {item.path && (
           <div className="text-[10px] font-mono text-zinc-400 truncate leading-tight mt-0.5">
             {item.path}

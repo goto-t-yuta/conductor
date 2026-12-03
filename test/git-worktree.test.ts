@@ -1012,3 +1012,304 @@ describe("Git Worktree Parallel Execution & Incremental Landing", () => {
     expect(fs.readFileSync(path.join(repo, "artifact.txt"), "utf8")).toBe("important output\n");
   });
 });
+
+describe("Default Branch Safe Auto-Sync on createTaskWorktree", () => {
+  function initRepoWithBareRemote(options?: { branch?: string; setOriginHead?: boolean }): {
+    bareRemote: string;
+    repo: string;
+    peer: string;
+    initialCommit: string;
+  } {
+    const branch = options?.branch ?? "main";
+    const bareRemote = makeTempDir("conductor-bare-");
+    git(bareRemote, ["init", "--bare"]);
+    git(bareRemote, ["symbolic-ref", "HEAD", `refs/heads/${branch}`]);
+
+    const repo = initGitRepo({ branch });
+    git(repo, ["remote", "add", "origin", bareRemote]);
+    git(repo, ["push", "-u", "origin", branch]);
+    if (options?.setOriginHead !== false) {
+      git(repo, ["remote", "set-head", "origin", branch]);
+    }
+    const initialCommit = git(repo, ["rev-parse", "HEAD"]);
+
+    // Second clone ("peer") to push new commits to the bare remote
+    const peer = makeTempDir("conductor-peer-");
+    execFileSync("git", ["clone", bareRemote, peer], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    git(peer, ["config", "user.name", "Peer User"]);
+    git(peer, ["config", "user.email", "peer@example.com"]);
+    git(peer, ["checkout", branch]);
+
+    return { bareRemote, repo, peer, initialCommit };
+  }
+
+  function pushPeerCommit(peer: string, fileName: string, content: string, message: string): string {
+    fs.writeFileSync(path.join(peer, fileName), content, "utf8");
+    git(peer, ["add", fileName]);
+    git(peer, ["commit", "-m", message]);
+    const branch = git(peer, ["rev-parse", "--abbrev-ref", "HEAD"]);
+    git(peer, ["push", "origin", branch]);
+    return git(peer, ["rev-parse", "HEAD"]);
+  }
+
+  it("fast-forwards clean default branch from remote before creating worktree, then reports up_to_date when already synced", () => {
+    const { repo, peer, initialCommit } = initRepoWithBareRemote();
+    const remoteCommit = pushPeerCommit(peer, "remote-update.txt", "from remote\n", "remote update");
+    expect(remoteCommit).not.toBe(initialCommit);
+
+    const worktreesDir = makeTempDir("conductor-wt-sync-ff-");
+    const wt1 = createTaskWorktree({
+      projectPath: repo,
+      projectName: "sync-demo",
+      worktreesBaseDir: worktreesDir,
+      taskId: "syncff01",
+      taskNumber: 1,
+    });
+
+    expect(wt1.created).toBe(true);
+    expect(wt1.baseBranch).toBe("main");
+    expect(wt1.baseCommit).toBe(remoteCommit);
+    expect(wt1.defaultBranchSync?.status).toBe("updated");
+    expect(wt1.defaultBranchSync?.reason).toBe("fast_forwarded");
+    expect(wt1.defaultBranchSync?.beforeCommit).toBe(initialCommit);
+    expect(wt1.defaultBranchSync?.afterCommit).toBe(remoteCommit);
+    expect(wt1.defaultBranchSync?.remoteRef).toBe("origin/main");
+
+    // Parent repo and new worktree both have the remote commit
+    expect(git(repo, ["rev-parse", "HEAD"])).toBe(remoteCommit);
+    expect(fs.readFileSync(path.join(repo, "remote-update.txt"), "utf8")).toBe("from remote\n");
+    expect(fs.readFileSync(path.join(wt1.worktreePath!, "remote-update.txt"), "utf8")).toBe(
+      "from remote\n",
+    );
+
+    // Second task when already up to date reports up_to_date cleanly
+    const wt2 = createTaskWorktree({
+      projectPath: repo,
+      projectName: "sync-demo",
+      worktreesBaseDir: worktreesDir,
+      taskId: "syncff02",
+      taskNumber: 2,
+    });
+    expect(wt2.created).toBe(true);
+    expect(wt2.baseCommit).toBe(remoteCommit);
+    expect(wt2.defaultBranchSync?.status).toBe("up_to_date");
+    expect(wt2.defaultBranchSync?.reason).toBe("already_up_to_date");
+  });
+
+  it("respects custom origin/HEAD default branch (e.g. develop) and skips non-default branches", () => {
+    const { repo, peer, initialCommit } = initRepoWithBareRemote({
+      branch: "develop",
+      setOriginHead: true,
+    });
+    const remoteCommit = pushPeerCommit(peer, "dev-file.txt", "develop update\n", "dev update");
+
+    const worktreesDir = makeTempDir("conductor-wt-sync-dev-");
+    const wt = createTaskWorktree({
+      projectPath: repo,
+      worktreesBaseDir: worktreesDir,
+      taskId: "syncdev1",
+      taskNumber: 1,
+    });
+
+    expect(wt.created).toBe(true);
+    expect(wt.baseBranch).toBe("develop");
+    expect(wt.baseCommit).toBe(remoteCommit);
+    expect(wt.defaultBranchSync?.status).toBe("updated");
+    expect(wt.defaultBranchSync?.reason).toBe("fast_forwarded");
+    expect(wt.defaultBranchSync?.beforeCommit).toBe(initialCommit);
+    expect(wt.defaultBranchSync?.afterCommit).toBe(remoteCommit);
+  });
+
+  it("skips auto-sync when parent working tree is dirty (modified or untracked) and preserves local changes", () => {
+    const { repo, peer, initialCommit } = initRepoWithBareRemote();
+    const remoteCommit = pushPeerCommit(peer, "remote-only.txt", "remote\n", "remote commit");
+    expect(remoteCommit).not.toBe(initialCommit);
+
+    // Dirty parent with an untracked file
+    fs.writeFileSync(path.join(repo, "wip.txt"), "uncommitted wip\n", "utf8");
+
+    const worktreesDir = makeTempDir("conductor-wt-sync-dirty-");
+    const wt = createTaskWorktree({
+      projectPath: repo,
+      worktreesBaseDir: worktreesDir,
+      taskId: "syncdir1",
+      taskNumber: 1,
+    });
+
+    expect(wt.created).toBe(true);
+    expect(wt.baseCommit).toBe(initialCommit);
+    expect(wt.defaultBranchSync?.status).toBe("skipped");
+    expect(wt.defaultBranchSync?.reason).toBe("dirty_working_tree");
+    // Parent stays on initialCommit and preserves uncommitted file
+    expect(git(repo, ["rev-parse", "HEAD"])).toBe(initialCommit);
+    expect(fs.readFileSync(path.join(repo, "wip.txt"), "utf8")).toBe("uncommitted wip\n");
+    expect(fs.existsSync(path.join(repo, "remote-only.txt"))).toBe(false);
+  });
+
+  it("skips auto-sync when parent is checked out on a non-default working branch", () => {
+    const { repo, peer, initialCommit } = initRepoWithBareRemote();
+    pushPeerCommit(peer, "remote-main.txt", "new on main\n", "remote main");
+
+    git(repo, ["checkout", "-b", "feat/custom-work"]);
+    const worktreesDir = makeTempDir("conductor-wt-sync-branch-");
+    const wt = createTaskWorktree({
+      projectPath: repo,
+      worktreesBaseDir: worktreesDir,
+      taskId: "syncbr01",
+      taskNumber: 1,
+    });
+
+    expect(wt.created).toBe(true);
+    expect(wt.baseBranch).toBe("feat/custom-work");
+    expect(wt.baseCommit).toBe(initialCommit);
+    expect(wt.defaultBranchSync?.status).toBe("skipped");
+    expect(wt.defaultBranchSync?.reason).toBe("not_default_branch");
+    expect(git(repo, ["rev-parse", "--abbrev-ref", "HEAD"])).toBe("feat/custom-work");
+    expect(git(repo, ["rev-parse", "HEAD"])).toBe(initialCommit);
+  });
+
+  it("skips auto-sync cleanly when default branch has diverged or is locally ahead without merging", () => {
+    const { repo, peer } = initRepoWithBareRemote();
+    // Create a local-only commit on main first (local_ahead)
+    fs.writeFileSync(path.join(repo, "local-only.txt"), "local commit\n", "utf8");
+    git(repo, ["add", "local-only.txt"]);
+    git(repo, ["commit", "-m", "local commit on main"]);
+    const localHead = git(repo, ["rev-parse", "HEAD"]);
+
+    const worktreesDir = makeTempDir("conductor-wt-sync-div-");
+    const wtAhead = createTaskWorktree({
+      projectPath: repo,
+      worktreesBaseDir: worktreesDir,
+      taskId: "syncah01",
+      taskNumber: 1,
+    });
+    expect(wtAhead.created).toBe(true);
+    expect(wtAhead.baseCommit).toBe(localHead);
+    expect(wtAhead.defaultBranchSync?.status).toBe("skipped");
+    expect(wtAhead.defaultBranchSync?.reason).toBe("local_ahead");
+
+    // Now push an independent commit from peer so local & remote diverge
+    pushPeerCommit(peer, "remote-div.txt", "remote diverged\n", "remote diverged");
+    const wtDiverged = createTaskWorktree({
+      projectPath: repo,
+      worktreesBaseDir: worktreesDir,
+      taskId: "syncdv01",
+      taskNumber: 2,
+    });
+
+    expect(wtDiverged.created).toBe(true);
+    expect(wtDiverged.baseCommit).toBe(localHead);
+    expect(wtDiverged.defaultBranchSync?.status).toBe("skipped");
+    expect(wtDiverged.defaultBranchSync?.reason).toBe("diverged");
+    expect(git(repo, ["rev-parse", "HEAD"])).toBe(localHead);
+    expect(git(repo, ["status", "--porcelain"])).toBe("");
+  });
+
+  it("proceeds without blocking when git fetch fails (broken remote) or times out", () => {
+    const repo = initGitRepo();
+    const initialCommit = git(repo, ["rev-parse", "HEAD"]);
+    const missingRemote = path.join(makeTempDir("conductor-missing-"), "does-not-exist.git");
+    git(repo, ["remote", "add", "origin", missingRemote]);
+
+    const worktreesDir = makeTempDir("conductor-wt-sync-fail-");
+    const wtFail = createTaskWorktree({
+      projectPath: repo,
+      worktreesBaseDir: worktreesDir,
+      taskId: "syncfl01",
+      taskNumber: 1,
+    });
+
+    expect(wtFail.created).toBe(true);
+    expect(wtFail.baseCommit).toBe(initialCommit);
+    expect(wtFail.defaultBranchSync?.status).toBe("skipped");
+    expect(wtFail.defaultBranchSync?.reason).toBe("fetch_failed");
+
+    // Test timeout handling with a slow local upload-pack wrapper script
+    if (process.platform !== "win32") {
+      const { repo: slowRepo, initialCommit: slowHead } = initRepoWithBareRemote();
+      const slowUploadPack = path.join(makeTempDir("conductor-slow-bin-"), "slow-upload-pack.sh");
+      fs.writeFileSync(slowUploadPack, "#!/bin/sh\nsleep 2\nexec git-upload-pack \"$@\"\n", {
+        mode: 0o755,
+      });
+      git(slowRepo, ["config", "remote.origin.uploadpack", slowUploadPack]);
+
+      const wtTimeout = createTaskWorktree({
+        projectPath: slowRepo,
+        worktreesBaseDir: worktreesDir,
+        taskId: "syncto01",
+        taskNumber: 2,
+        syncFetchTimeoutMs: 250,
+      });
+
+      expect(wtTimeout.created).toBe(true);
+      expect(wtTimeout.baseCommit).toBe(slowHead);
+      expect(wtTimeout.defaultBranchSync?.status).toBe("skipped");
+      expect(wtTimeout.defaultBranchSync?.reason).toBe("fetch_timeout");
+    }
+  });
+
+  it("tracks defaultBranchSync metadata and activity in ConductorController and refreshes project branches on focus", () => {
+    const { repo, peer, initialCommit } = initRepoWithBareRemote();
+    const remoteCommit = pushPeerCommit(peer, "synced-ctrl.txt", "hello\n", "ctrl sync");
+
+    const dataDir = makeTempDir("conductor-ctrl-sync-");
+    const store = new StateStore(dataDir);
+    const controller = new ConductorController({
+      store,
+      browser: makeFakeBrowser(),
+      onSnapshot: () => {},
+    });
+    const project = controller.registerProject(repo, "sync-ctrl-proj")!;
+    expect(project.gitBranch).toBe("main");
+
+    // Seed a task and provision worktree through controller
+    const taskId = "task-sync-ctrl-1";
+    (controller as unknown as { tasks: Array<Record<string, unknown>> }).tasks = [
+      {
+        id: taskId,
+        taskNumber: 1,
+        title: "Verify sync metadata",
+        summary: "",
+        projectId: project.id,
+        projectName: project.name,
+        projectPath: project.path,
+        status: "running",
+        currentStep: null,
+        workerThreadId: null,
+        activeTurnId: null,
+        previewURL: null,
+        latestOutput: "",
+        activities: [],
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      },
+    ];
+
+    const wt = controller.provisionWorktreeForTask(taskId, project);
+    expect(wt.created).toBe(true);
+    expect(wt.defaultBranchSync?.status).toBe("updated");
+    expect(wt.defaultBranchSync?.beforeCommit).toBe(initialCommit);
+    expect(wt.defaultBranchSync?.afterCommit).toBe(remoteCommit);
+
+    const snapshot = controller.getSnapshot();
+    const savedTask = snapshot.tasks.find((t) => t.id === taskId)!;
+    expect(savedTask.defaultBranchSync?.status).toBe("updated");
+    expect(savedTask.defaultBranchSync?.reason).toBe("fast_forwarded");
+    expect(savedTask.baseCommit).toBe(remoteCommit);
+    expect(
+      savedTask.activities.some(
+        (a) => a.kind === "system" && a.title.includes("デフォルトブランチ自動同期"),
+      ),
+    ).toBe(true);
+
+    // Switch parent repo branch externally and verify refreshProjectBranches reflects it
+    git(repo, ["checkout", "-b", "feat/external-switch"]);
+    const changed = controller.refreshProjectBranches({ force: true });
+    expect(changed).toBe(true);
+    const updatedProject = controller.getSnapshot().projects.find((p) => p.id === project.id)!;
+    expect(updatedProject.gitBranch).toBe("feat/external-switch");
+  });
+});

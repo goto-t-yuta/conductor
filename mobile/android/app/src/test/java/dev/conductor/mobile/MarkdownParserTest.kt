@@ -228,4 +228,17 @@ class MarkdownParserTest {
         assertEquals("file:///Users/dev/App.tsx#L10-L20", links[1].url)
         assertEquals("file:///Users/dev/README.md", links[2].url)
     }
+
+    @Test
+    fun parsesAngleBracketSpacedAndCjkPunctuatedFileLinks() {
+        val inline = MarkdownParser.parseInline(
+            "結果：<file:///Users/dev/my folder/report.html> と（file:///Users/dev/summary.htm。）および [HTML](file:///Users/dev/index.html \"Preview\")",
+        )
+        val links = inline.filterIsInstance<InlineNode.Link>()
+        assertEquals(3, links.size)
+        assertEquals("file:///Users/dev/my folder/report.html", links[0].url)
+        assertEquals("file:///Users/dev/summary.htm", links[1].url)
+        assertEquals("HTML", links[2].label)
+        assertEquals("file:///Users/dev/index.html", links[2].url)
+    }
 }

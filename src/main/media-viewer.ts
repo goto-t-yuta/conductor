@@ -735,7 +735,10 @@ export function parseHttpByteRange(
  * Electron `protocol.handle("conductor-media", ...)` handler that streams validated local video
  * files with HTTP `Range` (`206 Partial Content`) support so `<video controls>` can seek smoothly.
  */
-export async function handleConductorMediaRequest(request: Request): Promise<Response> {
+export async function handleConductorMediaRequest(
+  request: Request,
+  options?: { resolvePathFallback?: (rawPath: string) => string },
+): Promise<Response> {
   if (request.method !== "GET" && request.method !== "HEAD") {
     return new Response("Method Not Allowed", { status: 405 });
   }
@@ -760,7 +763,11 @@ export async function handleConductorMediaRequest(request: Request): Promise<Res
     return new Response("Missing path", { status: 400 });
   }
 
-  const resolved = resolveLocalVideoPath(rawPath);
+  const effectivePath = options?.resolvePathFallback
+    ? options.resolvePathFallback(rawPath)
+    : rawPath;
+
+  const resolved = resolveLocalVideoPath(effectivePath);
   if (!resolved.ok) {
     return new Response(resolved.error, { status: 403 });
   }

@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { PROJECT_PALETTE, type Project, type ProjectSource } from "../shared/types.js";
 import { isFilesystemRoot, normalizePathForCompare } from "./platform.js";
-import { canonicalDirectory, getGitBranch } from "./shell-env.js";
+import { canonicalDirectory, getGitBranchFast } from "./shell-env.js";
 
 export interface DiscoveredProjectSeed {
   path: string;
@@ -209,8 +209,9 @@ export function mergeDiscoveredProjects(options: {
 
   const branchLimit = options.resolveGitBranchForTopN ?? 30;
   for (let i = 0; i < Math.min(branchLimit, sorted.length); i += 1) {
-    if (!sorted[i].gitBranch) {
-      sorted[i] = { ...sorted[i], gitBranch: getGitBranch(sorted[i].path) };
+    const latestBranch = getGitBranchFast(sorted[i].path);
+    if (latestBranch !== sorted[i].gitBranch) {
+      sorted[i] = { ...sorted[i], gitBranch: latestBranch };
     }
   }
 
