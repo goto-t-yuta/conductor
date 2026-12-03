@@ -930,6 +930,9 @@ export class SubagentManager {
       changedFiles = await this.diffWorkspace(state.cwd, state.beforeSnapshot);
     } catch {
       changedFiles = [];
+    } finally {
+      // Release potentially large workspace file-stat map immediately once diffing completes
+      state.beforeSnapshot = null;
     }
     const violationPaths =
       state.run.workspaceMode === "shared"

@@ -47,6 +47,15 @@ export function registerTaskAndInboxIpcHandlers(
       ? controller.getTailnetManager().deleteTask(taskId)
       : controller?.deleteTask(taskId);
   });
+  ipcMain.handle("conductor:getTaskDetail", async (_e, taskId: string) => {
+    const controller = getController();
+    if (!controller) return null;
+    if (controller.isRemoteTailnetActive()) {
+      const detail = await controller.getTailnetManager().getTaskDetail(taskId);
+      return detail.task ?? null;
+    }
+    return controller.getTaskDetail(taskId);
+  });
   ipcMain.handle("conductor:getTaskGitStatus", async (_e, taskId: string) => {
     const controller = getController();
     if (controller?.isRemoteTailnetActive()) {

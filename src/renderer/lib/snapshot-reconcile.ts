@@ -2,6 +2,7 @@ import type {
   AgentProvider,
   AgentTask,
   AppSnapshot,
+  AppSnapshotDelta,
   BrowserTab,
   ChatAttachment,
   ChatMessage,
@@ -459,6 +460,8 @@ export function areAgentTasksEqual(a: AgentTask, b: AgentTask): boolean {
     a.autoResolveConflictAttempts === b.autoResolveConflictAttempts &&
     a.createdAt === b.createdAt &&
     a.updatedAt === b.updatedAt &&
+    a.hasArchivedDetails === b.hasArchivedDetails &&
+    a.archivedActivityCount === b.archivedActivityCount &&
     areStringArraysEqual(a.conflictFiles, b.conflictFiles) &&
     areProgressMessagesEqual(a.progressMessages, b.progressMessages) &&
     areActivitiesEqual(a.activities, b.activities) &&
@@ -1045,5 +1048,119 @@ export function reconcileAppSnapshot(
     subagentGuardrails,
     inboxItems,
     scheduledJobs,
+  };
+}
+
+/**
+ * Applies an incremental `AppSnapshotDelta` (streaming chat message chunks or worker task progress)
+ * in O(k) without cloning or re-reconciling unchanged messages/tasks/projects/usage arrays.
+ */
+export function applyAppSnapshotDelta(
+  prev: AppSnapshot | null,
+  delta: AppSnapshotDelta,
+): { snapshot: AppSnapshot | null; needsFullRefresh: boolean } {
+  if (!prev) {
+    return { snapshot: prev, needsFullRefresh: true };
+  }
+  if (
+    prev.snapshotEpoch !== undefined &&
+    prev.snapshotEpoch !== delta.snapshotEpoch
+  ) {
+    return { snapshot: prev, needsFullRefresh: true };
+  }
+  if (
+    prev.snapshotEpoch === delta.snapshotEpoch &&
+    prev.snapshotVersion !== undefined &&
+    delta.snapshotVersion <= prev.snapshotVersion
+  ) {
+    return { snapshot: prev, needsFullRefresh: false };
+  }
+  if (prev.activeChatSessionId !== delta.activeChatSessionId) {
+    return { snapshot: prev, needsFullRefresh: true };
+  }
+
+  let nextMessages = prev.messages;
+  let messagesChanged = false;
+  if (delta.updatedMessages && delta.updatedMessages.length > 0) {
+    let working: ChatMessage[] | null = null;
+    for (const incoming of delta.updatedMessages) {
+      const idx = (working ?? prev.messages).findIndex((m) => m.id === incoming.id);
+      if (idx === -1) {
+        // Missed a message creation full snapshot; request full resync
+        return { snapshot: prev, needsFullRefresh: true };
+      }
+      const existing = (working ?? prev.messages)[idx];
+      if (!areChatMessagesEqual(existing, incoming)) {
+        if (!working) {
+          working = prev.messages.slice();
+        }
+        working[idx] = incoming;
+        messagesChanged = true;
+      }
+    }
+    if (working) {
+      nextMessages = working;
+    }
+  }
+
+  let nextTasks = prev.tasks;
+  let tasksChanged = false;
+  if (delta.updatedTasks && delta.updatedTasks.length > 0) {
+    let working: AgentTask[] | null = null;
+    for (const incoming of delta.updatedTasks) {
+      const idx = (working ?? prev.tasks).findIndex((t) => t.id === incoming.id);
+      if (idx === -1) {
+        return { snapshot: prev, needsFullRefresh: true };
+      }
+      const existing = (working ?? prev.tasks)[idx];
+      if (!areAgentTasksEqual(existing, incoming)) {
+        if (!working) {
+          working = prev.tasks.slice();
+        }
+        working[idx] = incoming;
+        tasksChanged = true;
+      }
+    }
+    if (working) {
+      nextTasks = working;
+    }
+  }
+
+  const nextActiveResponderCount =
+    delta.activeResponderCount !== undefined
+      ? delta.activeResponderCount
+      : prev.activeResponderCount;
+  const nextActiveChatUsage =
+    delta.activeChatUsage !== undefined
+      ? areChatSessionUsageSummariesEqual(prev.activeChatUsage, delta.activeChatUsage)
+        ? prev.activeChatUsage
+        : delta.activeChatUsage
+      : prev.activeChatUsage;
+
+  if (
+    !messagesChanged &&
+    !tasksChanged &&
+    nextActiveResponderCount === prev.activeResponderCount &&
+    nextActiveChatUsage === prev.activeChatUsage
+  ) {
+    return {
+      snapshot: {
+        ...prev,
+        snapshotVersion: delta.snapshotVersion,
+      },
+      needsFullRefresh: false,
+    };
+  }
+
+  return {
+    snapshot: {
+      ...prev,
+      snapshotVersion: delta.snapshotVersion,
+      messages: nextMessages,
+      tasks: nextTasks,
+      activeResponderCount: nextActiveResponderCount,
+      activeChatUsage: nextActiveChatUsage,
+    },
+    needsFullRefresh: false,
   };
 }

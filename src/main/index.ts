@@ -231,6 +231,10 @@ async function createWindow(): Promise<void> {
         if (controller !== nextController) return;
         sendToRenderer("conductor:snapshot", snapshot);
       },
+      onSnapshotDelta: (delta) => {
+        if (controller !== nextController) return;
+        sendToRenderer("conductor:snapshotDelta", delta);
+      },
       onSubagentEvent: (event) => {
         if (controller !== nextController) return;
         sendToRenderer("conductor:subagentEvent", event);

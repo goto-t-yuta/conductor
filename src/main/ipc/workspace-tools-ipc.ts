@@ -3,7 +3,7 @@ import type { BrowserBounds, TerminalCreateOptions } from "../../shared/types.js
 import type { AppUpdater } from "../app-updater.js";
 import type { BrowserManager } from "../browser-manager.js";
 import type { ConductorController } from "../conductor-controller.js";
-import { readLocalImageFile } from "../image-viewer.js";
+import { resolveLocalImageMediaUrl } from "../image-viewer.js";
 import {
   readLocalMarkdownFile,
   writeLocalMarkdownFile,
@@ -127,7 +127,7 @@ export function registerWorkspaceToolsIpcHandlers(
     const controller = getController();
     return controller?.isRemoteTailnetActive()
       ? controller.getTailnetManager().readRemoteImageFile(filePathOrUrl)
-      : readLocalImageFile(
+      : resolveLocalImageMediaUrl(
           resolveFallbackFilePathOrUrl(filePathOrUrl),
           baseFilePath ? resolveFallbackFilePathOrUrl(baseFilePath) : baseFilePath,
         );

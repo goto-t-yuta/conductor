@@ -89,6 +89,39 @@ export function inspectLocalImageFile(
   });
 }
 
+export function buildConductorImageUrl(filePath: string, mtimeMs?: number): string {
+  const base = `conductor-media://local/image?path=${encodeURIComponent(filePath)}`;
+  if (typeof mtimeMs === "number" && Number.isFinite(mtimeMs) && mtimeMs > 0) {
+    return `${base}&v=${Math.trunc(mtimeMs)}`;
+  }
+  return base;
+}
+
+/**
+ * Validates a local image file and returns a lightweight `conductor-media://local/image` URL
+ * without reading the file into memory or base64-encoding it over IPC.
+ */
+export function resolveLocalImageMediaUrl(
+  input: string,
+  baseFilePath?: string,
+): ImageReadResult {
+  const inspected = inspectLocalImageFile(input, baseFilePath);
+  if (!inspected.ok) {
+    return { ok: false, filePath: inspected.filePath, error: inspected.error };
+  }
+
+  const mediaUrl = buildConductorImageUrl(inspected.filePath, inspected.mtimeMs);
+  return {
+    ok: true,
+    filePath: inspected.filePath,
+    fileName: inspected.fileName,
+    dataUrl: mediaUrl,
+    mediaUrl,
+    mimeType: inspected.mimeType,
+    sizeBytes: inspected.sizeBytes,
+  };
+}
+
 export function readLocalImageFile(
   input: string,
   baseFilePath?: string,

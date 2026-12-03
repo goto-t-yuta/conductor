@@ -100,6 +100,8 @@ export const EN_STRINGS = {
   "sidebar.searchCompletedTitle": "Filter by title, project, or summary",
   "sidebar.clearFilter": "Clear search filter",
   "sidebar.showingCount": "Showing {filtered} of {total}",
+  "sidebar.loadMoreCompleted": "Show more ({count} remaining)",
+  "sidebar.showAllCompleted": "Show all",
   "sidebar.noMatchingCompleted": "No matching completed tasks",
   "sidebar.clearFilterBtn": "Clear filter",
   "sidebar.openInBrowserTitle": "Open in right browser",
@@ -144,6 +146,8 @@ export const EN_STRINGS = {
   "chat.toggleMarkdownTitle": "Open/Switch Markdown Viewer (⌘⇧M)",
   "chat.toggleRightPaneTitle": "Toggle right pane (Browser / Markdown) (⌘\\)",
   "chat.openImageTitle": "View image: {label}",
+  "chat.loadOlderMessages": "Load older messages ({count} more)",
+  "chat.showAllMessages": "Show all",
   "chat.openImageAria": "View image: {label}",
   "chat.removeAttachmentAria": "Remove {label}",
   "chat.composerPlaceholder":

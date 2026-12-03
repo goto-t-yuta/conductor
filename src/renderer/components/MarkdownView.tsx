@@ -273,11 +273,12 @@ const MarkdownImage: React.FC<MarkdownImageProps> = React.memo(({
       })
       .then((res) => {
         if (cancelled) return;
-        if (res.ok && res.dataUrl) {
+        const resolvedSrc = res.mediaUrl || res.dataUrl;
+        if (res.ok && resolvedSrc) {
           setLocalState({
             key: requestKey,
             status: "loaded",
-            dataUrl: res.dataUrl,
+            dataUrl: resolvedSrc,
             filePath: res.filePath || classified.resolvedPath || classified.target,
           });
         } else {
@@ -334,6 +335,7 @@ const MarkdownImage: React.FC<MarkdownImageProps> = React.memo(({
         height={height}
         style={style}
         loading="lazy"
+        decoding="async"
         data-testid="markdown-image"
         onError={() => setDirectErrorKey(directKey)}
         onClick={handleOpen(classified.src)}
@@ -381,6 +383,8 @@ const MarkdownImage: React.FC<MarkdownImageProps> = React.memo(({
         width={width}
         height={height}
         style={style}
+        loading="lazy"
+        decoding="async"
         data-testid="markdown-image"
         data-markdown-image-path={activeState.filePath}
         onError={() =>

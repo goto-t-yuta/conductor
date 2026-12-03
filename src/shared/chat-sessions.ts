@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
 import type {
   AgentProvider,
+  ChatAttachment,
   ChatMessage,
   ChatSession,
   ChatSessionBackendIds,
@@ -106,12 +107,40 @@ export function createEmptyChatSession(
   };
 }
 
+/**
+ * Strips inline base64 `imageDataUrl` from attachments that already have a persisted local `imagePath`,
+ * preventing multi-MB base64 strings from bloating `state.json` and IPC snapshots.
+ * Legacy attachments that only carry `imageDataUrl` (without `imagePath`) remain untouched.
+ */
+export function stripInlineImageDataUrlFromAttachment(att: ChatAttachment): ChatAttachment {
+  if (!att || typeof att !== "object") return att;
+  if (att.imagePath && att.imagePath.trim().length > 0 && att.imageDataUrl !== undefined) {
+    const { imageDataUrl: _omitted, ...rest } = att;
+    return rest;
+  }
+  return att;
+}
+
+export function stripInlineImageDataUrlsFromAttachments(
+  attachments: readonly ChatAttachment[] | undefined,
+): ChatAttachment[] {
+  if (!Array.isArray(attachments) || attachments.length === 0) return [];
+  let changed = false;
+  const out = attachments.map((att) => {
+    const cleaned = stripInlineImageDataUrlFromAttachment(att);
+    if (cleaned !== att) changed = true;
+    return cleaned;
+  });
+  return changed ? out : (attachments as ChatAttachment[]);
+}
+
 export function sanitizeChatMessages(messages: readonly ChatMessage[]): ChatMessage[] {
   return messages.slice(-MAX_MESSAGES_PER_SESSION).map((m) => {
     const normalizedUsage = normalizeChatMessageUsage(m.usage, { preserveLive: false });
+    const cleanedAttachments = stripInlineImageDataUrlsFromAttachments(m.attachments);
     return {
       ...m,
-      attachments: Array.isArray(m.attachments) ? m.attachments : [],
+      attachments: cleanedAttachments,
       toolChips: Array.isArray(m.toolChips) ? m.toolChips : [],
       usage: normalizedUsage,
       isStreaming: false,

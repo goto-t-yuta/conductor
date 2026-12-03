@@ -100,6 +100,8 @@ export const JA_STRINGS = {
   "sidebar.searchCompletedTitle": "タイトル・プロジェクト名・概要で絞り込み",
   "sidebar.clearFilter": "検索フィルタをクリア",
   "sidebar.showingCount": "{filtered} / {total} 件表示",
+  "sidebar.loadMoreCompleted": "もっと見る（残り {count} 件）",
+  "sidebar.showAllCompleted": "すべて表示",
   "sidebar.noMatchingCompleted": "一致する完了タスクがありません",
   "sidebar.clearFilterBtn": "フィルタをクリア",
   "sidebar.openInBrowserTitle": "右ブラウザで開く",
@@ -144,6 +146,8 @@ export const JA_STRINGS = {
   "chat.toggleMarkdownTitle": "Markdown Viewer を開く/切替 (⌘⇧M)",
   "chat.toggleRightPaneTitle": "右ペイン (Browser / Markdown) を表示/非表示 (⌘\\)",
   "chat.openImageTitle": "画像を拡大表示: {label}",
+  "chat.loadOlderMessages": "過去のメッセージを読み込む（残り {count} 件）",
+  "chat.showAllMessages": "すべて表示",
   "chat.openImageAria": "画像を拡大表示: {label}",
   "chat.removeAttachmentAria": "{label} を削除",
   "chat.composerPlaceholder":

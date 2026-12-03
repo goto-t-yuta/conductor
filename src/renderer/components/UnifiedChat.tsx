@@ -1,4 +1,5 @@
-import React, { useCallback, useMemo, useRef } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { History } from "lucide-react";
 import type {
   AgentProvider,
   AgentTask,
@@ -12,7 +13,7 @@ import type {
 } from "../../shared/types.js";
 import type { MentionChipRemovalTarget } from "../../shared/mentions.js";
 import { summarizeChatSessionUsage } from "../../shared/usage.js";
-import { resolveUiLocale, type UiLocale } from "../../shared/i18n.js";
+import { resolveUiLocale, t, type UiLocale } from "../../shared/i18n.js";
 import { stabilizeMentionTasks } from "../lib/composer-perf.js";
 import { ChatComposer, type ChatComposerHandle } from "./ChatComposer.js";
 import type { MarkdownOpenedImage } from "./MarkdownView.js";
@@ -22,10 +23,13 @@ import { ChatMessageList } from "./chat/ChatMessageList.js";
 import { EmptyWelcome } from "./chat/EmptyWelcome.js";
 import { ScrollToBottomButton } from "./chat/ScrollToBottomButton.js";
 import {
+  CHAT_HISTORY_PAGE_SIZE,
+  computeVisibleChatMessagesWindow,
   countInboxHeaderBadges,
   countRunningScheduledJobs,
   EMPTY_MENTIONS,
   EMPTY_USAGE_RECORDS,
+  INITIAL_VISIBLE_CHAT_MESSAGES,
   stabilizeTaskEventTasks,
 } from "./chat/chat-helpers.js";
 import { useChatScroll, type ChatJumpRequest } from "./chat/useChatScroll.js";
@@ -39,6 +43,7 @@ export type { ChatJumpRequest } from "./chat/useChatScroll.js";
 interface UnifiedChatProps {
   snapshot: AppSnapshot;
   locale?: UiLocale;
+  initialVisibleMessageCount?: number;
   composerText?: string;
   attachments: ChatAttachment[];
   selectedMentions?: ExplicitMentionTarget[];
@@ -116,6 +121,7 @@ interface UnifiedChatProps {
 export const UnifiedChat: React.FC<UnifiedChatProps> = React.memo(({
   snapshot,
   locale,
+  initialVisibleMessageCount = INITIAL_VISIBLE_CHAT_MESSAGES,
   composerText,
   attachments,
   selectedMentions = EMPTY_MENTIONS,
@@ -180,6 +186,28 @@ export const UnifiedChat: React.FC<UnifiedChatProps> = React.memo(({
   const composerHandleRef = useRef<ChatComposerHandle | null>(null);
   const activeLocale = locale ?? resolveUiLocale(snapshot.preferredLanguage);
 
+  const [visibleMessageCount, setVisibleMessageCount] = useState<number>(initialVisibleMessageCount);
+  const prependScrollAnchorRef = useRef<{ scrollHeight: number; scrollTop: number } | null>(null);
+
+  useEffect(() => {
+    setVisibleMessageCount(initialVisibleMessageCount);
+    prependScrollAnchorRef.current = null;
+  }, [snapshot.activeChatSessionId, initialVisibleMessageCount]);
+
+  // If the user jumps to an older message (e.g. from Questions sidebar), automatically expand the window
+  useEffect(() => {
+    if (!jumpRequest?.messageId) return;
+    const targetIdx = snapshot.messages.findIndex((m) => m.id === jumpRequest.messageId);
+    if (targetIdx === -1) return;
+    const neededCount = snapshot.messages.length - targetIdx + 8;
+    setVisibleMessageCount((prev) => (neededCount > prev ? neededCount : prev));
+  }, [jumpRequest, snapshot.messages]);
+
+  const { visibleMessages, hiddenCount } = useMemo(
+    () => computeVisibleChatMessagesWindow(snapshot.messages, visibleMessageCount),
+    [snapshot.messages, visibleMessageCount],
+  );
+
   // Stabilize task references for mention badges / autocomplete so high-frequency
   // background worker log ticks never force user messages or the composer to re-render.
   const stableMentionTasksRef = useRef<AgentTask[]>(snapshot.tasks);
@@ -209,11 +237,46 @@ export const UnifiedChat: React.FC<UnifiedChatProps> = React.memo(({
   } = useChatScroll({
     activeChatSessionId: snapshot.activeChatSessionId,
     messages: snapshot.messages,
+    renderedMessageCount: visibleMessages.length,
     jumpRequest,
     unreadReplyIds,
     onMarkMessagesRead,
     isMessageVisibleRef,
   });
+
+  // Preserve reading position cleanly when prepending older messages
+  useLayoutEffect(() => {
+    const anchor = prependScrollAnchorRef.current;
+    const container = scrollContainerRef.current;
+    if (!anchor || !container) return;
+    prependScrollAnchorRef.current = null;
+    const heightDelta = container.scrollHeight - anchor.scrollHeight;
+    if (heightDelta > 0) {
+      container.scrollTop = anchor.scrollTop + heightDelta;
+    }
+  }, [visibleMessages.length, scrollContainerRef]);
+
+  const handleLoadOlderMessages = useCallback(() => {
+    const container = scrollContainerRef.current;
+    if (container) {
+      prependScrollAnchorRef.current = {
+        scrollHeight: container.scrollHeight,
+        scrollTop: container.scrollTop,
+      };
+    }
+    setVisibleMessageCount((prev) => prev + CHAT_HISTORY_PAGE_SIZE);
+  }, [scrollContainerRef]);
+
+  const handleShowAllMessages = useCallback(() => {
+    const container = scrollContainerRef.current;
+    if (container) {
+      prependScrollAnchorRef.current = {
+        scrollHeight: container.scrollHeight,
+        scrollTop: container.scrollTop,
+      };
+    }
+    setVisibleMessageCount(snapshot.messages.length);
+  }, [scrollContainerRef, snapshot.messages.length]);
 
   const handlePickWelcomePrompt = useCallback(
     (prompt: string) => {
@@ -343,26 +406,54 @@ export const UnifiedChat: React.FC<UnifiedChatProps> = React.memo(({
                 onPickPrompt={handlePickWelcomePrompt}
               />
             ) : (
-              <ChatMessageList
-                messages={snapshot.messages}
-                projects={snapshot.projects}
-                tasks={taskEventTasks}
-                mentionTasks={mentionTasks}
-                defaultIntegrationMode={snapshot.defaultIntegrationMode}
-                locale={activeLocale}
-                highlightedMessageId={highlightedMessageId}
-                registerMessageEl={registerMessageEl}
-                onOpenUrl={onOpenUrl}
-                onOpenUrlNewTab={onOpenUrlNewTab}
-                onOpenMarkdownFile={onOpenMarkdownFile}
-                onOpenImageAttachment={onOpenImageAttachment}
-                onOpenMarkdownImage={onOpenMarkdownImage}
-                onOpenTask={onOpenTask}
-                onMentionTask={onMentionTask}
-                onUpdateTaskStatus={onUpdateTaskStatus}
-                onLandTask={onLandTask}
-                onStopMessage={onStopMessage}
-              />
+              <>
+                {hiddenCount > 0 && (
+                  <div
+                    data-testid="older-messages-bar"
+                    className="flex items-center justify-center gap-2 pb-1"
+                  >
+                    <button
+                      type="button"
+                      data-testid="load-older-messages-btn"
+                      onClick={handleLoadOlderMessages}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-[11.5px] font-medium bg-zinc-100 dark:bg-zinc-800/80 hover:bg-zinc-200/80 dark:hover:bg-zinc-700/80 text-zinc-600 dark:text-zinc-300 border border-zinc-200/80 dark:border-zinc-700/70 transition-colors cursor-pointer"
+                    >
+                      <History className="w-3.5 h-3.5 text-indigo-500 shrink-0" />
+                      <span>{t(activeLocale, "chat.loadOlderMessages", { count: hiddenCount })}</span>
+                    </button>
+                    {hiddenCount > CHAT_HISTORY_PAGE_SIZE && (
+                      <button
+                        type="button"
+                        data-testid="show-all-messages-btn"
+                        onClick={handleShowAllMessages}
+                        className="px-2.5 py-1.5 rounded-full text-[11px] font-medium text-zinc-500 hover:text-zinc-800 dark:text-zinc-400 dark:hover:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800/70 transition-colors cursor-pointer"
+                      >
+                        {t(activeLocale, "chat.showAllMessages")}
+                      </button>
+                    )}
+                  </div>
+                )}
+                <ChatMessageList
+                  messages={visibleMessages as ChatMessage[]}
+                  projects={snapshot.projects}
+                  tasks={taskEventTasks}
+                  mentionTasks={mentionTasks}
+                  defaultIntegrationMode={snapshot.defaultIntegrationMode}
+                  locale={activeLocale}
+                  highlightedMessageId={highlightedMessageId}
+                  registerMessageEl={registerMessageEl}
+                  onOpenUrl={onOpenUrl}
+                  onOpenUrlNewTab={onOpenUrlNewTab}
+                  onOpenMarkdownFile={onOpenMarkdownFile}
+                  onOpenImageAttachment={onOpenImageAttachment}
+                  onOpenMarkdownImage={onOpenMarkdownImage}
+                  onOpenTask={onOpenTask}
+                  onMentionTask={onMentionTask}
+                  onUpdateTaskStatus={onUpdateTaskStatus}
+                  onLandTask={onLandTask}
+                  onStopMessage={onStopMessage}
+                />
+              </>
             )}
           </div>
         </div>

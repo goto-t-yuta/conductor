@@ -478,7 +478,6 @@ export class BrowserManager {
         kind: "image",
         label: `Screenshot: ${managed.meta.title.slice(0, 24)}`,
         imagePath: saved.imagePath,
-        imageDataUrl: saved.imageDataUrl,
         url: managed.meta.url,
         metadataText: `[Attached Chromium viewport screenshot of "${managed.meta.title}" (${managed.meta.url})]`,
       };
@@ -912,7 +911,6 @@ export class BrowserManager {
     },
   ): Promise<void> {
     let imagePath: string | undefined;
-    let imageDataUrl: string | undefined;
     try {
       const r = payload.rect;
       const cropRect =
@@ -929,7 +927,6 @@ export class BrowserManager {
       if (png.length > 0) {
         const saved = this.store.savePngBuffer(png, "element");
         imagePath = saved.imagePath;
-        imageDataUrl = saved.imageDataUrl;
       }
     } catch {
       // screenshot optional
@@ -955,7 +952,6 @@ export class BrowserManager {
       kind: "browserElement",
       label: `<${tagName}> ${selector.slice(0, 26)}`,
       imagePath,
-      imageDataUrl,
       url: payload.pageURL ?? managed.meta.url,
       metadataText: meta,
     });

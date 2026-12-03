@@ -90,6 +90,33 @@ export function filterCompletedTasks(
   return completedTasks.filter((task) => matchesCompletedTaskQuery(task, query));
 }
 
+export const INITIAL_VISIBLE_COMPLETED_TASKS = 30;
+export const COMPLETED_TASKS_PAGE_SIZE = 30;
+
+export function paginateCompletedTasks(
+  filteredCompletedTasks: readonly AgentTask[],
+  visibleLimit: number,
+  hasQuery: boolean,
+): { items: AgentTask[]; remainingCount: number } {
+  if (hasQuery) {
+    return {
+      items: filteredCompletedTasks as AgentTask[],
+      remainingCount: 0,
+    };
+  }
+  const safeLimit = Math.max(1, visibleLimit);
+  if (filteredCompletedTasks.length <= safeLimit) {
+    return {
+      items: filteredCompletedTasks as AgentTask[],
+      remainingCount: 0,
+    };
+  }
+  return {
+    items: filteredCompletedTasks.slice(0, safeLimit),
+    remainingCount: filteredCompletedTasks.length - safeLimit,
+  };
+}
+
 export function formatCompletedCountBadge(
   filteredCount: number,
   totalCount: number,
