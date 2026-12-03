@@ -27,7 +27,7 @@ const HOP_BY_HOP_HEADERS: ReadonlySet<string> = new Set([
   "upgrade",
 ]);
 
-const MAX_REWRITABLE_HTML_BYTES = 5 * 1024 * 1024; // 5 MiB
+const MAX_REWRITABLE_HTML_BYTES = 64 * 1024 * 1024; // 64 MiB (above this, streams unmodified pass-through)
 const UPSTREAM_CONNECT_TIMEOUT_MS = 10_000;
 const UPSTREAM_REQUEST_TIMEOUT_MS = 60_000;
 

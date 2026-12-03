@@ -87,6 +87,7 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import dev.conductor.mobile.data.ConductorApiClient
 import dev.conductor.mobile.data.ImageSourceClassifier
+import dev.conductor.mobile.data.RemoteRawStreamResult
 import dev.conductor.mobile.model.ConnectionConfig
 import dev.conductor.mobile.model.FileViewerMode
 import dev.conductor.mobile.model.HtmlFilePreviewLogic
@@ -247,6 +248,7 @@ fun ConductorFileViewerDialog(
             config = config,
             rawPath = request.target,
             basePath = request.basePath,
+            contentMode = "preview",
         )
         uiState = result.fold(
             onSuccess = { loaded ->
@@ -633,13 +635,19 @@ fun ConductorFileViewerDialog(
                                 HorizontalDivider(thickness = 1.dp, color = colors.borderSubtle)
                             }
 
-                            if (file.truncated) {
+                            val showGeneralTruncatedNotice = file.truncated &&
+                                !(isHtmlFile && viewerMode == FileViewerMode.PREVIEW && !file.rawUrl.isNullOrBlank())
+                            if (showGeneralTruncatedNotice) {
                                 Surface(
                                     color = colors.amberBg,
                                     modifier = Modifier.fillMaxWidth(),
                                 ) {
                                     Text(
-                                        text = "サイズが大きいため先頭部分のみ表示しています（全体: ${FileViewerFormatting.formatFileSize(file.sizeBytes)}）",
+                                        text = if (isHtmlFile) {
+                                            "ソース表示は高速化のため先頭 512 KB のみ表示しています（全体: ${FileViewerFormatting.formatFileSize(file.sizeBytes)} / プレビューは全量対応）"
+                                        } else {
+                                            "サイズが大きいため先頭部分のみ表示しています（全体: ${FileViewerFormatting.formatFileSize(file.sizeBytes)}）"
+                                        },
                                         fontSize = 11.sp,
                                         color = colors.amberText,
                                         modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
@@ -722,6 +730,7 @@ fun ConductorFileViewerDialog(
                                         HtmlPreviewWebView(
                                             htmlContent = file.content.orEmpty(),
                                             filePath = file.filePath,
+                                            useRawStream = !file.rawUrl.isNullOrBlank(),
                                             api = api,
                                             config = config,
                                             reloadNonce = htmlReloadNonce,
@@ -736,13 +745,13 @@ fun ConductorFileViewerDialog(
                                         val (displaySource, sourceTrimmed) = remember(file.content) {
                                             HtmlFilePreviewLogic.truncateSourceForCodeView(file.content.orEmpty())
                                         }
-                                        if (sourceTrimmed) {
+                                        if (sourceTrimmed && !file.truncated) {
                                             Surface(
                                                 color = colors.amberBg,
                                                 modifier = Modifier.fillMaxWidth(),
                                             ) {
                                                 Text(
-                                                    text = "ソース表示は高速化のため先頭 512 KB のみ表示しています（プレビュー・コピーは全量対応）",
+                                                    text = "ソース表示は高速化のため先頭 512 KB のみ表示しています（プレビューは全量対応）",
                                                     fontSize = 11.sp,
                                                     color = colors.amberText,
                                                     modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
@@ -929,6 +938,7 @@ private fun SyntaxHighlightedCodeView(
 private fun HtmlPreviewWebView(
     htmlContent: String,
     filePath: String,
+    useRawStream: Boolean,
     api: ConductorApiClient,
     config: ConnectionConfig?,
     reloadNonce: Int,
@@ -938,8 +948,8 @@ private fun HtmlPreviewWebView(
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
-    val preparedHtml = remember(htmlContent) {
-        HtmlFilePreviewLogic.prepareHtmlForPreview(htmlContent)
+    val preparedHtml = remember(htmlContent, useRawStream) {
+        if (useRawStream) "" else HtmlFilePreviewLogic.prepareHtmlForPreview(htmlContent)
     }
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
     var lastLoadedKey by remember { mutableStateOf("") }
@@ -949,6 +959,7 @@ private fun HtmlPreviewWebView(
 
     val latestConfig by rememberUpdatedState(config)
     val latestFilePath by rememberUpdatedState(filePath)
+    val latestUseRawStream by rememberUpdatedState(useRawStream)
     val latestOnOpenNestedFile by rememberUpdatedState(onOpenNestedFile)
     val latestOnOpenUrl by rememberUpdatedState(onOpenUrl)
 
@@ -956,20 +967,28 @@ private fun HtmlPreviewWebView(
         webViewRef?.goBack()
     }
 
-    LaunchedEffect(webViewRef, preparedHtml, filePath, reloadNonce) {
+    LaunchedEffect(webViewRef, preparedHtml, filePath, useRawStream, reloadNonce) {
         val wv = webViewRef ?: return@LaunchedEffect
-        val key = "${filePath}:${preparedHtml.hashCode()}:$reloadNonce"
+        val key = if (useRawStream) {
+            "stream:$filePath:$reloadNonce"
+        } else {
+            "inline:$filePath:${preparedHtml.hashCode()}:$reloadNonce"
+        }
         if (lastLoadedKey != key) {
             lastLoadedKey = key
             isLoading = true
             loadProgress = 15
-            wv.loadDataWithBaseURL(
-                HtmlFilePreviewLogic.VIRTUAL_PREVIEW_BASE_URL,
-                preparedHtml,
-                "text/html",
-                "UTF-8",
-                null,
-            )
+            if (useRawStream) {
+                wv.loadUrl(HtmlFilePreviewLogic.VIRTUAL_PREVIEW_BASE_URL)
+            } else {
+                wv.loadDataWithBaseURL(
+                    HtmlFilePreviewLogic.VIRTUAL_PREVIEW_BASE_URL,
+                    preparedHtml,
+                    "text/html",
+                    "UTF-8",
+                    null,
+                )
+            }
         }
     }
 
@@ -1052,18 +1071,55 @@ private fun HtmlPreviewWebView(
                                     ByteArrayInputStream(ByteArray(0)),
                                 )
                             }
+                            if (latestUseRawStream && HtmlFilePreviewLogic.isVirtualPreviewEntryUrl(reqUrl)) {
+                                return when (
+                                    val streamed = api.openRemoteRawFileStreamBlocking(
+                                        config = latestConfig,
+                                        localPath = latestFilePath,
+                                    )
+                                ) {
+                                    is RemoteRawStreamResult.Success -> {
+                                        val res = streamed.resource
+                                        val bodyStream = if (res.mimeType.startsWith("text/html", ignoreCase = true)) {
+                                            HtmlFilePreviewLogic.wrapHtmlStreamWithViewportMeta(
+                                                source = res.inputStream,
+                                                charsetName = res.charset,
+                                            )
+                                        } else {
+                                            res.inputStream
+                                        }
+                                        WebResourceResponse(
+                                            res.mimeType,
+                                            res.charset ?: "UTF-8",
+                                            bodyStream,
+                                        )
+                                    }
+
+                                    is RemoteRawStreamResult.Error -> {
+                                        val code = if (streamed.statusCode in 400..599) streamed.statusCode else 502
+                                        WebResourceResponse(
+                                            "text/plain",
+                                            "UTF-8",
+                                            code,
+                                            "Error",
+                                            emptyMap(),
+                                            ByteArrayInputStream(streamed.message.toByteArray(Charsets.UTF_8)),
+                                        )
+                                    }
+                                }
+                            }
                             val relPath = HtmlFilePreviewLogic.extractVirtualRelativeAssetPath(reqUrl)
                             if (relPath != null) {
-                                val fetched = api.fetchRemoteRawAssetBlocking(
+                                val streamed = api.openRemoteRawAssetStreamBlocking(
                                     config = latestConfig,
                                     relativePath = relPath,
                                     basePath = latestFilePath,
                                 )
-                                return if (fetched != null) {
+                                return if (streamed != null) {
                                     WebResourceResponse(
-                                        fetched.mimeType,
-                                        fetched.charset,
-                                        ByteArrayInputStream(fetched.bytes),
+                                        streamed.mimeType,
+                                        streamed.charset,
+                                        streamed.inputStream,
                                     )
                                 } else {
                                     WebResourceResponse(

@@ -7,6 +7,7 @@ import dev.conductor.mobile.data.ClassifiedVideoSource
 import dev.conductor.mobile.data.ConductorApiClient
 import dev.conductor.mobile.data.FileLinkClassifier
 import dev.conductor.mobile.data.ImageSourceClassifier
+import dev.conductor.mobile.data.RemoteRawStreamResult
 import dev.conductor.mobile.data.SseEvent
 import dev.conductor.mobile.data.VideoPlaybackTarget
 import dev.conductor.mobile.data.VideoSourceClassifier
@@ -1005,6 +1006,42 @@ class ConductorApiClientTest {
 
             val missing = client.fetchRemoteRawAssetBlocking(cfg, "missing.js", "/Users/dev/report/index.html")
             assertEquals(null, missing)
+        } finally {
+            client.close()
+        }
+    }
+
+    @Test
+    fun openRemoteRawFileStreamBlockingStreams8Point5MbHtmlWithBearerAuthAndNoSizeCap() {
+        val seenRequests = mutableListOf<Pair<String, String?>>()
+        val head = "<!DOCTYPE html><html><head><title>Mizuho</title></head><body><!-- "
+        val tail = " --><div>STREAM_OK</div></body></html>"
+        val largeHtmlBytes = (head + "A".repeat(8_500_000 - head.length - tail.length) + tail).toByteArray(Charsets.UTF_8)
+
+        server.handler = { reqLine, headers, out, _ ->
+            seenRequests.add(reqLine to headers["authorization"])
+            val respHead = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: ${largeHtmlBytes.size}\r\nConnection: close\r\n\r\n"
+            out.write(respHead.toByteArray(Charsets.UTF_8))
+            out.write(largeHtmlBytes)
+            out.flush()
+        }
+
+        val client = ConductorApiClient()
+        val cfg = ConnectionConfig(serverUrl = server.baseUrl, bearerToken = token)
+        try {
+            val result = client.openRemoteRawFileStreamBlocking(
+                config = cfg,
+                localPath = "/Users/yutagoto/Documents/imbalance-forecast/analysis/mizuho-20261202/reports/mizuho-kyushu-imbalance-risk.html",
+            )
+            assertTrue(result is RemoteRawStreamResult.Success)
+            result as RemoteRawStreamResult.Success
+            assertEquals("text/html", result.resource.mimeType)
+            assertEquals("utf-8", result.resource.charset)
+            val receivedBytes = result.resource.inputStream.use { it.readBytes() }
+            assertEquals(largeHtmlBytes.size, receivedBytes.size)
+            assertTrue(receivedBytes.decodeToString().endsWith(tail))
+            assertEquals("Bearer $token", seenRequests[0].second)
+            assertTrue(seenRequests[0].first.startsWith("GET /api/media/file-raw?"))
         } finally {
             client.close()
         }

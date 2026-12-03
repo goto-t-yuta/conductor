@@ -139,15 +139,6 @@ export function readLocalMarkdownFile(
     return { ok: false, filePath: targetPath, error: "指定されたパスは通常のファイルではありません。" };
   }
 
-  if (stat.size > MAX_MARKDOWN_FILE_BYTES) {
-    const mb = (stat.size / (1024 * 1024)).toFixed(1);
-    return {
-      ok: false,
-      filePath: targetPath,
-      error: `ファイルサイズが大きすぎます (${mb} MB / 上限 5 MB)。`,
-    };
-  }
-
   try {
     const content = fs.readFileSync(realPath, "utf8");
     const document: MarkdownDocument = {
@@ -177,16 +168,6 @@ export function writeLocalMarkdownFile(
       ok: false,
       filePath: input,
       error: "書き込み内容が不正です。",
-    };
-  }
-
-  const contentBytes = Buffer.byteLength(content, "utf8");
-  if (contentBytes > MAX_MARKDOWN_FILE_BYTES) {
-    const mb = (contentBytes / (1024 * 1024)).toFixed(1);
-    return {
-      ok: false,
-      filePath: input,
-      error: `ファイルサイズが大きすぎます (${mb} MB / 上限 5 MB)。`,
     };
   }
 

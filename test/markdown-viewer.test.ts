@@ -228,8 +228,11 @@ describe("Local Markdown Viewer (main service)", () => {
       fs.mkdirSync(dirWithMdExt);
       expect(writeLocalMarkdownFile(dirWithMdExt, "# dir").ok).toBe(false);
 
-      const oversized = "a".repeat(MAX_MARKDOWN_FILE_BYTES + 1);
-      expect(writeLocalMarkdownFile(mdPath, oversized).ok).toBe(false);
+      const largeMarkdown = "a".repeat(MAX_MARKDOWN_FILE_BYTES + 1);
+      expect(writeLocalMarkdownFile(mdPath, largeMarkdown).ok).toBe(true);
+      const readLarge = readLocalMarkdownFile(mdPath);
+      expect(readLarge.ok).toBe(true);
+      expect(readLarge.document?.content.length).toBe(MAX_MARKDOWN_FILE_BYTES + 1);
 
       // Can recreate a deleted .md file when its parent directory exists
       fs.unlinkSync(mdPath);

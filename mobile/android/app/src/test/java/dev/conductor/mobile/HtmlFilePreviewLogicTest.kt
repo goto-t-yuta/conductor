@@ -4,6 +4,7 @@ import dev.conductor.mobile.model.FileViewerMode
 import dev.conductor.mobile.model.HtmlFilePreviewLogic
 import dev.conductor.mobile.model.HtmlPreviewNavigationAction
 import dev.conductor.mobile.model.RemoteFileResponse
+import java.io.ByteArrayInputStream
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
@@ -192,5 +193,26 @@ class HtmlFilePreviewLogicTest {
         val (clipped, wasTrimmed) = HtmlFilePreviewLogic.truncateSourceForCodeView(large, maxChars = 100)
         assertTrue(wasTrimmed)
         assertEquals(100, clipped.length)
+    }
+
+    @Test
+    fun streamsLargeHtmlWithViewportInjectionWithoutTruncatingPayload() {
+        assertTrue(HtmlFilePreviewLogic.isVirtualPreviewEntryUrl("https://conductor-html-preview.invalid/__conductor_local__/"))
+        assertTrue(HtmlFilePreviewLogic.isVirtualPreviewEntryUrl("https://conductor-html-preview.invalid/__conductor_local__/?doc=abc123#top"))
+        assertFalse(HtmlFilePreviewLogic.isVirtualPreviewEntryUrl("https://conductor-html-preview.invalid/__conductor_local__/assets/app.js"))
+
+        // 8.5 MB HTML report without viewport meta
+        val head = "<!DOCTYPE html><html><head><title>Big Report</title></head><body><!-- "
+        val tail = " --><p>END_MARKER</p></body></html>"
+        val bodyBytes = (head + "X".repeat(8_500_000 - head.length - tail.length) + tail).toByteArray(Charsets.UTF_8)
+
+        val wrapped = HtmlFilePreviewLogic.wrapHtmlStreamWithViewportMeta(
+            source = ByteArrayInputStream(bodyBytes),
+            charsetName = "UTF-8",
+        )
+        val output = wrapped.use { it.readBytes().toString(Charsets.UTF_8) }
+        assertTrue(output.contains("""<meta name="viewport" content="width=device-width, initial-scale=1.0" />"""))
+        assertTrue(output.endsWith(tail))
+        assertTrue(output.length > bodyBytes.size)
     }
 }

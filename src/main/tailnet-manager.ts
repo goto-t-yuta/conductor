@@ -423,6 +423,7 @@ export class TailnetConnectionManager {
       body?: unknown;
       authenticated?: boolean;
       timeoutMs?: number;
+      maxResponseBytes?: number | null;
     },
   ): Promise<HttpRawResponse> {
     this.assertNodeBoundaryAllowed(node);
@@ -474,12 +475,16 @@ export class TailnetConnectionManager {
             return;
           }
 
+          const maxResponseBytes =
+            options.maxResponseBytes === undefined
+              ? MAX_RESPONSE_BODY_BYTES
+              : options.maxResponseBytes;
           const chunks: Buffer[] = [];
           let totalBytes = 0;
           res.on("data", (chunk: Buffer | string) => {
             const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
             totalBytes += buf.length;
-            if (totalBytes > MAX_RESPONSE_BODY_BYTES) {
+            if (maxResponseBytes !== null && totalBytes > maxResponseBytes) {
               req.destroy(new Error("Remote response exceeded maximum allowed size"));
               return;
             }
@@ -528,6 +533,7 @@ export class TailnetConnectionManager {
       body?: unknown;
       authenticated?: boolean;
       timeoutMs?: number;
+      maxResponseBytes?: number | null;
     },
   ): Promise<{ status: number; data: T | null; rawText: string }> {
     const res = await this.requestNode(node, options);
@@ -1572,6 +1578,7 @@ export class TailnetConnectionManager {
       }>(node, {
         method: "GET",
         path: `/api/media/file?${params.toString()}`,
+        maxResponseBytes: null,
       });
       if (res.status === 200 && res.data?.ok && typeof res.data.content === "string") {
         const resolvedPath = res.data.filePath || res.data.path || filePathOrUrl;
@@ -1607,6 +1614,7 @@ export class TailnetConnectionManager {
       const res = await this.requestNode(node, {
         method: "GET",
         path: `/api/media/image?path=${encodeURIComponent(filePathOrUrl)}`,
+        maxResponseBytes: null,
       });
       if (res.status === 200 && res.body.length > 0) {
         const rawCt = res.headers["content-type"];

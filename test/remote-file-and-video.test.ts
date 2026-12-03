@@ -670,4 +670,135 @@ describe("Remote local file viewer API (/api/media/file) & security guards", () 
     expect(userMsgHtml).toContain('class="file-link"');
     expect(userMsgHtml).toContain('data-file-target="file:///Users/dev/report.html"');
   });
+
+  it("streams 8.5 MB standalone HTML reports and >10 MB assets without file size limits via /api/media/file, /api/media/file-raw, and /api/media/raw", async () => {
+    const tmpDir = makeTempDir("conductor-large-html-8mb-");
+    const reportsDir = path.join(tmpDir, "reports");
+    const assetsDir = path.join(reportsDir, "assets");
+    fs.mkdirSync(assetsDir, { recursive: true });
+
+    const targetBytes = 8_500_000; // > 8.3 MB
+    const htmlHeader = '<!DOCTYPE html><html><head><title>8.5MB Report</title></head><body><h1>Large Report</h1><!-- ';
+    const htmlFooter = ' --><script>window.__largeReportOk = true;</script></body></html>';
+    const padding = "R".repeat(targetBytes - htmlHeader.length - htmlFooter.length);
+    const largeHtml = htmlHeader + padding + htmlFooter;
+    const htmlFile = path.join(reportsDir, "mizuho-kyushu-imbalance-risk.html");
+    fs.writeFileSync(htmlFile, largeHtml, "utf8");
+
+    const largeAssetFile = path.join(assetsDir, "data.json");
+    const assetPayload = '{"blob":"' + "Z".repeat(11 * 1024 * 1024) + '"}'; // 11 MB > old 10 MB limit
+    fs.writeFileSync(largeAssetFile, assetPayload, "utf8");
+
+    const srv = new RemoteBridgeServer(
+      createMockController({
+        projects: [
+          {
+            id: "p-imbalance",
+            name: "imbalance-forecast",
+            path: tmpDir,
+            colorHex: "#0EA5E9",
+            gitBranch: "main",
+            addedAt: "2026-12-03T00:00:00Z",
+          },
+        ],
+      }),
+      {
+        host: "127.0.0.1",
+        port: 0,
+        token: "large-html-token-123456",
+        detectNetwork: () => ({ tailscaleIp: null, magicDnsName: null, lanIp: "127.0.0.1" }),
+      },
+    );
+    activeServers.push(srv);
+    await srv.start();
+    const baseUrl = `http://127.0.0.1:${srv.getPort()}`;
+    const authHeaders = { Authorization: "Bearer large-html-token-123456" };
+
+    // 1. /api/media/file?content=preview returns fast metadata + 512KB snippet + rawUrl (no 413!)
+    const previewRes = await fetch(
+      `${baseUrl}/api/media/file?path=${encodeURIComponent(`file://${htmlFile}`)}&content=preview`,
+      { headers: authHeaders },
+    );
+    expect(previewRes.status).toBe(200);
+    const previewJson = (await previewRes.json()) as Record<string, unknown>;
+    expect(previewJson.ok).toBe(true);
+    expect(previewJson.sizeBytes).toBe(Buffer.byteLength(largeHtml, "utf8"));
+    expect(previewJson.truncated).toBe(true);
+    expect(String(previewJson.rawUrl)).toContain("/api/media/file-raw?");
+
+    // 2. /api/media/file (default full mode) also serves the entire 8.5MB HTML without 413
+    const fullRes = await fetch(
+      `${baseUrl}/api/media/file?path=${encodeURIComponent(`file://${htmlFile}`)}`,
+      { headers: authHeaders },
+    );
+    expect(fullRes.status).toBe(200);
+    const fullJson = (await fullRes.json()) as Record<string, unknown>;
+    expect(fullJson.ok).toBe(true);
+    expect(fullJson.truncated).toBe(false);
+    expect(String(fullJson.content).length).toBe(largeHtml.length);
+    expect(String(fullJson.content)).toContain("window.__largeReportOk = true;");
+
+    // 3. /api/media/file-raw enforces strict Bearer auth and streams full 8.5MB HTML directly
+    const sessionRes = await fetch(`${baseUrl}/api/media/session`, { method: "POST", headers: authHeaders });
+    const cookiePair = (sessionRes.headers.get("set-cookie") ?? "").split(";")[0]!;
+    const { mediaSig } = (await sessionRes.json()) as { mediaSig: string };
+
+    const rawFileUrl = `${baseUrl}/api/media/file-raw?path=${encodeURIComponent(`file://${htmlFile}`)}`;
+    expect((await fetch(rawFileUrl)).status).toBe(401);
+    expect((await fetch(`${rawFileUrl}&token=large-html-token-123456`)).status).toBe(401);
+    expect((await fetch(rawFileUrl, { headers: { Cookie: cookiePair } })).status).toBe(401);
+    expect((await fetch(`${rawFileUrl}&sig=${encodeURIComponent(mediaSig)}`)).status).toBe(401);
+
+    const rawOk = await fetch(rawFileUrl, { headers: authHeaders });
+    expect(rawOk.status).toBe(200);
+    expect(rawOk.headers.get("content-type")).toBe("text/html; charset=utf-8");
+    expect(rawOk.headers.get("content-security-policy")).toContain("sandbox");
+    const streamedBody = await rawOk.text();
+    expect(streamedBody.length).toBe(largeHtml.length);
+    expect(streamedBody.endsWith(htmlFooter)).toBe(true);
+
+    // 4. /api/media/raw serves >10 MB relative subresources without 413
+    const rawAssetRes = await fetch(
+      `${baseUrl}/api/media/raw?path=${encodeURIComponent("assets/data.json")}&base=${encodeURIComponent(htmlFile)}`,
+      { headers: authHeaders },
+    );
+    expect(rawAssetRes.status).toBe(200);
+    expect(Number(rawAssetRes.headers.get("content-length"))).toBe(Buffer.byteLength(assetPayload, "utf8"));
+    const streamedAsset = await rawAssetRes.text();
+    expect(streamedAsset.length).toBe(assetPayload.length);
+
+    // 5. Mobile Web UI Browser helpers support file:// URLs via /api/media/file-raw
+    const mobileHtml = await (await fetch(`${baseUrl}/`)).text();
+    const scriptMatch = /<script>([\s\S]*?)<\/script>/.exec(mobileHtml);
+    expect(scriptMatch).not.toBeNull();
+    const scriptBody = scriptMatch![1]!;
+    expect(() => new Function(scriptBody)).not.toThrow();
+
+    const bootIdx = scriptBody.indexOf("// Auto-extract token");
+    const trimmedScript = scriptBody
+      .slice(0, bootIdx)
+      .replace(/document\.addEventListener\([\s\S]*?\}\);/g, "")
+      .replace(/\(function initMobileTerminalListeners[\s\S]*?\}\)\(\);/g, "");
+    const loadHelpers = new Function(
+      "localStorage",
+      `${trimmedScript}\nreturn { buildProxyFrameSrc, formatBrowserTabDisplayLabel, normalizeBrowserInputUrl };`,
+    ) as (ls: { getItem: (k: string) => string | null }) => {
+      buildProxyFrameSrc: (raw: string) => Record<string, unknown> | null;
+      formatBrowserTabDisplayLabel: (tab: Record<string, unknown>) => string;
+      normalizeBrowserInputUrl: (raw: string) => string;
+    };
+    const helpers = loadHelpers({ getItem: () => null });
+
+    const fileTarget = helpers.buildProxyFrameSrc(`file://${htmlFile}`);
+    expect(fileTarget).not.toBeNull();
+    expect(fileTarget?.isLocalFile).toBe(true);
+    expect(fileTarget?.isProxied).toBe(true);
+    expect(String(fileTarget?.frameSrc)).toContain("/api/media/file-raw?path=");
+    expect(
+      helpers.formatBrowserTabDisplayLabel({
+        title: "New Tab",
+        url: `file://${htmlFile}`,
+      }),
+    ).toBe("mizuho-kyushu-imbalance-risk.html");
+  });
 });
