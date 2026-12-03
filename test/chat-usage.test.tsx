@@ -827,10 +827,6 @@ describe("Per-chat usage UI (ChatUsageIndicator, UnifiedChat, ChatHistoryMenu)",
         onOpenUrl={vi.fn()}
         onOpenMarkdownFile={vi.fn()}
         onOpenTask={vi.fn()}
-        onToggleElementPicker={vi.fn()}
-        onCaptureScreenshot={vi.fn()}
-        onAttachCurrentUrl={vi.fn()}
-        onAttachConsoleErrors={vi.fn()}
         onPickLocalImages={vi.fn()}
         onPasteImage={vi.fn()}
         onReconnect={vi.fn()}

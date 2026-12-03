@@ -105,14 +105,12 @@ function makeSnapshot(overrides: Partial<AppSnapshot> = {}): AppSnapshot {
 function renderChat(options: {
   snapshot?: Partial<AppSnapshot>;
   isSpeaking?: boolean;
-  isBrowserTabActive?: boolean;
 } = {}): string {
   return renderToStaticMarkup(
     <UnifiedChat
       snapshot={makeSnapshot(options.snapshot)}
       composerText=""
       attachments={[]}
-      isBrowserTabActive={options.isBrowserTabActive ?? true}
       voiceReadbackEnabled={true}
       isSpeaking={options.isSpeaking ?? true}
       voiceAutoSend={true}
@@ -137,10 +135,6 @@ function renderChat(options: {
       onOpenUrl={vi.fn()}
       onOpenMarkdownFile={vi.fn()}
       onOpenTask={vi.fn()}
-      onToggleElementPicker={vi.fn()}
-      onCaptureScreenshot={vi.fn()}
-      onAttachCurrentUrl={vi.fn()}
-      onAttachConsoleErrors={vi.fn()}
       onPickLocalImages={vi.fn()}
       onPasteImage={vi.fn()}
       onReconnect={vi.fn()}
@@ -246,20 +240,23 @@ describe("UnifiedChat narrow-pane responsive header & composer layout", () => {
     expect(htmlNodeSsrLinuxRunner).toContain("@[840px]:pl-[66px]");
   });
 
-  it("keeps composer toolbar wrapping cleanly with nowrap action buttons", () => {
-    const html = renderChat({ isBrowserTabActive: true });
+  it("keeps composer toolbar wrapping cleanly with nowrap action buttons and no browser buttons", () => {
+    const html = renderChat();
 
     const toolbar = html.match(/<div[^>]*data-testid="composer-toolbar"[^>]*>/);
     expect(toolbar).not.toBeNull();
     expect(toolbar![0]).toContain("flex-wrap");
 
-    for (const testId of [
+    for (const removedTestId of [
       "composer-screenshot-btn",
       "composer-element-picker-btn",
       "composer-attach-url-btn",
       "composer-attach-errors-btn",
-      "composer-voice-autosend-btn",
     ]) {
+      expect(html).not.toContain(`data-testid="${removedTestId}"`);
+    }
+
+    for (const testId of ["composer-voice-autosend-btn"]) {
       const btn = html.match(new RegExp(`<button[^>]*data-testid="${testId}"[^>]*>`));
       expect(btn, `expected ${testId}`).not.toBeNull();
       expect(btn![0]).toContain("whitespace-nowrap");

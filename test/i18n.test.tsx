@@ -339,7 +339,6 @@ describe("English UI rendering has zero leaked Japanese strings across all major
         snapshot={makeEnSnapshot([taskEventMsg, userQuestion, assistantReply])}
         composerText=""
         attachments={[]}
-        isBrowserTabActive={true}
         onComposerTextChange={vi.fn()}
         onRemoveAttachment={vi.fn()}
         onAddAttachment={vi.fn()}
@@ -357,10 +356,6 @@ describe("English UI rendering has zero leaked Japanese strings across all major
         onOpenMarkdownFile={vi.fn()}
         onOpenTask={vi.fn()}
         onUpdateTaskStatus={vi.fn()}
-        onToggleElementPicker={vi.fn()}
-        onCaptureScreenshot={vi.fn()}
-        onAttachCurrentUrl={vi.fn()}
-        onAttachConsoleErrors={vi.fn()}
         onPickLocalImages={vi.fn()}
         onPasteImage={vi.fn()}
         onReconnect={vi.fn()}
@@ -374,8 +369,6 @@ describe("English UI rendering has zero leaked Japanese strings across all major
     );
     expect(chatHtml).toContain("Open Task Detail");
     expect(chatHtml).toContain("Completed (Needs Review)");
-    expect(chatHtml).toContain("Screenshot");
-    expect(chatHtml).toContain("Pick Element");
     expect(chatHtml).not.toMatch(JAPANESE_CHAR_RE);
 
     const inspectorHtml = renderToStaticMarkup(

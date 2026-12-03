@@ -151,7 +151,6 @@ interface UnifiedChatProps {
   onToggleSidebar: () => void;
   onToggleBrowser: () => void;
   rightPaneMode?: RightPaneMode;
-  isBrowserTabActive?: boolean;
   onToggleMarkdownViewer: () => void;
   onAddProject: () => void;
   onOpenUrl: (url: string, context?: { message?: ChatMessage }) => void;
@@ -174,10 +173,6 @@ interface UnifiedChatProps {
   onMentionTask?: (task: AgentTask) => void;
   onUpdateTaskStatus?: (taskId: string, status: AgentTaskStatus) => void;
   onLandTask?: (taskId: string, options?: { createPr?: boolean }) => void;
-  onToggleElementPicker: () => void;
-  onCaptureScreenshot: () => void;
-  onAttachCurrentUrl: () => void;
-  onAttachConsoleErrors: () => void;
   onPickLocalImages: () => void;
   onPasteImage: (base64: string) => void;
   onReconnect: () => void;
@@ -232,7 +227,6 @@ export const UnifiedChat: React.FC<UnifiedChatProps> = React.memo(({
   onToggleSidebar,
   onToggleBrowser,
   rightPaneMode,
-  isBrowserTabActive = false,
   onToggleMarkdownViewer,
   onAddProject,
   onOpenUrl,
@@ -244,10 +238,6 @@ export const UnifiedChat: React.FC<UnifiedChatProps> = React.memo(({
   onMentionTask,
   onUpdateTaskStatus,
   onLandTask,
-  onToggleElementPicker,
-  onCaptureScreenshot,
-  onAttachCurrentUrl,
-  onAttachConsoleErrors,
   onPickLocalImages,
   onPasteImage,
   onReconnect,
@@ -565,9 +555,6 @@ export const UnifiedChat: React.FC<UnifiedChatProps> = React.memo(({
 
     return () => window.clearTimeout(timer);
   }, [jumpRequest, syncScrollToBottomVisibility]);
-
-  const activeTab = snapshot.browserTabs.find((t) => t.id === snapshot.activeBrowserTabId);
-  const browserErrorCount = (activeTab?.consoleErrorCount ?? 0) + (activeTab?.networkErrorCount ?? 0);
 
   useLayoutEffect(() => {
     const container = scrollContainerRef.current;
@@ -987,9 +974,6 @@ export const UnifiedChat: React.FC<UnifiedChatProps> = React.memo(({
         tasks={mentionTasks}
         locale={activeLocale}
         preferredLanguage={snapshot.preferredLanguage}
-        isBrowserTabActive={isBrowserTabActive}
-        isPickingElement={snapshot.isPickingElement}
-        browserErrorCount={browserErrorCount}
         voiceAutoSend={voiceAutoSend}
         chatUsage={activeChatUsage}
         onOpenUsage={onOpenUsage}
@@ -999,10 +983,6 @@ export const UnifiedChat: React.FC<UnifiedChatProps> = React.memo(({
         onRemoveAttachment={onRemoveAttachment}
         onSend={onSend}
         onOpenImageAttachment={onOpenImageAttachment}
-        onToggleElementPicker={onToggleElementPicker}
-        onCaptureScreenshot={onCaptureScreenshot}
-        onAttachCurrentUrl={onAttachCurrentUrl}
-        onAttachConsoleErrors={onAttachConsoleErrors}
         onPickLocalImages={onPickLocalImages}
         onPasteImage={onPasteImage}
         onStopSpeaking={onStopSpeaking}
