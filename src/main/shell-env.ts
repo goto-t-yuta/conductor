@@ -21,6 +21,105 @@ export interface ResolveExecutableOptions {
   resolveViaSystem?: (binaryName: string) => string | null;
 }
 
+const SHELL_ENV_CACHE_TTL_MS = 30_000;
+
+interface ExecutableCacheEntry {
+  value: string | null;
+  createdAt: number;
+  expiresAt: number;
+  pathValue: string;
+  homeDir: string;
+}
+
+interface EnrichedPathCacheEntry {
+  pathKey: string;
+  rawExistingPath: string;
+  homeDir: string;
+  winEnvSig: string;
+  enrichedPath: string;
+  createdAt: number;
+  expiresAt: number;
+}
+
+const executableCache = new Map<string, ExecutableCacheEntry>();
+let cachedEnrichedPath: EnrichedPathCacheEntry | null = null;
+let cachedGitExecutable: string | null | undefined;
+
+export function clearShellEnvCache(): void {
+  executableCache.clear();
+  cachedEnrichedPath = null;
+  cachedGitExecutable = undefined;
+}
+
+function hasCustomResolveOptions(options: ResolveExecutableOptions | undefined): boolean {
+  if (!options) return false;
+  return (
+    options.platform !== undefined ||
+    options.env !== undefined ||
+    options.homeDir !== undefined ||
+    options.checkExecutable !== undefined ||
+    options.readDirSync !== undefined ||
+    options.existsSync !== undefined ||
+    options.resolveViaSystem !== undefined
+  );
+}
+
+function hasCustomEnrichedEnvOptions(
+  options?: {
+    platform?: NodeJS.Platform;
+    baseEnv?: NodeJS.ProcessEnv;
+    homeDir?: string;
+    existsSync?: (targetPath: string) => boolean;
+    readDirSync?: (dirPath: string) => string[];
+  },
+): boolean {
+  if (!options) return false;
+  return (
+    options.platform !== undefined ||
+    options.baseEnv !== undefined ||
+    options.homeDir !== undefined ||
+    options.existsSync !== undefined ||
+    options.readDirSync !== undefined
+  );
+}
+
+function getWinEnrichedEnvSig(platform: NodeJS.Platform, env: NodeJS.ProcessEnv): string {
+  if (platform !== "win32") return "";
+  return `${env.APPDATA ?? ""}\0${env.LOCALAPPDATA ?? ""}\0${env.ProgramFiles ?? ""}\0${env["ProgramFiles(x86)"] ?? ""}\0${env.NVM_SYMLINK ?? ""}`;
+}
+
+function resolveWithExecutableCache(
+  cacheKey: string,
+  options: ResolveExecutableOptions,
+  resolver: () => string | null,
+): string | null {
+  if (hasCustomResolveOptions(options)) {
+    return resolver();
+  }
+  const now = Date.now();
+  const pathValue = getPathEnvValue(process.env);
+  const homeDir = resolveHomeDir(process.platform, process.env);
+  const cached = executableCache.get(cacheKey);
+  if (
+    cached &&
+    now >= cached.createdAt &&
+    now < cached.expiresAt &&
+    cached.pathValue === pathValue &&
+    cached.homeDir === homeDir
+  ) {
+    return cached.value;
+  }
+  const value = resolver();
+  executableCache.set(cacheKey, {
+    value,
+    createdAt: now,
+    expiresAt: now + SHELL_ENV_CACHE_TTL_MS,
+    pathValue,
+    homeDir,
+  });
+  return value;
+}
+
 function resolveHomeDir(platform: NodeJS.Platform, env: NodeJS.ProcessEnv, homeDir?: string): string {
   if (homeDir) return homeDir;
   if (platform === "win32") {
@@ -50,252 +149,258 @@ function findFirstExecutable(
 }
 
 export function resolveCodexExecutable(options: ResolveExecutableOptions = {}): string | null {
-  const platform = options.platform ?? process.platform;
-  const env = options.env ?? process.env;
-  const home = resolveHomeDir(platform, env, options.homeDir);
-  const checkExecutable =
-    options.checkExecutable ?? ((p: string) => isExecutableFile(p, platform));
-  const exists = options.existsSync ?? fs.existsSync;
-  const readDir = options.readDirSync ?? ((d: string) => fs.readdirSync(d));
+  return resolveWithExecutableCache("codex", options, () => {
+    const platform = options.platform ?? process.platform;
+    const env = options.env ?? process.env;
+    const home = resolveHomeDir(platform, env, options.homeDir);
+    const checkExecutable =
+      options.checkExecutable ?? ((p: string) => isExecutableFile(p, platform));
+    const exists = options.existsSync ?? fs.existsSync;
+    const readDir = options.readDirSync ?? ((d: string) => fs.readdirSync(d));
 
-  const candidates: string[] = [];
+    const candidates: string[] = [];
 
-  if (platform === "win32") {
-    const appData = env.APPDATA?.trim() || path.win32.join(home, "AppData", "Roaming");
-    const localAppData = env.LOCALAPPDATA?.trim() || path.win32.join(home, "AppData", "Local");
-    const winDirs = [
-      path.win32.join(appData, "npm"),
-      path.win32.join(localAppData, "pnpm"),
-      path.win32.join(home, ".local", "bin"),
-      path.win32.join(home, ".cargo", "bin"),
-      path.win32.join(home, "scoop", "shims"),
-    ];
-    for (const dir of winDirs) {
-      candidates.push(...withWinExtensions(dir, "codex"));
+    if (platform === "win32") {
+      const appData = env.APPDATA?.trim() || path.win32.join(home, "AppData", "Roaming");
+      const localAppData = env.LOCALAPPDATA?.trim() || path.win32.join(home, "AppData", "Local");
+      const winDirs = [
+        path.win32.join(appData, "npm"),
+        path.win32.join(localAppData, "pnpm"),
+        path.win32.join(home, ".local", "bin"),
+        path.win32.join(home, ".cargo", "bin"),
+        path.win32.join(home, "scoop", "shims"),
+      ];
+      for (const dir of winDirs) {
+        candidates.push(...withWinExtensions(dir, "codex"));
+      }
+    } else {
+      candidates.push(
+        "/opt/homebrew/bin/codex",
+        "/usr/local/bin/codex",
+        path.posix.join(home, ".local/bin/codex"),
+        path.posix.join(home, ".cargo/bin/codex"),
+      );
+
+      const nvmDir = path.posix.join(home, ".nvm/versions/node");
+      if (exists(nvmDir)) {
+        try {
+          const versions = readDir(nvmDir).sort().reverse();
+          for (const v of versions) {
+            candidates.push(path.posix.join(nvmDir, v, "bin/codex"));
+          }
+        } catch {
+          // ignore
+        }
+      }
     }
-  } else {
-    candidates.push(
-      "/opt/homebrew/bin/codex",
-      "/usr/local/bin/codex",
-      path.posix.join(home, ".local/bin/codex"),
-      path.posix.join(home, ".cargo/bin/codex"),
-    );
 
-    const nvmDir = path.posix.join(home, ".nvm/versions/node");
-    if (exists(nvmDir)) {
+    const fromCandidates = findFirstExecutable(candidates, checkExecutable);
+    if (fromCandidates) return fromCandidates;
+
+    const fromPath = resolveExecutableInPath("codex", { platform, env, checkExecutable });
+    if (fromPath) return fromPath;
+
+    const viaSystem =
+      options.resolveViaSystem ??
+      ((name: string) =>
+        resolveExecutableViaSystem(name, {
+          platform,
+          env,
+          timeoutMs: 5_000,
+          checkExecutable,
+        }));
+    return viaSystem("codex");
+  });
+}
+
+export function resolveAgyExecutable(options: ResolveExecutableOptions = {}): string | null {
+  return resolveWithExecutableCache("agy", options, () => {
+    const platform = options.platform ?? process.platform;
+    const env = options.env ?? process.env;
+    const home = resolveHomeDir(platform, env, options.homeDir);
+    const checkExecutable =
+      options.checkExecutable ?? ((p: string) => isExecutableFile(p, platform));
+
+    const candidates: string[] = [];
+
+    if (platform === "win32") {
+      const appData = env.APPDATA?.trim() || path.win32.join(home, "AppData", "Roaming");
+      const localAppData = env.LOCALAPPDATA?.trim() || path.win32.join(home, "AppData", "Local");
+      const winDirs = [
+        path.win32.join(home, ".local", "bin"),
+        path.win32.join(localAppData, "Programs", "antigravity"),
+        path.win32.join(localAppData, "Programs", "agy"),
+        path.win32.join(appData, "npm"),
+        path.win32.join(localAppData, "pnpm"),
+      ];
+      for (const dir of winDirs) {
+        candidates.push(...withWinExtensions(dir, "agy"));
+      }
+    } else {
+      candidates.push(
+        path.posix.join(home, ".local/bin/agy"),
+        "/opt/homebrew/bin/agy",
+        "/usr/local/bin/agy",
+      );
+    }
+
+    const fromCandidates = findFirstExecutable(candidates, checkExecutable);
+    if (fromCandidates) return fromCandidates;
+
+    const fromPath = resolveExecutableInPath("agy", { platform, env, checkExecutable });
+    if (fromPath) return fromPath;
+
+    const viaSystem =
+      options.resolveViaSystem ??
+      ((name: string) =>
+        resolveExecutableViaSystem(name, {
+          platform,
+          env,
+          timeoutMs: 5_000,
+          checkExecutable,
+        }));
+    return viaSystem("agy");
+  });
+}
+
+export function resolveClaudeExecutable(options: ResolveExecutableOptions = {}): string | null {
+  return resolveWithExecutableCache("claude", options, () => {
+    const platform = options.platform ?? process.platform;
+    const env = options.env ?? process.env;
+    const home = resolveHomeDir(platform, env, options.homeDir);
+    const checkExecutable =
+      options.checkExecutable ?? ((p: string) => isExecutableFile(p, platform));
+    const exists = options.existsSync ?? fs.existsSync;
+    const readDir = options.readDirSync ?? ((d: string) => fs.readdirSync(d));
+    const pathImpl = platform === "win32" ? path.win32 : path.posix;
+
+    const candidates: string[] = [];
+
+    if (platform === "win32") {
+      const appData = env.APPDATA?.trim() || path.win32.join(home, "AppData", "Roaming");
+      const localAppData = env.LOCALAPPDATA?.trim() || path.win32.join(home, "AppData", "Local");
+      const winDirs = [
+        path.win32.join(home, ".local", "bin"),
+        path.win32.join(home, ".claude", "local"),
+        path.win32.join(appData, "npm"),
+        path.win32.join(localAppData, "pnpm"),
+        path.win32.join(localAppData, "Programs", "claude-code"),
+      ];
+      for (const dir of winDirs) {
+        candidates.push(...withWinExtensions(dir, "claude"));
+      }
+    } else {
+      candidates.push(
+        path.posix.join(home, ".local/bin/claude"),
+        path.posix.join(home, ".claude/local/claude"),
+        "/opt/homebrew/bin/claude",
+        "/usr/local/bin/claude",
+      );
+    }
+
+    // Also check VS Code's shared ms-vscode.vscode-claude-sdk extension bundle
+    const vscodeExtDir = pathImpl.join(home, ".vscode", "extensions");
+    if (exists(vscodeExtDir)) {
       try {
-        const versions = readDir(nvmDir).sort().reverse();
-        for (const v of versions) {
-          candidates.push(path.posix.join(nvmDir, v, "bin/codex"));
+        const dirs = readDir(vscodeExtDir)
+          .filter((d) => d.startsWith("ms-vscode.vscode-claude-sdk-"))
+          .sort()
+          .reverse();
+        const sdkTargets =
+          platform === "win32"
+            ? [
+                "node_modules/@anthropic-ai/claude-agent-sdk-win32-x64/claude.exe",
+                "node_modules/@anthropic-ai/claude-agent-sdk-win32-arm64/claude.exe",
+              ]
+            : platform === "darwin"
+              ? [
+                  "node_modules/@anthropic-ai/claude-agent-sdk-darwin-arm64/claude",
+                  "node_modules/@anthropic-ai/claude-agent-sdk-darwin-x64/claude",
+                ]
+              : [
+                  "node_modules/@anthropic-ai/claude-agent-sdk-linux-x64/claude",
+                  "node_modules/@anthropic-ai/claude-agent-sdk-linux-arm64/claude",
+                ];
+        for (const dir of dirs) {
+          for (const relTarget of sdkTargets) {
+            candidates.push(pathImpl.join(vscodeExtDir, dir, ...relTarget.split("/")));
+          }
         }
       } catch {
         // ignore
       }
     }
-  }
 
-  const fromCandidates = findFirstExecutable(candidates, checkExecutable);
-  if (fromCandidates) return fromCandidates;
+    const fromCandidates = findFirstExecutable(candidates, checkExecutable);
+    if (fromCandidates) return fromCandidates;
 
-  const fromPath = resolveExecutableInPath("codex", { platform, env, checkExecutable });
-  if (fromPath) return fromPath;
+    const fromPath = resolveExecutableInPath("claude", { platform, env, checkExecutable });
+    if (fromPath) return fromPath;
 
-  const viaSystem =
-    options.resolveViaSystem ??
-    ((name: string) =>
-      resolveExecutableViaSystem(name, {
-        platform,
-        env,
-        timeoutMs: 5_000,
-        checkExecutable,
-      }));
-  return viaSystem("codex");
-}
-
-export function resolveAgyExecutable(options: ResolveExecutableOptions = {}): string | null {
-  const platform = options.platform ?? process.platform;
-  const env = options.env ?? process.env;
-  const home = resolveHomeDir(platform, env, options.homeDir);
-  const checkExecutable =
-    options.checkExecutable ?? ((p: string) => isExecutableFile(p, platform));
-
-  const candidates: string[] = [];
-
-  if (platform === "win32") {
-    const appData = env.APPDATA?.trim() || path.win32.join(home, "AppData", "Roaming");
-    const localAppData = env.LOCALAPPDATA?.trim() || path.win32.join(home, "AppData", "Local");
-    const winDirs = [
-      path.win32.join(home, ".local", "bin"),
-      path.win32.join(localAppData, "Programs", "antigravity"),
-      path.win32.join(localAppData, "Programs", "agy"),
-      path.win32.join(appData, "npm"),
-      path.win32.join(localAppData, "pnpm"),
-    ];
-    for (const dir of winDirs) {
-      candidates.push(...withWinExtensions(dir, "agy"));
-    }
-  } else {
-    candidates.push(
-      path.posix.join(home, ".local/bin/agy"),
-      "/opt/homebrew/bin/agy",
-      "/usr/local/bin/agy",
-    );
-  }
-
-  const fromCandidates = findFirstExecutable(candidates, checkExecutable);
-  if (fromCandidates) return fromCandidates;
-
-  const fromPath = resolveExecutableInPath("agy", { platform, env, checkExecutable });
-  if (fromPath) return fromPath;
-
-  const viaSystem =
-    options.resolveViaSystem ??
-    ((name: string) =>
-      resolveExecutableViaSystem(name, {
-        platform,
-        env,
-        timeoutMs: 5_000,
-        checkExecutable,
-      }));
-  return viaSystem("agy");
-}
-
-export function resolveClaudeExecutable(options: ResolveExecutableOptions = {}): string | null {
-  const platform = options.platform ?? process.platform;
-  const env = options.env ?? process.env;
-  const home = resolveHomeDir(platform, env, options.homeDir);
-  const checkExecutable =
-    options.checkExecutable ?? ((p: string) => isExecutableFile(p, platform));
-  const exists = options.existsSync ?? fs.existsSync;
-  const readDir = options.readDirSync ?? ((d: string) => fs.readdirSync(d));
-  const pathImpl = platform === "win32" ? path.win32 : path.posix;
-
-  const candidates: string[] = [];
-
-  if (platform === "win32") {
-    const appData = env.APPDATA?.trim() || path.win32.join(home, "AppData", "Roaming");
-    const localAppData = env.LOCALAPPDATA?.trim() || path.win32.join(home, "AppData", "Local");
-    const winDirs = [
-      path.win32.join(home, ".local", "bin"),
-      path.win32.join(home, ".claude", "local"),
-      path.win32.join(appData, "npm"),
-      path.win32.join(localAppData, "pnpm"),
-      path.win32.join(localAppData, "Programs", "claude-code"),
-    ];
-    for (const dir of winDirs) {
-      candidates.push(...withWinExtensions(dir, "claude"));
-    }
-  } else {
-    candidates.push(
-      path.posix.join(home, ".local/bin/claude"),
-      path.posix.join(home, ".claude/local/claude"),
-      "/opt/homebrew/bin/claude",
-      "/usr/local/bin/claude",
-    );
-  }
-
-  // Also check VS Code's shared ms-vscode.vscode-claude-sdk extension bundle
-  const vscodeExtDir = pathImpl.join(home, ".vscode", "extensions");
-  if (exists(vscodeExtDir)) {
-    try {
-      const dirs = readDir(vscodeExtDir)
-        .filter((d) => d.startsWith("ms-vscode.vscode-claude-sdk-"))
-        .sort()
-        .reverse();
-      const sdkTargets =
-        platform === "win32"
-          ? [
-              "node_modules/@anthropic-ai/claude-agent-sdk-win32-x64/claude.exe",
-              "node_modules/@anthropic-ai/claude-agent-sdk-win32-arm64/claude.exe",
-            ]
-          : platform === "darwin"
-            ? [
-                "node_modules/@anthropic-ai/claude-agent-sdk-darwin-arm64/claude",
-                "node_modules/@anthropic-ai/claude-agent-sdk-darwin-x64/claude",
-              ]
-            : [
-                "node_modules/@anthropic-ai/claude-agent-sdk-linux-x64/claude",
-                "node_modules/@anthropic-ai/claude-agent-sdk-linux-arm64/claude",
-              ];
-      for (const dir of dirs) {
-        for (const relTarget of sdkTargets) {
-          candidates.push(pathImpl.join(vscodeExtDir, dir, ...relTarget.split("/")));
-        }
-      }
-    } catch {
-      // ignore
-    }
-  }
-
-  const fromCandidates = findFirstExecutable(candidates, checkExecutable);
-  if (fromCandidates) return fromCandidates;
-
-  const fromPath = resolveExecutableInPath("claude", { platform, env, checkExecutable });
-  if (fromPath) return fromPath;
-
-  const viaSystem =
-    options.resolveViaSystem ??
-    ((name: string) =>
-      resolveExecutableViaSystem(name, {
-        platform,
-        env,
-        timeoutMs: 5_000,
-        checkExecutable,
-      }));
-  return viaSystem("claude");
+    const viaSystem =
+      options.resolveViaSystem ??
+      ((name: string) =>
+        resolveExecutableViaSystem(name, {
+          platform,
+          env,
+          timeoutMs: 5_000,
+          checkExecutable,
+        }));
+    return viaSystem("claude");
+  });
 }
 
 export function resolveGhExecutable(options: ResolveExecutableOptions = {}): string | null {
-  const platform = options.platform ?? process.platform;
-  const env = options.env ?? process.env;
-  const home = resolveHomeDir(platform, env, options.homeDir);
-  const checkExecutable =
-    options.checkExecutable ?? ((p: string) => isExecutableFile(p, platform));
+  return resolveWithExecutableCache("gh", options, () => {
+    const platform = options.platform ?? process.platform;
+    const env = options.env ?? process.env;
+    const home = resolveHomeDir(platform, env, options.homeDir);
+    const checkExecutable =
+      options.checkExecutable ?? ((p: string) => isExecutableFile(p, platform));
 
-  const candidates: string[] = [];
+    const candidates: string[] = [];
 
-  if (platform === "win32") {
-    const programFiles = env.ProgramFiles?.trim() || "C:\\Program Files";
-    const programFilesX86 = env["ProgramFiles(x86)"]?.trim() || "C:\\Program Files (x86)";
-    const localAppData = env.LOCALAPPDATA?.trim() || path.win32.join(home, "AppData", "Local");
-    candidates.push(
-      path.win32.join(programFiles, "GitHub CLI", "gh.exe"),
-      path.win32.join(programFilesX86, "GitHub CLI", "gh.exe"),
-      path.win32.join(localAppData, "Programs", "GitHub CLI", "gh.exe"),
-      path.win32.join(home, "scoop", "shims", "gh.exe"),
-      path.win32.join(home, ".local", "bin", "gh.exe"),
-    );
-  } else {
-    candidates.push(
-      "/opt/homebrew/bin/gh",
-      "/usr/local/bin/gh",
-      "/usr/bin/gh",
-      path.posix.join(home, ".local/bin/gh"),
-    );
-  }
+    if (platform === "win32") {
+      const programFiles = env.ProgramFiles?.trim() || "C:\\Program Files";
+      const programFilesX86 = env["ProgramFiles(x86)"]?.trim() || "C:\\Program Files (x86)";
+      const localAppData = env.LOCALAPPDATA?.trim() || path.win32.join(home, "AppData", "Local");
+      candidates.push(
+        path.win32.join(programFiles, "GitHub CLI", "gh.exe"),
+        path.win32.join(programFilesX86, "GitHub CLI", "gh.exe"),
+        path.win32.join(localAppData, "Programs", "GitHub CLI", "gh.exe"),
+        path.win32.join(home, "scoop", "shims", "gh.exe"),
+        path.win32.join(home, ".local", "bin", "gh.exe"),
+      );
+    } else {
+      candidates.push(
+        "/opt/homebrew/bin/gh",
+        "/usr/local/bin/gh",
+        "/usr/bin/gh",
+        path.posix.join(home, ".local/bin/gh"),
+      );
+    }
 
-  const fromCandidates = findFirstExecutable(candidates, checkExecutable);
-  if (fromCandidates) return fromCandidates;
+    const fromCandidates = findFirstExecutable(candidates, checkExecutable);
+    if (fromCandidates) return fromCandidates;
 
-  const fromPath = resolveExecutableInPath("gh", { platform, env, checkExecutable });
-  if (fromPath) return fromPath;
+    const fromPath = resolveExecutableInPath("gh", { platform, env, checkExecutable });
+    if (fromPath) return fromPath;
 
-  const viaSystem =
-    options.resolveViaSystem ??
-    ((name: string) =>
-      resolveExecutableViaSystem(name, {
-        platform,
-        env,
-        timeoutMs: 3_000,
-        checkExecutable,
-      }));
-  return viaSystem("gh");
+    const viaSystem =
+      options.resolveViaSystem ??
+      ((name: string) =>
+        resolveExecutableViaSystem(name, {
+          platform,
+          env,
+          timeoutMs: 3_000,
+          checkExecutable,
+        }));
+    return viaSystem("gh");
+  });
 }
 
-let cachedGitExecutable: string | null | undefined;
-
 export function resolveGitExecutable(options: ResolveExecutableOptions = {}): string {
-  const hasCustomOptions = Object.keys(options).length > 0;
+  const hasCustomOptions = hasCustomResolveOptions(options);
   if (!hasCustomOptions && cachedGitExecutable !== undefined) {
     return cachedGitExecutable ?? "git";
   }
@@ -360,15 +465,37 @@ export function enrichedEnvironment(
     readDirSync?: (dirPath: string) => string[];
   },
 ): NodeJS.ProcessEnv {
+  const useCache = !hasCustomEnrichedEnvOptions(options);
   const platform = options?.platform ?? process.platform;
   const baseEnv = options?.baseEnv ?? process.env;
   const home = resolveHomeDir(platform, baseEnv, options?.homeDir);
+  const pathKey = findPathEnvKey(baseEnv);
+  const rawExistingPath = baseEnv[pathKey] ?? "";
+  const winEnvSig = useCache ? getWinEnrichedEnvSig(platform, baseEnv) : "";
+
+  if (useCache) {
+    const now = Date.now();
+    if (
+      cachedEnrichedPath &&
+      now >= cachedEnrichedPath.createdAt &&
+      now < cachedEnrichedPath.expiresAt &&
+      cachedEnrichedPath.pathKey === pathKey &&
+      cachedEnrichedPath.rawExistingPath === rawExistingPath &&
+      cachedEnrichedPath.homeDir === home &&
+      cachedEnrichedPath.winEnvSig === winEnvSig
+    ) {
+      return {
+        ...baseEnv,
+        [pathKey]: cachedEnrichedPath.enrichedPath,
+        ...extra,
+      };
+    }
+  }
+
   const exists = options?.existsSync ?? fs.existsSync;
   const readDir = options?.readDirSync ?? ((d: string) => fs.readdirSync(d));
   const delimiter = platform === "win32" ? ";" : ":";
 
-  const pathKey = findPathEnvKey(baseEnv);
-  const rawExistingPath = getPathEnvValue(baseEnv);
   const defaultPath = platform === "win32" ? "" : "/usr/bin:/bin:/usr/sbin:/sbin";
   const existing = (rawExistingPath || defaultPath).split(delimiter);
 
@@ -432,9 +559,23 @@ export function enrichedEnvironment(
     }
   }
 
+  const enrichedPath = merged.join(delimiter);
+  if (useCache) {
+    const now = Date.now();
+    cachedEnrichedPath = {
+      pathKey,
+      rawExistingPath,
+      homeDir: home,
+      winEnvSig,
+      enrichedPath,
+      createdAt: now,
+      expiresAt: now + SHELL_ENV_CACHE_TTL_MS,
+    };
+  }
+
   return {
     ...baseEnv,
-    [pathKey]: merged.join(delimiter),
+    [pathKey]: enrichedPath,
     ...extra,
   };
 }
