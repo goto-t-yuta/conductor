@@ -1,5 +1,6 @@
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import fs from "node:fs";
+import fsp from "node:fs/promises";
 import path from "node:path";
 import type {
   DefaultBranchSyncResult,
@@ -84,6 +85,86 @@ function runGit(cwd: string, args: string[], timeoutMs = 30_000): ExecResult {
     ...res,
     stdout: res.stdout.trimEnd(),
   };
+}
+
+const ASYNC_GIT_MAX_BUFFER = 16 * 1024 * 1024;
+
+function runGitRawAsync(
+  cwd: string,
+  args: string[],
+  timeoutMs = 30_000,
+  input?: string,
+): Promise<ExecResult> {
+  return new Promise((resolve) => {
+    const child = execFile(
+      resolveGitExecutable(),
+      ["-C", cwd, ...args],
+      {
+        encoding: "utf8",
+        timeout: timeoutMs,
+        maxBuffer: ASYNC_GIT_MAX_BUFFER,
+        env: enrichedEnvironment({
+          GIT_TERMINAL_PROMPT: "0",
+          GCM_INTERACTIVE: "never",
+        }),
+        windowsHide: true,
+      },
+      (err, stdout, stderr) => {
+        if (!err) {
+          resolve({
+            ok: true,
+            stdout: typeof stdout === "string" ? stdout : String(stdout ?? ""),
+            stderr: "",
+            exitCode: 0,
+            timedOut: false,
+          });
+          return;
+        }
+        const e = err as NodeJS.ErrnoException & {
+          status?: number;
+          code?: string | number;
+          killed?: boolean;
+          signal?: string | null;
+        };
+        const outStr = typeof stdout === "string" ? stdout : String(stdout ?? "");
+        const errStr =
+          typeof stderr === "string" && stderr.length > 0
+            ? stderr
+            : e.message ?? "git command failed";
+        const timedOut = e.code === "ETIMEDOUT" || Boolean(e.killed && e.signal === "SIGTERM");
+        resolve({
+          ok: false,
+          stdout: outStr,
+          stderr: errStr.trim(),
+          exitCode: typeof e.code === "number" ? e.code : typeof e.status === "number" ? e.status : 1,
+          timedOut,
+        });
+      },
+    );
+    if (input !== undefined && child.stdin) {
+      child.stdin.on("error", () => {});
+      child.stdin.end(input, "utf8");
+    } else if (child.stdin) {
+      child.stdin.end();
+    }
+  });
+}
+
+async function runGitAsync(cwd: string, args: string[], timeoutMs = 30_000): Promise<ExecResult> {
+  const res = await runGitRawAsync(cwd, args, timeoutMs);
+  return {
+    ...res,
+    stdout: res.stdout.trimEnd(),
+  };
+}
+
+async function pathExistsAsync(targetPath: string): Promise<boolean> {
+  try {
+    await fsp.access(targetPath);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 function runGh(cwd: string, args: string[], timeoutMs = 30_000): ExecResult {
@@ -2008,5 +2089,836 @@ export function landTaskWorktree(options: LandTaskWorktreeOptions): LandTaskResu
     message: needsCreateFeatureBranch
       ? `新しい作業ブランチ ${targetBranch} を作成し、変更を取り込みました。`
       : `${targetBranch} へ変更を取り込みました。`,
+  };
+}
+
+// ============================================================================
+// Non-blocking async Git inspection / land evaluation helpers
+// (Prevents main-thread UI stalls / macOS beachball on focus & inspector open)
+// ============================================================================
+
+async function getRepoRootAsync(dir: string): Promise<string | null> {
+  const inside = await runGitAsync(dir, ["rev-parse", "--is-inside-work-tree"]);
+  if (!inside.ok || inside.stdout.trim() !== "true") return null;
+  const top = await runGitAsync(dir, ["rev-parse", "--show-toplevel"]);
+  if (!top.ok || !top.stdout.trim()) return null;
+  const rawTop = top.stdout.trim();
+  try {
+    return await fsp.realpath(rawTop);
+  } catch {
+    return rawTop;
+  }
+}
+
+export async function getGitRepoRootAsync(dir: string): Promise<string | null> {
+  return getRepoRootAsync(dir);
+}
+
+async function getCurrentBranchAsync(dir: string): Promise<string | null> {
+  const res = await runGitAsync(dir, ["rev-parse", "--abbrev-ref", "HEAD"]);
+  if (!res.ok) return null;
+  const name = res.stdout.trim();
+  if (!name || name === "HEAD") return null;
+  return name;
+}
+
+async function getHeadCommitAsync(dir: string): Promise<string | null> {
+  const res = await runGitAsync(dir, ["rev-parse", "--verify", "HEAD"]);
+  if (!res.ok) return null;
+  const sha = res.stdout.trim();
+  return sha || null;
+}
+
+async function branchExistsAsync(repoRoot: string, branchName: string): Promise<boolean> {
+  return (await runGitAsync(repoRoot, ["show-ref", "--verify", "--quiet", `refs/heads/${branchName}`])).ok;
+}
+
+async function getPorcelainStatusAsync(dir: string): Promise<string[]> {
+  const res = await runGitAsync(dir, ["status", "--porcelain"]);
+  if (!res.ok || !res.stdout.trim()) return [];
+  return res.stdout.split("\n").filter((line) => line.trim().length > 0);
+}
+
+async function getParentDirtyEntriesAsync(
+  repoRoot: string,
+): Promise<{ ok: boolean; entries: ParentDirtyEntry[]; error?: string }> {
+  const res = await runGitRawAsync(repoRoot, ["status", "--porcelain=v1", "-uall", "-z"]);
+  if (!res.ok) {
+    return {
+      ok: false,
+      entries: [],
+      error: res.stderr || "git status の取得に失敗しました。",
+    };
+  }
+  return {
+    ok: true,
+    entries: parsePorcelainStatusZ(res.stdout),
+  };
+}
+
+async function isRepoCaseInsensitiveAsync(repoRoot: string): Promise<boolean> {
+  const res = await runGitAsync(repoRoot, ["config", "--bool", "--get", "core.ignorecase"]);
+  return res.ok && res.stdout.trim().toLowerCase() === "true";
+}
+
+async function isRepoInProgressOperationAsync(repoRoot: string): Promise<string | null> {
+  const gitDirRes = await runGitAsync(repoRoot, ["rev-parse", "--git-dir"]);
+  if (!gitDirRes.ok) return null;
+  const rawGitDir = gitDirRes.stdout.trim();
+  const gitDir = path.isAbsolute(rawGitDir) ? rawGitDir : path.join(repoRoot, rawGitDir);
+
+  const [hasRebaseMerge, hasRebaseApply, hasMergeHead, hasCherryPick] = await Promise.all([
+    pathExistsAsync(path.join(gitDir, "rebase-merge")),
+    pathExistsAsync(path.join(gitDir, "rebase-apply")),
+    pathExistsAsync(path.join(gitDir, "MERGE_HEAD")),
+    pathExistsAsync(path.join(gitDir, "CHERRY_PICK_HEAD")),
+  ]);
+  if (hasRebaseMerge || hasRebaseApply) return "rebase";
+  if (hasMergeHead) return "merge";
+  if (hasCherryPick) return "cherry-pick";
+  return null;
+}
+
+async function resolveRefCommitAsync(dir: string, ref: string): Promise<string | null> {
+  const res = await runGitAsync(dir, ["rev-parse", "--verify", `${ref}^{commit}`]);
+  if (!res.ok) return null;
+  const sha = res.stdout.trim();
+  return sha || null;
+}
+
+async function isCommitAncestorAsync(
+  dir: string,
+  ancestorRef: string,
+  descendantRef: string,
+): Promise<boolean> {
+  return (await runGitAsync(dir, ["merge-base", "--is-ancestor", ancestorRef, descendantRef])).ok;
+}
+
+async function getChangedFilesBetweenAsync(
+  dir: string,
+  fromRef: string,
+  toRef: string,
+): Promise<{ ok: boolean; files: string[]; error?: string }> {
+  const res = await runGitRawAsync(dir, ["diff", "--name-only", "--no-renames", "-z", fromRef, toRef]);
+  if (!res.ok) {
+    return {
+      ok: false,
+      files: [],
+      error: res.stderr || "取り込みブランチの変更ファイル一覧の取得に失敗しました。",
+    };
+  }
+  const files = res.stdout.split("\0").map(normalizeGitRelPath).filter(Boolean);
+  return { ok: true, files };
+}
+
+async function getAllTrackedFilesAtRefAsync(
+  dir: string,
+  ref: string,
+): Promise<{ ok: boolean; files: string[]; error?: string }> {
+  const res = await runGitRawAsync(dir, ["ls-tree", "-r", "--name-only", "-z", ref]);
+  if (!res.ok) {
+    return {
+      ok: false,
+      files: [],
+      error: res.stderr || "取り込みブランチのファイル一覧の取得に失敗しました。",
+    };
+  }
+  const files = res.stdout.split("\0").map(normalizeGitRelPath).filter(Boolean);
+  return { ok: true, files };
+}
+
+async function getIncomingChangedFilesBeforeRebaseAsync(
+  worktreePath: string,
+  parentHead: string,
+  baseCommit: string | null | undefined,
+): Promise<{
+  ok: boolean;
+  files: string[];
+  isParentAlreadyAncestor: boolean;
+  hasBaseAncestor: boolean;
+  error?: string;
+}> {
+  const [isParentAlreadyAncestor, hasBaseAncestor] = await Promise.all([
+    isCommitAncestorAsync(worktreePath, parentHead, "HEAD"),
+    baseCommit ? isCommitAncestorAsync(worktreePath, baseCommit, "HEAD") : Promise.resolve(false),
+  ]);
+
+  let diffBase: string | null = null;
+  if (isParentAlreadyAncestor) {
+    diffBase = parentHead;
+  } else {
+    const mergeBaseRes = await runGitAsync(worktreePath, ["merge-base", parentHead, "HEAD"]);
+    const mergeBase =
+      mergeBaseRes.ok && mergeBaseRes.stdout.trim() ? mergeBaseRes.stdout.trim() : null;
+    if (
+      mergeBase &&
+      (!hasBaseAncestor || (await isCommitAncestorAsync(worktreePath, baseCommit!, mergeBase)))
+    ) {
+      diffBase = mergeBase;
+    } else if (hasBaseAncestor && baseCommit) {
+      diffBase = baseCommit;
+    } else if (mergeBase) {
+      diffBase = mergeBase;
+    }
+  }
+
+  const filesRes = diffBase
+    ? await getChangedFilesBetweenAsync(worktreePath, diffBase, "HEAD")
+    : await getAllTrackedFilesAtRefAsync(worktreePath, "HEAD");
+
+  return {
+    ok: filesRes.ok,
+    files: filesRes.files,
+    isParentAlreadyAncestor,
+    hasBaseAncestor,
+    error: filesRes.error,
+  };
+}
+
+async function computeStablePatchIdsAsync(repoRoot: string, diffText: string): Promise<string[]> {
+  if (!diffText.trim()) return [];
+  const res = await runGitRawAsync(repoRoot, ["patch-id", "--stable"], 15_000, diffText);
+  if (!res.ok || !res.stdout.trim()) return [];
+  return res.stdout
+    .split("\n")
+    .map((line) => line.trim().split(/\s+/)[0] ?? "")
+    .filter((id) => id.length >= 16 && id !== ZERO_PATCH_ID);
+}
+
+async function isBranchIncorporatedIntoTargetAsync(
+  repoRoot: string,
+  worktreeHead: string,
+  targetHead: string,
+  baseCommit?: string | null,
+  options?: { skipPatchIdCheck?: boolean },
+): Promise<boolean> {
+  if (await isCommitAncestorAsync(repoRoot, worktreeHead, targetHead)) {
+    return true;
+  }
+
+  if (await isCommitAncestorAsync(repoRoot, targetHead, worktreeHead)) {
+    return (await runGitAsync(repoRoot, ["diff", "--quiet", targetHead, worktreeHead])).ok;
+  }
+
+  const mergeBaseRes = await runGitAsync(repoRoot, ["merge-base", targetHead, worktreeHead]);
+  let mergeBase =
+    mergeBaseRes.ok && mergeBaseRes.stdout.trim() ? mergeBaseRes.stdout.trim() : null;
+  if (!mergeBase && baseCommit && (await isCommitAncestorAsync(repoRoot, baseCommit, worktreeHead))) {
+    mergeBase = baseCommit;
+  }
+  if (!mergeBase || mergeBase === targetHead) {
+    return (await runGitAsync(repoRoot, ["diff", "--quiet", targetHead, worktreeHead])).ok;
+  }
+
+  const changedRes = await getChangedFilesBetweenAsync(repoRoot, mergeBase, worktreeHead);
+  if (!changedRes.ok) {
+    return false;
+  }
+  if (changedRes.files.length === 0) {
+    return true;
+  }
+
+  if (changedRes.files.length <= 200) {
+    if (
+      (await runGitAsync(repoRoot, ["diff", "--quiet", mergeBase, targetHead, "--", ...changedRes.files]))
+        .ok
+    ) {
+      return false;
+    }
+    if (
+      (
+        await runGitAsync(repoRoot, [
+          "diff",
+          "--quiet",
+          targetHead,
+          worktreeHead,
+          "--",
+          ...changedRes.files,
+        ])
+      ).ok
+    ) {
+      return true;
+    }
+  } else if ((await runGitAsync(repoRoot, ["diff", "--quiet", targetHead, worktreeHead])).ok) {
+    return true;
+  }
+
+  if (options?.skipPatchIdCheck) {
+    return false;
+  }
+
+  const cherryRes = await runGitAsync(repoRoot, ["cherry", targetHead, worktreeHead]);
+  if (cherryRes.ok) {
+    const cherryLines = cherryRes.stdout
+      .split("\n")
+      .map((l) => l.trim())
+      .filter(Boolean);
+    if (cherryLines.length > 0 && cherryLines.every((l) => l.startsWith("- "))) {
+      return true;
+    }
+  }
+
+  const squashedDiff = await runGitRawAsync(repoRoot, ["diff", mergeBase, worktreeHead], 15_000);
+  if (!squashedDiff.ok || !squashedDiff.stdout.trim()) {
+    return false;
+  }
+  const branchPatchIds = await computeStablePatchIdsAsync(repoRoot, squashedDiff.stdout);
+  if (branchPatchIds.length === 0) {
+    return false;
+  }
+  const targetLog = await runGitRawAsync(
+    repoRoot,
+    ["log", "-n", "50", "-p", "--no-merges", `${mergeBase}..${targetHead}`],
+    15_000,
+  );
+  if (!targetLog.ok || !targetLog.stdout.trim()) {
+    return false;
+  }
+  const targetPatchIdSet = new Set(await computeStablePatchIdsAsync(repoRoot, targetLog.stdout));
+  return branchPatchIds.some((id) => targetPatchIdSet.has(id));
+}
+
+async function evaluateParentCanLandCleanlyAsync(params: {
+  repoRoot: string;
+  parentHead: string | null;
+  parentInProgressOperation: string | null;
+  parentDirtyRes: { ok: boolean; entries: ParentDirtyEntry[] };
+  caseInsensitive: boolean;
+  worktreePath: string | null | undefined;
+  worktreeExists: boolean;
+  worktreeDirty: boolean;
+  inProgressOperation: string | null;
+  baseCommit?: string | null;
+}): Promise<boolean> {
+  const {
+    parentHead,
+    parentInProgressOperation,
+    parentDirtyRes,
+    caseInsensitive,
+    worktreePath,
+    worktreeExists,
+    worktreeDirty,
+    inProgressOperation,
+    baseCommit,
+  } = params;
+
+  if (
+    parentInProgressOperation ||
+    !parentHead ||
+    !parentDirtyRes.ok ||
+    !worktreeExists ||
+    !worktreePath ||
+    inProgressOperation
+  ) {
+    return false;
+  }
+
+  if (parentDirtyRes.entries.length === 0) {
+    return true;
+  }
+
+  const incomingFiles = new Set<string>();
+  const committedIncoming = await getIncomingChangedFilesBeforeRebaseAsync(
+    worktreePath,
+    parentHead,
+    baseCommit,
+  );
+  if (!committedIncoming.ok) {
+    return false;
+  }
+  for (const f of committedIncoming.files) {
+    incomingFiles.add(f);
+  }
+
+  if (worktreeDirty) {
+    const wtDirty = await getParentDirtyEntriesAsync(worktreePath);
+    if (!wtDirty.ok) {
+      return false;
+    }
+    for (const entry of wtDirty.entries) {
+      incomingFiles.add(entry.path);
+      if (entry.originalPath) {
+        incomingFiles.add(entry.originalPath);
+      }
+    }
+  }
+
+  const { overlappingPaths, unmergedPaths } = findOverlappingParentDirtyPaths(
+    parentDirtyRes.entries,
+    [...incomingFiles],
+    { caseInsensitive },
+  );
+  return unmergedPaths.length === 0 && overlappingPaths.length === 0;
+}
+
+/**
+ * Reusable snapshot of a parent repository's current Git state so evaluating
+ * N unlanded tasks in the same repository executes `git status --porcelain -z -uall`,
+ * `rev-parse`, and `config core.ignorecase` only ONCE instead of N times.
+ */
+export interface ParentRepoLandContext {
+  repoRoot: string;
+  parentBranch: string | null;
+  parentHead: string | null;
+  parentInProgressOperation: string | null;
+  parentDirtyRes: { ok: boolean; entries: ParentDirtyEntry[]; error?: string };
+  parentDirty: boolean;
+  caseInsensitive: boolean;
+  /** Compact signature representing parent HEAD + dirty paths (used to skip redundant re-checks) */
+  stateSignature: string;
+}
+
+export async function captureParentRepoLandContextAsync(
+  parentPath: string,
+  options?: { skipParentReadinessCheck?: boolean },
+): Promise<ParentRepoLandContext | null> {
+  if (!parentPath) return null;
+  const repoRoot = await getRepoRootAsync(parentPath);
+  if (!repoRoot) return null;
+
+  const skipParentReadiness = Boolean(options?.skipParentReadinessCheck);
+  const [parentBranch, parentHead, parentInProgressOperation, parentDirtyRes, caseInsensitive] =
+    await Promise.all([
+      getCurrentBranchAsync(repoRoot),
+      getHeadCommitAsync(repoRoot),
+      skipParentReadiness ? Promise.resolve(null) : isRepoInProgressOperationAsync(repoRoot),
+      skipParentReadiness
+        ? Promise.resolve({ ok: true, entries: [] as ParentDirtyEntry[] })
+        : getParentDirtyEntriesAsync(repoRoot),
+      skipParentReadiness ? Promise.resolve(false) : isRepoCaseInsensitiveAsync(repoRoot),
+    ]);
+
+  const parentDirty = parentDirtyRes.ok && parentDirtyRes.entries.length > 0;
+  const dirtySig = parentDirtyRes.ok
+    ? parentDirtyRes.entries.map((e) => `${e.statusCode}:${e.path}`).join("\0")
+    : "err";
+  const stateSignature = `${parentBranch ?? ""}|${parentHead ?? ""}|${parentInProgressOperation ?? ""}|${dirtySig}`;
+
+  return {
+    repoRoot,
+    parentBranch,
+    parentHead,
+    parentInProgressOperation,
+    parentDirtyRes,
+    parentDirty,
+    caseInsensitive,
+    stateSignature,
+  };
+}
+
+/**
+ * Non-blocking async equivalent of `evaluateWorktreeLandState`.
+ * Accepts an optional pre-captured `parentContext` to avoid redundant parent repo
+ * `git status` calls when inspecting multiple tasks belonging to the same repository.
+ */
+export async function evaluateWorktreeLandStateAsync(options: {
+  parentPath: string | null | undefined;
+  worktreePath: string | null | undefined;
+  worktreeBranch: string | null | undefined;
+  baseBranch?: string | null;
+  baseCommit?: string | null;
+  skipParentReadinessCheck?: boolean;
+  skipPatchIdCheck?: boolean;
+  parentContext?: ParentRepoLandContext | null;
+}): Promise<WorktreeLandEvaluation> {
+  const emptyResult: WorktreeLandEvaluation = {
+    repoRoot: null,
+    worktreeExists: false,
+    branchExists: false,
+    worktreeDirty: false,
+    inProgressOperation: null,
+    parentDirty: false,
+    parentInProgressOperation: null,
+    parentCanLandCleanly: false,
+    alreadyMerged: false,
+    noChanges: false,
+    worktreeMissingAndBranchGone: false,
+    reason: null,
+    targetBranch: null,
+    commitHash: null,
+  };
+
+  if (!options.parentPath) {
+    return emptyResult;
+  }
+
+  const skipParentReadiness = Boolean(options.skipParentReadinessCheck);
+  const parentCtx =
+    options.parentContext ??
+    (await captureParentRepoLandContextAsync(options.parentPath, {
+      skipParentReadinessCheck: skipParentReadiness,
+    }));
+  if (!parentCtx) {
+    return emptyResult;
+  }
+
+  const {
+    repoRoot,
+    parentBranch,
+    parentHead,
+    parentInProgressOperation,
+    parentDirtyRes,
+    parentDirty,
+    caseInsensitive,
+  } = parentCtx;
+
+  const [worktreeExists, hasBranch] = await Promise.all([
+    options.worktreePath ? pathExistsAsync(options.worktreePath) : Promise.resolve(false),
+    options.worktreeBranch ? branchExistsAsync(repoRoot, options.worktreeBranch) : Promise.resolve(false),
+  ]);
+
+  let worktreeDirty = false;
+  let inProgressOperation: string | null = null;
+  let worktreeHead: string | null = null;
+
+  if (worktreeExists && options.worktreePath) {
+    const [op, porcelain] = await Promise.all([
+      isRepoInProgressOperationAsync(options.worktreePath),
+      getPorcelainStatusAsync(options.worktreePath),
+    ]);
+    inProgressOperation = op;
+    worktreeDirty = porcelain.length > 0;
+    if (inProgressOperation || worktreeDirty) {
+      const parentCanLandCleanly = skipParentReadiness
+        ? false
+        : await evaluateParentCanLandCleanlyAsync({
+            repoRoot,
+            parentHead,
+            parentInProgressOperation,
+            parentDirtyRes,
+            caseInsensitive,
+            worktreePath: options.worktreePath,
+            worktreeExists,
+            worktreeDirty,
+            inProgressOperation,
+            baseCommit: options.baseCommit,
+          });
+      return {
+        repoRoot,
+        worktreeExists,
+        branchExists: hasBranch,
+        worktreeDirty,
+        inProgressOperation,
+        parentDirty,
+        parentInProgressOperation,
+        parentCanLandCleanly,
+        alreadyMerged: false,
+        noChanges: false,
+        worktreeMissingAndBranchGone: false,
+        reason: null,
+        targetBranch: parentBranch ?? options.baseBranch ?? null,
+        commitHash: parentHead,
+      };
+    }
+    worktreeHead =
+      (await getHeadCommitAsync(options.worktreePath)) ??
+      (hasBranch && options.worktreeBranch
+        ? await resolveRefCommitAsync(repoRoot, `refs/heads/${options.worktreeBranch}`)
+        : null);
+  } else if (hasBranch && options.worktreeBranch) {
+    worktreeHead = await resolveRefCommitAsync(repoRoot, `refs/heads/${options.worktreeBranch}`);
+  } else {
+    return {
+      repoRoot,
+      worktreeExists: false,
+      branchExists: false,
+      worktreeDirty: false,
+      inProgressOperation: null,
+      parentDirty,
+      parentInProgressOperation,
+      parentCanLandCleanly: true,
+      alreadyMerged: false,
+      noChanges: false,
+      worktreeMissingAndBranchGone: true,
+      reason: "worktree_removed",
+      targetBranch: parentBranch ?? options.baseBranch ?? null,
+      commitHash: parentHead,
+    };
+  }
+
+  if (!worktreeHead) {
+    return {
+      repoRoot,
+      worktreeExists,
+      branchExists: hasBranch,
+      worktreeDirty: false,
+      inProgressOperation: null,
+      parentDirty,
+      parentInProgressOperation,
+      parentCanLandCleanly: false,
+      alreadyMerged: false,
+      noChanges: false,
+      worktreeMissingAndBranchGone: false,
+      reason: null,
+      targetBranch: parentBranch ?? options.baseBranch ?? null,
+      commitHash: parentHead,
+    };
+  }
+
+  const [baseCommitResolved, hasBaseBranch] = await Promise.all([
+    options.baseCommit ? resolveRefCommitAsync(repoRoot, options.baseCommit) : Promise.resolve(null),
+    options.baseBranch ? branchExistsAsync(repoRoot, options.baseBranch) : Promise.resolve(false),
+  ]);
+  const [isAtOrBehindBaseCommit, baseBranchHead] = await Promise.all([
+    baseCommitResolved
+      ? isCommitAncestorAsync(repoRoot, worktreeHead, baseCommitResolved)
+      : Promise.resolve(false),
+    hasBaseBranch && options.baseBranch
+      ? resolveRefCommitAsync(repoRoot, `refs/heads/${options.baseBranch}`)
+      : Promise.resolve(null),
+  ]);
+
+  if (isAtOrBehindBaseCommit) {
+    return {
+      repoRoot,
+      worktreeExists,
+      branchExists: hasBranch,
+      worktreeDirty: false,
+      inProgressOperation: null,
+      parentDirty,
+      parentInProgressOperation,
+      parentCanLandCleanly: true,
+      alreadyMerged: false,
+      noChanges: true,
+      worktreeMissingAndBranchGone: false,
+      reason: "no_changes",
+      targetBranch: parentBranch ?? options.baseBranch ?? null,
+      commitHash: parentHead ?? baseBranchHead ?? baseCommitResolved,
+    };
+  }
+
+  if (
+    parentHead &&
+    (await isBranchIncorporatedIntoTargetAsync(repoRoot, worktreeHead, parentHead, baseCommitResolved, {
+      skipPatchIdCheck: options.skipPatchIdCheck,
+    }))
+  ) {
+    return {
+      repoRoot,
+      worktreeExists,
+      branchExists: hasBranch,
+      worktreeDirty: false,
+      inProgressOperation: null,
+      parentDirty,
+      parentInProgressOperation,
+      parentCanLandCleanly: true,
+      alreadyMerged: true,
+      noChanges: false,
+      worktreeMissingAndBranchGone: false,
+      reason: "merged_into_parent",
+      targetBranch: parentBranch ?? options.baseBranch ?? null,
+      commitHash: parentHead,
+    };
+  }
+
+  if (
+    baseBranchHead &&
+    baseBranchHead !== parentHead &&
+    !(parentHead && (await isCommitAncestorAsync(repoRoot, baseBranchHead, parentHead))) &&
+    (await isBranchIncorporatedIntoTargetAsync(
+      repoRoot,
+      worktreeHead,
+      baseBranchHead,
+      baseCommitResolved,
+      { skipPatchIdCheck: options.skipPatchIdCheck },
+    ))
+  ) {
+    return {
+      repoRoot,
+      worktreeExists,
+      branchExists: hasBranch,
+      worktreeDirty: false,
+      inProgressOperation: null,
+      parentDirty,
+      parentInProgressOperation,
+      parentCanLandCleanly: true,
+      alreadyMerged: true,
+      noChanges: false,
+      worktreeMissingAndBranchGone: false,
+      reason: "merged_into_base",
+      targetBranch: options.baseBranch ?? null,
+      commitHash: baseBranchHead,
+    };
+  }
+
+  const parentCanLandCleanly = skipParentReadiness
+    ? false
+    : await evaluateParentCanLandCleanlyAsync({
+        repoRoot,
+        parentHead,
+        parentInProgressOperation,
+        parentDirtyRes,
+        caseInsensitive,
+        worktreePath: options.worktreePath,
+        worktreeExists,
+        worktreeDirty: false,
+        inProgressOperation: null,
+        baseCommit: options.baseCommit,
+      });
+
+  return {
+    repoRoot,
+    worktreeExists,
+    branchExists: hasBranch,
+    worktreeDirty: false,
+    inProgressOperation: null,
+    parentDirty,
+    parentInProgressOperation,
+    parentCanLandCleanly,
+    alreadyMerged: false,
+    noChanges: false,
+    worktreeMissingAndBranchGone: false,
+    reason: null,
+    targetBranch: parentBranch ?? options.baseBranch ?? null,
+    commitHash: parentHead,
+  };
+}
+
+async function isProtectedDefaultBranchAsync(
+  repoRoot: string,
+  branchName: string | null,
+): Promise<boolean> {
+  if (!branchName) return true;
+  if (branchName === "main" || branchName === "master") return true;
+  const originHead = await runGitAsync(repoRoot, [
+    "symbolic-ref",
+    "--short",
+    "refs/remotes/origin/HEAD",
+  ]);
+  if (originHead.ok) {
+    const ref = originHead.stdout.trim();
+    const defaultName = ref.startsWith("origin/") ? ref.slice("origin/".length) : ref;
+    if (defaultName && branchName === defaultName) {
+      return true;
+    }
+  }
+  return false;
+}
+
+async function computeFeatureBranchNameAsync(
+  repoRoot: string,
+  taskTitle: string,
+  taskNumber: number,
+  taskId: string,
+): Promise<string> {
+  const fallback = `task-${taskNumber > 0 ? taskNumber : taskId.slice(0, 6)}`;
+  const slug = slugifyForBranch(taskTitle, fallback);
+  const baseName = `conductor/${slug}`;
+  if (!(await branchExistsAsync(repoRoot, baseName))) {
+    return baseName;
+  }
+  for (let i = 2; i < 100; i += 1) {
+    const candidate = `${baseName}-${i}`;
+    if (!(await branchExistsAsync(repoRoot, candidate))) {
+      return candidate;
+    }
+  }
+  return `${baseName}-${taskId.slice(0, 6)}`;
+}
+
+async function countCommitsAheadAsync(
+  dir: string,
+  baseRef: string | null | undefined,
+): Promise<number> {
+  if (!baseRef) return 0;
+  const res = await runGitAsync(dir, ["rev-list", "--count", `${baseRef}..HEAD`]);
+  if (!res.ok) return 0;
+  const parsed = Number.parseInt(res.stdout.trim(), 10);
+  return Number.isFinite(parsed) ? parsed : 0;
+}
+
+export async function inspectTaskWorktreeAsync(options: {
+  parentPath: string | null;
+  worktreePath: string | null | undefined;
+  worktreeBranch: string | null | undefined;
+  baseCommit: string | null | undefined;
+  taskTitle: string;
+  taskNumber: number;
+  taskId: string;
+  effectiveMode: IntegrationMode;
+}): Promise<TaskWorktreeStatus> {
+  const hasWorktree = Boolean(options.worktreePath && options.worktreeBranch);
+  const [worktreeExists, repoRoot] = await Promise.all([
+    options.worktreePath ? pathExistsAsync(options.worktreePath) : Promise.resolve(false),
+    options.parentPath ? getRepoRootAsync(options.parentPath) : Promise.resolve(null),
+  ]);
+  const [parentBranch, parentPorcelain] = repoRoot
+    ? await Promise.all([getCurrentBranchAsync(repoRoot), getPorcelainStatusAsync(repoRoot)])
+    : [null, [] as string[]];
+  const parentDirty = parentPorcelain.length > 0;
+  const ghAvailable = Boolean(resolveGhExecutable());
+
+  let suggestedTargetBranch: string | null = null;
+  if (options.effectiveMode === "per-task-pr") {
+    suggestedTargetBranch = options.worktreeBranch ?? null;
+  } else if (options.effectiveMode === "direct") {
+    suggestedTargetBranch = parentBranch;
+  } else if (repoRoot) {
+    if (await isProtectedDefaultBranchAsync(repoRoot, parentBranch)) {
+      suggestedTargetBranch = await computeFeatureBranchNameAsync(
+        repoRoot,
+        options.taskTitle,
+        options.taskNumber,
+        options.taskId,
+      );
+    } else {
+      suggestedTargetBranch = parentBranch;
+    }
+  }
+
+  if (!worktreeExists || !options.worktreePath) {
+    return {
+      hasWorktree,
+      worktreeExists: false,
+      worktreePath: options.worktreePath ?? null,
+      worktreeBranch: options.worktreeBranch ?? null,
+      parentBranch,
+      parentDirty,
+      worktreeDirty: false,
+      changedFilesCount: 0,
+      aheadCommits: 0,
+      diffSummary: null,
+      effectiveMode: options.effectiveMode,
+      suggestedTargetBranch,
+      ghAvailable,
+    };
+  }
+
+  const [statusLines, fallbackParentHead] = await Promise.all([
+    getPorcelainStatusAsync(options.worktreePath),
+    options.baseCommit || !repoRoot ? Promise.resolve(null) : getHeadCommitAsync(repoRoot),
+  ]);
+  const worktreeDirty = statusLines.length > 0;
+  const baseRef = options.baseCommit || fallbackParentHead;
+  const aheadCommits = await countCommitsAheadAsync(options.worktreePath, baseRef);
+
+  const summaryParts: string[] = [];
+  if (aheadCommits > 0 && baseRef) {
+    const logRes = await runGitAsync(options.worktreePath, ["log", "--oneline", `${baseRef}..HEAD`]);
+    if (logRes.ok && logRes.stdout.trim()) {
+      summaryParts.push(`Commits (${aheadCommits}):\n${logRes.stdout.trim()}`);
+    }
+  }
+  if (worktreeDirty) {
+    summaryParts.push(`Uncommitted (${statusLines.length}):\n${statusLines.join("\n")}`);
+  }
+  if (summaryParts.length === 0) {
+    summaryParts.push("(no changes yet)");
+  }
+
+  return {
+    hasWorktree,
+    worktreeExists: true,
+    worktreePath: options.worktreePath,
+    worktreeBranch: options.worktreeBranch ?? null,
+    parentBranch,
+    parentDirty,
+    worktreeDirty,
+    changedFilesCount: statusLines.length,
+    aheadCommits,
+    diffSummary: summaryParts.join("\n\n"),
+    effectiveMode: options.effectiveMode,
+    suggestedTargetBranch,
+    ghAvailable,
   };
 }

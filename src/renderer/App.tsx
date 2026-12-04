@@ -50,6 +50,7 @@ import { UnifiedChat, type ChatJumpRequest } from "./components/UnifiedChat.js";
 import { UnifiedRightPane } from "./components/UnifiedRightPane.js";
 import { useDragResize } from "./hooks/useDragResize.js";
 import {
+  stabilizeTaskWorktreeMappings,
   useStableProjectRecentMdFiles,
   useStableQuestions,
 } from "./hooks/useRightPaneStabilizers.js";
@@ -575,6 +576,13 @@ export const App: React.FC = () => {
     })();
   }, [snapshot]);
 
+  const stableWorktreeTasksRef = useRef<readonly AgentTask[]>(EMPTY_APP_TASKS);
+  const stableWorktreeTasks = stabilizeTaskWorktreeMappings(
+    stableWorktreeTasksRef.current,
+    snapshot?.tasks ?? EMPTY_APP_TASKS,
+  );
+  stableWorktreeTasksRef.current = stableWorktreeTasks;
+
   // Reconcile unified right-pane workspace state with live browser/markdown/image tabs & projects
   useEffect(() => {
     if (!snapshot) return;
@@ -598,7 +606,7 @@ export const App: React.FC = () => {
         codeTabs,
         terminalTabs,
         projects: snapshot.projects,
-        tasks: snapshot.tasks,
+        tasks: stableWorktreeTasks,
         pendingMarkdownPaths: pendingRestoreMdPathsRef.current,
       });
 
@@ -621,7 +629,7 @@ export const App: React.FC = () => {
   }, [
     snapshot?.browserTabs,
     snapshot?.projects,
-    snapshot?.tasks,
+    stableWorktreeTasks,
     mdTabs,
     imageTabs,
     codeTabs,

@@ -1,5 +1,6 @@
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import fs from "node:fs";
+import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import {
@@ -656,6 +657,86 @@ export function getGitBranchFast(dir: string): string | null {
   }
 }
 
+export function getGitBranchAsync(dir: string): Promise<string | null> {
+  return new Promise((resolve) => {
+    execFile(
+      resolveGitExecutable(),
+      ["-C", dir, "rev-parse", "--abbrev-ref", "HEAD"],
+      {
+        encoding: "utf8",
+        timeout: 3000,
+        env: enrichedEnvironment({ GIT_TERMINAL_PROMPT: "0" }),
+        windowsHide: true,
+      },
+      (err, stdout) => {
+        if (err) {
+          resolve(null);
+          return;
+        }
+        const out = typeof stdout === "string" ? stdout.trim() : "";
+        resolve(out || null);
+      },
+    );
+  });
+}
+
+/**
+ * Non-blocking, subprocess-free lookup of a Git repository's checked-out branch
+ * using `fs.promises` to read `.git/HEAD` (including linked worktree `.git` gitdir files).
+ * Falls back to `getGitBranchAsync()` if reading fails unexpectedly.
+ */
+export async function getGitBranchFastAsync(dir: string): Promise<string | null> {
+  try {
+    let current = path.resolve(dir);
+    for (let depth = 0; depth < 16; depth += 1) {
+      const dotGit = path.join(current, ".git");
+      let stat: fs.Stats | null = null;
+      try {
+        stat = await fsp.stat(dotGit);
+      } catch {
+        stat = null;
+      }
+      if (stat) {
+        let gitDir: string | null = null;
+        if (stat.isDirectory()) {
+          gitDir = dotGit;
+        } else if (stat.isFile()) {
+          const content = (await fsp.readFile(dotGit, "utf8")).trim();
+          const match = /^gitdir:\s*(.+)$/i.exec(content);
+          if (match?.[1]) {
+            gitDir = path.resolve(current, match[1].trim());
+          }
+        }
+        if (gitDir) {
+          const headFile = path.join(gitDir, "HEAD");
+          try {
+            const head = (await fsp.readFile(headFile, "utf8")).trim();
+            if (head.startsWith("ref:")) {
+              const ref = head.slice("ref:".length).trim();
+              if (ref.startsWith("refs/heads/")) {
+                return ref.slice("refs/heads/".length) || null;
+              }
+              return ref || null;
+            }
+            if (head.length > 0) {
+              return "HEAD";
+            }
+          } catch {
+            // HEAD missing or unreadable
+          }
+        }
+        return null;
+      }
+      const parent = path.dirname(current);
+      if (parent === current) break;
+      current = parent;
+    }
+    return null;
+  } catch {
+    return getGitBranchAsync(dir);
+  }
+}
+
 export function getGitStatusSummary(dir: string): string | null {
   try {
     const out = execFileSync(resolveGitExecutable(), ["-C", dir, "status", "--short"], {
@@ -669,6 +750,29 @@ export function getGitStatusSummary(dir: string): string | null {
   } catch {
     return null;
   }
+}
+
+export function getGitStatusSummaryAsync(dir: string): Promise<string | null> {
+  return new Promise((resolve) => {
+    execFile(
+      resolveGitExecutable(),
+      ["-C", dir, "status", "--short"],
+      {
+        encoding: "utf8",
+        timeout: 3000,
+        env: enrichedEnvironment({ GIT_TERMINAL_PROMPT: "0" }),
+        windowsHide: true,
+      },
+      (err, stdout) => {
+        if (err) {
+          resolve(null);
+          return;
+        }
+        const out = typeof stdout === "string" ? stdout.trim() : "";
+        resolve(out || "(clean working tree)");
+      },
+    );
+  });
 }
 
 export function normalizeUrl(raw: string): string {

@@ -56,6 +56,7 @@ const STATE_LOCK_POLL_MS = 10;
 const STATE_LOCK_STALE_MS = 10_000;
 const ARCHIVED_SUBAGENT_PREVIEW_MAX_CHARS = 200;
 const ARCHIVED_TASK_PROMPT_INLINE_MAX_CHARS = 512;
+const ARCHIVED_TASK_OUTPUT_INLINE_MAX_CHARS = 512;
 
 function isCompletedTaskStatus(status: AgentTask["status"]): boolean {
   return status === "done";
@@ -79,6 +80,18 @@ function hasHeavyCompletedTaskDetails(task: AgentTask): boolean {
   if (
     typeof task.lastWorkerPrompt === "string" &&
     task.lastWorkerPrompt.length > ARCHIVED_TASK_PROMPT_INLINE_MAX_CHARS
+  ) {
+    return true;
+  }
+  if (
+    typeof task.latestOutput === "string" &&
+    task.latestOutput.length > ARCHIVED_TASK_OUTPUT_INLINE_MAX_CHARS
+  ) {
+    return true;
+  }
+  if (
+    typeof task.finalReport === "string" &&
+    task.finalReport.length > ARCHIVED_TASK_OUTPUT_INLINE_MAX_CHARS
   ) {
     return true;
   }
@@ -131,6 +144,18 @@ export function compactCompletedTaskForSnapshot(task: AgentTask): AgentTask {
     ...(archivedActivityCount !== undefined ? { archivedActivityCount } : {}),
     ...(compactSubagents !== undefined ? { subagents: compactSubagents } : {}),
   };
+  if (
+    typeof compacted.latestOutput === "string" &&
+    compacted.latestOutput.length > ARCHIVED_TASK_OUTPUT_INLINE_MAX_CHARS
+  ) {
+    compacted.latestOutput = "";
+  }
+  if (
+    typeof compacted.finalReport === "string" &&
+    compacted.finalReport.length > ARCHIVED_TASK_OUTPUT_INLINE_MAX_CHARS
+  ) {
+    delete compacted.finalReport;
+  }
   delete compacted.progressMessages;
   delete compacted.workerPrompt;
   delete compacted.lastWorkerPrompt;
@@ -758,22 +783,69 @@ export class StateStore {
     return path.join(this.taskArchivesDir, sanitizeTaskArchiveFileName(taskId));
   }
 
-  public saveTaskArchiveSync(task: AgentTask): void {
-    if (!task.id || !hasHeavyCompletedTaskDetails(task)) return;
-    const versionKey = `${task.updatedAt}:${task.activities.length}:${task.progressMessages?.length ?? 0}`;
-    if (this.archivedTaskVersions.get(task.id) === versionKey) return;
-    const archivePath = this.getTaskArchivePath(task.id);
-    const payload: TaskArchivedDetails = {
+  private buildTaskArchivePayload(
+    task: AgentTask,
+    existing: TaskArchivedDetails | null,
+  ): TaskArchivedDetails {
+    const activities =
+      Array.isArray(task.activities) && task.activities.length > 0
+        ? task.activities
+        : existing?.activities ?? [];
+    const progressMessages =
+      Array.isArray(task.progressMessages) && task.progressMessages.length > 0
+        ? task.progressMessages
+        : existing?.progressMessages;
+    const workerPrompt =
+      task.workerPrompt !== undefined ? task.workerPrompt : existing?.workerPrompt;
+    const lastWorkerPrompt =
+      task.lastWorkerPrompt !== undefined ? task.lastWorkerPrompt : existing?.lastWorkerPrompt;
+    const finalReport =
+      typeof task.finalReport === "string" && task.finalReport.length > 0
+        ? task.finalReport
+        : existing?.finalReport !== undefined
+          ? existing.finalReport
+          : task.finalReport;
+    const latestOutput =
+      typeof task.latestOutput === "string" && task.latestOutput.length > 0
+        ? task.latestOutput
+        : existing?.latestOutput;
+    const subagents =
+      Array.isArray(task.subagents) &&
+      task.subagents.some(
+        (sub) =>
+          (Array.isArray(sub.recentActivities) && sub.recentActivities.length > 0) ||
+          (typeof sub.outputPreview === "string" &&
+            sub.outputPreview.length > ARCHIVED_SUBAGENT_PREVIEW_MAX_CHARS),
+      )
+        ? task.subagents
+        : existing?.subagents && existing.subagents.length > 0
+          ? existing.subagents
+          : task.subagents;
+
+    return {
       taskId: task.id,
       updatedAt: task.updatedAt,
-      activities: task.activities,
-      ...(task.progressMessages ? { progressMessages: task.progressMessages } : {}),
-      ...(task.workerPrompt !== undefined ? { workerPrompt: task.workerPrompt } : {}),
-      ...(task.lastWorkerPrompt !== undefined ? { lastWorkerPrompt: task.lastWorkerPrompt } : {}),
-      ...(task.finalReport !== undefined ? { finalReport: task.finalReport } : {}),
-      ...(task.latestOutput ? { latestOutput: task.latestOutput } : {}),
-      ...(task.subagents ? { subagents: task.subagents } : {}),
+      activities,
+      ...(progressMessages && progressMessages.length > 0 ? { progressMessages } : {}),
+      ...(workerPrompt !== undefined ? { workerPrompt } : {}),
+      ...(lastWorkerPrompt !== undefined ? { lastWorkerPrompt } : {}),
+      ...(finalReport !== undefined ? { finalReport } : {}),
+      ...(latestOutput ? { latestOutput } : {}),
+      ...(subagents && subagents.length > 0 ? { subagents } : {}),
     };
+  }
+
+  private computeTaskArchiveVersionKey(task: AgentTask): string {
+    return `${task.updatedAt}:${task.activities.length}:${task.progressMessages?.length ?? 0}:${task.latestOutput?.length ?? 0}:${typeof task.finalReport === "string" ? task.finalReport.length : 0}`;
+  }
+
+  public saveTaskArchiveSync(task: AgentTask): void {
+    if (!task.id || !hasHeavyCompletedTaskDetails(task)) return;
+    const versionKey = this.computeTaskArchiveVersionKey(task);
+    if (this.archivedTaskVersions.get(task.id) === versionKey) return;
+    const archivePath = this.getTaskArchivePath(task.id);
+    const existing = task.hasArchivedDetails ? this.loadTaskArchive(task.id) : null;
+    const payload = this.buildTaskArchivePayload(task, existing);
     try {
       const tmp = `${archivePath}.${process.pid}.${crypto.randomUUID().slice(0, 8)}.tmp`;
       fs.writeFileSync(tmp, JSON.stringify(payload), { encoding: "utf8", mode: 0o600 });
@@ -786,20 +858,38 @@ export class StateStore {
 
   public async saveTaskArchiveAsync(task: AgentTask): Promise<void> {
     if (!task.id || !hasHeavyCompletedTaskDetails(task)) return;
-    const versionKey = `${task.updatedAt}:${task.activities.length}:${task.progressMessages?.length ?? 0}`;
+    const versionKey = this.computeTaskArchiveVersionKey(task);
     if (this.archivedTaskVersions.get(task.id) === versionKey) return;
     const archivePath = this.getTaskArchivePath(task.id);
-    const payload: TaskArchivedDetails = {
-      taskId: task.id,
-      updatedAt: task.updatedAt,
-      activities: task.activities,
-      ...(task.progressMessages ? { progressMessages: task.progressMessages } : {}),
-      ...(task.workerPrompt !== undefined ? { workerPrompt: task.workerPrompt } : {}),
-      ...(task.lastWorkerPrompt !== undefined ? { lastWorkerPrompt: task.lastWorkerPrompt } : {}),
-      ...(task.finalReport !== undefined ? { finalReport: task.finalReport } : {}),
-      ...(task.latestOutput ? { latestOutput: task.latestOutput } : {}),
-      ...(task.subagents ? { subagents: task.subagents } : {}),
-    };
+    let existing: TaskArchivedDetails | null = null;
+    if (task.hasArchivedDetails) {
+      try {
+        const raw = await fsp.readFile(archivePath, "utf8");
+        const parsed = JSON.parse(raw) as Partial<TaskArchivedDetails>;
+        if (parsed && typeof parsed === "object") {
+          existing = {
+            taskId: typeof parsed.taskId === "string" ? parsed.taskId : task.id,
+            updatedAt: typeof parsed.updatedAt === "string" ? parsed.updatedAt : "",
+            activities: Array.isArray(parsed.activities) ? parsed.activities : [],
+            ...(Array.isArray(parsed.progressMessages)
+              ? { progressMessages: parsed.progressMessages }
+              : {}),
+            ...(parsed.workerPrompt !== undefined ? { workerPrompt: parsed.workerPrompt } : {}),
+            ...(parsed.lastWorkerPrompt !== undefined
+              ? { lastWorkerPrompt: parsed.lastWorkerPrompt }
+              : {}),
+            ...(parsed.finalReport !== undefined ? { finalReport: parsed.finalReport } : {}),
+            ...(typeof parsed.latestOutput === "string"
+              ? { latestOutput: parsed.latestOutput }
+              : {}),
+            ...(Array.isArray(parsed.subagents) ? { subagents: parsed.subagents } : {}),
+          };
+        }
+      } catch {
+        existing = null;
+      }
+    }
+    const payload = this.buildTaskArchivePayload(task, existing);
     const tmp = `${archivePath}.${process.pid}.${crypto.randomUUID().slice(0, 8)}.tmp`;
     try {
       await fsp.writeFile(tmp, JSON.stringify(payload), { encoding: "utf8", mode: 0o600 });
@@ -852,9 +942,25 @@ export class StateStore {
     }
     const archive = this.loadTaskArchive(task.id);
     if (!archive) return task;
+    const restoredFinalReport =
+      typeof task.finalReport === "string" && task.finalReport.length > 0
+        ? task.finalReport
+        : archive.finalReport !== undefined
+          ? archive.finalReport
+          : task.finalReport;
+    const restoredLatestOutput =
+      typeof task.latestOutput === "string" && task.latestOutput.length > 0
+        ? task.latestOutput
+        : typeof archive.latestOutput === "string" && archive.latestOutput.length > 0
+          ? archive.latestOutput
+          : typeof restoredFinalReport === "string" && restoredFinalReport.length > 0
+            ? restoredFinalReport
+            : task.latestOutput;
     return {
       ...task,
       activities: task.activities.length > 0 ? task.activities : archive.activities,
+      latestOutput: restoredLatestOutput,
+      ...(restoredFinalReport !== undefined ? { finalReport: restoredFinalReport } : {}),
       ...(task.progressMessages && task.progressMessages.length > 0
         ? {}
         : archive.progressMessages

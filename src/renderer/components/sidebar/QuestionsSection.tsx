@@ -4,7 +4,10 @@ import type { AgentTask, Project } from "../../../shared/types.js";
 import { t, type UiLocale } from "../../../shared/i18n.js";
 import { useDragResize } from "../../hooks/useDragResize.js";
 import {
+  INITIAL_VISIBLE_QUESTIONS,
+  QUESTIONS_PAGE_SIZE,
   filterQuestions,
+  paginateQuestions,
   summarizeQuestions,
   type QuestionItem,
 } from "../../lib/questions.js";
@@ -51,6 +54,9 @@ export const QuestionsSection: React.FC<QuestionsSectionProps> = React.memo(
   }) {
     const [questionsExpanded, setQuestionsExpanded] = useState(defaultQuestionsExpanded);
     const [questionsSearch, setQuestionsSearch] = useState(defaultQuestionsSearch);
+    const [questionsVisibleLimit, setQuestionsVisibleLimit] = useState<number>(
+      INITIAL_VISIBLE_QUESTIONS,
+    );
     const [questionsHeight, setQuestionsHeight] = useState<number | null>(() =>
       loadQuestionsSectionHeight(),
     );
@@ -157,11 +163,32 @@ export const QuestionsSection: React.FC<QuestionsSectionProps> = React.memo(
           : questions,
       [questions, questionsSearch, hasQuestionsQuery, projects, tasks],
     );
+    const { items: visibleQuestions, remainingCount: remainingQuestionsCount } = useMemo(
+      () => paginateQuestions(filteredQuestions, questionsVisibleLimit, hasQuestionsQuery),
+      [filteredQuestions, questionsVisibleLimit, hasQuestionsQuery],
+    );
     const questionsBadgeText = formatCompletedCountBadge(
       filteredQuestions.length,
       questionSummary.totalCount,
       hasQuestionsQuery,
     );
+
+    const handleToggleQuestionsExpanded = useCallback(() => {
+      setQuestionsExpanded((prev) => {
+        if (prev) {
+          setQuestionsVisibleLimit(INITIAL_VISIBLE_QUESTIONS);
+        }
+        return !prev;
+      });
+    }, []);
+
+    const handleLoadMoreQuestions = useCallback(() => {
+      setQuestionsVisibleLimit((prev) => prev + QUESTIONS_PAGE_SIZE);
+    }, []);
+
+    const handleShowAllQuestions = useCallback(() => {
+      setQuestionsVisibleLimit(filteredQuestions.length);
+    }, [filteredQuestions.length]);
 
     return (
       <div
@@ -207,7 +234,7 @@ export const QuestionsSection: React.FC<QuestionsSectionProps> = React.memo(
           type="button"
           aria-expanded={questionsExpanded}
           data-testid="questions-toggle-button"
-          onClick={() => setQuestionsExpanded((v) => !v)}
+          onClick={handleToggleQuestionsExpanded}
           className={`shrink-0 px-3 ${
             questionsExpanded ? "pt-1 pb-2" : "py-2"
           } flex items-center justify-between gap-1.5 text-left hover:bg-zinc-200/40 dark:hover:bg-zinc-800/40 transition-colors cursor-pointer`}
@@ -338,14 +365,43 @@ export const QuestionsSection: React.FC<QuestionsSectionProps> = React.memo(
                 )}
               </div>
             ) : (
-              filteredQuestions.map((item) => (
-                <QuestionCard
-                  key={item.id}
-                  item={item}
-                  locale={locale}
-                  onSelect={onSelectQuestion}
-                />
-              ))
+              <>
+                {visibleQuestions.map((item) => (
+                  <QuestionCard
+                    key={item.id}
+                    item={item}
+                    locale={locale}
+                    onSelect={onSelectQuestion}
+                  />
+                ))}
+                {remainingQuestionsCount > 0 && (
+                  <div
+                    data-testid="questions-pagination-bar"
+                    className="flex items-center justify-center gap-1.5 pt-1"
+                  >
+                    <button
+                      type="button"
+                      data-testid="questions-load-more-btn"
+                      onClick={handleLoadMoreQuestions}
+                      className="flex-1 px-2.5 py-1.5 rounded-md text-[11px] font-medium bg-zinc-200/70 dark:bg-zinc-800/80 hover:bg-zinc-200 dark:hover:bg-zinc-700/80 text-zinc-700 dark:text-zinc-300 transition-colors cursor-pointer"
+                    >
+                      {t(locale, "sidebar.loadMoreCompleted", {
+                        count: remainingQuestionsCount,
+                      })}
+                    </button>
+                    {remainingQuestionsCount > QUESTIONS_PAGE_SIZE && (
+                      <button
+                        type="button"
+                        data-testid="questions-show-all-btn"
+                        onClick={handleShowAllQuestions}
+                        className="px-2 py-1.5 rounded-md text-[10.5px] font-medium text-zinc-500 hover:text-zinc-800 dark:text-zinc-400 dark:hover:text-zinc-200 hover:bg-zinc-200/60 dark:hover:bg-zinc-800/70 transition-colors cursor-pointer shrink-0"
+                      >
+                        {t(locale, "sidebar.showAllCompleted")}
+                      </button>
+                    )}
+                  </div>
+                )}
+              </>
             )}
           </div>
         )}

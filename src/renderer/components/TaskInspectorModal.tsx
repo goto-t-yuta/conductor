@@ -124,9 +124,11 @@ export const TaskInspectorModal: React.FC<TaskInspectorModalProps> = React.memo(
 
     useEffect(() => {
       setHydratedDetail(null);
+      const needsHydration =
+        Boolean(task.hasArchivedDetails) &&
+        (task.activities.length === 0 || (!task.finalReport && !task.latestOutput));
       if (
-        !task.hasArchivedDetails ||
-        task.activities.length > 0 ||
+        !needsHydration ||
         typeof window === "undefined" ||
         !window.conductor?.getTaskDetail
       ) {
@@ -146,7 +148,13 @@ export const TaskInspectorModal: React.FC<TaskInspectorModalProps> = React.memo(
       return () => {
         cancelled = true;
       };
-    }, [task.id, task.hasArchivedDetails, task.activities.length]);
+    }, [
+      task.id,
+      task.hasArchivedDetails,
+      task.activities.length,
+      task.finalReport,
+      task.latestOutput,
+    ]);
 
     useEffect(() => {
       setStatusUpdateError(null);
@@ -293,6 +301,22 @@ export const TaskInspectorModal: React.FC<TaskInspectorModalProps> = React.memo(
       return {
         ...task,
         activities: task.activities.length > 0 ? task.activities : hydratedDetail.activities,
+        latestOutput: task.latestOutput.length > 0 ? task.latestOutput : hydratedDetail.latestOutput,
+        ...(task.finalReport !== undefined
+          ? { finalReport: task.finalReport }
+          : hydratedDetail.finalReport !== undefined
+            ? { finalReport: hydratedDetail.finalReport }
+            : {}),
+        ...(task.workerPrompt !== undefined
+          ? { workerPrompt: task.workerPrompt }
+          : hydratedDetail.workerPrompt !== undefined
+            ? { workerPrompt: hydratedDetail.workerPrompt }
+            : {}),
+        ...(task.lastWorkerPrompt !== undefined
+          ? { lastWorkerPrompt: task.lastWorkerPrompt }
+          : hydratedDetail.lastWorkerPrompt !== undefined
+            ? { lastWorkerPrompt: hydratedDetail.lastWorkerPrompt }
+            : {}),
         progressMessages:
           task.progressMessages && task.progressMessages.length > 0
             ? task.progressMessages

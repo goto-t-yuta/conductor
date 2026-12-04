@@ -208,17 +208,35 @@ function getBrowserStorage(): QuestionsHeightStorageLike | null {
   }
 }
 
+interface ProjectLookupIndex {
+  byId: Map<string, Project>;
+  byLowerName: Map<string, Project>;
+}
+
+function buildProjectLookupIndex(projects: readonly Project[]): ProjectLookupIndex {
+  const byId = new Map<string, Project>();
+  const byLowerName = new Map<string, Project>();
+  for (const project of projects) {
+    byId.set(project.id, project);
+    const lowerName = project.name.trim().toLowerCase();
+    if (lowerName && !byLowerName.has(lowerName)) {
+      byLowerName.set(lowerName, project);
+    }
+  }
+  return { byId, byLowerName };
+}
+
 function findMatchingProjectForTask(
-  projects: readonly Project[],
+  index: ProjectLookupIndex,
   task: AgentTask,
 ): Project | undefined {
   if (task.projectId) {
-    const byId = projects.find((p) => p.id === task.projectId);
+    const byId = index.byId.get(task.projectId);
     if (byId) return byId;
   }
   const normalizedName = task.projectName.trim().toLowerCase();
   if (!normalizedName) return undefined;
-  return projects.find((p) => p.name.trim().toLowerCase() === normalizedName);
+  return index.byLowerName.get(normalizedName);
 }
 
 export function normalizeProjectGroupKey(projectName: string | null | undefined): string {
@@ -283,10 +301,12 @@ export function groupTasksByProject(
   projects: readonly Project[] = [],
   locale: UiLocale = "ja",
 ): TaskProjectGroup[] {
+  if (tasks.length === 0) return [];
+  const projectIndex = buildProjectLookupIndex(projects);
   const groups = new Map<string, TaskProjectGroup>();
 
   for (const task of tasks) {
-    const matchedProject = findMatchingProjectForTask(projects, task);
+    const matchedProject = findMatchingProjectForTask(projectIndex, task);
     const rawName = task.projectName.trim() || matchedProject?.name.trim() || "";
     const groupKey = normalizeProjectGroupKey(rawName);
     const displayName = rawName || t(locale, "sidebar.unassignedProject");
@@ -360,8 +380,10 @@ export function countTasksByProjectGroup(
   projects: readonly Project[] = [],
 ): Map<string, number> {
   const counts = new Map<string, number>();
+  if (tasks.length === 0) return counts;
+  const projectIndex = buildProjectLookupIndex(projects);
   for (const task of tasks) {
-    const matchedProject = findMatchingProjectForTask(projects, task);
+    const matchedProject = findMatchingProjectForTask(projectIndex, task);
     const rawName = task.projectName.trim() || matchedProject?.name.trim() || "";
     const key = normalizeProjectGroupKey(rawName);
     counts.set(key, (counts.get(key) ?? 0) + 1);

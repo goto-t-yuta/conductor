@@ -149,15 +149,20 @@ import {
   type CodexNotification,
 } from "./codex-client.js";
 import {
+  captureParentRepoLandContextAsync,
   createTaskWorktree,
   evaluateWorktreeLandState,
+  evaluateWorktreeLandStateAsync,
   getGitHeadCommit,
   getGitRepoRoot,
+  getGitRepoRootAsync,
   inspectTaskWorktree,
+  inspectTaskWorktreeAsync,
   isValidIntegrationMode,
   landTaskWorktree,
   removeTaskWorktree,
   resolveEffectiveIntegrationMode,
+  type ParentRepoLandContext,
   type WorktreeLandEvaluation,
 } from "./git-worktree.js";
 import {
@@ -197,7 +202,9 @@ import { TailnetConnectionManager } from "./tailnet-manager.js";
 import {
   canonicalDirectory,
   getGitBranchFast,
+  getGitBranchFastAsync,
   getGitStatusSummary,
+  getGitStatusSummaryAsync,
   resolveClaudeExecutable,
   resolveCodexExecutable,
 } from "./shell-env.js";
@@ -551,6 +558,10 @@ export class ConductorController {
   private cachedChatSessionSummaries: ChatSessionSummary[] = [];
   private cachedTasksRef: AgentTask[] | null = null;
   private cachedSnapshotTasks: AgentTask[] = [];
+  private focusReconcileTimer: NodeJS.Timeout | null = null;
+  private focusReconcileInFlight = false;
+  private projectBranchRefreshInFlight: Promise<boolean> | null = null;
+  private readonly repoRootCache = new Map<string, { root: string; expiresAt: number }>();
 
   constructor(options: {
     store: StateStore;
@@ -867,11 +878,16 @@ export class ConductorController {
     this.connectionStatus = "ローカルMCP & エージェント接続中...";
     this.lastErrorBanner = null;
     this.discoverLocalWorkspaceProjects();
-    const reconciledOnStart = this.reconcileAllUnlandedTasks({ allowNoChanges: false });
-    if (reconciledOnStart === 0) {
-      this.broadcastSnapshot();
-    }
-    if (this.tasks.some((t) => t.landStatus === "error" && t.status !== "running")) {
+    this.broadcastSnapshot();
+    if (
+      this.tasks.some(
+        (t) =>
+          t.status !== "running" &&
+          t.status !== "queued" &&
+          !this.hasActiveWorkerForTask(t) &&
+          requiresLandBeforeDone(t),
+      )
+    ) {
       void this.reconcileAllProjectsUnlandedTasks({ retryErroredAutoLand: true });
     }
 
@@ -1240,6 +1256,12 @@ export class ConductorController {
       clearTimeout(this.snapshotTimer);
       this.snapshotTimer = null;
     }
+    if (this.focusReconcileTimer) {
+      clearTimeout(this.focusReconcileTimer);
+      this.focusReconcileTimer = null;
+    }
+    this.focusReconcileInFlight = false;
+    this.repoRootCache.clear();
     const marked = markTasksForAutoResumeOnShutdown(this.tasks, this.pendingAutoResumeTaskIds);
     if (marked.markedTaskIds.length > 0) {
       this.tasks = marked.tasks;
@@ -4220,6 +4242,111 @@ export class ConductorController {
       baseBranch: task.baseBranch,
       baseCommit: task.baseCommit,
     });
+    return this.applyReconcileTaskLandEvaluation(taskId, task, landEval, options);
+  }
+
+  private async reconcileTaskLandStatusInternalAsync(
+    taskId: string,
+    options?: {
+      allowNoChanges?: boolean;
+      allowMissingWorktree?: boolean;
+      persistAndBroadcast?: boolean;
+      parentContext?: ParentRepoLandContext | null;
+      skipPatchIdCheck?: boolean;
+    },
+  ): Promise<{
+    updated: boolean;
+    alreadyLanded: boolean;
+    eval: WorktreeLandEvaluation | null;
+    message: string;
+  }> {
+    const task = this.tasks.find((t) => t.id === taskId);
+    if (!task) {
+      return {
+        updated: false,
+        alreadyLanded: false,
+        eval: null,
+        message: "タスクが見つかりませんでした。",
+      };
+    }
+    if (task.status === "running" || this.hasActiveWorkerForTask(task)) {
+      return {
+        updated: false,
+        alreadyLanded: false,
+        eval: null,
+        message: "ワーカーが実行中のため Land 状態を再確認できません。",
+      };
+    }
+    if (!requiresLandBeforeDone(task)) {
+      return {
+        updated: false,
+        alreadyLanded: true,
+        eval: null,
+        message: "すでに Land 済みまたは Worktree がありません。",
+      };
+    }
+    if (!task.projectPath) {
+      return {
+        updated: false,
+        alreadyLanded: false,
+        eval: null,
+        message: "プロジェクトパスが未設定のため Git 状態を確認できません。",
+      };
+    }
+
+    const landEval = await evaluateWorktreeLandStateAsync({
+      parentPath: task.projectPath,
+      worktreePath: task.worktreePath,
+      worktreeBranch: task.worktreeBranch,
+      baseBranch: task.baseBranch,
+      baseCommit: task.baseCommit,
+      parentContext: options?.parentContext,
+      skipPatchIdCheck: options?.skipPatchIdCheck,
+    });
+    if (this.isShuttingDown) {
+      return {
+        updated: false,
+        alreadyLanded: false,
+        eval: landEval,
+        message: "シャットダウン中のため中断しました。",
+      };
+    }
+    // Re-check latest task state after awaiting async git inspection
+    const latestTask = this.tasks.find((t) => t.id === taskId);
+    if (!latestTask || latestTask.status === "running" || this.hasActiveWorkerForTask(latestTask)) {
+      return {
+        updated: false,
+        alreadyLanded: false,
+        eval: landEval,
+        message: "ワーカーが実行中のため Land 状態を再確認できません。",
+      };
+    }
+    if (!requiresLandBeforeDone(latestTask)) {
+      return {
+        updated: false,
+        alreadyLanded: true,
+        eval: landEval,
+        message: "すでに Land 済みまたは Worktree がありません。",
+      };
+    }
+    return this.applyReconcileTaskLandEvaluation(taskId, latestTask, landEval, options);
+  }
+
+  private applyReconcileTaskLandEvaluation(
+    taskId: string,
+    task: AgentTask,
+    landEval: WorktreeLandEvaluation,
+    options?: {
+      allowNoChanges?: boolean;
+      allowMissingWorktree?: boolean;
+      persistAndBroadcast?: boolean;
+    },
+  ): {
+    updated: boolean;
+    alreadyLanded: boolean;
+    eval: WorktreeLandEvaluation | null;
+    message: string;
+  } {
     if (!landEval.repoRoot) {
       return {
         updated: false,
@@ -4330,7 +4457,29 @@ export class ConductorController {
   }
 
   private resolveRepoLockKey(projectPath: string): string {
-    return getGitRepoRoot(projectPath) ?? canonicalDirectory(projectPath) ?? path.resolve(projectPath);
+    const nowMs = this.now();
+    const cached = this.repoRootCache.get(projectPath);
+    if (cached && cached.expiresAt > nowMs) {
+      return cached.root;
+    }
+    const resolved =
+      getGitRepoRoot(projectPath) ?? canonicalDirectory(projectPath) ?? path.resolve(projectPath);
+    this.repoRootCache.set(projectPath, { root: resolved, expiresAt: nowMs + 30_000 });
+    return resolved;
+  }
+
+  private async resolveRepoLockKeyAsync(projectPath: string): Promise<string> {
+    const nowMs = this.now();
+    const cached = this.repoRootCache.get(projectPath);
+    if (cached && cached.expiresAt > nowMs) {
+      return cached.root;
+    }
+    const resolved =
+      (await getGitRepoRootAsync(projectPath)) ??
+      canonicalDirectory(projectPath) ??
+      path.resolve(projectPath);
+    this.repoRootCache.set(projectPath, { root: resolved, expiresAt: nowMs + 30_000 });
+    return resolved;
   }
 
   private resolveWorktreeTargetRoot(projectPath: string | null | undefined): string | null {
@@ -4437,6 +4586,7 @@ export class ConductorController {
       allowUnlanded?: boolean;
       persistAndBroadcast?: boolean;
       holdLockAlready?: boolean;
+      preEval?: WorktreeLandEvaluation | null;
       triggerSource: "done_guard" | "sync_land" | "sibling_land" | "background_reconcile";
     },
   ): {
@@ -4472,13 +4622,15 @@ export class ConductorController {
       return { attempted: false, landed: false, result: null };
     }
 
-    const preEval = evaluateWorktreeLandState({
-      parentPath: task.projectPath,
-      worktreePath: task.worktreePath,
-      worktreeBranch: task.worktreeBranch,
-      baseBranch: task.baseBranch,
-      baseCommit: task.baseCommit,
-    });
+    const preEval =
+      options.preEval ??
+      evaluateWorktreeLandState({
+        parentPath: task.projectPath,
+        worktreePath: task.worktreePath,
+        worktreeBranch: task.worktreeBranch,
+        baseBranch: task.baseBranch,
+        baseCommit: task.baseCommit,
+      });
     if (!preEval.repoRoot || !preEval.parentCanLandCleanly) {
       return { attempted: false, landed: false, result: null };
     }
@@ -4631,7 +4783,7 @@ export class ConductorController {
 
   public syncTaskLandStatus(
     taskId: string,
-    options?: SyncTaskLandStatusOptions,
+    options?: SyncTaskLandStatusOptions & { skipSiblingCascade?: boolean },
   ): SyncTaskLandStatusResult {
     const task = this.tasks.find((t) => t.id === taskId);
     if (!task) {
@@ -4691,7 +4843,7 @@ export class ConductorController {
       });
       const afterRetry = this.tasks.find((t) => t.id === taskId) ?? latest;
       if (retry.landed) {
-        if (afterRetry.projectPath) {
+        if (!options?.skipSiblingCascade && afterRetry.projectPath) {
           void this.reconcileProjectUnlandedTasks(afterRetry.projectPath, {
             excludeTaskId: taskId,
             retryErroredAutoLand: true,
@@ -4765,6 +4917,7 @@ export class ConductorController {
       allowNoChangesForErrored?: boolean;
       allowUnlandedRetry?: boolean;
       forceRetryAutoLand?: boolean;
+      skipPatchIdCheck?: boolean;
     },
   ): Promise<{
     reconciledCount: number;
@@ -4774,8 +4927,8 @@ export class ConductorController {
     if (this.isShuttingDown || !projectPath) {
       return { reconciledCount: 0, retriedLandCount: 0, updatedTaskIds: [] };
     }
-    const targetRepoKey = this.resolveRepoLockKey(projectPath);
-    if (this.activeProjectReconcileRepos.has(targetRepoKey)) {
+    const targetRepoKey = await this.resolveRepoLockKeyAsync(projectPath);
+    if (this.isShuttingDown || this.activeProjectReconcileRepos.has(targetRepoKey)) {
       return { reconciledCount: 0, retriedLandCount: 0, updatedTaskIds: [] };
     }
 
@@ -4785,32 +4938,52 @@ export class ConductorController {
     const updatedTaskIds: string[] = [];
 
     try {
-      const candidates = [...this.tasks]
-        .filter((t) => {
-          if (t.id === options?.excludeTaskId) return false;
-          if (!t.projectPath) return false;
-          if (
-            t.status === "running" ||
-            t.status === "queued" ||
-            this.hasActiveWorkerForTask(t) ||
-            !requiresLandBeforeDone(t) ||
-            t.landStatus === "landing"
-          ) {
-            return false;
-          }
-          return this.resolveRepoLockKey(t.projectPath) === targetRepoKey;
-        })
-        .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+      const prelimCandidates = [...this.tasks].filter((t) => {
+        if (t.id === options?.excludeTaskId) return false;
+        if (!t.projectPath) return false;
+        if (
+          t.status === "running" ||
+          t.status === "queued" ||
+          this.hasActiveWorkerForTask(t) ||
+          !requiresLandBeforeDone(t) ||
+          t.landStatus === "landing"
+        ) {
+          return false;
+        }
+        return true;
+      });
 
-      const retryCandidates: AgentTask[] = [];
+      const candidates: AgentTask[] = [];
+      for (const t of prelimCandidates) {
+        if (this.isShuttingDown) break;
+        if (t.projectPath && (await this.resolveRepoLockKeyAsync(t.projectPath)) === targetRepoKey) {
+          candidates.push(t);
+        }
+      }
+      candidates.sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+
+      if (candidates.length === 0 || this.isShuttingDown) {
+        return { reconciledCount: 0, retriedLandCount: 0, updatedTaskIds: [] };
+      }
+
+      // Capture the parent repo Git state ONCE asynchronously and share it across all
+      // candidate tasks in this repository (avoids N redundant `git status -uall -z` calls).
+      let parentContext = await captureParentRepoLandContextAsync(projectPath);
+      if (!parentContext || this.isShuttingDown) {
+        return { reconciledCount: 0, retriedLandCount: 0, updatedTaskIds: [] };
+      }
+
+      const retryCandidates: Array<{ task: AgentTask; evalResult: WorktreeLandEvaluation | null }> = [];
 
       for (const task of candidates) {
         if (this.isShuttingDown) break;
-        const outcome = this.reconcileTaskLandStatusInternal(task.id, {
+        const outcome = await this.reconcileTaskLandStatusInternalAsync(task.id, {
           allowNoChanges:
             task.landStatus === "error" && options?.allowNoChangesForErrored !== false,
           allowMissingWorktree: true,
           persistAndBroadcast: false,
+          parentContext,
+          skipPatchIdCheck: options?.skipPatchIdCheck,
         });
         if (outcome.updated) {
           reconciledCount += 1;
@@ -4822,9 +4995,11 @@ export class ConductorController {
           latest &&
           latest.status !== "done" &&
           (latest.landStatus === "error" ||
-            (options?.allowUnlandedRetry === true && latest.landStatus === "unlanded"))
+            (options?.allowUnlandedRetry === true && latest.landStatus === "unlanded")) &&
+          // Only queue for retry if the parent repo can actually accept this task cleanly
+          outcome.eval?.parentCanLandCleanly === true
         ) {
-          retryCandidates.push(latest);
+          retryCandidates.push({ task: latest, evalResult: outcome.eval });
         }
       }
 
@@ -4834,9 +5009,10 @@ export class ConductorController {
 
       if (shouldRetry && retryCandidates.length > 0 && !this.isShuttingDown) {
         await this.withRepoLandLock(targetRepoKey, async () => {
+          let parentMutatedByRetry = false;
           for (const candidate of retryCandidates) {
             if (this.isShuttingDown) break;
-            const latest = this.tasks.find((t) => t.id === candidate.id);
+            const latest = this.tasks.find((t) => t.id === candidate.task.id);
             if (
               !latest ||
               latest.status === "running" ||
@@ -4846,25 +5022,38 @@ export class ConductorController {
             ) {
               continue;
             }
-            const recheck = this.reconcileTaskLandStatusInternal(latest.id, {
-              allowNoChanges: latest.landStatus === "error",
-              allowMissingWorktree: true,
-              persistAndBroadcast: false,
-            });
-            if (recheck.updated) {
-              reconciledCount += 1;
-              updatedTaskIds.push(latest.id);
-              continue;
+            let preEval = candidate.evalResult;
+            if (parentMutatedByRetry) {
+              parentContext = await captureParentRepoLandContextAsync(projectPath);
+              if (!parentContext || this.isShuttingDown) break;
+              const recheck = await this.reconcileTaskLandStatusInternalAsync(latest.id, {
+                allowNoChanges: latest.landStatus === "error",
+                allowMissingWorktree: true,
+                persistAndBroadcast: false,
+                parentContext,
+                skipPatchIdCheck: options?.skipPatchIdCheck,
+              });
+              if (recheck.updated) {
+                reconciledCount += 1;
+                updatedTaskIds.push(latest.id);
+                continue;
+              }
+              preEval = recheck.eval;
+              if (!preEval?.parentCanLandCleanly) {
+                continue;
+              }
             }
             const retry = this.tryRetryErroredTaskLandSync(latest.id, {
               allowUnlanded: options?.allowUnlandedRetry === true,
               persistAndBroadcast: false,
               holdLockAlready: true,
+              preEval,
               triggerSource: "sibling_land",
             });
             if (retry.landed) {
               retriedLandCount += 1;
               updatedTaskIds.push(latest.id);
+              parentMutatedByRetry = true;
             } else if (retry.attempted && retry.result?.action === "conflict") {
               updatedTaskIds.push(latest.id);
             }
@@ -4887,6 +5076,7 @@ export class ConductorController {
     retryErroredAutoLand?: boolean;
     allowUnlandedRetry?: boolean;
     forceRetryAutoLand?: boolean;
+    skipPatchIdCheck?: boolean;
   }): Promise<{
     reconciledCount: number;
     retriedLandCount: number;
@@ -4897,7 +5087,8 @@ export class ConductorController {
     }
     const seenRepoKeys = new Set<string>();
     const projectPaths: string[] = [];
-    for (const task of this.tasks) {
+    for (const task of [...this.tasks]) {
+      if (this.isShuttingDown) break;
       if (
         !task.projectPath ||
         task.status === "running" ||
@@ -4907,7 +5098,7 @@ export class ConductorController {
       ) {
         continue;
       }
-      const key = this.resolveRepoLockKey(task.projectPath);
+      const key = await this.resolveRepoLockKeyAsync(task.projectPath);
       if (!seenRepoKeys.has(key)) {
         seenRepoKeys.add(key);
         projectPaths.push(task.projectPath);
@@ -4924,6 +5115,7 @@ export class ConductorController {
         retryErroredAutoLand: options?.retryErroredAutoLand,
         allowUnlandedRetry: options?.allowUnlandedRetry,
         forceRetryAutoLand: options?.forceRetryAutoLand,
+        skipPatchIdCheck: options?.skipPatchIdCheck,
       });
       reconciledCount += res.reconciledCount;
       retriedLandCount += res.retriedLandCount;
@@ -4936,7 +5128,7 @@ export class ConductorController {
   public refreshProjectBranches(options?: { force?: boolean }): boolean {
     if (this.isShuttingDown || this.projects.length === 0) return false;
     const nowMs = this.now();
-    if (!options?.force && nowMs - this.lastProjectBranchRefreshAtMs < 3_000) {
+    if (!options?.force && nowMs - this.lastProjectBranchRefreshAtMs < 10_000) {
       return false;
     }
     this.lastProjectBranchRefreshAtMs = nowMs;
@@ -4958,11 +5150,74 @@ export class ConductorController {
     return changed;
   }
 
+  public refreshProjectBranchesAsync(options?: { force?: boolean }): Promise<boolean> {
+    if (this.isShuttingDown || this.projects.length === 0) {
+      return Promise.resolve(false);
+    }
+    if (this.projectBranchRefreshInFlight) {
+      return this.projectBranchRefreshInFlight;
+    }
+    const nowMs = this.now();
+    if (!options?.force && nowMs - this.lastProjectBranchRefreshAtMs < 10_000) {
+      return Promise.resolve(false);
+    }
+    this.lastProjectBranchRefreshAtMs = nowMs;
+
+    const snapshotProjects = this.projects;
+    const run = (async () => {
+      const updates = new Map<string, string | null>();
+      await Promise.all(
+        snapshotProjects.map(async (p) => {
+          if (!p.path) return;
+          try {
+            const latestBranch = await getGitBranchFastAsync(p.path);
+            if (latestBranch !== p.gitBranch) {
+              updates.set(p.id, latestBranch);
+            }
+          } catch {
+            // ignore inaccessible directory
+          }
+        }),
+      );
+      if (this.isShuttingDown || updates.size === 0) {
+        return false;
+      }
+      let changed = false;
+      const nextProjects = this.projects.map((p) => {
+        if (!updates.has(p.id)) return p;
+        const latestBranch = updates.get(p.id) ?? null;
+        if (latestBranch !== p.gitBranch) {
+          changed = true;
+          return { ...p, gitBranch: latestBranch };
+        }
+        return p;
+      });
+      if (changed) {
+        this.projects = nextProjects;
+        this.schedulePersist();
+        this.scheduleBroadcast();
+      }
+      return changed;
+    })().finally(() => {
+      if (this.projectBranchRefreshInFlight === run) {
+        this.projectBranchRefreshInFlight = null;
+      }
+    });
+
+    this.projectBranchRefreshInFlight = run;
+    return run;
+  }
+
   public reconcileStaleTasksOnFocus(): void {
     if (this.isShuttingDown) return;
-    this.refreshProjectBranches();
+    // Non-blocking async branch refresh so returning focus to Conductor never stalls the UI
+    void this.refreshProjectBranchesAsync();
+
+    if (this.focusReconcileInFlight || this.focusReconcileTimer) {
+      return;
+    }
     const nowMs = this.now();
-    if (nowMs - this.lastFocusReconcileAtMs < 5_000) {
+    if (nowMs - this.lastFocusReconcileAtMs < 15_000) {
       return;
     }
     const hasCandidate = this.tasks.some(
@@ -4975,8 +5230,26 @@ export class ConductorController {
     if (!hasCandidate) {
       return;
     }
-    this.lastFocusReconcileAtMs = nowMs;
-    void this.reconcileAllProjectsUnlandedTasks({ retryErroredAutoLand: true });
+
+    // Defer slightly so macOS/Electron window activation & paint complete immediately without contention
+    this.focusReconcileTimer = setTimeout(() => {
+      this.focusReconcileTimer = null;
+      if (this.isShuttingDown || this.focusReconcileInFlight) return;
+      this.focusReconcileInFlight = true;
+      this.lastFocusReconcileAtMs = this.now();
+      void this.reconcileAllProjectsUnlandedTasks({
+        retryErroredAutoLand: true,
+        skipPatchIdCheck: true,
+      })
+        .catch(() => {
+          // non-fatal background focus reconciliation
+        })
+        .finally(() => {
+          this.focusReconcileInFlight = false;
+          this.lastFocusReconcileAtMs = this.now();
+        });
+    }, 250);
+    this.focusReconcileTimer.unref?.();
   }
 
   public updateTaskStatus(
@@ -5132,11 +5405,36 @@ export class ConductorController {
     return getGitStatusSummary(targetDir);
   }
 
+  public async getTaskGitStatusAsync(taskId: string): Promise<string | null> {
+    const task = this.tasks.find((t) => t.id === taskId);
+    if (!task) return null;
+    const targetDir =
+      task.worktreePath && fs.existsSync(task.worktreePath) ? task.worktreePath : task.projectPath;
+    if (!targetDir) return null;
+    return getGitStatusSummaryAsync(targetDir);
+  }
+
   public getTaskWorktreeStatus(taskId: string): TaskWorktreeStatus | null {
     const task = this.tasks.find((t) => t.id === taskId);
     if (!task) return null;
     const effectiveMode = this.getEffectiveIntegrationModeForProject(task.projectId, task.projectPath);
     return inspectTaskWorktree({
+      parentPath: task.projectPath,
+      worktreePath: task.worktreePath,
+      worktreeBranch: task.worktreeBranch,
+      baseCommit: task.baseCommit,
+      taskTitle: task.title,
+      taskNumber: task.taskNumber,
+      taskId: task.id,
+      effectiveMode,
+    });
+  }
+
+  public async getTaskWorktreeStatusAsync(taskId: string): Promise<TaskWorktreeStatus | null> {
+    const task = this.tasks.find((t) => t.id === taskId);
+    if (!task) return null;
+    const effectiveMode = this.getEffectiveIntegrationModeForProject(task.projectId, task.projectPath);
+    return inspectTaskWorktreeAsync({
       parentPath: task.projectPath,
       worktreePath: task.worktreePath,
       worktreeBranch: task.worktreeBranch,
@@ -6930,11 +7228,17 @@ export class ConductorController {
           if (!targetTask) {
             return { text: "Task not found", isError: true };
           }
-          const syncRes = this.syncTaskLandStatus(
-            targetTask.id,
-            retryLandArg !== undefined ? { retryLandIfClean: retryLandArg } : undefined,
-          );
+          const syncRes = this.syncTaskLandStatus(targetTask.id, {
+            ...(retryLandArg !== undefined ? { retryLandIfClean: retryLandArg } : {}),
+            skipSiblingCascade: true,
+          });
           const latest = this.tasks.find((t) => t.id === targetTask.id) ?? targetTask;
+          if (syncRes.ok && syncRes.reason === "retried_land" && latest.projectPath) {
+            await this.reconcileProjectUnlandedTasks(latest.projectPath, {
+              excludeTaskId: latest.id,
+              retryErroredAutoLand: true,
+            });
+          }
           this.recordMcpMentionAssociation(
             "sync_task_land_status",
             args,
@@ -7293,40 +7597,42 @@ export class ConductorController {
           createTaskMentionRef(task, this.projects),
           context,
         );
-        const gitDir = resolveTaskWorkingDir(task);
-        const provider: AgentProvider = task.provider ?? "codex";
+        const hydratedTask = this.store.hydrateTaskWithArchive(task);
+        const gitDir = resolveTaskWorkingDir(hydratedTask);
+        const provider: AgentProvider = hydratedTask.provider ?? "codex";
         const transcriptPath =
           provider === "agy"
-            ? resolveAgyTranscriptPath(task.workerThreadId, this.agyBrainBaseDir)
+            ? resolveAgyTranscriptPath(hydratedTask.workerThreadId, this.agyBrainBaseDir)
             : null;
         const recentTranscriptExcerpt = transcriptPath
           ? readRecentAgyTranscriptExcerpt(transcriptPath)
           : null;
-        const resolvedFinalReport = resolveTaskFinalReport(task);
-        const progressEntries = getTaskProgressMessages(task);
+        const resolvedFinalReport = resolveTaskFinalReport(hydratedTask);
+        const progressEntries = getTaskProgressMessages(hydratedTask);
+        const gitStatusSummary = gitDir ? await getGitStatusSummaryAsync(gitDir) : null;
         return {
           text: JSON.stringify(
             {
-              task: this.taskSummary(task),
-              is_worker_active: this.hasActiveWorkerForTask(task),
-              worker_prompt: truncateTaskText(task.workerPrompt, 2000),
-              last_worker_prompt: truncateTaskText(task.lastWorkerPrompt, 2000),
+              task: this.taskSummary(hydratedTask),
+              is_worker_active: this.hasActiveWorkerForTask(hydratedTask),
+              worker_prompt: truncateTaskText(hydratedTask.workerPrompt, 2000),
+              last_worker_prompt: truncateTaskText(hydratedTask.lastWorkerPrompt, 2000),
               worktree_path: gitDir,
-              latest_output: (resolvedFinalReport || task.latestOutput).slice(-4000),
+              latest_output: (resolvedFinalReport || hydratedTask.latestOutput).slice(-4000),
               final_report: resolvedFinalReport ? resolvedFinalReport.slice(-4000) : null,
               progress_messages: progressEntries.slice(-15).map((p) => ({
                 text: p.text.slice(0, 600),
                 timestamp: p.timestamp,
               })),
-              git_status: gitDir ? getGitStatusSummary(gitDir) : null,
+              git_status: gitStatusSummary,
               git_diff_stat: gitDir ? getGitDiffStat(gitDir) : null,
               transcript_path: transcriptPath,
               recent_transcript_excerpt: recentTranscriptExcerpt,
-              recent_activities: task.activities.slice(-20),
-              ...(task.subagents && task.subagents.length > 0
+              recent_activities: hydratedTask.activities.slice(-20),
+              ...(hydratedTask.subagents && hydratedTask.subagents.length > 0
                 ? {
-                    subagent_summary: task.subagentSummary ?? null,
-                    subagents: task.subagents.map((s) => ({
+                    subagent_summary: hydratedTask.subagentSummary ?? null,
+                    subagents: hydratedTask.subagents.map((s) => ({
                       id: s.id,
                       role: s.role,
                       title: s.title,
