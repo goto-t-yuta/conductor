@@ -3,6 +3,7 @@ import {
   CHAT_BOTTOM_THRESHOLD_PX,
   SMOOTH_SCROLL_EXPIRY_MS,
   classifyMessagesUpdate,
+  clearJumpRequestByNonce,
   clearPendingProgrammaticScroll,
   computeJumpScrollTop,
   createInitialChatScrollState,
@@ -13,8 +14,11 @@ import {
   isAtChatBottom,
   recordProgrammaticScroll,
   recordSmoothScrollToBottom,
+  resolveJumpWindowExpansion,
+  shouldExecuteJumpRequest,
   shouldShowScrollToBottomButton,
   syncScrollStateAfterResize,
+  type ChatJumpRequest,
   type ScrollMetrics,
   type ScrollableChatMessage,
 } from "../src/renderer/lib/chat-scroll.js";
@@ -593,5 +597,97 @@ describe("floating scroll-to-bottom button visibility & smooth scroll-to-bottom"
     });
     expect(decision.shouldScrollToBottom).toBe(true);
     expect(decision.nextState.isStickyBottom).toBe(true);
+  });
+});
+
+describe("jumpRequest lifecycle & window expansion guards", () => {
+  it("executes each jump nonce at most once and allows re-jumping on a newer nonce", () => {
+    const req1: ChatJumpRequest = { messageId: "m-10", nonce: 1 };
+    const req2: ChatJumpRequest = { messageId: "m-10", nonce: 2 };
+
+    expect(shouldExecuteJumpRequest(null, null)).toBe(false);
+    expect(shouldExecuteJumpRequest(req1, null)).toBe(true);
+    expect(shouldExecuteJumpRequest(req1, 1)).toBe(false);
+    expect(shouldExecuteJumpRequest(req2, 1)).toBe(true);
+  });
+
+  it("clears jumpRequest only when the nonce matches or when cleared unconditionally", () => {
+    const req1: ChatJumpRequest = { messageId: "m-10", nonce: 1 };
+    const req2: ChatJumpRequest = { messageId: "m-20", nonce: 2 };
+
+    expect(clearJumpRequestByNonce(null, 1)).toBeNull();
+    expect(clearJumpRequestByNonce(req1, 1)).toBeNull();
+    expect(clearJumpRequestByNonce(req2, 1)).toBe(req2);
+    expect(clearJumpRequestByNonce(req2)).toBeNull();
+  });
+
+  it("expands the visible window at most once per jump nonce and does not re-expand when new messages arrive", () => {
+    const messages = Array.from({ length: 100 }, (_, i) => ({ id: `m-${i}` }));
+    const req1: ChatJumpRequest = { messageId: "m-10", nonce: 1 };
+
+    // First jump expands window from 60 -> (100 - 10 + 8) = 98
+    const first = resolveJumpWindowExpansion({
+      jumpRequest: req1,
+      lastExpandedNonce: null,
+      messages,
+      currentVisibleCount: 60,
+    });
+    expect(first.nextVisibleCount).toBe(98);
+    expect(first.nextLastExpandedNonce).toBe(1);
+
+    // Subsequent message send appends messages while stale req1 is still present -> must NOT re-expand
+    const withNewMessages = [...messages, { id: "m-100" }, { id: "m-101" }];
+    const afterSend = resolveJumpWindowExpansion({
+      jumpRequest: req1,
+      lastExpandedNonce: first.nextLastExpandedNonce,
+      messages: withNewMessages,
+      currentVisibleCount: first.nextVisibleCount,
+    });
+    expect(afterSend.nextVisibleCount).toBe(98);
+    expect(afterSend.nextLastExpandedNonce).toBe(1);
+
+    // Target not found yet does not consume the nonce
+    const missing = resolveJumpWindowExpansion({
+      jumpRequest: { messageId: "m-missing", nonce: 2 },
+      lastExpandedNonce: 1,
+      messages: withNewMessages,
+      currentVisibleCount: 98,
+    });
+    expect(missing.nextVisibleCount).toBe(98);
+    expect(missing.nextLastExpandedNonce).toBe(1);
+  });
+
+  it("keeps sticky-bottom when sliding-window trims leading messages and scroll anchoring shifts scrollTop upward", () => {
+    // User is pinned at bottom (scrollTop = 7973, scrollHeight = 8714, clientHeight = 741)
+    const state = recordProgrammaticScroll(
+      createInitialChatScrollState(),
+      "bottom",
+      metrics(7973, 8714, 741),
+      true,
+      100,
+    );
+    expect(state.isStickyBottom).toBe(true);
+
+    // Assistant reply appends at tail while leading 79px message is trimmed from the window:
+    // browser scroll anchoring shifts scrollTop 7973 -> 7894 and scrollHeight becomes 8723
+    const decision = evaluateAutoScrollOnUpdate(state, {
+      updateKind: "tail-appended",
+      currentMetrics: metrics(7894, 8723, 741),
+      now: 250,
+      didTrimLeadingMessages: true,
+    });
+    expect(decision.shouldScrollToBottom).toBe(true);
+    expect(decision.nextState.isStickyBottom).toBe(true);
+
+    // Conversely, if the user was NOT at bottom, leading-window trim must still NOT pull them down
+    const scrolledUp = handleContainerScroll(state, metrics(1200, 8714, 741), 150);
+    const nonStickyDecision = evaluateAutoScrollOnUpdate(scrolledUp, {
+      updateKind: "tail-appended",
+      currentMetrics: metrics(1121, 8723, 741),
+      now: 250,
+      didTrimLeadingMessages: true,
+    });
+    expect(nonStickyDecision.shouldScrollToBottom).toBe(false);
+    expect(nonStickyDecision.nextState.isStickyBottom).toBe(false);
   });
 });

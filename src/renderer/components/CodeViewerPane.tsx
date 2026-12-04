@@ -25,7 +25,7 @@ export interface CodeViewerPaneProps {
   onAttachFileToChat?: (filePath: string, fileName: string) => void;
 }
 
-export const CodeViewerPane: React.FC<CodeViewerPaneProps> = ({
+export const CodeViewerPane: React.FC<CodeViewerPaneProps> = React.memo(({
   activeTab,
   locale = "ja",
   onRefreshActive,
@@ -261,4 +261,4 @@ export const CodeViewerPane: React.FC<CodeViewerPaneProps> = ({
       </div>
     </div>
   );
-};
+});

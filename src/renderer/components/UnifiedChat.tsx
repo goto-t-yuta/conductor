@@ -13,6 +13,7 @@ import type {
 import type { MentionChipRemovalTarget } from "../../shared/mentions.js";
 import { summarizeChatSessionUsage } from "../../shared/usage.js";
 import { resolveUiLocale, t, type UiLocale } from "../../shared/i18n.js";
+import { resolveJumpWindowExpansion } from "../lib/chat-scroll.js";
 import { stabilizeMentionTasks } from "../lib/composer-perf.js";
 import { ChatComposer, type ChatComposerHandle } from "./ChatComposer.js";
 import type { MarkdownOpenedImage } from "./MarkdownView.js";
@@ -47,6 +48,7 @@ interface UnifiedChatProps {
   attachments: ChatAttachment[];
   selectedMentions?: ExplicitMentionTarget[];
   jumpRequest?: ChatJumpRequest | null;
+  onClearJumpRequest?: (nonce?: number) => void;
   unreadReplyIds?: ReadonlySet<string>;
   onMarkMessagesRead?: (messageIds: string[]) => void;
   isMessageVisibleRef?: React.MutableRefObject<((messageId: string) => boolean) | null>;
@@ -122,6 +124,7 @@ export const UnifiedChat: React.FC<UnifiedChatProps> = React.memo(({
   attachments,
   selectedMentions = EMPTY_MENTIONS,
   jumpRequest,
+  onClearJumpRequest,
   unreadReplyIds,
   onMarkMessagesRead,
   isMessageVisibleRef,
@@ -179,11 +182,15 @@ export const UnifiedChat: React.FC<UnifiedChatProps> = React.memo(({
   const activeLocale = locale ?? resolveUiLocale(snapshot.preferredLanguage);
 
   const [visibleMessageCount, setVisibleMessageCount] = useState<number>(initialVisibleMessageCount);
+  const visibleMessageCountRef = useRef(visibleMessageCount);
+  visibleMessageCountRef.current = visibleMessageCount;
   const prependScrollAnchorRef = useRef<{ scrollHeight: number; scrollTop: number } | null>(null);
+  const lastExpandedJumpNonceRef = useRef<number | null>(null);
 
   useEffect(() => {
     setVisibleMessageCount(initialVisibleMessageCount);
     prependScrollAnchorRef.current = null;
+    lastExpandedJumpNonceRef.current = null;
   }, [snapshot.activeChatSessionId, initialVisibleMessageCount]);
 
   useEffect(() => {
@@ -197,13 +204,20 @@ export const UnifiedChat: React.FC<UnifiedChatProps> = React.memo(({
     }
   }, [composerFocusNonce]);
 
-  // If the user jumps to an older message (e.g. from Questions sidebar), automatically expand the window
+  // If the user jumps to an older message (e.g. from Questions sidebar), automatically expand the window once per jump nonce
   useEffect(() => {
-    if (!jumpRequest?.messageId) return;
-    const targetIdx = snapshot.messages.findIndex((m) => m.id === jumpRequest.messageId);
-    if (targetIdx === -1) return;
-    const neededCount = snapshot.messages.length - targetIdx + 8;
-    setVisibleMessageCount((prev) => (neededCount > prev ? neededCount : prev));
+    const expansion = resolveJumpWindowExpansion({
+      jumpRequest,
+      lastExpandedNonce: lastExpandedJumpNonceRef.current,
+      messages: snapshot.messages,
+      currentVisibleCount: visibleMessageCountRef.current,
+    });
+    if (expansion.nextLastExpandedNonce !== lastExpandedJumpNonceRef.current) {
+      lastExpandedJumpNonceRef.current = expansion.nextLastExpandedNonce;
+    }
+    if (expansion.nextVisibleCount > visibleMessageCountRef.current) {
+      setVisibleMessageCount(expansion.nextVisibleCount);
+    }
   }, [jumpRequest, snapshot.messages]);
 
   const { visibleMessages, hiddenCount } = useMemo(
@@ -229,6 +243,7 @@ export const UnifiedChat: React.FC<UnifiedChatProps> = React.memo(({
     highlightedMessageId,
     showScrollToBottom,
     registerMessageEl,
+    clearPendingJump,
     handleScrollToBottomClick,
     handleChatScroll,
     handleChatWheel,
@@ -241,11 +256,21 @@ export const UnifiedChat: React.FC<UnifiedChatProps> = React.memo(({
     activeChatSessionId: snapshot.activeChatSessionId,
     messages: snapshot.messages,
     renderedMessageCount: visibleMessages.length,
+    firstVisibleMessageId: visibleMessages[0]?.id ?? null,
     jumpRequest,
+    onClearJumpRequest,
     unreadReplyIds,
     onMarkMessagesRead,
     isMessageVisibleRef,
   });
+
+  const handleComposerSend = useCallback(
+    (text?: string) => {
+      clearPendingJump();
+      onSend(text);
+    },
+    [clearPendingJump, onSend],
+  );
 
   // Preserve reading position cleanly when prepending older messages
   useLayoutEffect(() => {
@@ -478,7 +503,7 @@ export const UnifiedChat: React.FC<UnifiedChatProps> = React.memo(({
         onAddMention={onAddMention}
         onRemoveMention={onRemoveMention}
         onRemoveAttachment={onRemoveAttachment}
-        onSend={onSend}
+        onSend={handleComposerSend}
         onOpenImageAttachment={onOpenImageAttachment}
         onPickLocalImages={onPickLocalImages}
         onPasteImage={onPasteImage}

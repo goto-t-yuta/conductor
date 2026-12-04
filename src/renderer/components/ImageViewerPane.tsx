@@ -32,7 +32,7 @@ export interface ImageViewerPaneProps {
   onImageContextMenu?: (request: OpenImageContextMenuRequest) => void;
 }
 
-export const ImageViewerPane: React.FC<ImageViewerPaneProps> = ({
+export const ImageViewerPane: React.FC<ImageViewerPaneProps> = React.memo(({
   activeTab,
   locale = "ja",
   onCloseActiveTab,
@@ -373,4 +373,4 @@ export const ImageViewerPane: React.FC<ImageViewerPaneProps> = ({
       </div>
     </div>
   );
-};
+});

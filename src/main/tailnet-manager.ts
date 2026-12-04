@@ -148,6 +148,26 @@ export class TailnetConnectionManager {
   private reconnectTimer: NodeJS.Timeout | null = null;
   private reconnectAttempt = 0;
   private disposed = false;
+  private readonly inFlightTaskDetails = new Map<
+    string,
+    Promise<{
+      task?: AgentTask;
+      worktreeStatus: TaskWorktreeStatus | null;
+      gitStatus: string | null;
+    }>
+  >();
+  private readonly cachedTaskDetails = new Map<
+    string,
+    {
+      expiresAt: number;
+      value: {
+        task?: AgentTask;
+        worktreeStatus: TaskWorktreeStatus | null;
+        gitStatus: string | null;
+      };
+    }
+  >();
+  private static readonly TASK_DETAIL_CACHE_TTL_MS = 1_500;
 
   private readonly localHostname: string;
   private readonly getLocalNetworkInfo: () => TailscaleNetworkInfo;
@@ -1130,6 +1150,7 @@ export class TailnetConnectionManager {
   }
 
   private teardownRemoteStream(): void {
+    this.cachedTaskDetails.clear();
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
@@ -1531,24 +1552,51 @@ export class TailnetConnectionManager {
     gitStatus: string | null;
   }> {
     const node = this.requireActiveRemoteNode();
-    try {
-      const res = await this.requestNodeJson<{
-        ok?: boolean;
-        task?: AgentTask;
-        worktreeStatus?: TaskWorktreeStatus | null;
-        gitStatus?: string | null;
-      }>(node, {
-        method: "GET",
-        path: `/api/tasks/${encodeURIComponent(taskId)}`,
-      });
-      return {
-        task: res.data?.task,
-        worktreeStatus: res.data?.worktreeStatus ?? null,
-        gitStatus: typeof res.data?.gitStatus === "string" ? res.data.gitStatus : null,
-      };
-    } catch {
-      return { worktreeStatus: null, gitStatus: null };
+    const cacheKey = `${node.id}::${taskId}`;
+    const now = Date.now();
+    const cached = this.cachedTaskDetails.get(cacheKey);
+    if (cached && cached.expiresAt > now) {
+      return cached.value;
     }
+    const existing = this.inFlightTaskDetails.get(cacheKey);
+    if (existing) {
+      return existing;
+    }
+    const requestPromise = (async () => {
+      try {
+        const res = await this.requestNodeJson<{
+          ok?: boolean;
+          task?: AgentTask;
+          worktreeStatus?: TaskWorktreeStatus | null;
+          gitStatus?: string | null;
+        }>(node, {
+          method: "GET",
+          path: `/api/tasks/${encodeURIComponent(taskId)}`,
+        });
+        const value = {
+          task: res.data?.task,
+          worktreeStatus: res.data?.worktreeStatus ?? null,
+          gitStatus: typeof res.data?.gitStatus === "string" ? res.data.gitStatus : null,
+        };
+        this.cachedTaskDetails.set(cacheKey, {
+          expiresAt: Date.now() + TailnetConnectionManager.TASK_DETAIL_CACHE_TTL_MS,
+          value,
+        });
+        if (this.cachedTaskDetails.size > 32) {
+          const oldestKey = this.cachedTaskDetails.keys().next().value;
+          if (oldestKey !== undefined) {
+            this.cachedTaskDetails.delete(oldestKey);
+          }
+        }
+        return value;
+      } catch {
+        return { worktreeStatus: null, gitStatus: null };
+      } finally {
+        this.inFlightTaskDetails.delete(cacheKey);
+      }
+    })();
+    this.inFlightTaskDetails.set(cacheKey, requestPromise);
+    return requestPromise;
   }
 
   public async getSubagentDetail(

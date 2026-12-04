@@ -167,10 +167,13 @@ export interface RemoteBridgeController {
   stopTaskWorker(taskId: string): Promise<void>;
   deleteTask?(taskId: string): void;
   getTaskDetail?(taskId: string): AgentTask | null;
+  getTaskDetailAsync?(taskId: string): Promise<AgentTask | null>;
   landTask(taskId: string, options?: { createPr?: boolean }): Promise<LandTaskResult>;
   syncTaskLandStatus?(taskId: string, options?: SyncTaskLandStatusOptions): SyncTaskLandStatusResult;
   getTaskGitStatus(taskId: string): string | null;
+  getTaskGitStatusAsync?(taskId: string): Promise<string | null>;
   getTaskWorktreeStatus(taskId: string): TaskWorktreeStatus | null;
+  getTaskWorktreeStatusAsync?(taskId: string): Promise<TaskWorktreeStatus | null>;
   resolveDeletedWorktreePathOrUrl?(pathOrUrl: string): string;
   getSubagentDetail?(taskId: string, subagentId: string): unknown | null;
   listInboxItems?(filter?: InboxFilterCriteria): InboxItem[];
@@ -1829,9 +1832,21 @@ export class RemoteBridgeServer {
           skipGitParam === "true" ||
           includeGitParam === "0" ||
           includeGitParam === "false";
-        const worktreeStatus = skipGit ? null : this.controller.getTaskWorktreeStatus(task.id);
-        const gitStatus = skipGit ? null : this.controller.getTaskGitStatus(task.id);
-        const detailedTask = this.controller.getTaskDetail?.(task.id) ?? task;
+        const [worktreeStatus, gitStatus, detailedTask] = await Promise.all([
+          skipGit
+            ? Promise.resolve(null)
+            : this.controller.getTaskWorktreeStatusAsync
+              ? this.controller.getTaskWorktreeStatusAsync(task.id)
+              : Promise.resolve(this.controller.getTaskWorktreeStatus(task.id)),
+          skipGit
+            ? Promise.resolve(null)
+            : this.controller.getTaskGitStatusAsync
+              ? this.controller.getTaskGitStatusAsync(task.id)
+              : Promise.resolve(this.controller.getTaskGitStatus(task.id)),
+          this.controller.getTaskDetailAsync
+            ? this.controller.getTaskDetailAsync(task.id).then((d) => d ?? task)
+            : Promise.resolve(this.controller.getTaskDetail?.(task.id) ?? task),
+        ]);
         this.sendJson(
           res,
           200,

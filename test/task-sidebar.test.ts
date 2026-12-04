@@ -18,6 +18,7 @@ import {
   UNASSIGNED_PROJECT_GROUP_KEY,
   buildProjectFilterEntries,
   clampQuestionsSectionHeight,
+  compareTaskProjectGroups,
   countTasksByProjectGroup,
   filterCompletedTasks,
   filterProjectFilterEntries,
@@ -43,6 +44,7 @@ import {
   toggleCollapsedProjectGroup,
   type QuestionsHeightStorageLike,
   type SidebarStorageLike,
+  type TaskProjectGroup,
 } from "../src/renderer/lib/task-sidebar.js";
 
 function makeTask(
@@ -306,7 +308,7 @@ describe("task-sidebar helpers", () => {
     expect(loadQuestionsSectionHeight(throwingStorage)).toBeNull();
   });
 
-  it("groups tasks by projectName (case-insensitive), counts statuses, and sorts running/needs_review/recent groups first", () => {
+  it("groups tasks by projectName (case-insensitive), counts statuses, and sorts by priority tier then latest createdAt", () => {
     const projects: Project[] = [
       {
         id: "p-alpha",
@@ -343,7 +345,7 @@ describe("task-sidebar helpers", () => {
     ];
 
     const tasks: AgentTask[] = [
-      // Delta: queued only, very recent
+      // Delta: queued only, very recently created
       makeTask({
         id: "t-delta",
         taskNumber: 1,
@@ -351,9 +353,10 @@ describe("task-sidebar helpers", () => {
         status: "queued",
         projectId: "p-delta",
         projectName: "Delta",
+        createdAt: "2026-11-26T12:00:00.000Z",
         updatedAt: "2026-11-26T12:00:00.000Z",
       }),
-      // Alpha: running, older than Beta's running task
+      // Alpha: running, created earlier than Beta's running task (even though updated later)
       makeTask({
         id: "t-alpha-1",
         taskNumber: 2,
@@ -361,7 +364,8 @@ describe("task-sidebar helpers", () => {
         status: "running",
         projectId: "p-alpha",
         projectName: "Alpha",
-        updatedAt: "2026-11-26T09:00:00.000Z",
+        createdAt: "2026-11-26T09:00:00.000Z",
+        updatedAt: "2026-11-26T11:30:00.000Z",
       }),
       // Alpha second task with different casing/spacing -> merges into same group
       makeTask({
@@ -371,9 +375,10 @@ describe("task-sidebar helpers", () => {
         status: "needs_review",
         projectId: "p-alpha",
         projectName: "  alpha ",
+        createdAt: "2026-11-26T09:30:00.000Z",
         updatedAt: "2026-11-26T09:30:00.000Z",
       }),
-      // Beta: running and more recently updated than Alpha
+      // Beta: running and created more recently than Alpha
       makeTask({
         id: "t-beta-1",
         taskNumber: 4,
@@ -381,6 +386,7 @@ describe("task-sidebar helpers", () => {
         status: "running",
         projectId: "p-beta",
         projectName: "Beta",
+        createdAt: "2026-11-26T10:00:00.000Z",
         updatedAt: "2026-11-26T10:00:00.000Z",
       }),
       // Gamma: needs_review only
@@ -391,6 +397,7 @@ describe("task-sidebar helpers", () => {
         status: "needs_review",
         projectId: "p-gamma",
         projectName: "Gamma",
+        createdAt: "2026-11-26T11:00:00.000Z",
         updatedAt: "2026-11-26T11:00:00.000Z",
       }),
       // Unassigned: blank projectName and no projectId
@@ -401,6 +408,7 @@ describe("task-sidebar helpers", () => {
         status: "failed",
         projectId: null,
         projectName: "   ",
+        createdAt: "2026-11-26T08:00:00.000Z",
         updatedAt: "2026-11-26T08:00:00.000Z",
       }),
     ];
@@ -420,6 +428,8 @@ describe("task-sidebar helpers", () => {
     expect(alphaGroup.tasks.map((t) => t.id)).toEqual(["t-alpha-1", "t-alpha-2"]);
     expect(alphaGroup.runningCount).toBe(1);
     expect(alphaGroup.needsReviewCount).toBe(1);
+    expect(alphaGroup.latestCreatedAtMs).toBe(Date.parse("2026-11-26T09:30:00.000Z"));
+    expect(alphaGroup.latestUpdatedAtMs).toBe(Date.parse("2026-11-26T11:30:00.000Z"));
 
     const unassignedJa = groups.find((g) => g.groupKey === UNASSIGNED_PROJECT_GROUP_KEY)!;
     expect(unassignedJa.projectName).toBe("未分類");
@@ -434,6 +444,188 @@ describe("task-sidebar helpers", () => {
     expect(counts.get(UNASSIGNED_PROJECT_GROUP_KEY)).toBe(1);
     expect(normalizeProjectGroupKey("  Conductor ")).toBe("conductor");
     expect(normalizeProjectGroupKey("")).toBe(UNASSIGNED_PROJECT_GROUP_KEY);
+  });
+
+  it("sorts project groups by status tier, then latest createdAt descending, and keeps order stable when updatedAt changes", () => {
+    const initialTasks: AgentTask[] = [
+      // Tier 4: needs_input (oldest createdAt, must still stay first)
+      makeTask({
+        id: "t-input",
+        taskNumber: 1,
+        title: "Needs input",
+        status: "needs_input",
+        projectId: "p-input",
+        projectName: "InputProj",
+        createdAt: "2026-11-26T08:00:00.000Z",
+        updatedAt: "2026-11-26T08:00:00.000Z",
+      }),
+      // Tier 3: running (older createdAt)
+      makeTask({
+        id: "t-run-old",
+        taskNumber: 2,
+        title: "Older running task",
+        status: "running",
+        projectId: "p-run-old",
+        projectName: "RunOld",
+        createdAt: "2026-11-26T09:00:00.000Z",
+        updatedAt: "2026-11-26T09:05:00.000Z",
+      }),
+      // Tier 3: running (newer createdAt)
+      makeTask({
+        id: "t-run-new",
+        taskNumber: 3,
+        title: "Newer running task",
+        status: "running",
+        projectId: "p-run-new",
+        projectName: "RunNew",
+        createdAt: "2026-11-26T10:00:00.000Z",
+        updatedAt: "2026-11-26T10:00:00.000Z",
+      }),
+      // Tier 2: needs_review (even newer createdAt, but lower tier than running)
+      makeTask({
+        id: "t-review",
+        taskNumber: 4,
+        title: "Review task",
+        status: "needs_review",
+        projectId: "p-review",
+        projectName: "ReviewProj",
+        createdAt: "2026-11-26T11:00:00.000Z",
+        updatedAt: "2026-11-26T11:00:00.000Z",
+      }),
+      // Tier 1: queued / failed
+      makeTask({
+        id: "t-queued",
+        taskNumber: 5,
+        title: "Queued task",
+        status: "queued",
+        projectId: "p-queued",
+        projectName: "QueuedProj",
+        createdAt: "2026-11-26T12:00:00.000Z",
+        updatedAt: "2026-11-26T12:00:00.000Z",
+      }),
+      // Tier 0: done (newest createdAt, still lowest tier)
+      makeTask({
+        id: "t-done",
+        taskNumber: 6,
+        title: "Done task",
+        status: "done",
+        projectId: "p-done",
+        projectName: "DoneProj",
+        createdAt: "2026-11-26T13:00:00.000Z",
+        updatedAt: "2026-11-26T13:00:00.000Z",
+      }),
+    ];
+
+    const beforeUpdate = groupTasksByProject(initialTasks, [], "ja");
+    expect(beforeUpdate.map((g) => g.groupKey)).toEqual([
+      "inputproj",
+      "runnew",
+      "runold",
+      "reviewproj",
+      "queuedproj",
+      "doneproj",
+    ]);
+
+    // Simulate frequent progress/step updates advancing updatedAt on the older running task
+    const afterProgressUpdate = initialTasks.map((task) =>
+      task.id === "t-run-old"
+        ? {
+            ...task,
+            currentStep: "テスト実行中...",
+            updatedAt: "2026-11-26T15:00:00.000Z",
+          }
+        : task,
+    );
+    const reorderedAfterUpdate = groupTasksByProject(afterProgressUpdate, [], "ja");
+    expect(reorderedAfterUpdate.map((g) => g.groupKey)).toEqual([
+      "inputproj",
+      "runnew",
+      "runold",
+      "reviewproj",
+      "queuedproj",
+      "doneproj",
+    ]);
+
+    // Adding a newly created task to RunOld moves it above RunNew within the running tier
+    const afterNewTaskCreated: AgentTask[] = [
+      ...afterProgressUpdate,
+      makeTask({
+        id: "t-run-old-2",
+        taskNumber: 7,
+        title: "Brand new task in RunOld",
+        status: "queued",
+        projectId: "p-run-old",
+        projectName: "RunOld",
+        createdAt: "2026-11-26T14:00:00.000Z",
+        updatedAt: "2026-11-26T14:00:00.000Z",
+      }),
+    ];
+    const reorderedAfterCreate = groupTasksByProject(afterNewTaskCreated, [], "ja");
+    expect(reorderedAfterCreate.map((g) => g.groupKey)).toEqual([
+      "inputproj",
+      "runold",
+      "runnew",
+      "reviewproj",
+      "queuedproj",
+      "doneproj",
+    ]);
+  });
+
+  it("preserves tie-breakers (status counts, unassigned last, projectName) when tier and latestCreatedAtMs are equal", () => {
+    const sameCreatedAt = Date.parse("2026-11-26T10:00:00.000Z");
+    const makeGroup = (overrides: Partial<TaskProjectGroup> & { groupKey: string; projectName: string }): TaskProjectGroup => ({
+      projectId: overrides.groupKey,
+      colorHex: "#6366F1",
+      tasks: [],
+      needsInputCount: 0,
+      runningCount: 1,
+      needsReviewCount: 0,
+      queuedCount: 0,
+      failedCount: 0,
+      doneCount: 0,
+      latestCreatedAtMs: sameCreatedAt,
+      latestUpdatedAtMs: sameCreatedAt,
+      ...overrides,
+    });
+
+    const groups: TaskProjectGroup[] = [
+      makeGroup({
+        groupKey: UNASSIGNED_PROJECT_GROUP_KEY,
+        projectName: "AAA Unassigned",
+        latestUpdatedAtMs: Date.parse("2026-11-26T20:00:00.000Z"),
+      }),
+      makeGroup({
+        groupKey: "zeta",
+        projectName: "Zeta",
+        latestUpdatedAtMs: Date.parse("2026-11-26T19:00:00.000Z"),
+      }),
+      makeGroup({
+        groupKey: "alpha",
+        projectName: "alpha",
+        latestUpdatedAtMs: Date.parse("2026-11-26T11:00:00.000Z"),
+      }),
+      makeGroup({
+        groupKey: "more-review",
+        projectName: "MoreReview",
+        needsReviewCount: 2,
+        latestUpdatedAtMs: Date.parse("2026-11-26T10:00:00.000Z"),
+      }),
+      makeGroup({
+        groupKey: "more-running",
+        projectName: "MoreRunning",
+        runningCount: 2,
+        latestUpdatedAtMs: Date.parse("2026-11-26T10:00:00.000Z"),
+      }),
+    ];
+
+    const sorted = [...groups].sort(compareTaskProjectGroups);
+    expect(sorted.map((g) => g.groupKey)).toEqual([
+      "more-running",
+      "more-review",
+      "alpha",
+      "zeta",
+      UNASSIGNED_PROJECT_GROUP_KEY,
+    ]);
   });
 
   it("persists and restores project grouping toggle and collapsed project groups safely", () => {

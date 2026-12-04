@@ -804,6 +804,7 @@ describe("TaskCard & TaskSidebar rendering and click isolation", () => {
         queuedCount: 0,
         failedCount: 0,
         doneCount: 0,
+        latestCreatedAtMs: Date.parse("2026-11-26T10:00:00.000Z"),
         latestUpdatedAtMs: Date.parse("2026-11-26T10:00:00.000Z"),
       },
       section: "active",
@@ -831,6 +832,7 @@ describe("TaskCard & TaskSidebar rendering and click isolation", () => {
         queuedCount: 0,
         failedCount: 0,
         doneCount: 1,
+        latestCreatedAtMs: Date.parse("2026-11-26T09:00:00.000Z"),
         latestUpdatedAtMs: Date.parse("2026-11-26T09:00:00.000Z"),
       },
       section: "completed",
@@ -1113,5 +1115,54 @@ describe("TaskCard & TaskSidebar rendering and click isolation", () => {
     );
     expect(enHtml).toContain("non-default working branch");
     expect(enHtml).not.toMatch(/[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff]/);
+  });
+
+  it("keeps rendered active project group order stable when running tasks update updatedAt", () => {
+    const projects: Project[] = [
+      makeProject({ id: "proj-alpha", name: "alpha-web", colorHex: "#3B82F6" }),
+      makeProject({ id: "proj-beta", name: "beta-api", colorHex: "#10B981" }),
+    ];
+
+    const initialTasks: AgentTask[] = [
+      makeTask({
+        id: "t-alpha-running",
+        taskNumber: 20,
+        title: "Alpha older running",
+        projectId: "proj-alpha",
+        projectName: "alpha-web",
+        status: "running",
+        createdAt: "2026-11-26T09:00:00.000Z",
+        updatedAt: "2026-11-26T09:05:00.000Z",
+      }),
+      makeTask({
+        id: "t-beta-running",
+        taskNumber: 21,
+        title: "Beta newer running",
+        projectId: "proj-beta",
+        projectName: "beta-api",
+        status: "running",
+        createdAt: "2026-11-26T10:00:00.000Z",
+        updatedAt: "2026-11-26T10:00:00.000Z",
+      }),
+    ];
+
+    const beforeHtml = renderToStaticMarkup(
+      <TaskSidebar {...makeSidebarProps({ projects, tasks: initialTasks })} />,
+    );
+    expect(beforeHtml.indexOf('data-project-group="beta-api"')).toBeLessThan(
+      beforeHtml.indexOf('data-project-group="alpha-web"'),
+    );
+
+    const updatedTasks = initialTasks.map((task) =>
+      task.id === "t-alpha-running"
+        ? { ...task, currentStep: "ビルド中...", updatedAt: "2026-11-26T12:00:00.000Z" }
+        : task,
+    );
+    const afterHtml = renderToStaticMarkup(
+      <TaskSidebar {...makeSidebarProps({ projects, tasks: updatedTasks })} />,
+    );
+    expect(afterHtml.indexOf('data-project-group="beta-api"')).toBeLessThan(
+      afterHtml.indexOf('data-project-group="alpha-web"'),
+    );
   });
 });

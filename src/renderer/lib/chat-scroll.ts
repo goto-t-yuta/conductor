@@ -438,9 +438,17 @@ export function evaluateAutoScrollOnUpdate(
     currentMetrics: ScrollMetrics;
     now: number;
     thresholdPx?: number;
+    /**
+     * True when the rendered message window dropped one or more leading messages
+     * on this update (sliding-window trim). Browser scroll anchoring shifts
+     * `scrollTop` upward by the removed header height even though the user did
+     * not scroll, so `movedUpSinceLastCheck` / `preGrowthDistance` must not
+     * misclassify that shift as a user scroll-up.
+     */
+    didTrimLeadingMessages?: boolean;
   },
 ): AutoScrollDecision {
-  const { updateKind, currentMetrics, now } = params;
+  const { updateKind, currentMetrics, now, didTrimLeadingMessages = false } = params;
   const thresholdPx = params.thresholdPx ?? CHAT_BOTTOM_THRESHOLD_PX;
   const activePending = getActivePending(state.pendingProgrammatic, now);
 
@@ -517,7 +525,7 @@ export function evaluateAutoScrollOnUpdate(
     const clampedAtBottom =
       currentMetrics.scrollHeight < prev.scrollHeight && currentDistance <= 1;
 
-    if (movedUpSinceLastCheck && !clampedAtBottom) {
+    if (movedUpSinceLastCheck && !clampedAtBottom && !didTrimLeadingMessages) {
       return {
         shouldScrollToBottom: false,
         nextState: {
@@ -539,19 +547,21 @@ export function evaluateAutoScrollOnUpdate(
       };
     }
 
-    const preGrowthDistance = Math.max(
-      0,
-      prev.scrollHeight - currentMetrics.scrollTop - prev.clientHeight,
-    );
-    if (preGrowthDistance > thresholdPx) {
-      return {
-        shouldScrollToBottom: false,
-        nextState: {
-          isStickyBottom: false,
-          lastMetrics: currentMetrics,
-          pendingProgrammatic: activePending,
-        },
-      };
+    if (!didTrimLeadingMessages) {
+      const preGrowthDistance = Math.max(
+        0,
+        prev.scrollHeight - currentMetrics.scrollTop - prev.clientHeight,
+      );
+      if (preGrowthDistance > thresholdPx) {
+        return {
+          shouldScrollToBottom: false,
+          nextState: {
+            isStickyBottom: false,
+            lastMetrics: currentMetrics,
+            pendingProgrammatic: activePending,
+          },
+        };
+      }
     }
   } else if (activePending?.kind === "smooth-bottom") {
     return {
@@ -613,4 +623,72 @@ export function computeJumpScrollTop(params: {
       : elementOffsetTop - topPaddingPx;
   const maxScrollTop = Math.max(0, containerScrollHeight - containerClientHeight);
   return Math.min(maxScrollTop, Math.max(0, Math.round(desiredTop)));
+}
+
+export interface ChatJumpRequest {
+  messageId: string;
+  nonce: number;
+}
+
+/**
+ * Returns true when `jumpRequest` is still active and has not yet been executed
+ * or cancelled for its `nonce`.
+ */
+export function shouldExecuteJumpRequest(
+  jumpRequest: ChatJumpRequest | null | undefined,
+  lastHandledNonce: number | null,
+): jumpRequest is ChatJumpRequest {
+  return Boolean(jumpRequest && jumpRequest.nonce !== lastHandledNonce);
+}
+
+/**
+ * Clears the current jump request state if it matches `nonce` (or unconditionally
+ * when `nonce` is omitted), preventing stale cleanup calls from clobbering a newer jump.
+ */
+export function clearJumpRequestByNonce(
+  current: ChatJumpRequest | null,
+  nonce?: number,
+): ChatJumpRequest | null {
+  if (!current) return null;
+  if (nonce !== undefined && current.nonce !== nonce) return current;
+  return null;
+}
+
+/**
+ * Computes any one-shot visible-window expansion required to bring a jump target
+ * message into the DOM. Each jump `nonce` expands at most once so subsequent
+ * message appends never re-expand or re-trigger the jump.
+ */
+export function resolveJumpWindowExpansion(params: {
+  jumpRequest: ChatJumpRequest | null | undefined;
+  lastExpandedNonce: number | null;
+  messages: readonly { id: string }[];
+  currentVisibleCount: number;
+  padding?: number;
+}): { nextVisibleCount: number; nextLastExpandedNonce: number | null } {
+  const {
+    jumpRequest,
+    lastExpandedNonce,
+    messages,
+    currentVisibleCount,
+    padding = 8,
+  } = params;
+  if (!shouldExecuteJumpRequest(jumpRequest, lastExpandedNonce)) {
+    return {
+      nextVisibleCount: currentVisibleCount,
+      nextLastExpandedNonce: lastExpandedNonce,
+    };
+  }
+  const targetIdx = messages.findIndex((m) => m.id === jumpRequest.messageId);
+  if (targetIdx === -1) {
+    return {
+      nextVisibleCount: currentVisibleCount,
+      nextLastExpandedNonce: lastExpandedNonce,
+    };
+  }
+  const neededCount = messages.length - targetIdx + padding;
+  return {
+    nextVisibleCount: neededCount > currentVisibleCount ? neededCount : currentVisibleCount,
+    nextLastExpandedNonce: jumpRequest.nonce,
+  };
 }

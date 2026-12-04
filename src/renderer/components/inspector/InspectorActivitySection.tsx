@@ -16,6 +16,11 @@ import {
   type ActivitySourceFilter,
 } from "../../lib/activity-log.js";
 
+export const INITIAL_VISIBLE_HIGH_SIGNAL_ACTIVITIES = 30;
+export const HIGH_SIGNAL_ACTIVITIES_PAGE_SIZE = 30;
+export const INITIAL_VISIBLE_TOOL_LOG_ITEMS = 40;
+export const TOOL_LOG_PAGE_SIZE = 40;
+
 const HighSignalActivityItem: React.FC<{ activity: WorkerActivityEntry }> = React.memo(
   function HighSignalActivityItem({ activity }) {
     const isError = activity.kind === "error";
@@ -60,6 +65,30 @@ const HighSignalActivityItem: React.FC<{ activity: WorkerActivityEntry }> = Reac
   },
 );
 
+const ToolLogActivityItem: React.FC<{ activity: WorkerActivityEntry; index: number }> = React.memo(
+  function ToolLogActivityItem({ activity, index }) {
+    return (
+      <div
+        data-testid="inspector-tool-log-item"
+        className="px-3 py-2 bg-white/60 dark:bg-zinc-950/30"
+      >
+        <div className="flex items-center gap-1.5 text-[11.5px] font-medium text-zinc-700 dark:text-zinc-300">
+          <span className="text-[10px] font-mono text-zinc-400 tabular-nums shrink-0">
+            #{index + 1}
+          </span>
+          <Terminal className="w-3 h-3 text-zinc-400 shrink-0" />
+          <span className="font-mono truncate">{activity.title}</span>
+        </div>
+        {activity.detail && (
+          <pre className="mt-1 pl-5 text-[11px] font-mono text-zinc-500 dark:text-zinc-400 whitespace-pre-wrap line-clamp-6">
+            {activity.detail}
+          </pre>
+        )}
+      </div>
+    );
+  },
+);
+
 export interface InspectorActivitySectionProps {
   taskId: string;
   activities: WorkerActivityEntry[];
@@ -77,10 +106,23 @@ export const InspectorActivitySection: React.FC<InspectorActivitySectionProps> =
     defaultToolLogExpanded,
   }) {
     const [activitySourceFilter, setActivitySourceFilter] = useState<ActivitySourceFilter>("all");
+    const [highSignalVisibleLimit, setHighSignalVisibleLimit] = useState<number>(
+      INITIAL_VISIBLE_HIGH_SIGNAL_ACTIVITIES,
+    );
+    const [toolLogVisibleLimit, setToolLogVisibleLimit] = useState<number>(
+      INITIAL_VISIBLE_TOOL_LOG_ITEMS,
+    );
 
     useEffect(() => {
       setActivitySourceFilter("all");
+      setHighSignalVisibleLimit(INITIAL_VISIBLE_HIGH_SIGNAL_ACTIVITIES);
+      setToolLogVisibleLimit(INITIAL_VISIBLE_TOOL_LOG_ITEMS);
     }, [taskId]);
+
+    useEffect(() => {
+      setHighSignalVisibleLimit(INITIAL_VISIBLE_HIGH_SIGNAL_ACTIVITIES);
+      setToolLogVisibleLimit(INITIAL_VISIBLE_TOOL_LOG_ITEMS);
+    }, [activitySourceFilter]);
 
     const filteredActivities = useMemo(
       () => filterTaskActivitiesBySource(activities, activitySourceFilter),
@@ -101,6 +143,27 @@ export const InspectorActivitySection: React.FC<InspectorActivitySectionProps> =
         defaultToolLogExpanded ?? !partitionedActivities.defaultToolLogCollapsed,
       );
     }, [taskId, defaultToolLogExpanded, partitionedActivities.defaultToolLogCollapsed]);
+
+    const visibleHighSignal = useMemo(
+      () => partitionedActivities.highSignal.slice(0, highSignalVisibleLimit),
+      [partitionedActivities.highSignal, highSignalVisibleLimit],
+    );
+    const remainingHighSignalCount = Math.max(
+      0,
+      partitionedActivities.highSignal.length - visibleHighSignal.length,
+    );
+
+    const visibleToolActivities = useMemo(
+      () =>
+        isToolLogExpanded
+          ? partitionedActivities.toolActivities.slice(0, toolLogVisibleLimit)
+          : [],
+      [isToolLogExpanded, partitionedActivities.toolActivities, toolLogVisibleLimit],
+    );
+    const remainingToolLogCount = Math.max(
+      0,
+      partitionedActivities.toolActivities.length - visibleToolActivities.length,
+    );
 
     if (activities.length === 0) {
       return null;
@@ -165,11 +228,40 @@ export const InspectorActivitySection: React.FC<InspectorActivitySectionProps> =
           )}
         </div>
 
-        {partitionedActivities.highSignal.length > 0 && (
+        {visibleHighSignal.length > 0 && (
           <div data-testid="inspector-high-signal-activities" className="space-y-1.5">
-            {partitionedActivities.highSignal.map((act) => (
+            {visibleHighSignal.map((act) => (
               <HighSignalActivityItem key={act.id} activity={act} />
             ))}
+            {remainingHighSignalCount > 0 && (
+              <div
+                data-testid="inspector-high-signal-pagination"
+                className="flex items-center gap-1.5 pt-0.5"
+              >
+                <button
+                  type="button"
+                  data-testid="inspector-high-signal-load-more"
+                  onClick={() =>
+                    setHighSignalVisibleLimit((prev) => prev + HIGH_SIGNAL_ACTIVITIES_PAGE_SIZE)
+                  }
+                  className="flex-1 px-2.5 py-1.5 rounded-lg text-[11.5px] font-medium bg-zinc-100 dark:bg-zinc-800/80 hover:bg-zinc-200/80 dark:hover:bg-zinc-700/80 text-zinc-700 dark:text-zinc-300 transition-colors cursor-pointer"
+                >
+                  {t(locale, "inspector.loadMoreEntries", { count: remainingHighSignalCount })}
+                </button>
+                {remainingHighSignalCount > HIGH_SIGNAL_ACTIVITIES_PAGE_SIZE && (
+                  <button
+                    type="button"
+                    data-testid="inspector-high-signal-show-all"
+                    onClick={() =>
+                      setHighSignalVisibleLimit(partitionedActivities.highSignal.length)
+                    }
+                    className="px-2.5 py-1.5 rounded-lg text-[11px] font-medium text-zinc-500 hover:text-zinc-800 dark:text-zinc-400 dark:hover:text-zinc-200 hover:bg-zinc-200/60 dark:hover:bg-zinc-800/70 transition-colors cursor-pointer shrink-0"
+                  >
+                    {t(locale, "inspector.showAllEntries")}
+                  </button>
+                )}
+              </div>
+            )}
           </div>
         )}
 
@@ -187,7 +279,14 @@ export const InspectorActivitySection: React.FC<InspectorActivitySectionProps> =
                   ? t(locale, "inspector.toolLogCollapseAria")
                   : t(locale, "inspector.toolLogExpandAria")
               }
-              onClick={() => setIsToolLogExpanded((prev) => !prev)}
+              onClick={() =>
+                setIsToolLogExpanded((prev) => {
+                  if (prev) {
+                    setToolLogVisibleLimit(INITIAL_VISIBLE_TOOL_LOG_ITEMS);
+                  }
+                  return !prev;
+                })
+              }
               className="w-full flex items-center justify-between gap-2 px-3 py-2 text-left text-[12px] font-medium text-zinc-600 dark:text-zinc-300 hover:bg-zinc-100/90 dark:hover:bg-zinc-800/60 transition-colors cursor-pointer"
             >
               <span className="flex items-center gap-1.5 min-w-0">
@@ -212,26 +311,38 @@ export const InspectorActivitySection: React.FC<InspectorActivitySectionProps> =
                 data-testid="inspector-tool-log-list"
                 className="border-t border-zinc-200/70 dark:border-zinc-800/80 max-h-72 overflow-y-auto divide-y divide-zinc-200/60 dark:divide-zinc-800/70"
               >
-                {partitionedActivities.toolActivities.map((act, index) => (
+                {visibleToolActivities.map((act, index) => (
+                  <ToolLogActivityItem key={act.id} activity={act} index={index} />
+                ))}
+                {remainingToolLogCount > 0 && (
                   <div
-                    key={act.id}
-                    data-testid="inspector-tool-log-item"
-                    className="px-3 py-2 bg-white/60 dark:bg-zinc-950/30"
+                    data-testid="inspector-tool-log-pagination"
+                    className="flex items-center gap-1.5 px-3 py-2 bg-zinc-50/90 dark:bg-zinc-900/70"
                   >
-                    <div className="flex items-center gap-1.5 text-[11.5px] font-medium text-zinc-700 dark:text-zinc-300">
-                      <span className="text-[10px] font-mono text-zinc-400 tabular-nums shrink-0">
-                        #{index + 1}
-                      </span>
-                      <Terminal className="w-3 h-3 text-zinc-400 shrink-0" />
-                      <span className="font-mono truncate">{act.title}</span>
-                    </div>
-                    {act.detail && (
-                      <pre className="mt-1 pl-5 text-[11px] font-mono text-zinc-500 dark:text-zinc-400 whitespace-pre-wrap line-clamp-6">
-                        {act.detail}
-                      </pre>
+                    <button
+                      type="button"
+                      data-testid="inspector-tool-log-load-more"
+                      onClick={() =>
+                        setToolLogVisibleLimit((prev) => prev + TOOL_LOG_PAGE_SIZE)
+                      }
+                      className="flex-1 px-2.5 py-1 rounded-md text-[11px] font-medium bg-zinc-200/70 dark:bg-zinc-800/80 hover:bg-zinc-200 dark:hover:bg-zinc-700/80 text-zinc-700 dark:text-zinc-300 transition-colors cursor-pointer"
+                    >
+                      {t(locale, "inspector.loadMoreEntries", { count: remainingToolLogCount })}
+                    </button>
+                    {remainingToolLogCount > TOOL_LOG_PAGE_SIZE && (
+                      <button
+                        type="button"
+                        data-testid="inspector-tool-log-show-all"
+                        onClick={() =>
+                          setToolLogVisibleLimit(partitionedActivities.toolActivities.length)
+                        }
+                        className="px-2 py-1 rounded-md text-[10.5px] font-medium text-zinc-500 hover:text-zinc-800 dark:text-zinc-400 dark:hover:text-zinc-200 hover:bg-zinc-200/60 dark:hover:bg-zinc-800/70 transition-colors cursor-pointer shrink-0"
+                      >
+                        {t(locale, "inspector.showAllEntries")}
+                      </button>
                     )}
                   </div>
-                ))}
+                )}
               </div>
             )}
           </div>

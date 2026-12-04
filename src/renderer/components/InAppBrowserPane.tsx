@@ -65,12 +65,16 @@ export const InAppBrowserPane: React.FC<InAppBrowserPaneProps> = React.memo(({
       return;
     }
 
+    if (hideNativeView || !activeTab?.url) {
+      hideBrowserBounds();
+      return;
+    }
+
     let pendingRafId: number | null = null;
 
     const syncBounds = () => {
       const el = canvasRef.current;
-      const shouldShow = !hideNativeView && Boolean(activeTab?.url) && Boolean(el);
-      if (!el || !shouldShow) {
+      if (!el) {
         hideBrowserBounds();
         return;
       }

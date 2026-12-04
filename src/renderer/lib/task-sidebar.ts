@@ -188,6 +188,7 @@ export interface TaskProjectGroup {
   queuedCount: number;
   failedCount: number;
   doneCount: number;
+  latestCreatedAtMs: number;
   latestUpdatedAtMs: number;
 }
 
@@ -251,11 +252,20 @@ export function makeProjectGroupCollapseKey(
   return `${section}:${groupKey}`;
 }
 
+function parseIsoTimestampMs(raw: string | null | undefined): number {
+  if (!raw) return 0;
+  const ms = Date.parse(raw);
+  return Number.isFinite(ms) ? ms : 0;
+}
+
+function parseTaskCreatedAtMs(task: AgentTask): number {
+  return parseIsoTimestampMs(task.createdAt);
+}
+
 function parseTaskTimestampMs(task: AgentTask): number {
   const updatedMs = Date.parse(task.updatedAt);
   if (Number.isFinite(updatedMs)) return updatedMs;
-  const createdMs = Date.parse(task.createdAt);
-  return Number.isFinite(createdMs) ? createdMs : 0;
+  return parseTaskCreatedAtMs(task);
 }
 
 function getProjectGroupPriorityTier(group: TaskProjectGroup): number {
@@ -270,8 +280,8 @@ export function compareTaskProjectGroups(a: TaskProjectGroup, b: TaskProjectGrou
   const tierDiff = getProjectGroupPriorityTier(b) - getProjectGroupPriorityTier(a);
   if (tierDiff !== 0) return tierDiff;
 
-  const updatedDiff = b.latestUpdatedAtMs - a.latestUpdatedAtMs;
-  if (updatedDiff !== 0) return updatedDiff;
+  const createdDiff = b.latestCreatedAtMs - a.latestCreatedAtMs;
+  if (createdDiff !== 0) return createdDiff;
 
   const needsInputDiff = b.needsInputCount - a.needsInputCount;
   if (needsInputDiff !== 0) return needsInputDiff;
@@ -293,8 +303,9 @@ export function compareTaskProjectGroups(a: TaskProjectGroup, b: TaskProjectGrou
 }
 
 /**
- * Groups tasks by projectName (case-insensitive) and sorts groups so projects with
- * running or needs_review tasks and most-recently-updated tasks appear first.
+ * Groups tasks by projectName (case-insensitive) and sorts groups by status priority tier
+ * (needs_input > running > needs_review > queued/failed > done) and then by latest task
+ * createdAt descending so in-progress updatedAt updates do not reorder project groups.
  */
 export function groupTasksByProject(
   tasks: readonly AgentTask[],
@@ -311,6 +322,7 @@ export function groupTasksByProject(
     const groupKey = normalizeProjectGroupKey(rawName);
     const displayName = rawName || t(locale, "sidebar.unassignedProject");
     const colorHex = matchedProject?.colorHex ?? "#6366F1";
+    const taskCreatedMs = parseTaskCreatedAtMs(task);
     const taskUpdatedMs = parseTaskTimestampMs(task);
 
     let group = groups.get(groupKey);
@@ -328,6 +340,7 @@ export function groupTasksByProject(
         queuedCount: 0,
         failedCount: 0,
         doneCount: 0,
+        latestCreatedAtMs: taskCreatedMs,
         latestUpdatedAtMs: taskUpdatedMs,
       };
       groups.set(groupKey, group);
@@ -340,6 +353,9 @@ export function groupTasksByProject(
       }
       if (group.colorHex === "#6366F1" && matchedProject?.colorHex) {
         group.colorHex = matchedProject.colorHex;
+      }
+      if (taskCreatedMs > group.latestCreatedAtMs) {
+        group.latestCreatedAtMs = taskCreatedMs;
       }
       if (taskUpdatedMs > group.latestUpdatedAtMs) {
         group.latestUpdatedAtMs = taskUpdatedMs;
@@ -389,12 +405,6 @@ export function countTasksByProjectGroup(
     counts.set(key, (counts.get(key) ?? 0) + 1);
   }
   return counts;
-}
-
-function parseIsoTimestampMs(raw: string | null | undefined): number {
-  if (!raw) return 0;
-  const ms = Date.parse(raw);
-  return Number.isFinite(ms) ? ms : 0;
 }
 
 function getProjectFilterPriorityTier(entry: ProjectFilterEntry): number {

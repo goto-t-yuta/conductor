@@ -1,10 +1,13 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import { ChevronRight, ListChecks, Loader2 } from "lucide-react";
 import type { WorkerProgressEntry } from "../../../shared/types.js";
 import { t, type UiLocale } from "../../../shared/i18n.js";
 import type { MarkdownImageCache } from "../../lib/markdown-image-cache.js";
 import type { MarkdownVideoCache } from "../../lib/markdown-video-cache.js";
 import { MarkdownView, type MarkdownOpenedImage } from "../MarkdownView.js";
+
+export const INITIAL_VISIBLE_PROGRESS_LOG_ITEMS = 15;
+export const PROGRESS_LOG_PAGE_SIZE = 15;
 
 function formatProgressTime(iso: string): string {
   const ms = Date.parse(iso);
@@ -16,6 +19,61 @@ function formatProgressTime(iso: string): string {
   return `${hh}:${mm}:${ss}`;
 }
 
+interface ProgressLogItemProps {
+  entry: WorkerProgressEntry;
+  displayIndex: number;
+  variant: "live" | "history";
+  locale: UiLocale;
+  baseFilePath?: string;
+  imageCache?: MarkdownImageCache;
+  videoCache?: MarkdownVideoCache;
+  onOpenUrl: (url: string) => void;
+  onOpenUrlNewTab: (url: string) => void;
+  onOpenMarkdownFile?: (target: string, baseFilePath?: string) => void;
+  onOpenImage?: (image: MarkdownOpenedImage) => void;
+}
+
+const ProgressLogItem: React.FC<ProgressLogItemProps> = React.memo(function ProgressLogItem({
+  entry,
+  displayIndex,
+  variant,
+  locale,
+  baseFilePath,
+  imageCache,
+  videoCache,
+  onOpenUrl,
+  onOpenUrlNewTab,
+  onOpenMarkdownFile,
+  onOpenImage,
+}) {
+  return (
+    <div
+      data-testid="inspector-progress-log-item"
+      className={
+        variant === "live"
+          ? "px-3.5 py-2.5 text-[12.5px] text-zinc-700 dark:text-zinc-300 space-y-1"
+          : "px-3.5 py-2.5 bg-white/60 dark:bg-zinc-950/30 space-y-1 text-[12.5px]"
+      }
+    >
+      <div className="flex items-center gap-2 text-[10.5px] font-mono text-zinc-400 tabular-nums">
+        <span>#{displayIndex}</span>
+        {entry.timestamp && <span>{formatProgressTime(entry.timestamp)}</span>}
+      </div>
+      <MarkdownView
+        content={entry.text}
+        locale={locale}
+        baseFilePath={baseFilePath}
+        imageCache={imageCache}
+        videoCache={videoCache}
+        onOpenUrl={onOpenUrl}
+        onOpenUrlNewTab={onOpenUrlNewTab}
+        onOpenMarkdownFile={onOpenMarkdownFile}
+        onOpenImage={onOpenImage}
+      />
+    </div>
+  );
+});
+
 export interface InspectorOutputSectionProps {
   taskId: string;
   isRunning: boolean;
@@ -23,6 +81,7 @@ export interface InspectorOutputSectionProps {
   finalReportText: string;
   liveProgressText: string;
   progressMessages: readonly WorkerProgressEntry[];
+  isHydratingDetails?: boolean;
   defaultProgressLogExpanded?: boolean;
   locale: UiLocale;
   baseFilePath?: string;
@@ -42,6 +101,7 @@ export const InspectorOutputSection: React.FC<InspectorOutputSectionProps> = Rea
     finalReportText,
     liveProgressText,
     progressMessages,
+    isHydratingDetails = false,
     defaultProgressLogExpanded,
     locale,
     baseFilePath,
@@ -59,10 +119,40 @@ export const InspectorOutputSection: React.FC<InspectorOutputSectionProps> = Rea
     const [isProgressLogExpanded, setIsProgressLogExpanded] = useState(
       computedDefaultProgressExpanded,
     );
+    const [progressVisibleLimit, setProgressVisibleLimit] = useState<number>(
+      INITIAL_VISIBLE_PROGRESS_LOG_ITEMS,
+    );
 
     useEffect(() => {
       setIsProgressLogExpanded(computedDefaultProgressExpanded);
     }, [taskId, computedDefaultProgressExpanded]);
+
+    useEffect(() => {
+      setProgressVisibleLimit(INITIAL_VISIBLE_PROGRESS_LOG_ITEMS);
+    }, [taskId]);
+
+    const liveProgressWindow = useMemo(() => {
+      if (!isRunning || progressMessages.length === 0) {
+        return { items: [] as WorkerProgressEntry[], startOffset: 0, remainingCount: 0 };
+      }
+      const startOffset = Math.max(0, progressMessages.length - progressVisibleLimit);
+      return {
+        items: progressMessages.slice(startOffset),
+        startOffset,
+        remainingCount: startOffset,
+      };
+    }, [isRunning, progressMessages, progressVisibleLimit]);
+
+    const historyProgressWindow = useMemo(() => {
+      if (isRunning || !isProgressLogExpanded || progressMessages.length === 0) {
+        return { items: [] as WorkerProgressEntry[], remainingCount: 0 };
+      }
+      const items = progressMessages.slice(0, progressVisibleLimit);
+      return {
+        items,
+        remainingCount: Math.max(0, progressMessages.length - items.length),
+      };
+    }, [isRunning, isProgressLogExpanded, progressMessages, progressVisibleLimit]);
 
     return (
       <>
@@ -89,28 +179,50 @@ export const InspectorOutputSection: React.FC<InspectorOutputSectionProps> = Rea
                 data-testid="inspector-live-progress-history"
                 className="rounded-xl border border-zinc-200/80 dark:border-zinc-800 bg-zinc-50/70 dark:bg-zinc-900/50 divide-y divide-zinc-200/60 dark:divide-zinc-800/70 max-h-60 overflow-y-auto"
               >
-                {progressMessages.map((entry, index) => (
+                {liveProgressWindow.remainingCount > 0 && (
                   <div
-                    key={entry.id}
-                    data-testid="inspector-progress-log-item"
-                    className="px-3.5 py-2.5 text-[12.5px] text-zinc-700 dark:text-zinc-300 space-y-1"
+                    data-testid="inspector-progress-log-pagination"
+                    className="flex items-center gap-1.5 px-3 py-2 bg-zinc-100/70 dark:bg-zinc-900/80"
                   >
-                    <div className="flex items-center gap-2 text-[10.5px] font-mono text-zinc-400 tabular-nums">
-                      <span>#{index + 1}</span>
-                      {entry.timestamp && <span>{formatProgressTime(entry.timestamp)}</span>}
-                    </div>
-                    <MarkdownView
-                      content={entry.text}
-                      locale={locale}
-                      baseFilePath={baseFilePath}
-                      imageCache={imageCache}
-                      videoCache={videoCache}
-                      onOpenUrl={onOpenUrl}
-                      onOpenUrlNewTab={onOpenUrlNewTab}
-                      onOpenMarkdownFile={onOpenMarkdownFile}
-                      onOpenImage={onOpenImage}
-                    />
+                    <button
+                      type="button"
+                      data-testid="inspector-progress-log-load-more"
+                      onClick={() =>
+                        setProgressVisibleLimit((prev) => prev + PROGRESS_LOG_PAGE_SIZE)
+                      }
+                      className="flex-1 px-2.5 py-1 rounded-md text-[11px] font-medium bg-zinc-200/70 dark:bg-zinc-800/80 hover:bg-zinc-200 dark:hover:bg-zinc-700/80 text-zinc-700 dark:text-zinc-300 transition-colors cursor-pointer"
+                    >
+                      {t(locale, "inspector.loadMoreEntries", {
+                        count: liveProgressWindow.remainingCount,
+                      })}
+                    </button>
+                    {liveProgressWindow.remainingCount > PROGRESS_LOG_PAGE_SIZE && (
+                      <button
+                        type="button"
+                        data-testid="inspector-progress-log-show-all"
+                        onClick={() => setProgressVisibleLimit(progressMessages.length)}
+                        className="px-2 py-1 rounded-md text-[10.5px] font-medium text-zinc-500 hover:text-zinc-800 dark:text-zinc-400 dark:hover:text-zinc-200 hover:bg-zinc-200/60 dark:hover:bg-zinc-800/70 transition-colors cursor-pointer shrink-0"
+                      >
+                        {t(locale, "inspector.showAllEntries")}
+                      </button>
+                    )}
                   </div>
+                )}
+                {liveProgressWindow.items.map((entry, idx) => (
+                  <ProgressLogItem
+                    key={entry.id}
+                    entry={entry}
+                    displayIndex={liveProgressWindow.startOffset + idx + 1}
+                    variant="live"
+                    locale={locale}
+                    baseFilePath={baseFilePath}
+                    imageCache={imageCache}
+                    videoCache={videoCache}
+                    onOpenUrl={onOpenUrl}
+                    onOpenUrlNewTab={onOpenUrlNewTab}
+                    onOpenMarkdownFile={onOpenMarkdownFile}
+                    onOpenImage={onOpenImage}
+                  />
                 ))}
               </div>
             )}
@@ -137,6 +249,16 @@ export const InspectorOutputSection: React.FC<InspectorOutputSectionProps> = Rea
                 />
               </div>
             )}
+          </div>
+        )}
+
+        {!isRunning && !hasFinalReport && isHydratingDetails && (
+          <div
+            data-testid="inspector-hydrating-details"
+            className="flex items-center gap-2 px-3.5 py-3 rounded-xl bg-zinc-50 dark:bg-zinc-900/70 border border-zinc-200/70 dark:border-zinc-800 text-[12px] text-zinc-500 dark:text-zinc-400"
+          >
+            <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0 text-indigo-500" />
+            <span>{t(locale, "inspector.loadingDetails")}</span>
           </div>
         )}
 
@@ -175,7 +297,14 @@ export const InspectorOutputSection: React.FC<InspectorOutputSectionProps> = Rea
                   ? t(locale, "inspector.progressLogCollapseAria")
                   : t(locale, "inspector.progressLogExpandAria")
               }
-              onClick={() => setIsProgressLogExpanded((prev) => !prev)}
+              onClick={() =>
+                setIsProgressLogExpanded((prev) => {
+                  if (prev) {
+                    setProgressVisibleLimit(INITIAL_VISIBLE_PROGRESS_LOG_ITEMS);
+                  }
+                  return !prev;
+                })
+              }
               className="w-full flex items-center justify-between gap-2 px-3 py-2 text-left text-[12px] font-medium text-zinc-600 dark:text-zinc-300 hover:bg-zinc-100/90 dark:hover:bg-zinc-800/60 transition-colors cursor-pointer"
             >
               <span className="flex items-center gap-1.5 min-w-0">
@@ -198,29 +327,51 @@ export const InspectorOutputSection: React.FC<InspectorOutputSectionProps> = Rea
                 data-testid="inspector-progress-log-list"
                 className="border-t border-zinc-200/70 dark:border-zinc-800/80 max-h-72 overflow-y-auto divide-y divide-zinc-200/60 dark:divide-zinc-800/70"
               >
-                {progressMessages.map((entry, index) => (
-                  <div
+                {historyProgressWindow.items.map((entry, index) => (
+                  <ProgressLogItem
                     key={entry.id}
-                    data-testid="inspector-progress-log-item"
-                    className="px-3.5 py-2.5 bg-white/60 dark:bg-zinc-950/30 space-y-1 text-[12.5px]"
-                  >
-                    <div className="flex items-center gap-2 text-[10.5px] font-mono text-zinc-400 tabular-nums">
-                      <span>#{index + 1}</span>
-                      {entry.timestamp && <span>{formatProgressTime(entry.timestamp)}</span>}
-                    </div>
-                    <MarkdownView
-                      content={entry.text}
-                      locale={locale}
-                      baseFilePath={baseFilePath}
-                      imageCache={imageCache}
-                      videoCache={videoCache}
-                      onOpenUrl={onOpenUrl}
-                      onOpenUrlNewTab={onOpenUrlNewTab}
-                      onOpenMarkdownFile={onOpenMarkdownFile}
-                      onOpenImage={onOpenImage}
-                    />
-                  </div>
+                    entry={entry}
+                    displayIndex={index + 1}
+                    variant="history"
+                    locale={locale}
+                    baseFilePath={baseFilePath}
+                    imageCache={imageCache}
+                    videoCache={videoCache}
+                    onOpenUrl={onOpenUrl}
+                    onOpenUrlNewTab={onOpenUrlNewTab}
+                    onOpenMarkdownFile={onOpenMarkdownFile}
+                    onOpenImage={onOpenImage}
+                  />
                 ))}
+                {historyProgressWindow.remainingCount > 0 && (
+                  <div
+                    data-testid="inspector-progress-log-pagination"
+                    className="flex items-center gap-1.5 px-3 py-2 bg-zinc-50/90 dark:bg-zinc-900/70"
+                  >
+                    <button
+                      type="button"
+                      data-testid="inspector-progress-log-load-more"
+                      onClick={() =>
+                        setProgressVisibleLimit((prev) => prev + PROGRESS_LOG_PAGE_SIZE)
+                      }
+                      className="flex-1 px-2.5 py-1 rounded-md text-[11px] font-medium bg-zinc-200/70 dark:bg-zinc-800/80 hover:bg-zinc-200 dark:hover:bg-zinc-700/80 text-zinc-700 dark:text-zinc-300 transition-colors cursor-pointer"
+                    >
+                      {t(locale, "inspector.loadMoreEntries", {
+                        count: historyProgressWindow.remainingCount,
+                      })}
+                    </button>
+                    {historyProgressWindow.remainingCount > PROGRESS_LOG_PAGE_SIZE && (
+                      <button
+                        type="button"
+                        data-testid="inspector-progress-log-show-all"
+                        onClick={() => setProgressVisibleLimit(progressMessages.length)}
+                        className="px-2 py-1 rounded-md text-[10.5px] font-medium text-zinc-500 hover:text-zinc-800 dark:text-zinc-400 dark:hover:text-zinc-200 hover:bg-zinc-200/60 dark:hover:bg-zinc-800/70 transition-colors cursor-pointer shrink-0"
+                      >
+                        {t(locale, "inspector.showAllEntries")}
+                      </button>
+                    )}
+                  </div>
+                )}
               </div>
             )}
           </div>

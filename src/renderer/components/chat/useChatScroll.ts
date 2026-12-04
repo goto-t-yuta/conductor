@@ -12,22 +12,23 @@ import {
   readScrollMetrics,
   recordProgrammaticScroll,
   recordSmoothScrollToBottom,
+  shouldExecuteJumpRequest,
   shouldShowScrollToBottomButton,
   syncScrollStateAfterResize,
+  type ChatJumpRequest,
   type ChatScrollState,
   type ScrollMetrics,
 } from "../../lib/chat-scroll.js";
 
-export interface ChatJumpRequest {
-  messageId: string;
-  nonce: number;
-}
+export type { ChatJumpRequest } from "../../lib/chat-scroll.js";
 
 export interface UseChatScrollParams {
   activeChatSessionId: string;
   messages: readonly ChatMessage[];
   renderedMessageCount?: number;
+  firstVisibleMessageId?: string | null;
   jumpRequest?: ChatJumpRequest | null;
+  onClearJumpRequest?: (nonce?: number) => void;
   unreadReplyIds?: ReadonlySet<string>;
   onMarkMessagesRead?: (messageIds: string[]) => void;
   isMessageVisibleRef?: React.MutableRefObject<((messageId: string) => boolean) | null>;
@@ -39,6 +40,7 @@ export interface UseChatScrollResult {
   highlightedMessageId: string | null;
   showScrollToBottom: boolean;
   registerMessageEl: (messageId: string, el: HTMLDivElement | null) => void;
+  clearPendingJump: () => void;
   handleScrollToBottomClick: () => void;
   handleChatScroll: () => void;
   handleChatWheel: (e: React.WheelEvent<HTMLDivElement>) => void;
@@ -53,7 +55,9 @@ export function useChatScroll({
   activeChatSessionId,
   messages,
   renderedMessageCount,
+  firstVisibleMessageId,
   jumpRequest,
+  onClearJumpRequest,
   unreadReplyIds,
   onMarkMessagesRead,
   isMessageVisibleRef,
@@ -63,12 +67,65 @@ export function useChatScroll({
   const messageElementsRef = useRef<Map<string, HTMLDivElement>>(new Map());
   const scrollStateRef = useRef<ChatScrollState>(createInitialChatScrollState());
   const prevMessagesRef = useRef<readonly ChatMessage[] | null>(null);
+  const prevFirstVisibleMessageIdRef = useRef<string | null>(firstVisibleMessageId ?? null);
   const prevChatSessionIdRef = useRef<string>(activeChatSessionId);
   const lastTouchYRef = useRef<number | null>(null);
+  const lastHandledJumpNonceRef = useRef<number | null>(null);
+  const latestJumpRequestRef = useRef<ChatJumpRequest | null>(jumpRequest ?? null);
+  latestJumpRequestRef.current = jumpRequest ?? null;
+  const onClearJumpRequestRef = useRef(onClearJumpRequest);
+  onClearJumpRequestRef.current = onClearJumpRequest;
+  const highlightTimerRef = useRef<number | null>(null);
   const [highlightedMessageId, setHighlightedMessageId] = useState<string | null>(null);
   const [showScrollToBottom, setShowScrollToBottom] = useState(false);
   const hasMessagesRef = useRef(messages.length > 0);
   hasMessagesRef.current = messages.length > 0;
+
+  const clearHighlight = useCallback(() => {
+    if (highlightTimerRef.current !== null) {
+      window.clearTimeout(highlightTimerRef.current);
+      highlightTimerRef.current = null;
+    }
+    setHighlightedMessageId(null);
+  }, []);
+
+  const triggerHighlight = useCallback((messageId: string) => {
+    if (highlightTimerRef.current !== null) {
+      window.clearTimeout(highlightTimerRef.current);
+    }
+    setHighlightedMessageId(messageId);
+    highlightTimerRef.current = window.setTimeout(() => {
+      highlightTimerRef.current = null;
+      setHighlightedMessageId((current) => (current === messageId ? null : current));
+    }, 1800);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (highlightTimerRef.current !== null) {
+        window.clearTimeout(highlightTimerRef.current);
+        highlightTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  const dismissPendingJump = useCallback(
+    (clearHighlightToo: boolean) => {
+      const pending = latestJumpRequestRef.current;
+      if (pending) {
+        lastHandledJumpNonceRef.current = pending.nonce;
+        onClearJumpRequestRef.current?.(pending.nonce);
+      }
+      if (clearHighlightToo) {
+        clearHighlight();
+      }
+    },
+    [clearHighlight],
+  );
+
+  const clearPendingJump = useCallback(() => {
+    dismissPendingJump(true);
+  }, [dismissPendingJump]);
 
   const registerMessageEl = useCallback((messageId: string, el: HTMLDivElement | null) => {
     if (el) {
@@ -175,6 +232,7 @@ export function useChatScroll({
   );
 
   const handleScrollToBottomClick = useCallback(() => {
+    dismissPendingJump(true);
     const container = scrollContainerRef.current;
     if (!container) return;
     if (typeof container.scrollTo === "function") {
@@ -187,31 +245,37 @@ export function useChatScroll({
     scrollStateRef.current = recordSmoothScrollToBottom(scrollStateRef.current, metrics, now);
     syncScrollToBottomVisibility(metrics, now);
     flushVisibleUnread();
-  }, [flushVisibleUnread, syncScrollToBottomVisibility]);
+  }, [dismissPendingJump, flushVisibleUnread, syncScrollToBottomVisibility]);
 
   const handleChatScroll = useCallback(() => {
     const el = scrollContainerRef.current;
     if (!el) return;
     const now = Date.now();
     const metrics = readScrollMetrics(el);
+    const prevSticky = scrollStateRef.current.isStickyBottom;
     scrollStateRef.current = handleContainerScroll(scrollStateRef.current, metrics, now);
+    if (!prevSticky && scrollStateRef.current.isStickyBottom) {
+      dismissPendingJump(true);
+    }
     syncScrollToBottomVisibility(metrics, now);
     flushVisibleUnread();
-  }, [flushVisibleUnread, syncScrollToBottomVisibility]);
+  }, [dismissPendingJump, flushVisibleUnread, syncScrollToBottomVisibility]);
 
   const handleChatWheel = useCallback(
     (e: React.WheelEvent<HTMLDivElement>) => {
       const el = scrollContainerRef.current;
       if (!el || e.deltaY === 0) return;
       const metrics = readScrollMetrics(el);
+      const prevSticky = scrollStateRef.current.isStickyBottom;
       scrollStateRef.current = handleUserScrollIntent(
         scrollStateRef.current,
         e.deltaY < 0 ? "up" : "down",
         metrics,
       );
+      dismissPendingJump(!prevSticky && scrollStateRef.current.isStickyBottom);
       syncScrollToBottomVisibility(metrics);
     },
-    [syncScrollToBottomVisibility],
+    [dismissPendingJump, syncScrollToBottomVisibility],
   );
 
   const handleChatTouchStart = useCallback(
@@ -237,14 +301,16 @@ export function useChatScroll({
       if (!el || currentY === undefined || prevY === null || currentY === prevY) return;
       // Swiping finger downward scrolls chat content upward toward earlier messages.
       const metrics = readScrollMetrics(el);
+      const prevSticky = scrollStateRef.current.isStickyBottom;
       scrollStateRef.current = handleUserScrollIntent(
         scrollStateRef.current,
         currentY > prevY ? "up" : "down",
         metrics,
       );
+      dismissPendingJump(!prevSticky && scrollStateRef.current.isStickyBottom);
       syncScrollToBottomVisibility(metrics);
     },
-    [syncScrollToBottomVisibility],
+    [dismissPendingJump, syncScrollToBottomVisibility],
   );
 
   const handleChatTouchEnd = useCallback(() => {
@@ -268,15 +334,19 @@ export function useChatScroll({
       if (!el) return;
       if (e.key === "PageUp" || e.key === "ArrowUp" || e.key === "Home") {
         const metrics = readScrollMetrics(el);
+        const prevSticky = scrollStateRef.current.isStickyBottom;
         scrollStateRef.current = handleUserScrollIntent(scrollStateRef.current, "up", metrics);
+        dismissPendingJump(!prevSticky && scrollStateRef.current.isStickyBottom);
         syncScrollToBottomVisibility(metrics);
       } else if (e.key === "PageDown" || e.key === "ArrowDown" || e.key === "End") {
         const metrics = readScrollMetrics(el);
+        const prevSticky = scrollStateRef.current.isStickyBottom;
         scrollStateRef.current = handleUserScrollIntent(scrollStateRef.current, "down", metrics);
+        dismissPendingJump(!prevSticky && scrollStateRef.current.isStickyBottom);
         syncScrollToBottomVisibility(metrics);
       }
     },
-    [syncScrollToBottomVisibility],
+    [dismissPendingJump, syncScrollToBottomVisibility],
   );
 
   useEffect(() => {
@@ -297,10 +367,23 @@ export function useChatScroll({
   }, [syncScrollToBottomVisibility]);
 
   useLayoutEffect(() => {
-    if (!jumpRequest) return;
+    if (prevChatSessionIdRef.current !== activeChatSessionId) {
+      prevChatSessionIdRef.current = activeChatSessionId;
+      scrollStateRef.current = createInitialChatScrollState();
+      prevMessagesRef.current = null;
+      prevFirstVisibleMessageIdRef.current = null;
+      lastHandledJumpNonceRef.current = null;
+      clearHighlight();
+    }
+  }, [activeChatSessionId, clearHighlight]);
+
+  useLayoutEffect(() => {
+    if (!shouldExecuteJumpRequest(jumpRequest, lastHandledJumpNonceRef.current)) return;
     const container = scrollContainerRef.current;
     const el = messageElementsRef.current.get(jumpRequest.messageId);
     if (!container || !el) return;
+
+    lastHandledJumpNonceRef.current = jumpRequest.nonce;
 
     const containerRect = container.getBoundingClientRect();
     const elRect = el.getBoundingClientRect();
@@ -328,37 +411,39 @@ export function useChatScroll({
     syncScrollToBottomVisibility(actualMetrics, now);
     flushVisibleUnreadRef.current();
 
-    setHighlightedMessageId(jumpRequest.messageId);
-
-    const timer = window.setTimeout(() => {
-      setHighlightedMessageId((current) =>
-        current === jumpRequest.messageId ? null : current,
-      );
-    }, 1800);
-
-    return () => window.clearTimeout(timer);
-  }, [jumpRequest, renderedMessageCount, syncScrollToBottomVisibility]);
+    triggerHighlight(jumpRequest.messageId);
+    onClearJumpRequestRef.current?.(jumpRequest.nonce);
+  }, [jumpRequest, renderedMessageCount, syncScrollToBottomVisibility, triggerHighlight]);
 
   useLayoutEffect(() => {
     const container = scrollContainerRef.current;
-    if (prevChatSessionIdRef.current !== activeChatSessionId) {
-      prevChatSessionIdRef.current = activeChatSessionId;
-      scrollStateRef.current = createInitialChatScrollState();
-      prevMessagesRef.current = null;
-    }
     const prevMessages = prevMessagesRef.current;
     const nextMessages = messages;
+    const prevFirstVisibleId = prevFirstVisibleMessageIdRef.current;
+    const nextFirstVisibleId = firstVisibleMessageId ?? null;
     prevMessagesRef.current = nextMessages;
+    prevFirstVisibleMessageIdRef.current = nextFirstVisibleId;
 
     if (!container) return;
 
     const updateKind = classifyMessagesUpdate(prevMessages, nextMessages);
+    if (updateKind === "user-sent" || updateKind === "cleared") {
+      dismissPendingJump(true);
+    }
+    const didTrimLeadingMessages = Boolean(
+      prevFirstVisibleId &&
+        nextFirstVisibleId &&
+        prevFirstVisibleId !== nextFirstVisibleId &&
+        prevMessages &&
+        prevMessages.some((m) => m.id === nextFirstVisibleId),
+    );
     const now = Date.now();
     const currentMetrics = readScrollMetrics(container);
     const decision = evaluateAutoScrollOnUpdate(scrollStateRef.current, {
       updateKind,
       currentMetrics,
       now,
+      didTrimLeadingMessages,
     });
     scrollStateRef.current = decision.nextState;
 
@@ -368,7 +453,14 @@ export function useChatScroll({
     } else {
       syncScrollToBottomVisibility(currentMetrics, now);
     }
-  }, [activeChatSessionId, messages, scrollContainerToBottom, syncScrollToBottomVisibility]);
+  }, [
+    activeChatSessionId,
+    messages,
+    firstVisibleMessageId,
+    dismissPendingJump,
+    scrollContainerToBottom,
+    syncScrollToBottomVisibility,
+  ]);
 
   return {
     scrollContainerRef,
@@ -376,6 +468,7 @@ export function useChatScroll({
     highlightedMessageId,
     showScrollToBottom,
     registerMessageEl,
+    clearPendingJump,
     handleScrollToBottomClick,
     handleChatScroll,
     handleChatWheel,

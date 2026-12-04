@@ -54,7 +54,7 @@ export function registerTaskAndInboxIpcHandlers(
       const detail = await controller.getTailnetManager().getTaskDetail(taskId);
       return detail.task ?? null;
     }
-    return controller.getTaskDetail(taskId);
+    return controller.getTaskDetailAsync(taskId);
   });
   ipcMain.handle("conductor:getTaskGitStatus", async (_e, taskId: string) => {
     const controller = getController();

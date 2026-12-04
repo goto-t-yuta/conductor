@@ -762,6 +762,11 @@ export class StateStore {
   private writeGeneration = 0;
   private asyncSaveQueue: Promise<unknown> = Promise.resolve();
   private readonly archivedTaskVersions = new Map<string, string>();
+  private readonly taskArchiveCache = new Map<
+    string,
+    { mtimeMs: number; size: number; archive: TaskArchivedDetails }
+  >();
+  private static readonly MAX_TASK_ARCHIVE_CACHE_ENTRIES = 24;
 
   constructor(baseDir: string, options?: { writerId?: string }) {
     this.baseDir = baseDir;
@@ -851,6 +856,7 @@ export class StateStore {
       fs.writeFileSync(tmp, JSON.stringify(payload), { encoding: "utf8", mode: 0o600 });
       fs.renameSync(tmp, archivePath);
       this.archivedTaskVersions.set(task.id, versionKey);
+      this.taskArchiveCache.delete(task.id);
     } catch {
       // non-fatal best-effort archive
     }
@@ -895,53 +901,54 @@ export class StateStore {
       await fsp.writeFile(tmp, JSON.stringify(payload), { encoding: "utf8", mode: 0o600 });
       await fsp.rename(tmp, archivePath);
       this.archivedTaskVersions.set(task.id, versionKey);
+      this.taskArchiveCache.delete(task.id);
     } catch {
       await fsp.unlink(tmp).catch(() => {});
     }
   }
 
-  public loadTaskArchive(taskId: string): TaskArchivedDetails | null {
-    if (!taskId) return null;
-    try {
-      const raw = fs.readFileSync(this.getTaskArchivePath(taskId), "utf8");
-      const parsed = JSON.parse(raw) as Partial<TaskArchivedDetails>;
-      if (!parsed || typeof parsed !== "object") return null;
-      return {
-        taskId: typeof parsed.taskId === "string" ? parsed.taskId : taskId,
-        updatedAt: typeof parsed.updatedAt === "string" ? parsed.updatedAt : "",
-        activities: Array.isArray(parsed.activities) ? parsed.activities : [],
-        ...(Array.isArray(parsed.progressMessages)
-          ? { progressMessages: parsed.progressMessages }
-          : {}),
-        ...(parsed.workerPrompt !== undefined ? { workerPrompt: parsed.workerPrompt } : {}),
-        ...(parsed.lastWorkerPrompt !== undefined
-          ? { lastWorkerPrompt: parsed.lastWorkerPrompt }
-          : {}),
-        ...(parsed.finalReport !== undefined ? { finalReport: parsed.finalReport } : {}),
-        ...(typeof parsed.latestOutput === "string" ? { latestOutput: parsed.latestOutput } : {}),
-        ...(Array.isArray(parsed.subagents) ? { subagents: parsed.subagents } : {}),
-      };
-    } catch {
-      return null;
+  private parseTaskArchivePayload(taskId: string, raw: string): TaskArchivedDetails | null {
+    const parsed = JSON.parse(raw) as Partial<TaskArchivedDetails>;
+    if (!parsed || typeof parsed !== "object") return null;
+    return {
+      taskId: typeof parsed.taskId === "string" ? parsed.taskId : taskId,
+      updatedAt: typeof parsed.updatedAt === "string" ? parsed.updatedAt : "",
+      activities: Array.isArray(parsed.activities) ? parsed.activities : [],
+      ...(Array.isArray(parsed.progressMessages)
+        ? { progressMessages: parsed.progressMessages }
+        : {}),
+      ...(parsed.workerPrompt !== undefined ? { workerPrompt: parsed.workerPrompt } : {}),
+      ...(parsed.lastWorkerPrompt !== undefined
+        ? { lastWorkerPrompt: parsed.lastWorkerPrompt }
+        : {}),
+      ...(parsed.finalReport !== undefined ? { finalReport: parsed.finalReport } : {}),
+      ...(typeof parsed.latestOutput === "string" ? { latestOutput: parsed.latestOutput } : {}),
+      ...(Array.isArray(parsed.subagents) ? { subagents: parsed.subagents } : {}),
+    };
+  }
+
+  private setTaskArchiveCacheEntry(
+    taskId: string,
+    stat: { mtimeMs: number; size: number },
+    archive: TaskArchivedDetails,
+  ): void {
+    if (this.taskArchiveCache.has(taskId)) {
+      this.taskArchiveCache.delete(taskId);
+    }
+    this.taskArchiveCache.set(taskId, {
+      mtimeMs: stat.mtimeMs,
+      size: stat.size,
+      archive,
+    });
+    if (this.taskArchiveCache.size > StateStore.MAX_TASK_ARCHIVE_CACHE_ENTRIES) {
+      const oldestKey = this.taskArchiveCache.keys().next().value;
+      if (oldestKey !== undefined) {
+        this.taskArchiveCache.delete(oldestKey);
+      }
     }
   }
 
-  public deleteTaskArchive(taskId: string): void {
-    if (!taskId) return;
-    this.archivedTaskVersions.delete(taskId);
-    try {
-      fs.unlinkSync(this.getTaskArchivePath(taskId));
-    } catch {
-      // ignore if archive does not exist
-    }
-  }
-
-  public hydrateTaskWithArchive(task: AgentTask): AgentTask {
-    if (!task.hasArchivedDetails && task.activities.length > 0) {
-      return task;
-    }
-    const archive = this.loadTaskArchive(task.id);
-    if (!archive) return task;
+  private mergeTaskWithArchive(task: AgentTask, archive: TaskArchivedDetails): AgentTask {
     const restoredFinalReport =
       typeof task.finalReport === "string" && task.finalReport.length > 0
         ? task.finalReport
@@ -978,6 +985,78 @@ export class StateStore {
           : {}),
       ...(archive.subagents && archive.subagents.length > 0 ? { subagents: archive.subagents } : {}),
     };
+  }
+
+  public loadTaskArchive(taskId: string): TaskArchivedDetails | null {
+    if (!taskId) return null;
+    try {
+      const archivePath = this.getTaskArchivePath(taskId);
+      const stat = fs.statSync(archivePath);
+      const cached = this.taskArchiveCache.get(taskId);
+      if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
+        // Refresh LRU position
+        this.taskArchiveCache.delete(taskId);
+        this.taskArchiveCache.set(taskId, cached);
+        return cached.archive;
+      }
+      const raw = fs.readFileSync(archivePath, "utf8");
+      const archive = this.parseTaskArchivePayload(taskId, raw);
+      if (!archive) return null;
+      this.setTaskArchiveCacheEntry(taskId, stat, archive);
+      return archive;
+    } catch {
+      return null;
+    }
+  }
+
+  public async loadTaskArchiveAsync(taskId: string): Promise<TaskArchivedDetails | null> {
+    if (!taskId) return null;
+    try {
+      const archivePath = this.getTaskArchivePath(taskId);
+      const stat = await fsp.stat(archivePath);
+      const cached = this.taskArchiveCache.get(taskId);
+      if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
+        this.taskArchiveCache.delete(taskId);
+        this.taskArchiveCache.set(taskId, cached);
+        return cached.archive;
+      }
+      const raw = await fsp.readFile(archivePath, "utf8");
+      const archive = this.parseTaskArchivePayload(taskId, raw);
+      if (!archive) return null;
+      this.setTaskArchiveCacheEntry(taskId, stat, archive);
+      return archive;
+    } catch {
+      return null;
+    }
+  }
+
+  public deleteTaskArchive(taskId: string): void {
+    if (!taskId) return;
+    this.archivedTaskVersions.delete(taskId);
+    this.taskArchiveCache.delete(taskId);
+    try {
+      fs.unlinkSync(this.getTaskArchivePath(taskId));
+    } catch {
+      // ignore if archive does not exist
+    }
+  }
+
+  public hydrateTaskWithArchive(task: AgentTask): AgentTask {
+    if (!task.hasArchivedDetails && task.activities.length > 0) {
+      return task;
+    }
+    const archive = this.loadTaskArchive(task.id);
+    if (!archive) return task;
+    return this.mergeTaskWithArchive(task, archive);
+  }
+
+  public async hydrateTaskWithArchiveAsync(task: AgentTask): Promise<AgentTask> {
+    if (!task.hasArchivedDetails && task.activities.length > 0) {
+      return task;
+    }
+    const archive = await this.loadTaskArchiveAsync(task.id);
+    if (!archive) return task;
+    return this.mergeTaskWithArchive(task, archive);
   }
 
   private buildDiskSerializableState(
