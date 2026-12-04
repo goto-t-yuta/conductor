@@ -301,11 +301,15 @@ describe("reconcileWorkspaceState referential stability", () => {
 
 describe("ConductorController.notifyBrowserChanged throttling and persist skipping", () => {
   const tempDirs: string[] = [];
+  const controllers: ConductorController[] = [];
 
-  afterEach(() => {
+  afterEach(async () => {
     vi.useRealTimers();
+    for (const controller of controllers.splice(0)) {
+      await controller.dispose();
+    }
     for (const dir of tempDirs.splice(0)) {
-      fs.rmSync(dir, { recursive: true, force: true });
+      fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
     }
   });
 
@@ -343,6 +347,7 @@ describe("ConductorController.notifyBrowserChanged throttling and persist skippi
       browser: fakeBrowser,
       onSnapshot: (s) => snapshots.push(s),
     });
+    controllers.push(controller);
 
     saveSpy.mockClear();
     saveAsyncSpy.mockClear();

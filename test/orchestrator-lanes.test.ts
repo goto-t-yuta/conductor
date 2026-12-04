@@ -396,7 +396,7 @@ describe("orchestrator-lanes pure helpers", () => {
       expect(currentLines.at(-1)?.laneId).toBe("lane-8");
       expect(fs.existsSync(`${logPath}.1`)).toBe(true);
     } finally {
-      fs.rmSync(tmpDir, { recursive: true, force: true });
+      fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
     }
   });
 });
@@ -790,7 +790,7 @@ describe("ConductorController delta context, soft rotation, MRU, search_chat_his
       await ctrl.shutdown();
     } finally {
       await mcp.stop();
-      fs.rmSync(tmpDir, { recursive: true, force: true });
+      fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
     }
   });
 
@@ -1079,7 +1079,7 @@ describe("ConductorController delta context, soft rotation, MRU, search_chat_his
 
       await ctrl.shutdown();
     } finally {
-      fs.rmSync(tmpDir, { recursive: true, force: true });
+      fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
     }
   });
 });

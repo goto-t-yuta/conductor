@@ -124,7 +124,7 @@ describe("Conductor core", () => {
       expect(reloaded.chatModel).toBe("gpt-5.4");
       expect(reloaded.chatEffort).toBe("low");
     } finally {
-      fs.rmSync(tmpDir, { recursive: true, force: true });
+      fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
     }
   });
 
@@ -158,7 +158,7 @@ describe("Conductor core", () => {
       expect(merged[0]?.name).toBe("beta-api");
       expect(merged[0]?.source).toBe("codex_history");
     } finally {
-      fs.rmSync(tmpRoot, { recursive: true, force: true });
+      fs.rmSync(tmpRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
     }
   });
 

@@ -552,6 +552,7 @@ export class ConductorController {
   private persistTimer: NodeJS.Timeout | null = null;
   private persistDirty = false;
   private persistAsyncInFlight = false;
+  private persistAsyncPromise: Promise<void> | null = null;
   private lastPersistedBrowserKey: string | null = null;
   private activeChatSessionDirty = false;
   private cachedChatSessionsRef: ChatSession[] | null = null;
@@ -1258,6 +1259,10 @@ export class ConductorController {
 
   public async shutdown(): Promise<void> {
     this.isShuttingDown = true;
+    if (this.persistTimer) {
+      clearTimeout(this.persistTimer);
+      this.persistTimer = null;
+    }
     if (this.snapshotTimer) {
       clearTimeout(this.snapshotTimer);
       this.snapshotTimer = null;
@@ -1275,6 +1280,13 @@ export class ConductorController {
     this.pendingAutoResumeTaskIds = [];
     this.activeConflictResolveTaskIds.clear();
     this.pendingUserActionTaskIds.clear();
+    // Wait for any in-flight async save to finish releasing its lock before running the final synchronous persist
+    if (this.persistAsyncPromise) {
+      await this.persistAsyncPromise;
+    }
+    if (this.store.hasPendingAsyncSave()) {
+      await this.store.flushAsyncSaves();
+    }
     // Persist auto-resume flags (and flush any pending debounced persist) BEFORE terminating any child worker processes
     this.persist();
     await this.subagentManager.cancelAll("Conductor の終了により中断されました");
@@ -1345,8 +1357,12 @@ export class ConductorController {
     if (this.mcpServer) {
       await this.mcpServer.stop();
     }
+    if (this.persistAsyncPromise) {
+      await this.persistAsyncPromise;
+    }
+    await this.store.flushAsyncSaves();
     this.flushPendingPersist();
-    await this.orchestratorMetricsLogger.flush();
+    await this.orchestratorMetricsLogger.close();
   }
 
   // MARK: - Settings & Layout
@@ -10496,34 +10512,42 @@ export class ConductorController {
     this.persistTimer.unref?.();
   }
 
-  private async persistAsync(): Promise<void> {
+  private persistAsync(): Promise<void> {
     if (this.isShuttingDown) {
       this.persist();
-      return;
+      return this.persistAsyncPromise ?? Promise.resolve();
     }
     if (this.persistAsyncInFlight) {
       this.persistDirty = true;
-      return;
+      return this.persistAsyncPromise ?? Promise.resolve();
     }
     this.persistAsyncInFlight = true;
-    try {
-      while (this.persistDirty && !this.isShuttingDown) {
-        this.persistDirty = false;
-        this.syncActiveChatSession(false);
-        this.lastPersistedBrowserKey = this.computePersistedBrowserKey();
-        const result = await this.store.saveAsync(this.buildPersistedState());
-        if (this.isShuttingDown) break;
-        if (result.ok && result.mergedExternalChanges) {
-          this.applyMergedExternalState(result.state);
-          this.scheduleBroadcast();
+    let run: Promise<void> | null = null;
+    run = (async () => {
+      try {
+        while (this.persistDirty && !this.isShuttingDown) {
+          this.persistDirty = false;
+          this.syncActiveChatSession(false);
+          this.lastPersistedBrowserKey = this.computePersistedBrowserKey();
+          const result = await this.store.saveAsync(this.buildPersistedState());
+          if (this.isShuttingDown) break;
+          if (result.ok && result.mergedExternalChanges) {
+            this.applyMergedExternalState(result.state);
+            this.scheduleBroadcast();
+          }
+        }
+      } finally {
+        this.persistAsyncInFlight = false;
+        if (this.persistAsyncPromise === run) {
+          this.persistAsyncPromise = null;
+        }
+        if (this.persistDirty && !this.isShuttingDown && !this.persistTimer) {
+          this.schedulePersist();
         }
       }
-    } finally {
-      this.persistAsyncInFlight = false;
-      if (this.persistDirty && !this.isShuttingDown && !this.persistTimer) {
-        this.schedulePersist();
-      }
-    }
+    })();
+    this.persistAsyncPromise = run;
+    return run;
   }
 
   private flushPendingPersist(): void {

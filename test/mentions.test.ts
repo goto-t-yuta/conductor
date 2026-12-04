@@ -194,7 +194,7 @@ describe("Sequential task numbers (T1, T2, ...)", () => {
       expect(onDisk.tasks.find((t) => t.id === "a")?.taskNumber).toBe(1);
       expect(onDisk.tasks.find((t) => t.id === "b")?.taskNumber).toBe(2);
     } finally {
-      fs.rmSync(tmpDir, { recursive: true, force: true });
+      fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
     }
   });
 });
@@ -817,6 +817,7 @@ describe("Draft resolved mention chips extraction & removal", () => {
 
   it("persists structured mentions on ChatMessage and injects them into ConductorController orchestrator prompts", async () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "conductor-structured-mentions-"));
+    let controller: ConductorController | null = null;
     try {
       const store = new StateStore(tmpDir);
       const initial = store.load();
@@ -835,7 +836,7 @@ describe("Draft resolved mention chips extraction & removal", () => {
         restore: () => {},
       } as unknown as BrowserManager;
 
-      const controller = new ConductorController({
+      controller = new ConductorController({
         store,
         browser: fakeBrowser,
         onSnapshot: () => {},
@@ -903,7 +904,8 @@ describe("Draft resolved mention chips extraction & removal", () => {
       expect(prompt).toContain("id=task-12");
       expect(prompt).toContain("[Current User Message to Answer Now]\nテストを実行して結果を教えて");
     } finally {
-      fs.rmSync(tmpDir, { recursive: true, force: true });
+      await controller?.dispose();
+      fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
     }
   });
 

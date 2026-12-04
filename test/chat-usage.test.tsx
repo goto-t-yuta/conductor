@@ -32,6 +32,12 @@ import {
 } from "../src/shared/usage.js";
 
 const tempDirs: string[] = [];
+const activeControllers: ConductorController[] = [];
+
+function trackController(controller: ConductorController): ConductorController {
+  activeControllers.push(controller);
+  return controller;
+}
 
 function makeTempDir(prefix: string): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -39,10 +45,13 @@ function makeTempDir(prefix: string): string {
   return dir;
 }
 
-afterEach(() => {
+afterEach(async () => {
+  while (activeControllers.length > 0) {
+    await activeControllers.pop()!.dispose();
+  }
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop()!;
-    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });
 
@@ -355,16 +364,18 @@ describe("Backend per-chat usage streaming, session isolation, persistence & rec
     } as unknown as AgyAcpClient;
 
     let claudeLiveCb: CliTurnCallbacks | null = null;
-    const controller = new ConductorController({
-      store,
-      browser: createFakeBrowserManager(),
-      onSnapshot: () => {},
-      agyOrchestratorClient: fakeAgyClient,
-      claudeOrchestratorRunner: (_opts, callbacks: CliTurnCallbacks): RunningCliTurn => {
-        claudeLiveCb = callbacks;
-        return { cancel: vi.fn(), waitForExit: async () => {} };
-      },
-    });
+    const controller = trackController(
+      new ConductorController({
+        store,
+        browser: createFakeBrowserManager(),
+        onSnapshot: () => {},
+        agyOrchestratorClient: fakeAgyClient,
+        claudeOrchestratorRunner: (_opts, callbacks: CliTurnCallbacks): RunningCliTurn => {
+          claudeLiveCb = callbacks;
+          return { cancel: vi.fn(), waitForExit: async () => {} };
+        },
+      }),
+    );
 
     const internals = controller as unknown as {
       isConnected: boolean;
@@ -598,11 +609,13 @@ describe("Backend per-chat usage streaming, session isolation, persistence & rec
     expect(session1Summary?.usageSummary?.totalTokens).toBeGreaterThan(20000);
 
     // 6. Reloading from disk preserves session 1's per-chat usage
-    const reloaded = new ConductorController({
-      store,
-      browser: createFakeBrowserManager(),
-      onSnapshot: () => {},
-    });
+    const reloaded = trackController(
+      new ConductorController({
+        store,
+        browser: createFakeBrowserManager(),
+        onSnapshot: () => {},
+      }),
+    );
     await reloaded.selectChatSession(session1Id);
     const reloadedSnap = reloaded.getSnapshot();
     expect(reloadedSnap.activeChatUsage?.measuredTurnCount).toBe(3);

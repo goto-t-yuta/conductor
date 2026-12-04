@@ -57,6 +57,12 @@ import {
 } from "../src/shared/usage.js";
 
 const tempDirs: string[] = [];
+const activeControllers: ConductorController[] = [];
+
+function trackController(controller: ConductorController): ConductorController {
+  activeControllers.push(controller);
+  return controller;
+}
 
 function makeTempDir(prefix: string): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -64,10 +70,13 @@ function makeTempDir(prefix: string): string {
   return dir;
 }
 
-afterEach(() => {
+afterEach(async () => {
+  while (activeControllers.length > 0) {
+    await activeControllers.pop()!.dispose();
+  }
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop()!;
-    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });
 
@@ -760,7 +769,7 @@ describe("ConductorController & StateStore end-to-end usage ledger persistence",
       stop: () => {},
     } as unknown as AgyAcpClient;
 
-    const controller = new ConductorController({
+    const controller = trackController(new ConductorController({
       store,
       browser: createFakeBrowserManager(),
       onSnapshot: () => {},
@@ -798,7 +807,7 @@ describe("ConductorController & StateStore end-to-end usage ledger persistence",
           return { cancel: vi.fn(), waitForExit: async () => {} };
         },
       },
-    });
+    }));
 
     (controller as unknown as Record<string, unknown>).isConnected = true;
     (controller as unknown as Record<string, unknown>).chatModel = "gpt-5.4";
@@ -952,11 +961,13 @@ describe("ConductorController & StateStore end-to-end usage ledger persistence",
     expect(claudeWorker.model).toBe("claude-sonnet-4-5-20250929");
 
     // Persistence across reload
-    const reloaded = new ConductorController({
-      store,
-      browser: createFakeBrowserManager(),
-      onSnapshot: () => {},
-    });
+    const reloaded = trackController(
+      new ConductorController({
+        store,
+        browser: createFakeBrowserManager(),
+        onSnapshot: () => {},
+      }),
+    );
     expect(reloaded.getSnapshot().usageRecords).toHaveLength(4);
 
     // Reset clears records and persists empty array
@@ -998,12 +1009,14 @@ describe("ConductorController & StateStore end-to-end usage ledger persistence",
       }),
     } as unknown as CodexAppServerClient;
 
-    const controller = new ConductorController({
-      store,
-      browser: createFakeBrowserManager(),
-      onSnapshot: () => {},
-      workerClient: fakeWorkerClient,
-    });
+    const controller = trackController(
+      new ConductorController({
+        store,
+        browser: createFakeBrowserManager(),
+        onSnapshot: () => {},
+        workerClient: fakeWorkerClient,
+      }),
+    );
 
     const nextBudgets: UsageBudgetSettings = {
       weekly: { unit: "usd", limit: 40 },
@@ -1013,11 +1026,13 @@ describe("ConductorController & StateStore end-to-end usage ledger persistence",
     expect(controller.getSnapshot().usageBudgets).toEqual(nextBudgets);
 
     // Persists across reload
-    const reloaded = new ConductorController({
-      store,
-      browser: createFakeBrowserManager(),
-      onSnapshot: () => {},
-    });
+    const reloaded = trackController(
+      new ConductorController({
+        store,
+        browser: createFakeBrowserManager(),
+        onSnapshot: () => {},
+      }),
+    );
     expect(reloaded.getSnapshot().usageBudgets).toEqual(nextBudgets);
 
     // Refresh Codex official quota

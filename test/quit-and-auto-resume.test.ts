@@ -550,8 +550,8 @@ describe("ConductorController shutdown persistence & startup auto-resume", () =>
       // No bogus interrupted chat banner was appended during shutdown
       expect(saved.messages.filter((m) => m.role === "taskEvent")).toHaveLength(0);
     } finally {
-      fs.rmSync(tmpDir, { recursive: true, force: true });
-      fs.rmSync(projectDir, { recursive: true, force: true });
+      fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+      fs.rmSync(projectDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
     }
   });
 
@@ -835,11 +835,11 @@ describe("ConductorController shutdown persistence & startup auto-resume", () =>
         expect(failed.activities.some((a) => a.detail?.includes("Claude"))).toBe(true);
         await ctrl2.shutdown();
       } finally {
-        fs.rmSync(store2.baseDir, { recursive: true, force: true });
+        fs.rmSync(store2.baseDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
       }
     } finally {
-      fs.rmSync(tmpDir, { recursive: true, force: true });
-      fs.rmSync(projectDir, { recursive: true, force: true });
+      fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+      fs.rmSync(projectDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
     }
   });
 });

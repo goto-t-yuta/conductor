@@ -65,7 +65,7 @@ describe("Local Image Viewer (main service)", () => {
       expect(resolveLocalImagePath(path.join(tmpDir, "notes.txt")).ok).toBe(false);
       expect(resolveLocalImagePath("/tmp/bad\0.png").ok).toBe(false);
     } finally {
-      fs.rmSync(tmpDir, { recursive: true, force: true });
+      fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
     }
   });
 
@@ -102,7 +102,7 @@ describe("Local Image Viewer (main service)", () => {
       const missing = readLocalImageFile(path.join(tmpDir, "missing.png"));
       expect(missing.ok).toBe(false);
     } finally {
-      fs.rmSync(tmpDir, { recursive: true, force: true });
+      fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
     }
   });
 
@@ -170,7 +170,7 @@ describe("Local Image Viewer (main service)", () => {
         expect(fromUrl).toEqual({ ok: true, filePath: pngPath });
       }
     } finally {
-      fs.rmSync(tmpDir, { recursive: true, force: true });
+      fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
     }
   });
 
@@ -243,7 +243,7 @@ describe("Local Image Viewer (main service)", () => {
       const blockedRel = readLocalImageFile("docs/images/evil.png", readmePath);
       expect(blockedRel.ok).toBe(false);
     } finally {
-      fs.rmSync(tmpDir, { recursive: true, force: true });
+      fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
     }
   });
 });

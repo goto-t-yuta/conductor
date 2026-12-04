@@ -60,7 +60,7 @@ function makeFakeBrowser(): BrowserManager {
 afterEach(() => {
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop()!;
-    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });
 
@@ -884,7 +884,7 @@ describe("Git Worktree Parallel Execution & Incremental Landing", () => {
     expect(git(repo, ["rev-parse", "--abbrev-ref", "HEAD"])).toBe("main");
     expect(fs.readFileSync(path.join(repo, "sub", "collide.txt"), "utf8")).toBe("parent untracked\n");
     expect(fs.existsSync(wtUntracked.worktreePath!)).toBe(true);
-    fs.rmSync(path.join(repo, "sub"), { recursive: true, force: true });
+    fs.rmSync(path.join(repo, "sub"), { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
 
     // Case 2: Directory/file conflict (parent has untracked file `sub`, incoming adds `sub/collide.txt`)
     fs.writeFileSync(path.join(repo, "sub"), "parent file blocking dir\n", "utf8");

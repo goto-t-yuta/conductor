@@ -20,6 +20,12 @@ import {
 import type { AgentTask, Project } from "../src/shared/types.js";
 
 const tempDirs: string[] = [];
+const activeControllers: ConductorController[] = [];
+
+function trackController(controller: ConductorController): ConductorController {
+  activeControllers.push(controller);
+  return controller;
+}
 
 function makeTempDir(prefix: string): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -27,10 +33,13 @@ function makeTempDir(prefix: string): string {
   return dir;
 }
 
-afterEach(() => {
+afterEach(async () => {
+  while (activeControllers.length > 0) {
+    await activeControllers.pop()!.dispose();
+  }
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop()!;
-    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });
 
@@ -247,13 +256,15 @@ describe("Non-blocking read-only get_task_detail enrichment", () => {
       activities,
     });
 
-    const controller = new ConductorController({
-      store: new StateStore(storeDir),
-      browser: createFakeBrowserManager(),
-      onSnapshot: () => {},
-      workerClient: createFakeWorkerClient().client,
-      agyBrainBaseDir: brainBaseDir,
-    });
+    const controller = trackController(
+      new ConductorController({
+        store: new StateStore(storeDir),
+        browser: createFakeBrowserManager(),
+        onSnapshot: () => {},
+        workerClient: createFakeWorkerClient().client,
+        agyBrainBaseDir: brainBaseDir,
+      }),
+    );
 
     (controller as unknown as { tasks: AgentTask[] }).tasks = [task];
     (controller as unknown as { activeCliWorkers: Map<string, RunningCliTurn> }).activeCliWorkers.set(
@@ -348,12 +359,14 @@ describe("CodexAppServerClient.steerTurn & Codex send_to_worker steering", () =>
       },
     });
 
-    const controller = new ConductorController({
-      store: new StateStore(storeDir),
-      browser: createFakeBrowserManager(),
-      onSnapshot: () => {},
-      workerClient: fakeWorker.client,
-    });
+    const controller = trackController(
+      new ConductorController({
+        store: new StateStore(storeDir),
+        browser: createFakeBrowserManager(),
+        onSnapshot: () => {},
+        workerClient: fakeWorker.client,
+      }),
+    );
 
     const runningTask = makeTask({
       id: "codex-live",
@@ -477,40 +490,42 @@ describe("CLI worker live steering & generation guard (AGY & Claude)", () => {
       resolveExit: () => void;
     }> = [];
 
-    const controller = new ConductorController({
-      store: new StateStore(storeDir),
-      browser: createFakeBrowserManager(),
-      onSnapshot: () => {},
-      workerClient: createFakeWorkerClient().client,
-      cliWorkerRunner: {
-        runAgyTurn: (opts, callbacks): RunningCliTurn => {
-          let resolveExit!: () => void;
-          const exitPromise = new Promise<void>((resolve) => {
-            resolveExit = resolve;
-          });
-          const runIdx = agyRuns.length + 1;
-          events.push(`spawn-${runIdx}`);
-          const cancel = vi.fn(() => {
-            events.push(`cancel-${runIdx}`);
-            // Simulate async process exit 15ms after SIGTERM
-            setTimeout(() => {
-              events.push(`exit-${runIdx}`);
-              resolveExit();
-            }, 15);
-          });
-          agyRuns.push({
-            opts: { prompt: opts.prompt, conversationId: opts.conversationId },
-            callbacks,
-            cancel,
-            resolveExit,
-          });
-          return {
-            cancel,
-            waitForExit: () => exitPromise,
-          };
+    const controller = trackController(
+      new ConductorController({
+        store: new StateStore(storeDir),
+        browser: createFakeBrowserManager(),
+        onSnapshot: () => {},
+        workerClient: createFakeWorkerClient().client,
+        cliWorkerRunner: {
+          runAgyTurn: (opts, callbacks): RunningCliTurn => {
+            let resolveExit!: () => void;
+            const exitPromise = new Promise<void>((resolve) => {
+              resolveExit = resolve;
+            });
+            const runIdx = agyRuns.length + 1;
+            events.push(`spawn-${runIdx}`);
+            const cancel = vi.fn(() => {
+              events.push(`cancel-${runIdx}`);
+              // Simulate async process exit 15ms after SIGTERM
+              setTimeout(() => {
+                events.push(`exit-${runIdx}`);
+                resolveExit();
+              }, 15);
+            });
+            agyRuns.push({
+              opts: { prompt: opts.prompt, conversationId: opts.conversationId },
+              callbacks,
+              cancel,
+              resolveExit,
+            });
+            return {
+              cancel,
+              waitForExit: () => exitPromise,
+            };
+          },
         },
-      },
-    });
+      }),
+    );
     (controller as unknown as { projects: Project[] }).projects = [project];
 
     // Kick off initial AGY worker
@@ -619,30 +634,32 @@ describe("CLI worker live steering & generation guard (AGY & Claude)", () => {
     }> = [];
     const cancelSpy = vi.fn();
 
-    const controller = new ConductorController({
-      store: new StateStore(storeDir),
-      browser: createFakeBrowserManager(),
-      onSnapshot: () => {},
-      workerClient: createFakeWorkerClient().client,
-      cliWorkerRunner: {
-        runClaudeTurn: (opts, callbacks): RunningCliTurn => {
-          claudeCalls.push({
-            prompt: opts.prompt,
-            sessionId: opts.sessionId,
-            systemPrompt: opts.systemPrompt,
-          });
-          // Intentionally DO NOT emit onSessionId on run 1
-          return {
-            cancel: () => {
-              cancelSpy();
-              // Fire synchronous interrupted completion during cancel — must be ignored!
-              callbacks.onComplete?.({ ok: false, finalText: "", interrupted: true });
-            },
-            waitForExit: () => Promise.resolve(),
-          };
+    const controller = trackController(
+      new ConductorController({
+        store: new StateStore(storeDir),
+        browser: createFakeBrowserManager(),
+        onSnapshot: () => {},
+        workerClient: createFakeWorkerClient().client,
+        cliWorkerRunner: {
+          runClaudeTurn: (opts, callbacks): RunningCliTurn => {
+            claudeCalls.push({
+              prompt: opts.prompt,
+              sessionId: opts.sessionId,
+              systemPrompt: opts.systemPrompt,
+            });
+            // Intentionally DO NOT emit onSessionId on run 1
+            return {
+              cancel: () => {
+                cancelSpy();
+                // Fire synchronous interrupted completion during cancel — must be ignored!
+                callbacks.onComplete?.({ ok: false, finalText: "", interrupted: true });
+              },
+              waitForExit: () => Promise.resolve(),
+            };
+          },
         },
-      },
-    });
+      }),
+    );
     (controller as unknown as { projects: Project[] }).projects = [project];
 
     const startRes = await callMcp(controller, "start_worker", {

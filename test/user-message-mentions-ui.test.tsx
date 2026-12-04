@@ -311,6 +311,8 @@ describe("User message mention badges UI", () => {
 
   it("retains structured mention chips end-to-end from @xxx composer selection through sendMessage, immediate snapshot broadcast, and reload restore", async () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "conductor-e2e-mention-badges-"));
+    let controller: ConductorController | null = null;
+    let restoredController: ConductorController | null = null;
     try {
       const store = new StateStore(tmpDir);
       const initial = store.load();
@@ -330,7 +332,7 @@ describe("User message mention badges UI", () => {
       } as unknown as BrowserManager;
 
       const broadcastedSnapshots: AppSnapshot[] = [];
-      const controller = new ConductorController({
+      controller = new ConductorController({
         store,
         browser: fakeBrowser,
         onSnapshot: (snap) => broadcastedSnapshots.push(snap),
@@ -407,7 +409,7 @@ describe("User message mention badges UI", () => {
       expect(bodyIdx).toBeGreaterThan(metaIdx);
 
       // 3. Reload / session restore from StateStore still renders both badges above the posted bubble
-      const restoredController = new ConductorController({
+      restoredController = new ConductorController({
         store: new StateStore(tmpDir),
         browser: fakeBrowser,
         onSnapshot: () => {},
@@ -423,7 +425,9 @@ describe("User message mention badges UI", () => {
       expect(restoredHtml).toContain('data-task-code="T6"');
       expect(restoredHtml).toContain(cleanMessageText);
     } finally {
-      fs.rmSync(tmpDir, { recursive: true, force: true });
+      await restoredController?.dispose();
+      await controller?.dispose();
+      fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
     }
   });
 });

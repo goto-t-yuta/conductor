@@ -207,7 +207,7 @@ describe("Local video resolver & conductor-media protocol handler", () => {
       expect(resolveLocalVideoPath("relative.mp4").ok).toBe(false);
       expect(resolveLocalVideoPath("/tmp/bad\0.mp4").ok).toBe(false);
     } finally {
-      fs.rmSync(tmpDir, { recursive: true, force: true });
+      fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
     }
   });
 
@@ -265,7 +265,7 @@ describe("Local video resolver & conductor-media protocol handler", () => {
       );
       expect(missing.status).toBe(404);
     } finally {
-      fs.rmSync(tmpDir, { recursive: true, force: true });
+      fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
     }
   });
 });
