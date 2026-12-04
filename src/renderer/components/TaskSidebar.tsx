@@ -198,31 +198,40 @@ export const TaskSidebar: React.FC<TaskSidebarProps> = React.memo(function TaskS
         : activeTasks,
     [activeTasks, effectiveNeedsInputOnly],
   );
-  const hasCompletedQuery = completedSearch.trim().length > 0;
+  const hasCompletedQuery = completedExpanded && completedSearch.trim().length > 0;
   const filteredCompletedTasks = useMemo(
-    () => filterCompletedTasks(completedTasks, completedSearch),
-    [completedTasks, completedSearch],
+    () => (completedExpanded ? filterCompletedTasks(completedTasks, completedSearch) : []),
+    [completedExpanded, completedTasks, completedSearch],
   );
   const { items: visibleCompletedTasks, remainingCount: remainingCompletedCount } = useMemo(
-    () => paginateCompletedTasks(filteredCompletedTasks, completedVisibleLimit, hasCompletedQuery),
-    [filteredCompletedTasks, completedVisibleLimit, hasCompletedQuery],
+    () =>
+      completedExpanded
+        ? paginateCompletedTasks(filteredCompletedTasks, completedVisibleLimit, hasCompletedQuery)
+        : { items: [] as AgentTask[], remainingCount: 0 },
+    [completedExpanded, filteredCompletedTasks, completedVisibleLimit, hasCompletedQuery],
   );
   const completedBadgeText = formatCompletedCountBadge(
-    filteredCompletedTasks.length,
+    completedExpanded ? filteredCompletedTasks.length : completedTasks.length,
     completedTasks.length,
     hasCompletedQuery,
   );
   const activeProjectGroups = useMemo(
-    () => groupTasksByProject(visibleActiveTasks, projects, locale),
-    [visibleActiveTasks, projects, locale],
+    () => (groupByProject ? groupTasksByProject(visibleActiveTasks, projects, locale) : []),
+    [groupByProject, visibleActiveTasks, projects, locale],
   );
   const completedProjectGroups = useMemo(
-    () => groupTasksByProject(visibleCompletedTasks, projects, locale),
-    [visibleCompletedTasks, projects, locale],
+    () =>
+      completedExpanded && groupByProject
+        ? groupTasksByProject(visibleCompletedTasks, projects, locale)
+        : [],
+    [completedExpanded, groupByProject, visibleCompletedTasks, projects, locale],
   );
   const completedTotalByGroup = useMemo(
-    () => countTasksByProjectGroup(completedTasks, projects),
-    [completedTasks, projects],
+    () =>
+      completedExpanded && groupByProject
+        ? countTasksByProjectGroup(completedTasks, projects)
+        : new Map<string, number>(),
+    [completedExpanded, groupByProject, completedTasks, projects],
   );
 
   useEffect(() => {

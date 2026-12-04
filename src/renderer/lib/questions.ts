@@ -304,11 +304,35 @@ function buildFullQuestionText(
   return parts.join(" ");
 }
 
+interface CachedQuestionDerivedFields {
+  replyMsg: ChatMessage | null;
+  projectsRef: readonly Project[] | undefined;
+  tasksRef: readonly AgentTask[] | undefined;
+  locale: UiLocale;
+  questionSnippet: string;
+  questionText: string;
+  relatedProjects: QuestionRelatedProject[];
+  relatedTasks: QuestionRelatedTask[];
+  status: QuestionStatus;
+  provider?: AgentProvider;
+  latestToolLabel: string | null;
+  hasRunningTool: boolean;
+  replyPreview: string | null;
+  detailLine: string;
+  createdAt: string;
+  updatedAt: string;
+  createdAtMs: number;
+}
+
+const completedQuestionCache = new WeakMap<ChatMessage, CachedQuestionDerivedFields>();
+
 function extractQuestionRelations(
   userMsg: ChatMessage | null,
   replyMsg: ChatMessage | null,
   projects: Project[],
   tasks: AgentTask[],
+  tasksById?: ReadonlyMap<string, AgentTask>,
+  projectsById?: ReadonlyMap<string, Project>,
 ): {
   relatedProjects: QuestionRelatedProject[];
   relatedTasks: QuestionRelatedTask[];
@@ -395,9 +419,11 @@ function extractQuestionRelations(
     (id): id is string => Boolean(id),
   );
   for (const taskId of relatedTaskIds) {
-    const liveTask = tasks.find((t) => t.id === taskId);
+    const liveTask = tasksById ? tasksById.get(taskId) : tasks.find((t) => t.id === taskId);
     if (!liveTask) continue;
-    const liveProj = findProjectForTask(projects, liveTask);
+    const liveProj =
+      (liveTask.projectId && projectsById?.get(liveTask.projectId)) ||
+      findProjectForTask(projects, liveTask);
     addTask({
       taskId: liveTask.id,
       taskNumber: liveTask.taskNumber,
@@ -418,8 +444,18 @@ export function deriveQuestionItems(
   locale: UiLocale = "ja",
   options?: DeriveQuestionItemsOptions,
 ): QuestionItem[] {
-  const projects = options?.projects ? [...options.projects] : [];
-  const tasks = options?.tasks ? [...options.tasks] : [];
+  const projectsRef = options?.projects;
+  const tasksRef = options?.tasks;
+  const projects = projectsRef ? [...projectsRef] : [];
+  const tasks = tasksRef ? [...tasksRef] : [];
+  const tasksById = new Map<string, AgentTask>();
+  for (const task of tasks) {
+    tasksById.set(task.id, task);
+  }
+  const projectsById = new Map<string, Project>();
+  for (const proj of projects) {
+    projectsById.set(proj.id, proj);
+  }
   const assistantByReplyTo = new Map<string, ChatMessage>();
   for (const msg of messages) {
     if (msg.role === "assistant" && msg.replyToMessageId) {
@@ -428,7 +464,7 @@ export function deriveQuestionItems(
   }
 
   const pairedAssistantIds = new Set<string>();
-  const rawItems: QuestionItem[] = [];
+  const rawItems: Array<{ item: QuestionItem; createdAtMs: number }> = [];
   let seq = 0;
 
   const pushItem = (userMsg: ChatMessage | null, replyMsg: ChatMessage | null) => {
@@ -437,60 +473,101 @@ export function deriveQuestionItems(
     if (!id) return;
     seq += 1;
 
-    const status: QuestionStatus = !replyMsg
-      ? "pending"
-      : replyMsg.isStreaming
-        ? "streaming"
-        : isAssistantReplyError(replyMsg)
-          ? "error"
-          : "completed";
+    const cacheKey = userMsg ?? replyMsg;
+    const canUseCache = Boolean(cacheKey && !replyMsg?.isStreaming);
+    const cached = canUseCache && cacheKey ? completedQuestionCache.get(cacheKey) : undefined;
+    let derived: CachedQuestionDerivedFields;
+
+    if (
+      cached &&
+      cached.replyMsg === replyMsg &&
+      cached.projectsRef === projectsRef &&
+      cached.tasksRef === tasksRef &&
+      cached.locale === locale
+    ) {
+      derived = cached;
+    } else {
+      const status: QuestionStatus = !replyMsg
+        ? "pending"
+        : replyMsg.isStreaming
+          ? "streaming"
+          : isAssistantReplyError(replyMsg)
+            ? "error"
+            : "completed";
+      const latestTool = replyMsg ? getLatestToolActivity(replyMsg.toolChips) : null;
+      const cleanedReply = replyMsg ? stripMarkdownForPreview(replyMsg.text) : "";
+      const replyPreview = cleanedReply ? truncateSnippet(cleanedReply, 110) : null;
+      const createdAt = userMsg?.createdAt ?? replyMsg?.createdAt ?? "";
+      const updatedAt = replyMsg?.createdAt ?? userMsg?.createdAt ?? "";
+      const timeLabel = formatQuestionTime(updatedAt);
+      const questionText = buildFullQuestionText(userMsg, replyMsg);
+      const { relatedProjects, relatedTasks } = extractQuestionRelations(
+        userMsg,
+        replyMsg,
+        projects,
+        tasks,
+        tasksById,
+        projectsById,
+      );
+      derived = {
+        replyMsg,
+        projectsRef,
+        tasksRef,
+        locale,
+        questionSnippet: buildQuestionSnippet(userMsg, replyMsg, locale),
+        questionText,
+        relatedProjects,
+        relatedTasks,
+        status,
+        provider: replyMsg?.provider,
+        latestToolLabel: latestTool?.label ?? null,
+        hasRunningTool: Boolean(latestTool?.isRunning),
+        replyPreview,
+        detailLine: buildDetailLine({
+          status,
+          latestTool,
+          replyPreview,
+          hasReasoning: Boolean(replyMsg?.reasoningSummary?.trim()),
+          timeLabel,
+          locale,
+        }),
+        createdAt,
+        updatedAt,
+        createdAtMs: parseTimestampMs(createdAt),
+      };
+      if (canUseCache && cacheKey) {
+        completedQuestionCache.set(cacheKey, derived);
+      }
+    }
 
     const isUnread =
-      status !== "streaming" &&
-      status !== "pending" &&
+      derived.status !== "streaming" &&
+      derived.status !== "pending" &&
       replyMsg !== null &&
       Boolean(unreadReplyIds?.has(replyMsg.id));
 
-    const latestTool = replyMsg ? getLatestToolActivity(replyMsg.toolChips) : null;
-    const cleanedReply = replyMsg ? stripMarkdownForPreview(replyMsg.text) : "";
-    const replyPreview = cleanedReply ? truncateSnippet(cleanedReply, 110) : null;
-    const createdAt = userMsg?.createdAt ?? replyMsg?.createdAt ?? "";
-    const updatedAt = replyMsg?.createdAt ?? userMsg?.createdAt ?? "";
-    const timeLabel = formatQuestionTime(updatedAt);
-    const questionText = buildFullQuestionText(userMsg, replyMsg);
-    const { relatedProjects, relatedTasks } = extractQuestionRelations(
-      userMsg,
-      replyMsg,
-      projects,
-      tasks,
-    );
-
     rawItems.push({
-      id,
-      userMessageId: userMsg?.id ?? replyMsg?.replyToMessageId ?? null,
-      replyMessageId: replyMsg?.id ?? null,
-      targetMessageId: replyMsg?.id ?? userMsg!.id,
-      questionSnippet: buildQuestionSnippet(userMsg, replyMsg, locale),
-      questionText,
-      relatedProjects,
-      relatedTasks,
-      status,
-      isUnread,
-      provider: replyMsg?.provider,
-      latestToolLabel: latestTool?.label ?? null,
-      hasRunningTool: Boolean(latestTool?.isRunning),
-      replyPreview,
-      detailLine: buildDetailLine({
-        status,
-        latestTool,
-        replyPreview,
-        hasReasoning: Boolean(replyMsg?.reasoningSummary?.trim()),
-        timeLabel,
-        locale,
-      }),
-      createdAt,
-      updatedAt,
-      sequenceNumber: seq,
+      createdAtMs: derived.createdAtMs,
+      item: {
+        id,
+        userMessageId: userMsg?.id ?? replyMsg?.replyToMessageId ?? null,
+        replyMessageId: replyMsg?.id ?? null,
+        targetMessageId: replyMsg?.id ?? userMsg!.id,
+        questionSnippet: derived.questionSnippet,
+        questionText: derived.questionText,
+        relatedProjects: derived.relatedProjects,
+        relatedTasks: derived.relatedTasks,
+        status: derived.status,
+        isUnread,
+        provider: derived.provider,
+        latestToolLabel: derived.latestToolLabel,
+        hasRunningTool: derived.hasRunningTool,
+        replyPreview: derived.replyPreview,
+        detailLine: derived.detailLine,
+        createdAt: derived.createdAt,
+        updatedAt: derived.updatedAt,
+        sequenceNumber: seq,
+      },
     });
   };
 
@@ -530,13 +607,41 @@ export function deriveQuestionItems(
     pushItem(null, msg);
   }
 
-  return rawItems.sort((a, b) => {
-    const tierDiff = sortTier(a) - sortTier(b);
+  rawItems.sort((a, b) => {
+    const tierDiff = sortTier(a.item) - sortTier(b.item);
     if (tierDiff !== 0) return tierDiff;
-    const timeDiff = parseTimestampMs(b.createdAt) - parseTimestampMs(a.createdAt);
+    const timeDiff = b.createdAtMs - a.createdAtMs;
     if (timeDiff !== 0) return timeDiff;
-    return b.sequenceNumber - a.sequenceNumber;
+    return b.item.sequenceNumber - a.item.sequenceNumber;
   });
+  return rawItems.map((entry) => entry.item);
+}
+
+export const INITIAL_VISIBLE_QUESTIONS = 30;
+export const QUESTIONS_PAGE_SIZE = 30;
+
+export function paginateQuestions(
+  filteredQuestions: readonly QuestionItem[],
+  visibleLimit: number,
+  hasQuery: boolean,
+): { items: QuestionItem[]; remainingCount: number } {
+  if (hasQuery) {
+    return {
+      items: filteredQuestions as QuestionItem[],
+      remainingCount: 0,
+    };
+  }
+  const safeLimit = Math.max(1, visibleLimit);
+  if (filteredQuestions.length <= safeLimit) {
+    return {
+      items: filteredQuestions as QuestionItem[],
+      remainingCount: 0,
+    };
+  }
+  return {
+    items: filteredQuestions.slice(0, safeLimit),
+    remainingCount: filteredQuestions.length - safeLimit,
+  };
 }
 
 export function summarizeQuestions(items: readonly QuestionItem[]): QuestionSummary {

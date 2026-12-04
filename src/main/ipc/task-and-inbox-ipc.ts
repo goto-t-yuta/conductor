@@ -62,7 +62,7 @@ export function registerTaskAndInboxIpcHandlers(
       const detail = await controller.getTailnetManager().getTaskDetail(taskId);
       return detail.gitStatus;
     }
-    return controller?.getTaskGitStatus(taskId) ?? null;
+    return (await controller?.getTaskGitStatusAsync(taskId)) ?? null;
   });
   ipcMain.handle("conductor:getTaskWorktreeStatus", async (_e, taskId: string) => {
     const controller = getController();
@@ -70,7 +70,7 @@ export function registerTaskAndInboxIpcHandlers(
       const detail = await controller.getTailnetManager().getTaskDetail(taskId);
       return detail.worktreeStatus;
     }
-    return controller?.getTaskWorktreeStatus(taskId) ?? null;
+    return (await controller?.getTaskWorktreeStatusAsync(taskId)) ?? null;
   });
   ipcMain.handle(
     "conductor:landTask",
