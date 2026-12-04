@@ -2960,6 +2960,7 @@ export const App: React.FC = () => {
               onCloseTab={handleCloseUnifiedTab}
               onOpenUrl={handleOpenRightPaneUrl}
               onOpenUrlNewTab={handleOpenRightPaneUrlNewTab}
+              onOpenExternalUrl={handleOpenExternalUrl}
               onRevealInFinder={handleRevealInFinder}
             />
           </div>

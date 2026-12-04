@@ -115,6 +115,7 @@ export interface UnifiedRightPaneProps {
   onCloseTab: (tab: UnifiedRightPaneTab) => void;
   onOpenUrl: (url: string) => void;
   onOpenUrlNewTab?: (url: string) => void;
+  onOpenExternalUrl?: (url: string) => void;
   onRevealInFinder: (filePath: string) => void;
 }
 
@@ -172,6 +173,7 @@ export const UnifiedRightPane: React.FC<UnifiedRightPaneProps> = React.memo(({
   onCloseTab,
   onOpenUrl,
   onOpenUrlNewTab,
+  onOpenExternalUrl,
   onRevealInFinder,
 }) => {
   const [projectMenuOpen, setProjectMenuOpen] = useState(false);
@@ -698,6 +700,9 @@ export const UnifiedRightPane: React.FC<UnifiedRightPaneProps> = React.memo(({
                   onRestart={onRestartTerminalTab}
                   onNewTerminalTab={onNewTerminalTab}
                   onRevealInFinder={onRevealInFinder}
+                  onOpenExternalUrl={onOpenExternalUrl}
+                  onOpenUrl={onOpenUrl}
+                  onOpenUrlNewTab={onOpenUrlNewTab}
                 />
               ))}
             </Suspense>

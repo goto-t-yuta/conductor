@@ -436,3 +436,9 @@
 .conductor-terminal-host .xterm-viewport {
   overflow-y: auto !important;
 }
+
+.conductor-terminal-host .xterm.xterm-cursor-pointer,
+.conductor-terminal-host .xterm .xterm-cursor-pointer,
+.conductor-terminal-host .xterm .xterm-cursor-pointer canvas {
+  cursor: pointer;
+}
