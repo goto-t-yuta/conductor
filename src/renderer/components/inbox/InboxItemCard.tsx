@@ -8,6 +8,7 @@ import {
   Globe,
   Hash,
   Loader2,
+  MessageSquareQuote,
   RotateCcw,
   Sparkles,
   Tag,
@@ -45,6 +46,7 @@ export interface InboxItemCardProps {
   itemError: string | null;
   onSelectProject: (itemId: string, projectId: string) => void;
   onConvert: (item: InboxItem) => void;
+  onQuoteInChat?: (item: InboxItem) => void;
   onUpdateItem: (itemId: string, patch: UpdateInboxItemPatch) => Promise<unknown> | void;
   onDeleteItem: (itemId: string) => Promise<unknown> | void;
   onOpenExternalUrl: (url: string) => Promise<unknown> | void;
@@ -63,6 +65,7 @@ export const InboxItemCard: React.FC<InboxItemCardProps> = ({
   itemError,
   onSelectProject,
   onConvert,
+  onQuoteInChat,
   onUpdateItem,
   onDeleteItem,
   onOpenExternalUrl,
@@ -223,19 +226,33 @@ export const InboxItemCard: React.FC<InboxItemCardProps> = ({
 
           {/* Linked Task OR Convert to Task */}
           {linkedTask ? (
-            <button
-              type="button"
-              data-testid={`inbox-open-task-${item.id}`}
-              onClick={() => onOpenTask(linkedTask.id)}
-              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11.5px] font-semibold bg-violet-500/12 border border-violet-500/35 text-violet-700 dark:text-violet-300 hover:bg-violet-500/20 transition-colors cursor-pointer"
-            >
-              <ArrowUpRight className="w-3.5 h-3.5" />
-              <span>
-                {t(locale, "inbox.openLinkedTaskBtn", {
-                  code: formatTaskCode(linkedTask.taskNumber),
-                })}
-              </span>
-            </button>
+            <>
+              <button
+                type="button"
+                data-testid={`inbox-open-task-${item.id}`}
+                onClick={() => onOpenTask(linkedTask.id)}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11.5px] font-semibold bg-violet-500/12 border border-violet-500/35 text-violet-700 dark:text-violet-300 hover:bg-violet-500/20 transition-colors cursor-pointer"
+              >
+                <ArrowUpRight className="w-3.5 h-3.5" />
+                <span>
+                  {t(locale, "inbox.openLinkedTaskBtn", {
+                    code: formatTaskCode(linkedTask.taskNumber),
+                  })}
+                </span>
+              </button>
+              {onQuoteInChat && (
+                <button
+                  type="button"
+                  data-testid={`inbox-quote-chat-${item.id}`}
+                  onClick={() => onQuoteInChat(item)}
+                  title={t(locale, "inbox.quoteInChatTitle")}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11.5px] font-medium bg-indigo-500/10 dark:bg-indigo-500/15 border border-indigo-500/25 dark:border-indigo-400/30 text-indigo-700 dark:text-indigo-300 hover:bg-indigo-500/18 dark:hover:bg-indigo-500/25 transition-colors cursor-pointer"
+                >
+                  <MessageSquareQuote className="w-3.5 h-3.5 shrink-0" />
+                  <span>{t(locale, "inbox.quoteInChatBtn")}</span>
+                </button>
+              )}
+            </>
           ) : (
             <div className="inline-flex flex-wrap items-center gap-1.5">
               <select
@@ -260,6 +277,19 @@ export const InboxItemCard: React.FC<InboxItemCardProps> = ({
                   maxWidthClass="max-w-[110px]"
                   testId={`inbox-project-branch-${item.id}`}
                 />
+              )}
+
+              {onQuoteInChat && (
+                <button
+                  type="button"
+                  data-testid={`inbox-quote-chat-${item.id}`}
+                  onClick={() => onQuoteInChat(item)}
+                  title={t(locale, "inbox.quoteInChatTitle")}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11.5px] font-medium bg-indigo-500/10 dark:bg-indigo-500/15 border border-indigo-500/25 dark:border-indigo-400/30 text-indigo-700 dark:text-indigo-300 hover:bg-indigo-500/18 dark:hover:bg-indigo-500/25 transition-colors cursor-pointer"
+                >
+                  <MessageSquareQuote className="w-3.5 h-3.5 shrink-0" />
+                  <span>{t(locale, "inbox.quoteInChatBtn")}</span>
+                </button>
               )}
 
               <button

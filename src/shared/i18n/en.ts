@@ -150,6 +150,7 @@ export const EN_STRINGS = {
   "chat.showAllMessages": "Show all",
   "chat.openImageAria": "View image: {label}",
   "chat.removeAttachmentAria": "Remove {label}",
+  "chat.removeInboxAttachmentTitle": "Remove quoted Inbox item",
   "chat.composerPlaceholder":
     "Ask a question or give instructions across projects… (@ to mention project/task · non-blocking)",
   "chat.attachImage": "Attach image",
@@ -993,6 +994,8 @@ export const EN_STRINGS = {
   "inbox.clearFiltersBtn": "Reset Filters",
   "inbox.openOriginalUrl": "Open Source URL",
   "inbox.openInAppBrowser": "Open in Right Browser",
+  "inbox.quoteInChatBtn": "Quote in chat",
+  "inbox.quoteInChatTitle": "Quote this Inbox item in chat to discuss or ask",
   "inbox.convertToTaskBtn": "Start Agent Task",
   "inbox.convertingBtn": "Starting...",
   "inbox.openLinkedTaskBtn": "Open Task {code}",

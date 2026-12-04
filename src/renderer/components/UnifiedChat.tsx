@@ -45,6 +45,7 @@ interface UnifiedChatProps {
   locale?: UiLocale;
   initialVisibleMessageCount?: number;
   composerText?: string;
+  composerFocusNonce?: number;
   attachments: ChatAttachment[];
   selectedMentions?: ExplicitMentionTarget[];
   jumpRequest?: ChatJumpRequest | null;
@@ -123,6 +124,7 @@ export const UnifiedChat: React.FC<UnifiedChatProps> = React.memo(({
   locale,
   initialVisibleMessageCount = INITIAL_VISIBLE_CHAT_MESSAGES,
   composerText,
+  composerFocusNonce,
   attachments,
   selectedMentions = EMPTY_MENTIONS,
   jumpRequest,
@@ -193,6 +195,17 @@ export const UnifiedChat: React.FC<UnifiedChatProps> = React.memo(({
     setVisibleMessageCount(initialVisibleMessageCount);
     prependScrollAnchorRef.current = null;
   }, [snapshot.activeChatSessionId, initialVisibleMessageCount]);
+
+  useEffect(() => {
+    if (!composerFocusNonce) return;
+    composerHandleRef.current?.focus();
+    if (typeof window !== "undefined" && typeof window.requestAnimationFrame === "function") {
+      const rafId = window.requestAnimationFrame(() => {
+        composerHandleRef.current?.focus();
+      });
+      return () => window.cancelAnimationFrame(rafId);
+    }
+  }, [composerFocusNonce]);
 
   // If the user jumps to an older message (e.g. from Questions sidebar), automatically expand the window
   useEffect(() => {

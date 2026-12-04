@@ -35,6 +35,10 @@ export interface InboxModalProps {
     itemId: string,
     options?: ConvertInboxItemToTaskOptions,
   ) => Promise<ConvertInboxItemToTaskResult | void> | void;
+  onQuoteInboxItemInChat?: (
+    item: InboxItem,
+    options?: { projectId?: string | null; linkedTask?: AgentTask | null },
+  ) => void;
   onOpenExternalUrl: (url: string) => Promise<unknown> | void;
   onOpenInAppBrowser?: (url: string) => void;
   onOpenTask: (taskId: string) => void;
@@ -63,6 +67,7 @@ export const InboxModal: React.FC<InboxModalProps> = ({
   onUpdateInboxItem,
   onDeleteInboxItem,
   onConvertInboxItemToTask,
+  onQuoteInboxItemInChat,
   onOpenExternalUrl,
   onOpenInAppBrowser,
   onOpenTask,
@@ -241,6 +246,7 @@ export const InboxModal: React.FC<InboxModalProps> = ({
               onUpdateInboxItem={onUpdateInboxItem}
               onDeleteInboxItem={onDeleteInboxItem}
               onConvertInboxItemToTask={onConvertInboxItemToTask}
+              onQuoteInboxItemInChat={onQuoteInboxItemInChat}
               onOpenExternalUrl={onOpenExternalUrl}
               onOpenInAppBrowser={onOpenInAppBrowser}
               onOpenTask={onOpenTask}

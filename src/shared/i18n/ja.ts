@@ -150,6 +150,7 @@ export const JA_STRINGS = {
   "chat.showAllMessages": "すべて表示",
   "chat.openImageAria": "画像を拡大表示: {label}",
   "chat.removeAttachmentAria": "{label} を削除",
+  "chat.removeInboxAttachmentTitle": "Inbox 項目の引用を解除",
   "chat.composerPlaceholder":
     "複数プロジェクトへの指示や質問を入力…（@ でプロジェクト/タスクを指定・応答中でも連投OK）",
   "chat.attachImage": "画像を添付",
@@ -993,6 +994,8 @@ export const JA_STRINGS = {
   "inbox.clearFiltersBtn": "フィルタをリセット",
   "inbox.openOriginalUrl": "元URLを開く",
   "inbox.openInAppBrowser": "右ブラウザで開く",
+  "inbox.quoteInChatBtn": "チャットで引用",
+  "inbox.quoteInChatTitle": "この Inbox 項目をチャットに引用して相談・指示する",
   "inbox.convertToTaskBtn": "タスク化して実行",
   "inbox.convertingBtn": "起動中...",
   "inbox.openLinkedTaskBtn": "タスク {code} を開く",

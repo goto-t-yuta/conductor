@@ -3,6 +3,7 @@ import {
   ChevronDown,
   ChevronRight,
   Image as ImageIcon,
+  Inbox,
   Loader2,
   Sparkles,
   Square,
@@ -222,6 +223,32 @@ const MessageRow: React.FC<MessageRowProps> = React.memo(({
                     )}
                     <span>{att.label}</span>
                   </button>
+                );
+              }
+              if (att.kind === "inboxItem") {
+                const sourcePrefix = att.inboxSource ? `[${att.inboxSource}] ` : "";
+                const displayTitle =
+                  sourcePrefix && att.label.startsWith(sourcePrefix)
+                    ? att.label.slice(sourcePrefix.length)
+                    : att.label;
+                return (
+                  <div
+                    key={att.id}
+                    data-testid="user-message-inbox-attachment"
+                    data-attachment-kind="inboxItem"
+                    title={att.metadataText || att.label}
+                    className="inline-flex items-center gap-1.5 px-2 py-1 rounded-lg max-w-full bg-indigo-500/[0.08] dark:bg-indigo-500/[0.15] border border-indigo-500/20 dark:border-indigo-400/25 text-[11.5px] text-zinc-700 dark:text-zinc-200"
+                  >
+                    <Inbox className="w-3.5 h-3.5 text-indigo-500 dark:text-indigo-400 shrink-0" />
+                    {att.inboxSource && (
+                      <span className="px-1.5 py-0.5 rounded text-[10px] font-semibold leading-none bg-indigo-500/15 dark:bg-indigo-500/25 text-indigo-700 dark:text-indigo-300 shrink-0">
+                        {att.inboxSource}
+                      </span>
+                    )}
+                    <span className="max-w-[220px] sm:max-w-[280px] truncate font-medium">
+                      {displayTitle}
+                    </span>
+                  </div>
                 );
               }
               return (
