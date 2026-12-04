@@ -265,7 +265,7 @@ export async function copyTextToClipboard(text: string): Promise<boolean> {
   }
 }
 
-function getActiveNativeBrowserSafeRightBound(clickX: number): number | null {
+export function getActiveNativeBrowserSafeRightBound(clickX: number): number | null {
   if (typeof document === "undefined") return null;
   const canvas = document.querySelector<HTMLElement>(
     '[data-testid="in-app-browser-canvas"][data-native-view-visible="true"]',

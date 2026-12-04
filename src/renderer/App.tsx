@@ -41,6 +41,7 @@ import {
 } from "../shared/voice.js";
 import { speakTextWithFallback, stopAllVoicePlayback } from "./lib/voice-client.js";
 import type { InboxModalTab } from "./components/InboxModal.js";
+import { ImageContextMenuProvider } from "./components/ImageContextMenu.js";
 import { LinkContextMenuProvider } from "./components/LinkContextMenu.js";
 import type { MarkdownOpenedImage } from "./components/MarkdownView.js";
 import type { MarkdownViewerTab } from "./components/MarkdownViewerPane.js";
@@ -2785,6 +2786,7 @@ export const App: React.FC = () => {
       onOpenInAppBrowserNewTab={handleOpenRightPaneUrlNewTab}
       onOpenExternalUrl={handleOpenExternalUrl}
     >
+      <ImageContextMenuProvider locale={uiLocale} onRevealInFinder={handleRevealInFinder}>
       <div
         onDragOver={handleWindowDragOver}
         onDrop={handleWindowDrop}
@@ -2960,6 +2962,7 @@ export const App: React.FC = () => {
               onCloseTab={handleCloseUnifiedTab}
               onOpenUrl={handleOpenRightPaneUrl}
               onOpenUrlNewTab={handleOpenRightPaneUrlNewTab}
+              onOpenExternalUrl={handleOpenExternalUrl}
               onRevealInFinder={handleRevealInFinder}
             />
           </div>
@@ -3088,6 +3091,7 @@ export const App: React.FC = () => {
         </Suspense>
       )}
       </div>
+      </ImageContextMenuProvider>
     </LinkContextMenuProvider>
   );
 };

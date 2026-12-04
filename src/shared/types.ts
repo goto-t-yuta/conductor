@@ -671,6 +671,38 @@ export interface ImageReadResult {
   error?: string;
 }
 
+export interface ImageActionInput {
+  /** Local filesystem path (or file:// URL) if the image originates from disk. */
+  filePath?: string;
+  /** Rendered image src (`conductor-media://...`, `data:...`, `http(s)://...`, etc.). */
+  src?: string;
+  /** Optional suggested file name for Save As. */
+  fileName?: string;
+  /** Optional alt/label fallback for Save As default filename. */
+  label?: string;
+}
+
+export interface ImageCopyResult {
+  ok: boolean;
+  /** True when the format (e.g. WebP/SVG/AVIF) needs renderer canvas rasterization to PNG. */
+  needsRasterize?: boolean;
+  /** Same-origin data URL returned with `needsRasterize: true` so renderer can rasterize safely. */
+  dataUrl?: string;
+  error?: string;
+}
+
+export interface ImageSaveResult {
+  ok: boolean;
+  canceled?: boolean;
+  savedPath?: string;
+  error?: string;
+}
+
+export interface ImageOpenDefaultAppResult {
+  ok: boolean;
+  error?: string;
+}
+
 export interface VideoReadResult {
   ok: boolean;
   filePath: string;
@@ -1005,6 +1037,9 @@ export interface ConductorAPI {
 
   // Local Image Viewer
   imageReadFile(filePathOrUrl: string, baseFilePath?: string): Promise<ImageReadResult>;
+  imageCopyToClipboard(input: ImageActionInput): Promise<ImageCopyResult>;
+  imageSaveAs(input: ImageActionInput): Promise<ImageSaveResult>;
+  imageOpenInDefaultApp(input: ImageActionInput): Promise<ImageOpenDefaultAppResult>;
   mediaReadVideo(filePathOrUrl: string, baseFilePath?: string): Promise<VideoReadResult>;
 
   // Project File Tree (read-only)

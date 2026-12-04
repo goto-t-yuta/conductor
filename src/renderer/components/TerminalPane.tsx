@@ -1,9 +1,11 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
+import type { IBuffer, ILinkProvider } from "@xterm/xterm";
 import {
   AlertTriangle,
   Check,
   ClipboardPaste,
   Copy,
+  ExternalLink,
   Loader2,
   Plus,
   RotateCw,
@@ -12,8 +14,14 @@ import {
 } from "lucide-react";
 import { t, type UiLocale } from "../../shared/i18n.js";
 import type { TerminalTab } from "../lib/right-pane-tabs.js";
+import {
+  createTerminalOscLinkHandler,
+  createTerminalWebLinkProvider,
+  openTerminalExternalUrl,
+} from "../lib/terminal-links.js";
 import { terminalOutputStore } from "../lib/terminal-session-store.js";
 import { detectDarkColorScheme, getConductorTerminalTheme } from "../lib/terminal-theme.js";
+import { handleExternalLinkContextMenu, useLinkContextMenu } from "./LinkContextMenu.js";
 
 export interface TerminalPaneProps {
   tab: TerminalTab;
@@ -22,11 +30,17 @@ export interface TerminalPaneProps {
   onRestart?: (tabId: string) => void;
   onNewTerminalTab?: () => void;
   onRevealInFinder?: (dirPath: string) => void;
+  onOpenExternalUrl?: (url: string) => void;
+  onOpenUrl?: (url: string) => void;
+  onOpenUrlNewTab?: (url: string) => void;
 }
 
 interface XtermLike {
   cols: number;
   rows: number;
+  buffer: {
+    active: IBuffer;
+  };
   options: { theme?: unknown };
   open(parent: HTMLElement): void;
   write(data: string): void;
@@ -37,6 +51,7 @@ interface XtermLike {
   getSelection(): string;
   paste(data: string): void;
   loadAddon(addon: unknown): void;
+  registerLinkProvider(provider: ILinkProvider): { dispose(): void };
   onData(listener: (data: string) => void): { dispose(): void };
   attachCustomKeyEventHandler(handler: (event: KeyboardEvent) => boolean): void;
 }
@@ -52,18 +67,31 @@ export const TerminalPane: React.FC<TerminalPaneProps> = React.memo(({
   onRestart,
   onNewTerminalTab,
   onRevealInFinder,
+  onOpenExternalUrl,
+  onOpenUrl,
+  onOpenUrlNewTab,
 }) => {
+  const linkContextMenu = useLinkContextMenu();
   const hostRef = useRef<HTMLDivElement>(null);
   const terminalRef = useRef<XtermLike | null>(null);
   const fitAddonRef = useRef<FitAddonLike | null>(null);
   const lastSyncedSizeRef = useRef<{ cols: number; rows: number } | null>(null);
   const tabStatusRef = useRef(tab.status);
   const onRestartRef = useRef(onRestart);
+  const onOpenExternalUrlRef = useRef(onOpenExternalUrl);
+  const onOpenUrlRef = useRef(onOpenUrl);
+  const onOpenUrlNewTabRef = useRef(onOpenUrlNewTab);
+  const hoveredLinkUrlRef = useRef<string | null>(null);
+  const pendingContextMenuLinkRef = useRef<string | null>(null);
   tabStatusRef.current = tab.status;
   onRestartRef.current = onRestart;
+  onOpenExternalUrlRef.current = onOpenExternalUrl;
+  onOpenUrlRef.current = onOpenUrl;
+  onOpenUrlNewTabRef.current = onOpenUrlNewTab;
 
   const [copiedCwd, setCopiedCwd] = useState(false);
   const [copiedSelection, setCopiedSelection] = useState(false);
+  const [hoveredLinkUrl, setHoveredLinkUrl] = useState<string | null>(null);
 
   const syncFitAndResize = useCallback(() => {
     const host = hostRef.current;
@@ -127,6 +155,20 @@ export const TerminalPane: React.FC<TerminalPaneProps> = React.memo(({
         fitMod.FitAddon ?? (fitMod as { default?: { FitAddon?: typeof fitMod.FitAddon } }).default?.FitAddon;
       if (!TerminalCtor || !FitAddonCtor) return;
 
+      const linkCallbacks = {
+        onOpenExternalUrl: (url: string) => {
+          openTerminalExternalUrl(url, onOpenExternalUrlRef.current);
+        },
+        onHoverLink: (url: string) => {
+          hoveredLinkUrlRef.current = url;
+          setHoveredLinkUrl(url);
+        },
+        onLeaveLink: () => {
+          hoveredLinkUrlRef.current = null;
+          setHoveredLinkUrl(null);
+        },
+      };
+
       const isDark = detectDarkColorScheme();
       const term = new TerminalCtor({
         cursorBlink: true,
@@ -137,10 +179,17 @@ export const TerminalPane: React.FC<TerminalPaneProps> = React.memo(({
         fontFamily: 'ui-monospace, "SF Mono", Menlo, Monaco, "Cascadia Mono", Consolas, monospace',
         theme: getConductorTerminalTheme(isDark),
         macOptionClickForcesSelection: true,
+        linkHandler: createTerminalOscLinkHandler(
+          () => terminalRef.current?.hasSelection() ?? false,
+          linkCallbacks,
+        ),
       }) as unknown as XtermLike;
 
       const fitAddon = new FitAddonCtor() as unknown as FitAddonLike;
       term.loadAddon(fitAddon);
+      const linkProviderDisp = term.registerLinkProvider(
+        createTerminalWebLinkProvider(term, linkCallbacks),
+      );
       term.open(hostRef.current);
 
       terminalRef.current = term;
@@ -239,6 +288,7 @@ export const TerminalPane: React.FC<TerminalPaneProps> = React.memo(({
       unsubData = () => {
         origUnsub?.();
         dataDisp.dispose();
+        linkProviderDisp.dispose();
       };
     })();
 
@@ -256,6 +306,9 @@ export const TerminalPane: React.FC<TerminalPaneProps> = React.memo(({
       terminalRef.current = null;
       fitAddonRef.current = null;
       lastSyncedSizeRef.current = null;
+      hoveredLinkUrlRef.current = null;
+      pendingContextMenuLinkRef.current = null;
+      setHoveredLinkUrl(null);
     };
     // Intentionally keyed only by tab.id so switching visibility does not destroy xterm
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -263,7 +316,12 @@ export const TerminalPane: React.FC<TerminalPaneProps> = React.memo(({
 
   // Refit & focus when tab becomes visible
   useEffect(() => {
-    if (!isVisible) return;
+    if (!isVisible) {
+      hoveredLinkUrlRef.current = null;
+      pendingContextMenuLinkRef.current = null;
+      setHoveredLinkUrl(null);
+      return;
+    }
     const raf = window.requestAnimationFrame(() => {
       syncFitAndResize();
       terminalRef.current?.focus();
@@ -300,6 +358,48 @@ export const TerminalPane: React.FC<TerminalPaneProps> = React.memo(({
     setTimeout(() => setCopiedSelection(false), 1500);
     term.focus();
   };
+
+  const handleHostMouseDownCapture = useCallback(
+    (e: React.MouseEvent<HTMLDivElement>) => {
+      if (e.button !== 2) {
+        pendingContextMenuLinkRef.current = null;
+        return;
+      }
+      const hoveredUrl = hoveredLinkUrlRef.current;
+      if (!hoveredUrl || !linkContextMenu || terminalRef.current?.hasSelection()) {
+        pendingContextMenuLinkRef.current = null;
+        return;
+      }
+      // Prevent xterm's macOS rightClickSelectsWord from mutating selection or moving
+      // its hidden textarea over the hovered link before the contextmenu event fires.
+      pendingContextMenuLinkRef.current = hoveredUrl;
+      e.stopPropagation();
+      e.nativeEvent.stopPropagation();
+    },
+    [linkContextMenu],
+  );
+
+  const handleHostContextMenu = useCallback(
+    (e: React.MouseEvent<HTMLDivElement>) => {
+      const targetUrl =
+        pendingContextMenuLinkRef.current ??
+        (!terminalRef.current?.hasSelection() ? hoveredLinkUrlRef.current : null);
+      pendingContextMenuLinkRef.current = null;
+      if (!targetUrl || !linkContextMenu) return;
+
+      handleExternalLinkContextMenu(e, {
+        href: targetUrl,
+        selection: null,
+        onLinkContextMenu: linkContextMenu.openLinkContextMenu,
+        onOpenInAppBrowser: onOpenUrlRef.current,
+        onOpenInAppBrowserNewTab: onOpenUrlNewTabRef.current,
+        onOpenExternalUrl: (url) => {
+          openTerminalExternalUrl(url, onOpenExternalUrlRef.current);
+        },
+      });
+    },
+    [linkContextMenu],
+  );
 
   const handlePaste = () => {
     const term = terminalRef.current;
@@ -502,8 +602,26 @@ export const TerminalPane: React.FC<TerminalPaneProps> = React.memo(({
           ref={hostRef}
           data-testid="terminal-xterm-host"
           onClick={() => terminalRef.current?.focus()}
+          onMouseDownCapture={handleHostMouseDownCapture}
+          onContextMenuCapture={handleHostContextMenu}
+          onMouseLeave={() => {
+            if (hoveredLinkUrlRef.current !== null) {
+              hoveredLinkUrlRef.current = null;
+              setHoveredLinkUrl(null);
+            }
+          }}
           className={`conductor-terminal-host w-full h-full p-2 box-border ${tab.status === "error" ? "invisible pointer-events-none" : ""}`}
         />
+        {hoveredLinkUrl && tab.status !== "error" && (
+          <div
+            data-testid="terminal-hovered-link-preview"
+            aria-hidden="true"
+            className="pointer-events-none absolute bottom-2 left-2 z-10 max-w-[calc(100%-1rem)] inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md bg-zinc-900/92 dark:bg-zinc-800/95 text-zinc-100 border border-zinc-700/70 shadow-sm text-[11px] font-mono"
+          >
+            <ExternalLink className="w-3 h-3 text-indigo-400 shrink-0" />
+            <span className="truncate">{hoveredLinkUrl}</span>
+          </div>
+        )}
         {tab.status === "error" && (
           <div
             data-testid="terminal-error-state"

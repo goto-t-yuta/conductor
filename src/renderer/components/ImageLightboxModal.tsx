@@ -20,6 +20,11 @@ import {
 } from "../lib/image-viewer.js";
 import { useImageZoomPan } from "../lib/use-image-zoom-pan.js";
 import { t, type UiLocale } from "../../shared/i18n.js";
+import {
+  handleImageElementContextMenu,
+  useImageContextMenu,
+  type OpenImageContextMenuRequest,
+} from "./ImageContextMenu.js";
 
 export interface ImageLightboxModalProps {
   image: ImageViewerTab;
@@ -30,6 +35,7 @@ export interface ImageLightboxModalProps {
   onImageLoadError?: () => void;
   onOpenUrl?: (url: string) => void;
   onRevealInFinder?: (filePath: string) => void;
+  onImageContextMenu?: (request: OpenImageContextMenuRequest) => void;
 }
 
 export const ImageLightboxModal: React.FC<ImageLightboxModalProps> = ({
@@ -41,7 +47,9 @@ export const ImageLightboxModal: React.FC<ImageLightboxModalProps> = ({
   onImageLoadError,
   onOpenUrl,
   onRevealInFinder,
+  onImageContextMenu,
 }) => {
+  const imageMenuCtx = useImageContextMenu();
   const [copiedPath, setCopiedPath] = useState(false);
 
   const pointerDownOriginRef = useRef<LightboxPointerOrigin>(null);
@@ -145,9 +153,20 @@ export const ImageLightboxModal: React.FC<ImageLightboxModalProps> = ({
     suppressNextBackdropClickRef.current = false;
   }, []);
 
+  const isContextMenuOpenRef = useRef(false);
+  isContextMenuOpenRef.current = Boolean(imageMenuCtx?.isOpen);
+
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
+        // When an image context menu is open above the lightbox, let Escape dismiss only the menu.
+        if (
+          isContextMenuOpenRef.current ||
+          (typeof document !== "undefined" &&
+            document.querySelector('[data-testid="image-context-menu"]'))
+        ) {
+          return;
+        }
         e.preventDefault();
         e.stopPropagation();
         handleClose();
@@ -158,6 +177,24 @@ export const ImageLightboxModal: React.FC<ImageLightboxModalProps> = ({
       window.removeEventListener("keydown", handleKeyDown, true);
     };
   }, [handleClose]);
+
+  const handleImageContextMenu = useCallback(
+    (e: React.MouseEvent<HTMLElement>) => {
+      if (!hasVisibleImage) return;
+      const openMenu = onImageContextMenu ?? imageMenuCtx?.openImageContextMenu;
+      if (!openMenu) return;
+      handleImageElementContextMenu(e, {
+        src: image.src,
+        filePath: image.imagePath,
+        sourceUrl: image.sourceUrl,
+        fileName: image.fileName,
+        label: image.label,
+        onImageContextMenu: openMenu,
+        onRevealInFinder,
+      });
+    },
+    [hasVisibleImage, image, imageMenuCtx, onImageContextMenu, onRevealInFinder],
+  );
 
   const showSecondaryFileName = Boolean(image.fileName) && image.fileName !== image.label;
   const hasFooterMeta = Boolean(image.imagePath || image.sourceUrl);
@@ -365,6 +402,7 @@ export const ImageLightboxModal: React.FC<ImageLightboxModalProps> = ({
               onPointerMove={handleViewportPointerMove}
               onPointerUp={endViewportDragPan}
               onPointerCancel={endViewportDragPan}
+              onContextMenu={handleImageContextMenu}
               className={`flex-1 min-h-0 ${
                 zoomMode === "fit" ? "overflow-hidden" : "overflow-auto"
               } ${isDraggingPan ? "select-none" : ""}`}
@@ -383,6 +421,7 @@ export const ImageLightboxModal: React.FC<ImageLightboxModalProps> = ({
                   alt={image.label}
                   draggable={false}
                   onDoubleClick={handleImageDoubleClick}
+                  onContextMenu={handleImageContextMenu}
                   onLoad={handleImageLoad}
                   onError={() => onImageLoadError?.()}
                   title={

@@ -1,8 +1,17 @@
-import { dialog, type BrowserWindow } from "electron";
-import type { BrowserBounds, TerminalCreateOptions } from "../../shared/types.js";
+import { app, clipboard, dialog, nativeImage, shell, type BrowserWindow } from "electron";
+import type {
+  BrowserBounds,
+  ImageActionInput,
+  TerminalCreateOptions,
+} from "../../shared/types.js";
 import type { AppUpdater } from "../app-updater.js";
 import type { BrowserManager } from "../browser-manager.js";
 import type { ConductorController } from "../conductor-controller.js";
+import {
+  copyImageToClipboard,
+  openImageInDefaultApp,
+  saveImageAs,
+} from "../image-actions.js";
 import { resolveLocalImageMediaUrl } from "../image-viewer.js";
 import {
   readLocalMarkdownFile,
@@ -132,6 +141,38 @@ export function registerWorkspaceToolsIpcHandlers(
           baseFilePath ? resolveFallbackFilePathOrUrl(baseFilePath) : baseFilePath,
         );
   });
+  ipcMain.handle("image:copyToClipboard", (_e, input: ImageActionInput) =>
+    copyImageToClipboard(input ?? {}, {
+      resolvePathFallback: resolveFallbackFilePathOrUrl,
+      nativeImage,
+      clipboard,
+    }),
+  );
+  ipcMain.handle("image:saveAs", (_e, input: ImageActionInput) =>
+    saveImageAs(input ?? {}, {
+      resolvePathFallback: resolveFallbackFilePathOrUrl,
+      defaultDownloadsDir: (() => {
+        try {
+          return app.getPath("downloads");
+        } catch {
+          return undefined;
+        }
+      })(),
+      showSaveDialog: (options) => {
+        const mainWindow = getMainWindow();
+        return mainWindow
+          ? dialog.showSaveDialog(mainWindow, options)
+          : dialog.showSaveDialog(options);
+      },
+    }),
+  );
+  ipcMain.handle("image:openInDefaultApp", (_e, input: ImageActionInput) =>
+    openImageInDefaultApp(input ?? {}, {
+      resolvePathFallback: resolveFallbackFilePathOrUrl,
+      openPath: (targetPath) => shell.openPath(targetPath),
+      openExternal: (url) => shell.openExternal(url),
+    }),
+  );
   ipcMain.handle("media:readVideo", (_e, filePathOrUrl: string, baseFilePath?: string) =>
     readLocalVideoFile(
       resolveFallbackFilePathOrUrl(filePathOrUrl),

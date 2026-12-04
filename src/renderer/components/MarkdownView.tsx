@@ -32,7 +32,13 @@ import {
 import { isMermaidLanguage } from "../lib/mermaid-renderer.js";
 import { t, type UiLocale } from "../../shared/i18n.js";
 import {
+  handleImageElementContextMenu,
+  useImageContextMenu,
+  type OpenImageContextMenuRequest,
+} from "./ImageContextMenu.js";
+import {
   handleExternalLinkContextMenu,
+  shouldIgnoreLinkContextMenuForSelection,
   useLinkContextMenu,
   type OpenLinkContextMenuRequest,
 } from "./LinkContextMenu.js";
@@ -57,6 +63,7 @@ interface MarkdownViewProps {
   onOpenUrlNewTab?: (url: string) => void;
   onOpenExternalUrl?: (url: string) => void;
   onLinkContextMenu?: (request: OpenLinkContextMenuRequest) => void;
+  onImageContextMenu?: (request: OpenImageContextMenuRequest) => void;
   onOpenMarkdownFile?: (target: string, baseFilePath?: string) => void;
   onOpenImage?: (image: MarkdownOpenedImage) => void;
   baseFilePath?: string;
@@ -201,6 +208,7 @@ interface MarkdownImageProps {
   style?: React.CSSProperties;
   baseFilePath?: string;
   onOpenImage?: (image: MarkdownOpenedImage) => void;
+  onImageContextMenu?: (request: OpenImageContextMenuRequest) => void;
   imageReloadVersion: number;
   imageCache: MarkdownImageCache;
   loadLocalImage?: LocalMarkdownImageLoader;
@@ -217,11 +225,13 @@ const MarkdownImage: React.FC<MarkdownImageProps> = React.memo(({
   style,
   baseFilePath,
   onOpenImage,
+  onImageContextMenu,
   imageReloadVersion,
   imageCache,
   loadLocalImage,
   locale,
 }) => {
+  const imageMenuCtx = useImageContextMenu();
   const classified = useMemo(
     () => classifyMarkdownImageSrc(src, baseFilePath),
     [src, baseFilePath],
@@ -339,6 +349,15 @@ const MarkdownImage: React.FC<MarkdownImageProps> = React.memo(({
         data-testid="markdown-image"
         onError={() => setDirectErrorKey(directKey)}
         onClick={handleOpen(classified.src)}
+        onContextMenu={(e) => {
+          const openMenu = onImageContextMenu ?? imageMenuCtx?.openImageContextMenu;
+          if (!openMenu) return;
+          handleImageElementContextMenu(e, {
+            src: classified.src,
+            label: alt || title,
+            onImageContextMenu: openMenu,
+          });
+        }}
         className={mergedClassName}
       />
     );
@@ -396,6 +415,16 @@ const MarkdownImage: React.FC<MarkdownImageProps> = React.memo(({
           })
         }
         onClick={handleOpen(activeState.dataUrl, activeState.filePath)}
+        onContextMenu={(e) => {
+          const openMenu = onImageContextMenu ?? imageMenuCtx?.openImageContextMenu;
+          if (!openMenu) return;
+          handleImageElementContextMenu(e, {
+            src: activeState.dataUrl,
+            filePath: activeState.filePath,
+            label: alt || title,
+            onImageContextMenu: openMenu,
+          });
+        }}
         className={mergedClassName}
       />
     );
@@ -974,6 +1003,7 @@ interface MarkdownRenderHandlers {
   onOpenUrlNewTab?: (url: string) => void;
   onOpenExternalUrl?: (url: string) => void;
   onLinkContextMenu?: (request: OpenLinkContextMenuRequest) => void;
+  onImageContextMenu?: (request: OpenImageContextMenuRequest) => void;
   onOpenMarkdownFile?: (target: string, baseFilePath?: string) => void;
   onOpenImage?: (image: MarkdownOpenedImage) => void;
   onScrollToHeading?: (id: string) => void;
@@ -996,6 +1026,7 @@ interface MarkdownRenderContextValue {
   handlersRef: React.RefObject<MarkdownRenderHandlers>;
   slugCountsRef: React.RefObject<Map<string, number>>;
   stableOnOpenImage?: (image: MarkdownOpenedImage) => void;
+  stableOnImageContextMenu?: (request: OpenImageContextMenuRequest) => void;
   stableLoadLocalImage?: LocalMarkdownImageLoader;
   stableLoadLocalVideo?: LocalMarkdownVideoLoader;
 }
@@ -1014,6 +1045,7 @@ const DEFAULT_MARKDOWN_RENDER_CONTEXT: MarkdownRenderContextValue = {
   handlersRef: { current: { onOpenUrl: () => {} } },
   slugCountsRef: { current: new Map<string, number>() },
   stableOnOpenImage: undefined,
+  stableOnImageContextMenu: undefined,
   stableLoadLocalImage: undefined,
   stableLoadLocalVideo: undefined,
 };
@@ -1073,6 +1105,7 @@ const StableMarkdownImg: React.FC<React.ImgHTMLAttributes<HTMLImageElement>> = (
       style={style}
       baseFilePath={ctx.baseFilePath}
       onOpenImage={ctx.stableOnOpenImage}
+      onImageContextMenu={ctx.stableOnImageContextMenu}
       imageReloadVersion={ctx.imageReloadVersion}
       imageCache={ctx.imageCache}
       loadLocalImage={ctx.stableLoadLocalImage}
@@ -1201,6 +1234,7 @@ const StableMarkdownAnchor: React.FC<{ href?: string; children?: React.ReactNode
 }) => {
   const ctx = useContext(MarkdownRenderContext);
   const linkMenuCtx = useLinkContextMenu();
+  const imageMenuCtx = useImageContextMenu();
   const classified = classifyLinkHref(href, ctx.baseFilePath);
   const isLocalMd = classified.kind === "markdown" && ctx.hasOnOpenMarkdownFile;
   const isLocalHtml = classified.kind === "localHtml";
@@ -1233,6 +1267,23 @@ const StableMarkdownAnchor: React.FC<{ href?: string; children?: React.ReactNode
       }}
       onContextMenu={(e) => {
         const handlers = ctx.handlersRef.current;
+        if (classified.kind === "image") {
+          const openImageMenu = handlers.onImageContextMenu ?? imageMenuCtx?.openImageContextMenu;
+          if (openImageMenu) {
+            const activeSelection =
+              typeof window !== "undefined" && typeof window.getSelection === "function"
+                ? window.getSelection()
+                : null;
+            if (!shouldIgnoreLinkContextMenuForSelection(activeSelection, e.currentTarget)) {
+              handleImageElementContextMenu(e, {
+                filePath: classified.resolvedPath,
+                label: extractNodeText(children),
+                onImageContextMenu: openImageMenu,
+              });
+              return;
+            }
+          }
+        }
         const openMenu = handlers.onLinkContextMenu ?? linkMenuCtx?.openLinkContextMenu;
         if (!openMenu) return;
         handleExternalLinkContextMenu(e, {
@@ -1349,6 +1400,7 @@ export const MarkdownView: React.FC<MarkdownViewProps> = React.memo(({
   onOpenUrlNewTab,
   onOpenExternalUrl,
   onLinkContextMenu,
+  onImageContextMenu,
   onOpenMarkdownFile,
   onOpenImage,
   baseFilePath,
@@ -1373,6 +1425,7 @@ export const MarkdownView: React.FC<MarkdownViewProps> = React.memo(({
     onOpenUrlNewTab,
     onOpenExternalUrl,
     onLinkContextMenu,
+    onImageContextMenu,
     onOpenMarkdownFile,
     onOpenImage,
     onScrollToHeading,
@@ -1385,6 +1438,7 @@ export const MarkdownView: React.FC<MarkdownViewProps> = React.memo(({
     onOpenUrlNewTab,
     onOpenExternalUrl,
     onLinkContextMenu,
+    onImageContextMenu,
     onOpenMarkdownFile,
     onOpenImage,
     onScrollToHeading,
@@ -1395,6 +1449,7 @@ export const MarkdownView: React.FC<MarkdownViewProps> = React.memo(({
 
   const hasOnOpenMarkdownFile = Boolean(onOpenMarkdownFile);
   const hasOnOpenImage = Boolean(onOpenImage);
+  const hasOnImageContextMenu = Boolean(onImageContextMenu);
   const hasLoadLocalImage = Boolean(loadLocalImage);
   const hasLoadLocalVideo = Boolean(loadLocalVideo);
   const hasMentionContext = Boolean(mentionContext);
@@ -1407,6 +1462,16 @@ export const MarkdownView: React.FC<MarkdownViewProps> = React.memo(({
           }
         : undefined,
     [hasOnOpenImage],
+  );
+
+  const stableOnImageContextMenu = useMemo(
+    () =>
+      hasOnImageContextMenu
+        ? (request: OpenImageContextMenuRequest) => {
+            handlersRef.current.onImageContextMenu?.(request);
+          }
+        : undefined,
+    [hasOnImageContextMenu],
   );
 
   const stableLoadLocalImage = useMemo<LocalMarkdownImageLoader | undefined>(
@@ -1464,6 +1529,7 @@ export const MarkdownView: React.FC<MarkdownViewProps> = React.memo(({
       handlersRef,
       slugCountsRef,
       stableOnOpenImage,
+      stableOnImageContextMenu,
       stableLoadLocalImage,
       stableLoadLocalVideo,
     }),
@@ -1479,6 +1545,7 @@ export const MarkdownView: React.FC<MarkdownViewProps> = React.memo(({
       hasOnOpenImage,
       hasMentionContext,
       stableOnOpenImage,
+      stableOnImageContextMenu,
       stableLoadLocalImage,
       stableLoadLocalVideo,
     ],

@@ -9,6 +9,7 @@ import type {
   ChatAttachment,
   ConductorAPI,
   ConvertInboxItemToTaskOptions,
+  ImageActionInput,
   InboxFilterCriteria,
   IntegrationMode,
   MarkdownWatchEvent,
@@ -193,6 +194,12 @@ const api: ConductorAPI = {
   },
   imageReadFile: (filePathOrUrl, baseFilePath) =>
     ipcRenderer.invoke("image:readFile", filePathOrUrl, baseFilePath),
+  imageCopyToClipboard: (input: ImageActionInput) =>
+    ipcRenderer.invoke("image:copyToClipboard", input),
+  imageSaveAs: (input: ImageActionInput) =>
+    ipcRenderer.invoke("image:saveAs", input),
+  imageOpenInDefaultApp: (input: ImageActionInput) =>
+    ipcRenderer.invoke("image:openInDefaultApp", input),
   mediaReadVideo: (filePathOrUrl, baseFilePath) =>
     ipcRenderer.invoke("media:readVideo", filePathOrUrl, baseFilePath),
   fsListDir: (dirPath, options) =>
