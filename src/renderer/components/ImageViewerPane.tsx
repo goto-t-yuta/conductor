@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useCallback, useState } from "react";
 import {
   AlertTriangle,
   Check,
@@ -15,6 +15,11 @@ import {
 import type { ImageCanvasBackground, ImageViewerTab } from "../lib/image-viewer.js";
 import { useImageZoomPan } from "../lib/use-image-zoom-pan.js";
 import { t, type UiLocale } from "../../shared/i18n.js";
+import {
+  handleImageElementContextMenu,
+  useImageContextMenu,
+  type OpenImageContextMenuRequest,
+} from "./ImageContextMenu.js";
 
 export interface ImageViewerPaneProps {
   activeTab: ImageViewerTab | null;
@@ -24,6 +29,7 @@ export interface ImageViewerPaneProps {
   onImageLoadError: (tabId: string) => void;
   onOpenUrl: (url: string) => void;
   onRevealInFinder: (filePath: string) => void;
+  onImageContextMenu?: (request: OpenImageContextMenuRequest) => void;
 }
 
 export const ImageViewerPane: React.FC<ImageViewerPaneProps> = ({
@@ -34,12 +40,32 @@ export const ImageViewerPane: React.FC<ImageViewerPaneProps> = ({
   onImageLoadError,
   onOpenUrl,
   onRevealInFinder,
+  onImageContextMenu,
 }) => {
+  const imageMenuCtx = useImageContextMenu();
   const [canvasBg, setCanvasBg] = useState<ImageCanvasBackground>("checker");
   const [copiedPath, setCopiedPath] = useState(false);
 
   const hasVisibleImage = Boolean(
     activeTab && !activeTab.isLoading && !activeTab.error && activeTab.src,
+  );
+
+  const handleImageContextMenu = useCallback(
+    (e: React.MouseEvent<HTMLElement>) => {
+      if (!activeTab || !hasVisibleImage) return;
+      const openMenu = onImageContextMenu ?? imageMenuCtx?.openImageContextMenu;
+      if (!openMenu) return;
+      handleImageElementContextMenu(e, {
+        src: activeTab.src,
+        filePath: activeTab.imagePath,
+        sourceUrl: activeTab.sourceUrl,
+        fileName: activeTab.fileName,
+        label: activeTab.label,
+        onImageContextMenu: openMenu,
+        onRevealInFinder,
+      });
+    },
+    [activeTab, hasVisibleImage, imageMenuCtx, onImageContextMenu, onRevealInFinder],
   );
 
   const {
@@ -307,6 +333,7 @@ export const ImageViewerPane: React.FC<ImageViewerPaneProps> = ({
             onPointerMove={handleViewportPointerMove}
             onPointerUp={endViewportDragPan}
             onPointerCancel={endViewportDragPan}
+            onContextMenu={handleImageContextMenu}
             className={`flex-1 min-h-0 ${
               zoomMode === "fit" ? "overflow-hidden" : "overflow-auto"
             } ${isDraggingPan ? "select-none" : ""}`}
@@ -325,6 +352,7 @@ export const ImageViewerPane: React.FC<ImageViewerPaneProps> = ({
                 alt={activeTab.label}
                 draggable={false}
                 onDoubleClick={handleImageDoubleClick}
+                onContextMenu={handleImageContextMenu}
                 onLoad={handleImageLoad}
                 onError={() => onImageLoadError(activeTab.id)}
                 title={

@@ -23,6 +23,10 @@ import {
   isViewableImageAttachment,
   resolveAttachmentThumbnailSrc,
 } from "../../lib/image-viewer.js";
+import {
+  handleImageElementContextMenu,
+  useImageContextMenu,
+} from "../ImageContextMenu.js";
 import { MarkdownView, type MarkdownOpenedImage } from "../MarkdownView.js";
 import { UserMessageMentionBadges } from "../MentionBadges.js";
 import { MessageRenderErrorBoundary } from "./MessageRenderErrorBoundary.js";
@@ -130,6 +134,7 @@ const MessageRow: React.FC<MessageRowProps> = React.memo(({
   onStop,
 }) => {
   const [showReasoning, setShowReasoning] = useState(false);
+  const imageMenuCtx = useImageContextMenu();
   const mentionBadges = useMemo(
     () =>
       message.role === "user" &&
@@ -174,15 +179,29 @@ const MessageRow: React.FC<MessageRowProps> = React.memo(({
               onOpenTask={onOpenTask}
             />
             {safeAttachments.map((att) => {
-              const viewableImage =
-                isViewableImageAttachment(att) && Boolean(onOpenImageAttachment);
+              const isImageAtt = isViewableImageAttachment(att);
+              const viewableImage = isImageAtt && Boolean(onOpenImageAttachment);
               const thumbSrc = resolveAttachmentThumbnailSrc(att);
+              const handleAttachmentContextMenu = isImageAtt
+                ? (e: React.MouseEvent<HTMLElement>) => {
+                    const openMenu = imageMenuCtx?.openImageContextMenu;
+                    if (!openMenu) return;
+                    handleImageElementContextMenu(e, {
+                      src: thumbSrc ?? att.imageDataUrl,
+                      filePath: att.imagePath,
+                      sourceUrl: att.url,
+                      label: att.label,
+                      onImageContextMenu: openMenu,
+                    });
+                  }
+                : undefined;
               if (viewableImage) {
                 return (
                   <button
                     key={att.id}
                     type="button"
                     onClick={() => onOpenImageAttachment?.(att)}
+                    onContextMenu={handleAttachmentContextMenu}
                     title={t(locale, "chat.openImageTitle", { label: att.label })}
                     aria-label={t(locale, "chat.openImageAria", { label: att.label })}
                     className="group inline-flex items-center gap-1.5 px-2 py-1 rounded-lg bg-zinc-100 dark:bg-zinc-800 hover:bg-zinc-200/80 dark:hover:bg-zinc-700/80 border border-transparent hover:border-indigo-500/40 text-[11px] text-zinc-600 dark:text-zinc-300 hover:text-indigo-600 dark:hover:text-indigo-300 transition-all cursor-pointer"
@@ -208,6 +227,7 @@ const MessageRow: React.FC<MessageRowProps> = React.memo(({
               return (
                 <div
                   key={att.id}
+                  onContextMenu={handleAttachmentContextMenu}
                   className="inline-flex items-center gap-1.5 px-2 py-1 rounded-lg bg-zinc-100 dark:bg-zinc-800 text-[11px] text-zinc-600 dark:text-zinc-300"
                 >
                   {thumbSrc && (

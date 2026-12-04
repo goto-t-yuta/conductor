@@ -46,6 +46,10 @@ import {
   resolveAttachmentThumbnailSrc,
 } from "../lib/image-viewer.js";
 import {
+  handleImageElementContextMenu,
+  useImageContextMenu,
+} from "./ImageContextMenu.js";
+import {
   getSpeechRecognitionConstructor,
   type BrowserSpeechRecognition,
 } from "../lib/voice-client.js";
@@ -119,6 +123,7 @@ export const ChatComposer: React.FC<ChatComposerProps> = React.memo(({
   onStopSpeaking,
   onToggleVoiceAutoSend,
 }) => {
+  const imageMenuCtx = useImageContextMenu();
   const isControlled = controlledComposerText !== undefined;
   const [internalText, setInternalText] = useState("");
   const composerText = isControlled ? controlledComposerText : internalText;
@@ -665,12 +670,26 @@ export const ChatComposer: React.FC<ChatComposerProps> = React.memo(({
         {attachments.length > 0 && (
           <div className="flex flex-wrap gap-1.5 px-3 pt-2.5">
             {attachments.map((att) => {
-              const viewableImage =
-                isViewableImageAttachment(att) && Boolean(onOpenImageAttachment);
+              const isImageAtt = isViewableImageAttachment(att);
+              const viewableImage = isImageAtt && Boolean(onOpenImageAttachment);
               const thumbSrc = resolveAttachmentThumbnailSrc(att);
+              const handleAttachmentContextMenu = isImageAtt
+                ? (e: React.MouseEvent<HTMLElement>) => {
+                    const openMenu = imageMenuCtx?.openImageContextMenu;
+                    if (!openMenu) return;
+                    handleImageElementContextMenu(e, {
+                      src: thumbSrc ?? att.imageDataUrl,
+                      filePath: att.imagePath,
+                      sourceUrl: att.url,
+                      label: att.label,
+                      onImageContextMenu: openMenu,
+                    });
+                  }
+                : undefined;
               return (
                 <div
                   key={att.id}
+                  onContextMenu={handleAttachmentContextMenu}
                   className="inline-flex items-center gap-1.5 px-2 py-1 rounded-lg text-[11.5px] bg-zinc-200/70 dark:bg-zinc-800 text-zinc-700 dark:text-zinc-200 max-w-full min-w-0"
                 >
                   {viewableImage ? (
