@@ -118,7 +118,7 @@ describe("Main-process image actions (src/main/image-actions.ts)", () => {
       );
       expect(writeImage2).not.toHaveBeenCalled();
     } finally {
-      fs.rmSync(tmpDir, { recursive: true, force: true });
+      fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
     }
   });
 
@@ -172,7 +172,7 @@ describe("Main-process image actions (src/main/image-actions.ts)", () => {
       expect(remoteRes).toEqual({ ok: true, savedPath: remoteOut });
       expect(fs.readFileSync(remoteOut).equals(TINY_PNG_BYTES)).toBe(true);
     } finally {
-      fs.rmSync(tmpDir, { recursive: true, force: true });
+      fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
     }
   });
 
@@ -235,7 +235,7 @@ describe("Main-process image actions (src/main/image-actions.ts)", () => {
       );
       expect(unsafe.ok).toBe(false);
     } finally {
-      fs.rmSync(tmpDir, { recursive: true, force: true });
+      fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
     }
   });
 });

@@ -104,7 +104,7 @@ describe("IPC handler registration & preload channel parity", () => {
       expect(readResult.document?.fileName).toBe("hello.ts");
       expect(readResult.document?.content).toBe("export const answer = 42;\n");
     } finally {
-      fs.rmSync(tmpRoot, { recursive: true, force: true });
+      fs.rmSync(tmpRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
     }
   });
 

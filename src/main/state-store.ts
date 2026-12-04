@@ -761,6 +761,7 @@ export class StateStore {
   private hasSyncedWithDisk = false;
   private writeGeneration = 0;
   private asyncSaveQueue: Promise<unknown> = Promise.resolve();
+  private pendingAsyncSaves = 0;
   private readonly archivedTaskVersions = new Map<string, string>();
   private readonly taskArchiveCache = new Map<
     string,
@@ -1582,9 +1583,11 @@ export class StateStore {
    * synchronous `save()` (e.g. during shutdown) can never be overwritten by an older async write.
    */
   public saveAsync(state: PersistedState): Promise<SaveStateResult> {
+    this.pendingAsyncSaves += 1;
     const run = async (): Promise<SaveStateResult> => {
-      const myGen = ++this.writeGeneration;
-      return this.withStateFileLockAsync(async () => {
+      try {
+        const myGen = ++this.writeGeneration;
+        return await this.withStateFileLockAsync(async () => {
         if (myGen !== this.writeGeneration) {
           return {
             ok: true,
@@ -1752,6 +1755,9 @@ export class StateStore {
           };
         }
       });
+      } finally {
+        this.pendingAsyncSaves = Math.max(0, this.pendingAsyncSaves - 1);
+      }
     };
 
     const queued = this.asyncSaveQueue.then(run, run);
@@ -1760,6 +1766,17 @@ export class StateStore {
       () => {},
     );
     return queued;
+  }
+
+  public hasPendingAsyncSave(): boolean {
+    return this.pendingAsyncSaves > 0;
+  }
+
+  public async flushAsyncSaves(): Promise<void> {
+    while (this.pendingAsyncSaves > 0) {
+      await this.asyncSaveQueue;
+    }
+    await this.asyncSaveQueue;
   }
 
   savePngBuffer(buffer: Buffer, prefix = "capture"): { imagePath: string; imageDataUrl: string } {

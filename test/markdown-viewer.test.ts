@@ -96,7 +96,7 @@ describe("Local Markdown Viewer (main service)", () => {
       // Rejects null bytes
       expect(resolveLocalMarkdownPath("/tmp/bad\0.md").ok).toBe(false);
     } finally {
-      fs.rmSync(tmpDir, { recursive: true, force: true });
+      fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
     }
   });
 
@@ -126,7 +126,7 @@ describe("Local Markdown Viewer (main service)", () => {
       const missing = readLocalMarkdownFile(path.join(tmpDir, "does-not-exist.md"));
       expect(missing.ok).toBe(false);
     } finally {
-      fs.rmSync(tmpDir, { recursive: true, force: true });
+      fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
     }
   });
 
@@ -170,7 +170,7 @@ describe("Local Markdown Viewer (main service)", () => {
       expect(events.length).toBe(countBefore);
     } finally {
       watcher.dispose();
-      fs.rmSync(tmpDir, { recursive: true, force: true });
+      fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
     }
   });
 
@@ -244,7 +244,7 @@ describe("Local Markdown Viewer (main service)", () => {
       const missingParent = path.join(tmpDir, "missing-dir", "doc.md");
       expect(writeLocalMarkdownFile(missingParent, "# No parent\n").ok).toBe(false);
     } finally {
-      fs.rmSync(tmpDir, { recursive: true, force: true });
+      fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
     }
   });
 
@@ -274,7 +274,7 @@ describe("Local Markdown Viewer (main service)", () => {
       );
     } finally {
       watcher.dispose();
-      fs.rmSync(tmpDir, { recursive: true, force: true });
+      fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
     }
   });
 });

@@ -44,6 +44,6 @@ it.each([
       prompt,
     ]);
   } finally {
-    fs.rmSync(cwd, { recursive: true, force: true });
+    fs.rmSync(cwd, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });

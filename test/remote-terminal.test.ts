@@ -44,7 +44,7 @@ afterEach(async () => {
     activeServices.pop()!.disposeAll();
   }
   while (tempDirs.length > 0) {
-    fs.rmSync(tempDirs.pop()!, { recursive: true, force: true });
+    fs.rmSync(tempDirs.pop()!, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });
 

@@ -496,6 +496,7 @@ export class OrchestratorMetricsLogger {
   private readonly filePath: string;
   private readonly maxBytes: number;
   private writeChain: Promise<void> = Promise.resolve();
+  private closed = false;
 
   constructor(
     filePath: string,
@@ -510,6 +511,7 @@ export class OrchestratorMetricsLogger {
   }
 
   public record(metric: OrchestratorTurnMetric): void {
+    if (this.closed) return;
     const line = `${JSON.stringify(metric)}\n`;
     this.writeChain = this.writeChain
       .then(() => this.appendLineSafe(line))
@@ -519,6 +521,11 @@ export class OrchestratorMetricsLogger {
   }
 
   public flush(): Promise<void> {
+    return this.writeChain;
+  }
+
+  public close(): Promise<void> {
+    this.closed = true;
     return this.writeChain;
   }
 

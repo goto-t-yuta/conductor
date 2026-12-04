@@ -163,7 +163,7 @@ describe("chat session helpers & StateStore migration", () => {
       expect(loaded.chatSessions![0]!.messages).toHaveLength(2);
       expect(loaded.chatSessions![0]!.backendSessionIds?.agy).toBe("legacy-agy-sid-99");
     } finally {
-      fs.rmSync(tmpDir, { recursive: true, force: true });
+      fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
     }
   });
 
@@ -432,7 +432,7 @@ describe("ConductorController persistent chat sessions & orchestrator resume", (
       await ctrl2.shutdown();
     } finally {
       await mcp.stop();
-      fs.rmSync(tmpDir, { recursive: true, force: true });
+      fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
     }
   });
 });

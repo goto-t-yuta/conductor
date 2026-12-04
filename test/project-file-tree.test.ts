@@ -190,8 +190,8 @@ describe("Project File Tree main-process FS service", () => {
       });
       expect(symlinkEscape.ok).toBe(false);
     } finally {
-      fs.rmSync(tmpRoot, { recursive: true, force: true });
-      fs.rmSync(outsideDir, { recursive: true, force: true });
+      fs.rmSync(tmpRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+      fs.rmSync(outsideDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
     }
   });
 
@@ -236,7 +236,7 @@ describe("Project File Tree main-process FS service", () => {
       });
       expect(outsideRes.ok).toBe(false);
     } finally {
-      fs.rmSync(tmpRoot, { recursive: true, force: true });
+      fs.rmSync(tmpRoot, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
     }
   });
 });

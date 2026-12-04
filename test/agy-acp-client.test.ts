@@ -624,7 +624,7 @@ describe("ConductorController resident AGY ACP orchestration", () => {
         await controller.shutdown();
       }
     } finally {
-      fs.rmSync(tmpDir, { recursive: true, force: true });
+      fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
     }
   });
 });

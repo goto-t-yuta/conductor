@@ -138,6 +138,10 @@ async function waitFor(predicate: () => boolean, timeoutMs = 2000): Promise<void
   throw new Error("Timed out waiting for condition");
 }
 
+function removeTempDir(dir: string): void {
+  fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+}
+
 function wireConnectedCodexController(
   store: StateStore,
   fakeCodex: FakeCodexOrchestratorClient,
@@ -232,10 +236,11 @@ describe("Snapshot reconciliation monotonic version guard", () => {
 describe("Codex orchestrator turn isolation, compaction safety & disconnect persistence", () => {
   it("ignores mismatched turn/completed (e.g. compaction turn) and preserves multi-agentMessage items", async () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "conductor-codex-turn-"));
+    let controller: ConductorController | null = null;
     try {
       const store = new StateStore(tmpDir);
       const fakeCodex = new FakeCodexOrchestratorClient();
-      const controller = wireConnectedCodexController(store, fakeCodex);
+      controller = wireConnectedCodexController(store, fakeCodex);
 
       await controller.sendMessage({ text: "何を比較してたんやw", attachments: [] });
       await waitFor(() => fakeCodex.startedTurns.length === 1);
@@ -319,16 +324,18 @@ describe("Codex orchestrator turn isolation, compaction safety & disconnect pers
         "完全にやらかしてましたw\n\n比較対象を取り違えていました。正しくは別ファイルでした。",
       );
     } finally {
-      fs.rmSync(tmpDir, { recursive: true, force: true });
+      await controller?.dispose();
+      removeTempDir(tmpDir);
     }
   });
 
   it("discards interrupted Codex lane on stopMessage so a late turn/completed never kills the next reply", async () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "conductor-codex-stop-"));
+    let controller: ConductorController | null = null;
     try {
       const store = new StateStore(tmpDir);
       const fakeCodex = new FakeCodexOrchestratorClient();
-      const controller = wireConnectedCodexController(store, fakeCodex);
+      controller = wireConnectedCodexController(store, fakeCodex);
 
       await controller.sendMessage({ text: "最初の質問", attachments: [] });
       await waitFor(() => fakeCodex.startedTurns.length === 1);
@@ -372,16 +379,18 @@ describe("Codex orchestrator turn isolation, compaction safety & disconnect pers
       expect(assistants[1]!.isStreaming).toBe(false);
       expect(assistants[1]!.text).toBe("2つ目の回答です");
     } finally {
-      fs.rmSync(tmpDir, { recursive: true, force: true });
+      await controller?.dispose();
+      removeTempDir(tmpDir);
     }
   });
 
   it("finalizes and persists streamed text when Codex orchestrator disconnects mid-turn", async () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "conductor-codex-disconnect-"));
+    let controller: ConductorController | null = null;
     try {
       const store = new StateStore(tmpDir);
       const fakeCodex = new FakeCodexOrchestratorClient();
-      const controller = wireConnectedCodexController(store, fakeCodex);
+      controller = wireConnectedCodexController(store, fakeCodex);
 
       await controller.sendMessage({ text: "テスト送信", attachments: [] });
       await waitFor(() => fakeCodex.startedTurns.length === 1);
@@ -408,16 +417,18 @@ describe("Codex orchestrator turn isolation, compaction safety & disconnect pers
       expect(persistedAssistant.text).toBe("途中まで受信した返信");
       expect(persistedAssistant.isStreaming).toBe(false);
     } finally {
-      fs.rmSync(tmpDir, { recursive: true, force: true });
+      await controller?.dispose();
+      removeTempDir(tmpDir);
     }
   });
 
   it("prevents duplicate threadId lanes when prewarmIdleLane races with sendMessage", async () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "conductor-codex-prewarm-race-"));
+    let controller: ConductorController | null = null;
     try {
       const store = new StateStore(tmpDir);
       const fakeCodex = new FakeCodexOrchestratorClient();
-      const controller = wireConnectedCodexController(store, fakeCodex);
+      controller = wireConnectedCodexController(store, fakeCodex);
 
       // First turn establishes saved codex backendSessionId
       await controller.sendMessage({ text: "1通目", attachments: [] });
@@ -474,7 +485,48 @@ describe("Codex orchestrator turn isolation, compaction safety & disconnect pers
       expect(assistants[1]!.isStreaming).toBe(false);
       expect(assistants[1]!.text).toBe("回答2が欠けずに表示される");
     } finally {
+      await controller?.dispose();
+      removeTempDir(tmpDir);
+    }
+  });
+
+  it("drains in-flight async saves and metrics writes during dispose() before removing temp directory", async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "conductor-codex-dispose-drain-"));
+    let controller: ConductorController | null = null;
+    try {
+      const store = new StateStore(tmpDir);
+      const fakeCodex = new FakeCodexOrchestratorClient();
+      controller = wireConnectedCodexController(store, fakeCodex);
+
+      await controller.sendMessage({ text: "非同期保存とメトリクス完了待ちテスト", attachments: [] });
+      await waitFor(() => fakeCodex.startedTurns.length === 1);
+      const turn = fakeCodex.startedTurns[0]!;
+      fakeCodex.emitNotification({
+        method: "item/agentMessage/delta",
+        threadId: turn.threadId,
+        turnId: turn.turnId,
+        itemId: "i-drain",
+        params: { delta: "応答完了" },
+      });
+      fakeCodex.emitNotification({
+        method: "turn/completed",
+        threadId: turn.threadId,
+        turnId: turn.turnId,
+        itemId: null,
+        params: {},
+      });
+
+      // Trigger an async save right before dispose() to simulate the teardown race
+      void store.saveAsync(store.load());
+      await controller.dispose();
+      controller = null;
+
+      expect(store.hasPendingAsyncSave()).toBe(false);
       fs.rmSync(tmpDir, { recursive: true, force: true });
+      expect(fs.existsSync(tmpDir)).toBe(false);
+    } finally {
+      await controller?.dispose();
+      removeTempDir(tmpDir);
     }
   });
 });
@@ -513,7 +565,7 @@ describe("Session retention, active-session preservation & StateStore backup rec
       expect(reloaded.messages).toHaveLength(400);
       expect(reloaded.messages[0]!.id).toBe("msg-0");
     } finally {
-      fs.rmSync(tmpDir, { recursive: true, force: true });
+      removeTempDir(tmpDir);
     }
   });
 
@@ -563,16 +615,17 @@ describe("Session retention, active-session preservation & StateStore backup rec
       const files = fs.readdirSync(tmpDir);
       expect(files.some((f) => f.startsWith("state.json.corrupt."))).toBe(true);
     } finally {
-      fs.rmSync(tmpDir, { recursive: true, force: true });
+      removeTempDir(tmpDir);
     }
   });
 
   it("serializes concurrent startFreshChat / selectChatSession calls cleanly", async () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "conductor-session-lock-"));
+    let controller: ConductorController | null = null;
     try {
       const store = new StateStore(tmpDir);
       const fakeCodex = new FakeCodexOrchestratorClient();
-      const controller = wireConnectedCodexController(store, fakeCodex);
+      controller = wireConnectedCodexController(store, fakeCodex);
 
       await controller.sendMessage({ text: "セッション1のメッセージ", attachments: [] });
       const firstSessionId = controller.getSnapshot().activeChatSessionId;
@@ -587,7 +640,8 @@ describe("Session retention, active-session preservation & StateStore backup rec
       expect(snap.activeChatSessionId).toBe(firstSessionId);
       expect(snap.messages.some((m) => m.text === "セッション1のメッセージ")).toBe(true);
     } finally {
-      fs.rmSync(tmpDir, { recursive: true, force: true });
+      await controller?.dispose();
+      removeTempDir(tmpDir);
     }
   });
 });

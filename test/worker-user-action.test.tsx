@@ -41,6 +41,12 @@ import type { AgentTask, ChatMessage, Project } from "../src/shared/types.js";
 import { formatTaskEventForSpeech } from "../src/shared/voice.js";
 
 const tempDirs: string[] = [];
+const activeControllers: ConductorController[] = [];
+
+function trackController(controller: ConductorController): ConductorController {
+  activeControllers.push(controller);
+  return controller;
+}
 
 function makeTempDir(prefix: string): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -48,10 +54,13 @@ function makeTempDir(prefix: string): string {
   return dir;
 }
 
-afterEach(() => {
+afterEach(async () => {
+  while (activeControllers.length > 0) {
+    await activeControllers.pop()!.dispose();
+  }
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop()!;
-    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });
 
@@ -289,12 +298,14 @@ describe("ConductorController needs_input lifecycle & proactive worker messaging
 
     const store = new StateStore(dataDir);
     const fakeWorker = createFakeWorkerClient();
-    const ctrl = new ConductorController({
-      store,
-      browser: createFakeBrowserManager(),
-      onSnapshot: () => {},
-      workerClient: fakeWorker.client,
-    });
+    const ctrl = trackController(
+      new ConductorController({
+        store,
+        browser: createFakeBrowserManager(),
+        onSnapshot: () => {},
+        workerClient: fakeWorker.client,
+      }),
+    );
     ctrl.registerProject(repoDir, "demo-repo");
 
     // Start a real worktree-backed Codex worker via MCP handler
@@ -492,22 +503,24 @@ describe("ConductorController needs_input lifecycle & proactive worker messaging
 
     const pendingCallbacks: CliTurnCallbacks[] = [];
     const store = new StateStore(dataDir);
-    const ctrl = new ConductorController({
-      store,
-      browser: createFakeBrowserManager(),
-      onSnapshot: () => {},
-      workerClient: createFakeWorkerClient().client,
-      cliWorkerRunner: {
-        runAgyTurn: (_opts, cb): RunningCliTurn => {
-          pendingCallbacks.push(cb);
-          return { cancel: () => {}, waitForExit: async () => {} };
+    const ctrl = trackController(
+      new ConductorController({
+        store,
+        browser: createFakeBrowserManager(),
+        onSnapshot: () => {},
+        workerClient: createFakeWorkerClient().client,
+        cliWorkerRunner: {
+          runAgyTurn: (_opts, cb): RunningCliTurn => {
+            pendingCallbacks.push(cb);
+            return { cancel: () => {}, waitForExit: async () => {} };
+          },
+          runClaudeTurn: (_opts, cb): RunningCliTurn => {
+            pendingCallbacks.push(cb);
+            return { cancel: () => {}, waitForExit: async () => {} };
+          },
         },
-        runClaudeTurn: (_opts, cb): RunningCliTurn => {
-          pendingCallbacks.push(cb);
-          return { cancel: () => {}, waitForExit: async () => {} };
-        },
-      },
-    });
+      }),
+    );
     ctrl.registerProject(repoDir, "cli-repo");
 
     const internal = ctrl as unknown as {
