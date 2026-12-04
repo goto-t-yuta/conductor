@@ -78,6 +78,7 @@ import {
 } from "./lib/markdown-editor-state.js";
 import { extractHash, isMarkdownPathOrUrl } from "./lib/markdown-utils.js";
 import { reconcileUnreadReplies, type QuestionItem } from "./lib/questions.js";
+import { clearJumpRequestByNonce } from "./lib/chat-scroll.js";
 import { stabilizeMentionTasks } from "./lib/composer-perf.js";
 import { applyAppSnapshotDelta, reconcileAppSnapshot } from "./lib/snapshot-reconcile.js";
 import {
@@ -449,6 +450,10 @@ export const App: React.FC = () => {
     },
     [handleMarkMessagesRead],
   );
+
+  const handleClearJumpRequest = useCallback((nonce?: number) => {
+    setJumpRequest((prev) => clearJumpRequestByNonce(prev, nonce));
+  }, []);
 
   const uiLocale = useMemo(
     () => resolveUiLocale(snapshot?.preferredLanguage),
@@ -1997,6 +2002,7 @@ export const App: React.FC = () => {
 
       updateAttachments([]);
       updateSelectedMentions([]);
+      setJumpRequest(null);
 
       // Automatically switch the right-pane project scope when the user mentions a project or task
       const mentionedProject = resolveProjectFromChatText(
@@ -2882,6 +2888,7 @@ export const App: React.FC = () => {
           attachments={attachments}
           selectedMentions={selectedMentions}
           jumpRequest={jumpRequest}
+          onClearJumpRequest={handleClearJumpRequest}
           unreadReplyIds={unreadReplyIds}
           onMarkMessagesRead={handleMarkMessagesRead}
           isMessageVisibleRef={isMessageVisibleRef}
