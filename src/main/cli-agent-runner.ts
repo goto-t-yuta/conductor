@@ -1124,7 +1124,8 @@ export function runClaudeTurn(
   if (options.sessionId) {
     args.push("--resume", options.sessionId);
   }
-  args.push(effectivePrompt);
+  // End option parsing so variadic flags like --mcp-config cannot consume the prompt.
+  args.push("--", effectivePrompt);
 
   const env = enrichedEnvironment();
   const prepared = prepareSpawnCommand(claudeBin, args, { env });
