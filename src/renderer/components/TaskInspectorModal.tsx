@@ -52,6 +52,40 @@ export {
   type TaskStatusSelectProps,
 };
 
+const MAX_HYDRATED_TASK_DETAIL_CACHE_ENTRIES = 24;
+const hydratedTaskDetailCache = new Map<string, AgentTask>();
+
+function buildHydratedTaskCacheKey(taskId: string, updatedAt: string): string {
+  return `${taskId}::${updatedAt}`;
+}
+
+function getCachedHydratedTaskDetail(taskId: string, updatedAt: string): AgentTask | null {
+  const key = buildHydratedTaskCacheKey(taskId, updatedAt);
+  const cached = hydratedTaskDetailCache.get(key);
+  if (!cached) return null;
+  hydratedTaskDetailCache.delete(key);
+  hydratedTaskDetailCache.set(key, cached);
+  return cached;
+}
+
+function setCachedHydratedTaskDetail(taskId: string, updatedAt: string, detail: AgentTask): void {
+  const key = buildHydratedTaskCacheKey(taskId, updatedAt);
+  if (hydratedTaskDetailCache.has(key)) {
+    hydratedTaskDetailCache.delete(key);
+  }
+  hydratedTaskDetailCache.set(key, detail);
+  if (hydratedTaskDetailCache.size > MAX_HYDRATED_TASK_DETAIL_CACHE_ENTRIES) {
+    const oldestKey = hydratedTaskDetailCache.keys().next().value;
+    if (oldestKey !== undefined) {
+      hydratedTaskDetailCache.delete(oldestKey);
+    }
+  }
+}
+
+export function clearTaskDetailHydrationCache(): void {
+  hydratedTaskDetailCache.clear();
+}
+
 export interface TaskInspectorModalProps {
   task: AgentTask;
   project?: Project | null;
@@ -110,7 +144,10 @@ export const TaskInspectorModal: React.FC<TaskInspectorModalProps> = React.memo(
     const [syncLandFeedback, setSyncLandFeedback] = useState<string | null>(null);
     const [isUpdatingStatus, setIsUpdatingStatus] = useState(false);
     const [statusUpdateError, setStatusUpdateError] = useState<string | null>(null);
-    const [hydratedDetail, setHydratedDetail] = useState<AgentTask | null>(null);
+    const [hydratedDetail, setHydratedDetail] = useState<AgentTask | null>(() =>
+      getCachedHydratedTaskDetail(task.id, task.updatedAt),
+    );
+    const [isHydratingDetails, setIsHydratingDetails] = useState(false);
     const isUpdatingStatusRef = useRef(false);
     const autoSyncedErrorTaskIdRef = useRef<string | null>(null);
     const mountedRef = useRef(true);
@@ -123,33 +160,51 @@ export const TaskInspectorModal: React.FC<TaskInspectorModalProps> = React.memo(
     }, []);
 
     useEffect(() => {
-      setHydratedDetail(null);
       const needsHydration =
         Boolean(task.hasArchivedDetails) &&
         (task.activities.length === 0 || (!task.finalReport && !task.latestOutput));
-      if (
-        !needsHydration ||
-        typeof window === "undefined" ||
-        !window.conductor?.getTaskDetail
-      ) {
+      if (!needsHydration) {
+        setHydratedDetail(null);
+        setIsHydratingDetails(false);
+        return;
+      }
+
+      const cached = getCachedHydratedTaskDetail(task.id, task.updatedAt);
+      if (cached) {
+        setHydratedDetail(cached);
+        setIsHydratingDetails(false);
+        return;
+      }
+
+      setHydratedDetail(null);
+      if (typeof window === "undefined" || !window.conductor?.getTaskDetail) {
+        setIsHydratingDetails(false);
         return;
       }
       let cancelled = false;
+      setIsHydratingDetails(true);
       void window.conductor
         .getTaskDetail(task.id)
         .then((detail) => {
           if (!cancelled && mountedRef.current && detail && detail.id === task.id) {
+            setCachedHydratedTaskDetail(task.id, task.updatedAt, detail);
             setHydratedDetail(detail);
           }
         })
         .catch(() => {
           // non-fatal; compacted task summary remains visible
+        })
+        .finally(() => {
+          if (!cancelled && mountedRef.current) {
+            setIsHydratingDetails(false);
+          }
         });
       return () => {
         cancelled = true;
       };
     }, [
       task.id,
+      task.updatedAt,
       task.hasArchivedDetails,
       task.activities.length,
       task.finalReport,
@@ -161,6 +216,8 @@ export const TaskInspectorModal: React.FC<TaskInspectorModalProps> = React.memo(
       setSyncLandFeedback(null);
     }, [task.id, task.status, task.landStatus]);
 
+    const hasActiveWorktree = Boolean(task.worktreePath?.trim() || task.worktreeBranch?.trim());
+
     const { gitStatus, worktreeStatus, isRefreshingGit, refreshGitInfo } = useTaskGitInspector({
       taskId: task.id,
       taskUpdatedAt: task.updatedAt,
@@ -168,6 +225,7 @@ export const TaskInspectorModal: React.FC<TaskInspectorModalProps> = React.memo(
       projectGitBranch: project?.gitBranch,
       projectIntegrationMode: project?.integrationMode,
       defaultIntegrationMode,
+      hasActiveWorktree,
     });
 
     const handleStatusUpdate = useCallback(
@@ -344,7 +402,6 @@ export const TaskInspectorModal: React.FC<TaskInspectorModalProps> = React.memo(
     const hasWorktreeInfo = Boolean(
       task.worktreeBranch || task.worktreePath || task.landedBranch || task.prUrl || needsLand,
     );
-    const hasActiveWorktree = Boolean(task.worktreePath?.trim() || task.worktreeBranch?.trim());
     const canLand =
       Boolean(onLandTask) &&
       (hasActiveWorktree || needsLand) &&
@@ -434,11 +491,11 @@ export const TaskInspectorModal: React.FC<TaskInspectorModalProps> = React.memo(
 
     return (
       <div
-        className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 backdrop-blur-[2px] p-6"
+        className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-6"
         onClick={onClose}
       >
         <div
-          className={`w-full ${subagents.length > 0 ? "max-w-3xl" : "max-w-2xl"} max-h-[86vh] flex flex-col rounded-2xl bg-white dark:bg-[#161a22] border border-zinc-200 dark:border-zinc-800 shadow-2xl overflow-hidden`}
+          className={`w-full ${subagents.length > 0 ? "max-w-3xl" : "max-w-2xl"} max-h-[86vh] flex flex-col rounded-2xl bg-white dark:bg-[#161a22] border border-zinc-200 dark:border-zinc-800 shadow-2xl overflow-hidden [contain:layout_paint]`}
           onClick={(e) => e.stopPropagation()}
         >
           {/* Header */}
@@ -610,6 +667,7 @@ export const TaskInspectorModal: React.FC<TaskInspectorModalProps> = React.memo(
               finalReportText={finalReportText}
               liveProgressText={liveProgressText}
               progressMessages={progressMessages}
+              isHydratingDetails={isHydratingDetails}
               defaultProgressLogExpanded={defaultProgressLogExpanded}
               locale={locale}
               baseFilePath={taskMarkdownBasePath}

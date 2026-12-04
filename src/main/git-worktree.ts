@@ -12,6 +12,7 @@ import { prepareSpawnCommand } from "./platform.js";
 import {
   canonicalDirectory,
   enrichedEnvironment,
+  getGitBranchFastAsync,
   resolveGhExecutable,
   resolveGitExecutable,
 } from "./shell-env.js";
@@ -2816,15 +2817,17 @@ async function computeFeatureBranchNameAsync(
   return `${baseName}-${taskId.slice(0, 6)}`;
 }
 
-async function countCommitsAheadAsync(
+async function getCommitsAheadLogAsync(
   dir: string,
   baseRef: string | null | undefined,
-): Promise<number> {
-  if (!baseRef) return 0;
-  const res = await runGitAsync(dir, ["rev-list", "--count", `${baseRef}..HEAD`]);
-  if (!res.ok) return 0;
-  const parsed = Number.parseInt(res.stdout.trim(), 10);
-  return Number.isFinite(parsed) ? parsed : 0;
+): Promise<{ count: number; logText: string }> {
+  if (!baseRef) return { count: 0, logText: "" };
+  const res = await runGitAsync(dir, ["log", "--oneline", `${baseRef}..HEAD`]);
+  if (!res.ok) return { count: 0, logText: "" };
+  const trimmed = res.stdout.trim();
+  if (!trimmed) return { count: 0, logText: "" };
+  const lines = trimmed.split(/\r?\n/).filter((l) => l.length > 0);
+  return { count: lines.length, logText: trimmed };
 }
 
 export async function inspectTaskWorktreeAsync(options: {
@@ -2836,41 +2839,113 @@ export async function inspectTaskWorktreeAsync(options: {
   taskNumber: number;
   taskId: string;
   effectiveMode: IntegrationMode;
+  skipTargetBranchSuggestion?: boolean;
 }): Promise<TaskWorktreeStatus> {
   const hasWorktree = Boolean(options.worktreePath && options.worktreeBranch);
-  const [worktreeExists, repoRoot] = await Promise.all([
-    options.worktreePath ? pathExistsAsync(options.worktreePath) : Promise.resolve(false),
-    options.parentPath ? getRepoRootAsync(options.parentPath) : Promise.resolve(null),
-  ]);
-  const [parentBranch, parentPorcelain] = repoRoot
-    ? await Promise.all([getCurrentBranchAsync(repoRoot), getPorcelainStatusAsync(repoRoot)])
-    : [null, [] as string[]];
-  const parentDirty = parentPorcelain.length > 0;
+  const worktreePath = options.worktreePath ?? null;
   const ghAvailable = Boolean(resolveGhExecutable());
 
-  let suggestedTargetBranch: string | null = null;
-  if (options.effectiveMode === "per-task-pr") {
-    suggestedTargetBranch = options.worktreeBranch ?? null;
-  } else if (options.effectiveMode === "direct") {
-    suggestedTargetBranch = parentBranch;
-  } else if (repoRoot) {
+  // Wave 1: inspect worktree existence (+ worktree status/log immediately when baseCommit is known)
+  // in parallel with parent repo root/branch/status lookup.
+  const worktreeInspectionPromise = worktreePath
+    ? pathExistsAsync(worktreePath).then(async (exists) => {
+        if (!exists) {
+          return {
+            exists: false as const,
+            statusLines: [] as string[],
+            prefetchedAhead: null as { count: number; logText: string } | null,
+          };
+        }
+        const [statusLines, prefetchedAhead] = await Promise.all([
+          getPorcelainStatusAsync(worktreePath),
+          options.baseCommit
+            ? getCommitsAheadLogAsync(worktreePath, options.baseCommit)
+            : Promise.resolve(null),
+        ]);
+        return { exists: true as const, statusLines, prefetchedAhead };
+      })
+    : Promise.resolve({
+        exists: false as const,
+        statusLines: [] as string[],
+        prefetchedAhead: null as { count: number; logText: string } | null,
+      });
+
+  const parentInspectionPromise = options.parentPath
+    ? getRepoRootAsync(options.parentPath).then(async (repoRoot) => {
+        if (!repoRoot) {
+          return {
+            repoRoot: null as string | null,
+            parentBranch: null as string | null,
+            parentPorcelain: [] as string[],
+            parentHead: null as string | null,
+          };
+        }
+        const needFallbackHead = Boolean(worktreePath && !options.baseCommit);
+        const [rawBranch, parentPorcelain, parentHead] = await Promise.all([
+          getGitBranchFastAsync(repoRoot),
+          getPorcelainStatusAsync(repoRoot),
+          needFallbackHead ? getHeadCommitAsync(repoRoot) : Promise.resolve(null),
+        ]);
+        const parentBranch = rawBranch && rawBranch !== "HEAD" ? rawBranch : null;
+        return { repoRoot, parentBranch, parentPorcelain, parentHead };
+      })
+    : Promise.resolve({
+        repoRoot: null as string | null,
+        parentBranch: null as string | null,
+        parentPorcelain: [] as string[],
+        parentHead: null as string | null,
+      });
+
+  const [wtInfo, parentInfo] = await Promise.all([
+    worktreeInspectionPromise,
+    parentInspectionPromise,
+  ]);
+
+  const { repoRoot, parentBranch, parentPorcelain, parentHead } = parentInfo;
+  const parentDirty = parentPorcelain.length > 0;
+
+  // Wave 2 (parallel if needed): target branch suggestion + fallback ahead-log (when baseCommit was absent)
+  const suggestedTargetBranchPromise = (async (): Promise<string | null> => {
+    if (options.skipTargetBranchSuggestion) {
+      return null;
+    }
+    if (options.effectiveMode === "per-task-pr") {
+      return options.worktreeBranch ?? null;
+    }
+    if (options.effectiveMode === "direct") {
+      return parentBranch;
+    }
+    if (!repoRoot) {
+      return null;
+    }
     if (await isProtectedDefaultBranchAsync(repoRoot, parentBranch)) {
-      suggestedTargetBranch = await computeFeatureBranchNameAsync(
+      return computeFeatureBranchNameAsync(
         repoRoot,
         options.taskTitle,
         options.taskNumber,
         options.taskId,
       );
-    } else {
-      suggestedTargetBranch = parentBranch;
     }
-  }
+    return parentBranch;
+  })();
 
-  if (!worktreeExists || !options.worktreePath) {
+  const aheadPromise =
+    wtInfo.exists && worktreePath
+      ? wtInfo.prefetchedAhead !== null
+        ? Promise.resolve(wtInfo.prefetchedAhead)
+        : getCommitsAheadLogAsync(worktreePath, options.baseCommit || parentHead)
+      : Promise.resolve({ count: 0, logText: "" });
+
+  const [suggestedTargetBranch, ahead] = await Promise.all([
+    suggestedTargetBranchPromise,
+    aheadPromise,
+  ]);
+
+  if (!wtInfo.exists || !worktreePath) {
     return {
       hasWorktree,
       worktreeExists: false,
-      worktreePath: options.worktreePath ?? null,
+      worktreePath,
       worktreeBranch: options.worktreeBranch ?? null,
       parentBranch,
       parentDirty,
@@ -2884,23 +2959,13 @@ export async function inspectTaskWorktreeAsync(options: {
     };
   }
 
-  const [statusLines, fallbackParentHead] = await Promise.all([
-    getPorcelainStatusAsync(options.worktreePath),
-    options.baseCommit || !repoRoot ? Promise.resolve(null) : getHeadCommitAsync(repoRoot),
-  ]);
-  const worktreeDirty = statusLines.length > 0;
-  const baseRef = options.baseCommit || fallbackParentHead;
-  const aheadCommits = await countCommitsAheadAsync(options.worktreePath, baseRef);
-
+  const worktreeDirty = wtInfo.statusLines.length > 0;
   const summaryParts: string[] = [];
-  if (aheadCommits > 0 && baseRef) {
-    const logRes = await runGitAsync(options.worktreePath, ["log", "--oneline", `${baseRef}..HEAD`]);
-    if (logRes.ok && logRes.stdout.trim()) {
-      summaryParts.push(`Commits (${aheadCommits}):\n${logRes.stdout.trim()}`);
-    }
+  if (ahead.count > 0 && ahead.logText) {
+    summaryParts.push(`Commits (${ahead.count}):\n${ahead.logText}`);
   }
   if (worktreeDirty) {
-    summaryParts.push(`Uncommitted (${statusLines.length}):\n${statusLines.join("\n")}`);
+    summaryParts.push(`Uncommitted (${wtInfo.statusLines.length}):\n${wtInfo.statusLines.join("\n")}`);
   }
   if (summaryParts.length === 0) {
     summaryParts.push("(no changes yet)");
@@ -2909,13 +2974,13 @@ export async function inspectTaskWorktreeAsync(options: {
   return {
     hasWorktree,
     worktreeExists: true,
-    worktreePath: options.worktreePath,
+    worktreePath,
     worktreeBranch: options.worktreeBranch ?? null,
     parentBranch,
     parentDirty,
     worktreeDirty,
-    changedFilesCount: statusLines.length,
-    aheadCommits,
+    changedFilesCount: wtInfo.statusLines.length,
+    aheadCommits: ahead.count,
     diffSummary: summaryParts.join("\n\n"),
     effectiveMode: options.effectiveMode,
     suggestedTargetBranch,

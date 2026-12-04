@@ -119,9 +119,31 @@ const SettingsModal = React.lazy(() =>
 const InboxModal = React.lazy(() =>
   import("./components/InboxModal.js").then((m) => ({ default: m.InboxModal })),
 );
-const TaskInspectorModal = React.lazy(() =>
-  import("./components/TaskInspectorModal.js").then((m) => ({ default: m.TaskInspectorModal })),
-);
+type TaskInspectorModalComponent =
+  typeof import("./components/TaskInspectorModal.js").TaskInspectorModal;
+
+let resolvedTaskInspectorModal: TaskInspectorModalComponent | null = null;
+let taskInspectorModalModulePromise: Promise<{
+  default: TaskInspectorModalComponent;
+}> | null = null;
+
+function loadTaskInspectorModalModule() {
+  if (!taskInspectorModalModulePromise) {
+    taskInspectorModalModulePromise = import("./components/TaskInspectorModal.js").then((m) => {
+      resolvedTaskInspectorModal = m.TaskInspectorModal;
+      return { default: m.TaskInspectorModal };
+    });
+  }
+  return taskInspectorModalModulePromise;
+}
+
+export function preloadTaskInspectorModal(): void {
+  void loadTaskInspectorModalModule().catch(() => {
+    taskInspectorModalModulePromise = null;
+  });
+}
+
+const LazyTaskInspectorModal = React.lazy(loadTaskInspectorModalModule);
 const ImageLightboxModal = React.lazy(() =>
   import("./components/ImageLightboxModal.js").then((m) => ({ default: m.ImageLightboxModal })),
 );
@@ -356,6 +378,32 @@ export const App: React.FC = () => {
   const prevStreamingIdsRef = useRef<Set<string>>(new Set());
   const isMessageVisibleRef = useRef<((messageId: string) => boolean) | null>(null);
   const jumpNonceRef = useRef(0);
+
+  // Preload TaskInspectorModal chunk during idle time so the first click opens immediately
+  useEffect(() => {
+    if (!snapshot || typeof window === "undefined") return;
+    const idleApi = window as Window & {
+      requestIdleCallback?: (cb: () => void, opts?: { timeout?: number }) => number;
+      cancelIdleCallback?: (id: number) => void;
+    };
+    if (typeof idleApi.requestIdleCallback === "function") {
+      const idleId = idleApi.requestIdleCallback(
+        () => {
+          preloadTaskInspectorModal();
+        },
+        { timeout: 1500 },
+      );
+      return () => {
+        idleApi.cancelIdleCallback?.(idleId);
+      };
+    }
+    const timer = window.setTimeout(() => {
+      preloadTaskInspectorModal();
+    }, 600);
+    return () => {
+      window.clearTimeout(timer);
+    };
+  }, [Boolean(snapshot)]);
 
   // Reset unread reply tracking cleanly when switching between chat sessions
   useEffect(() => {
@@ -2965,10 +3013,11 @@ export const App: React.FC = () => {
               locale={uiLocale}
               isPickingElement={snapshot.isPickingElement}
               hideNativeView={Boolean(
-                selectedTask ||
-                  settingsModalTab !== null ||
-                  inboxModalTab !== null ||
-                  lightboxImage !== null,
+                activeUnifiedTab?.kind === "browser" &&
+                  (selectedTask ||
+                    settingsModalTab !== null ||
+                    inboxModalTab !== null ||
+                    lightboxImage !== null),
               )}
               onNavigateBrowser={handleNavigateBrowserProp}
               onNewBrowserTab={handleNewBrowserTabClick}
@@ -3020,9 +3069,10 @@ export const App: React.FC = () => {
       )}
 
       {/* Task Inspector Modal (automatically hides WebContentsView while open) */}
-      {selectedTask && (
-        <Suspense fallback={null}>
-          <TaskInspectorModal
+      {selectedTask && (() => {
+        const ActiveTaskInspectorModal = resolvedTaskInspectorModal ?? LazyTaskInspectorModal;
+        const modal = (
+          <ActiveTaskInspectorModal
             task={selectedTask}
             project={selectedTaskProject}
             projectColorHex={selectedTaskColor}
@@ -3044,8 +3094,9 @@ export const App: React.FC = () => {
             onGetSubagentDetail={handleInspectorGetSubagentDetail}
             onCancelSubagent={handleInspectorCancelSubagent}
           />
-        </Suspense>
-      )}
+        );
+        return resolvedTaskInspectorModal ? modal : <Suspense fallback={null}>{modal}</Suspense>;
+      })()}
 
       {/* Conductor Settings & Usage Modal */}
       {settingsModalTab !== null && (

@@ -1,5 +1,5 @@
 /// <reference types="vite/client" />
-import React, { Suspense, useEffect, useMemo, useRef, useState } from "react";
+import React, { Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   FileCode2,
   FileText,
@@ -214,6 +214,16 @@ export const UnifiedRightPane: React.FC<UnifiedRightPaneProps> = React.memo(({
       setFileTreeWidth(Math.min(360, Math.max(150, fileTreeResizeStartWidthRef.current + dx)));
     },
   });
+
+  const handleRefreshActiveCode = useCallback(() => {
+    onRefreshActiveCode?.();
+  }, [onRefreshActiveCode]);
+
+  const handleCloseActiveImageTab = useCallback(() => {
+    if (activeTab?.kind === "image") {
+      onCloseTab(activeTab);
+    }
+  }, [activeTab, onCloseTab]);
 
   const handleClosePanel = () => {
     hideBrowserBounds();
@@ -669,7 +679,7 @@ export const UnifiedRightPane: React.FC<UnifiedRightPaneProps> = React.memo(({
               <CodeViewerPane
                 activeTab={activeTab.codeTab}
                 locale={locale}
-                onRefreshActive={() => onRefreshActiveCode?.()}
+                onRefreshActive={handleRefreshActiveCode}
                 onRevealInFinder={onRevealInFinder}
                 onAttachFileToChat={onAttachCodeFileToChat}
               />
@@ -679,7 +689,7 @@ export const UnifiedRightPane: React.FC<UnifiedRightPaneProps> = React.memo(({
               <ImageViewerPane
                 activeTab={activeTab.imageTab}
                 locale={locale}
-                onCloseActiveTab={() => onCloseTab(activeTab)}
+                onCloseActiveTab={handleCloseActiveImageTab}
                 onRetryLoadTab={onRetryImageTab}
                 onImageLoadError={onImageLoadError}
                 onOpenUrl={onOpenUrl}

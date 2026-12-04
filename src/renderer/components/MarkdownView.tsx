@@ -79,6 +79,35 @@ interface MarkdownViewProps {
   loadLocalVideo?: LocalMarkdownVideoLoader;
 }
 
+const RAW_HTML_TAG_OR_COMMENT_RE =
+  /<(?:[a-zA-Z][a-zA-Z0-9-]*(?:[\s/>]|$)|\/[a-zA-Z][a-zA-Z0-9-]*\s*>|!--)/;
+const MATH_CODE_FENCE_RE = /(?:^|\n)\s{0,3}(?:`{3,}|~{3,})\s*math\b/i;
+
+/**
+ * Fast-path check for whether Markdown content may contain raw HTML tags/comments
+ * requiring `rehype-raw` (parse5) + `rehype-sanitize`. CommonMark autolinks like
+ * `<https://...>` and `<file:///...>` contain `:` after the scheme and do not trigger this.
+ */
+export function hasMarkdownRawHtml(markdown: string): boolean {
+  if (!markdown.includes("<")) return false;
+  return RAW_HTML_TAG_OR_COMMENT_RE.test(markdown);
+}
+
+/**
+ * Fast-path check for whether Markdown content may contain LaTeX math (`$...$`,
+ * `$$...$$`, or fenced `math` blocks) requiring `remark-math` + `rehype-katex`.
+ */
+export function hasMarkdownMath(markdown: string): boolean {
+  if (markdown.includes("$")) return true;
+  if (!markdown.includes("math") && !markdown.includes("MATH")) return false;
+  return MATH_CODE_FENCE_RE.test(markdown);
+}
+
+const REMARK_PLUGINS_PLAIN = [remarkGfm];
+const REMARK_PLUGINS_PLAIN_BR = [remarkGfm, remarkSingleLineBreaks];
+const REMARK_PLUGINS_MATH = [remarkGfm, remarkMath];
+const REMARK_PLUGINS_MATH_BR = [remarkGfm, remarkMath, remarkSingleLineBreaks];
+
 export const CONDUCTOR_SANITIZE_SCHEMA = {
   ...defaultSchema,
   tagNames: Array.from(new Set([...(defaultSchema.tagNames ?? []), "video"])),
@@ -1490,29 +1519,42 @@ export const MarkdownView: React.FC<MarkdownViewProps> = React.memo(({
     [hasLoadLocalVideo],
   );
 
-  const remarkPlugins = useMemo(
-    () =>
-      enableSingleLineBreaks
-        ? [remarkGfm, remarkMath, remarkSingleLineBreaks]
-        : [remarkGfm, remarkMath],
-    [enableSingleLineBreaks],
+  const normalizedContent = useMemo(
+    () => (isUserBubble ? content : normalizeMarkdownSpacedMediaDestinations(content)),
+    [content, isUserBubble],
   );
+
+  const needsRawHtml = useMemo(
+    () => !isUserBubble && hasMarkdownRawHtml(normalizedContent),
+    [isUserBubble, normalizedContent],
+  );
+
+  const needsMath = useMemo(() => hasMarkdownMath(normalizedContent), [normalizedContent]);
+
+  const remarkPlugins = useMemo(() => {
+    if (needsMath) {
+      return enableSingleLineBreaks ? REMARK_PLUGINS_MATH_BR : REMARK_PLUGINS_MATH;
+    }
+    return enableSingleLineBreaks ? REMARK_PLUGINS_PLAIN_BR : REMARK_PLUGINS_PLAIN;
+  }, [enableSingleLineBreaks, needsMath]);
 
   const rehypePlugins = useMemo(() => {
     const plugins: NonNullable<React.ComponentProps<typeof ReactMarkdown>["rehypePlugins"]> =
-      isUserBubble
-        ? []
-        : [
+      needsRawHtml
+        ? [
             rehypeRaw,
             rehypePreserveWindowsDriveUrls,
             [rehypeSanitize, CONDUCTOR_SANITIZE_SCHEMA],
-          ];
+          ]
+        : [];
     if (mentionContext) {
       plugins.push(createRehypeHighlightMentions(mentionContext.projects, mentionContext.tasks));
     }
-    plugins.push(rehypeKatex);
+    if (needsMath) {
+      plugins.push(rehypeKatex);
+    }
     return plugins;
-  }, [isUserBubble, mentionContext]);
+  }, [needsRawHtml, needsMath, mentionContext]);
 
   const contextValue = useMemo<MarkdownRenderContextValue>(
     () => ({
@@ -1557,11 +1599,6 @@ export const MarkdownView: React.FC<MarkdownViewProps> = React.memo(({
       : variant === "user"
         ? "conductor-markdown-user"
         : "";
-
-  const normalizedContent = useMemo(
-    () => (isUserBubble ? content : normalizeMarkdownSpacedMediaDestinations(content)),
-    [content, isUserBubble],
-  );
 
   const renderedMarkdown = useMemo(
     () => (

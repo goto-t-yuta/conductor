@@ -800,6 +800,12 @@ export class ConductorController {
     return this.store.hydrateTaskWithArchive(task);
   }
 
+  public async getTaskDetailAsync(taskId: string): Promise<AgentTask | null> {
+    const task = this.tasks.find((t) => t.id === taskId);
+    if (!task) return null;
+    return this.store.hydrateTaskWithArchiveAsync(task);
+  }
+
   public getSnapshot(): AppSnapshot {
     const activeCodexLanes = this.responderLanes.filter((l) => l.activeAssistantMessageId !== null).length;
     const activeAgyLanes = this.agyResponderLanes.filter((l) => l.activeAssistantMessageId !== null).length;
@@ -5443,6 +5449,7 @@ export class ConductorController {
       taskNumber: task.taskNumber,
       taskId: task.id,
       effectiveMode,
+      skipTargetBranchSuggestion: task.landStatus === "landed" && Boolean(task.landedBranch),
     });
   }
 
