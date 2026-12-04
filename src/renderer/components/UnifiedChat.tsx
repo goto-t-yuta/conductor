@@ -9,7 +9,6 @@ import type {
   ChatAttachment,
   ChatMessage,
   ExplicitMentionTarget,
-  RightPaneMode,
 } from "../../shared/types.js";
 import type { MentionChipRemovalTarget } from "../../shared/mentions.js";
 import { summarizeChatSessionUsage } from "../../shared/usage.js";
@@ -28,7 +27,6 @@ import {
   countInboxHeaderBadges,
   countRunningScheduledJobs,
   EMPTY_MENTIONS,
-  EMPTY_USAGE_RECORDS,
   INITIAL_VISIBLE_CHAT_MESSAGES,
   stabilizeTaskEventTasks,
 } from "./chat/chat-helpers.js";
@@ -66,8 +64,6 @@ interface UnifiedChatProps {
   newChatConfirmTrigger?: number;
   onToggleSidebar: () => void;
   onToggleBrowser: () => void;
-  rightPaneMode?: RightPaneMode;
-  onToggleMarkdownViewer: () => void;
   onAddProject: () => void;
   onOpenUrl: (url: string, context?: { message?: ChatMessage }) => void;
   onOpenUrlNewTab?: (url: string, context?: { message?: ChatMessage }) => void;
@@ -103,10 +99,8 @@ interface UnifiedChatProps {
   onOpenTailnetSettings?: () => void;
   onSelectTailnetNode?: (nodeId: string) => void;
   onCheckAllTailnetNodesHealth?: () => void;
-  voiceReadbackEnabled?: boolean;
   isSpeaking?: boolean;
   voiceAutoSend?: boolean;
-  onToggleVoiceReadback?: () => void;
   onStopSpeaking?: () => void;
   onToggleVoiceAutoSend?: () => void;
   appUpdate?: AppUpdateState | null;
@@ -144,8 +138,6 @@ export const UnifiedChat: React.FC<UnifiedChatProps> = React.memo(({
   newChatConfirmTrigger,
   onToggleSidebar,
   onToggleBrowser,
-  rightPaneMode,
-  onToggleMarkdownViewer,
   onAddProject,
   onOpenUrl,
   onOpenUrlNewTab,
@@ -170,10 +162,8 @@ export const UnifiedChat: React.FC<UnifiedChatProps> = React.memo(({
   onOpenTailnetSettings,
   onSelectTailnetNode,
   onCheckAllTailnetNodesHealth,
-  voiceReadbackEnabled = Boolean(snapshot.voiceReadbackEnabled),
   isSpeaking = false,
   voiceAutoSend = false,
-  onToggleVoiceReadback,
   onStopSpeaking,
   onToggleVoiceAutoSend,
   appUpdate = null,
@@ -337,16 +327,12 @@ export const UnifiedChat: React.FC<UnifiedChatProps> = React.memo(({
         chatEffort={snapshot.chatEffort}
         workerModel={snapshot.workerModel}
         workerEffort={snapshot.workerEffort}
-        usageRecords={snapshot.usageRecords ?? EMPTY_USAGE_RECORDS}
-        usageBudgets={snapshot.usageBudgets}
         chatSessions={snapshot.chatSessions}
         activeChatSessionId={snapshot.activeChatSessionId}
         activeMessageCount={snapshot.messages.length}
         showBrowserPane={snapshot.showBrowserPane}
-        rightPaneMode={rightPaneMode}
         locale={activeLocale}
         newChatConfirmTrigger={newChatConfirmTrigger}
-        voiceReadbackEnabled={voiceReadbackEnabled}
         isSpeaking={isSpeaking}
         appUpdate={appUpdate}
         tailnet={snapshot.tailnet}
@@ -362,8 +348,6 @@ export const UnifiedChat: React.FC<UnifiedChatProps> = React.memo(({
         onSetChatModel={onSetChatModel}
         onSetWorkerModel={onSetWorkerModel}
         onOpenInbox={onOpenInbox}
-        onOpenUsage={onOpenUsage}
-        onToggleVoiceReadback={onToggleVoiceReadback}
         onOpenSettings={onOpenSettings}
         onOpenTailnetSettings={onOpenTailnetSettings}
         onSelectTailnetNode={onSelectTailnetNode}
@@ -371,7 +355,6 @@ export const UnifiedChat: React.FC<UnifiedChatProps> = React.memo(({
         onSelectChatSession={onSelectChatSession}
         onNewChat={onNewChat}
         onDeleteChatSession={onDeleteChatSession}
-        onToggleMarkdownViewer={onToggleMarkdownViewer}
         onToggleBrowser={onToggleBrowser}
       />
 

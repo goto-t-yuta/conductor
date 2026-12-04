@@ -72,16 +72,14 @@ function makeSnapshot(overrides: Partial<AppSnapshot> = {}): AppSnapshot {
 }
 
 describe("Voice UI controls in UnifiedChat and SettingsModal", () => {
-  it("renders microphone button, auto-send toggle, readback toggle, and stop speaking button in UnifiedChat", () => {
+  it("omits always-on readback toggle from UnifiedChat header while keeping composer voice controls and active stop-speaking button", () => {
     const htmlIdle = renderToStaticMarkup(
       <UnifiedChat
         snapshot={makeSnapshot({ voiceReadbackEnabled: false })}
         composerText=""
         attachments={[]}
-        voiceReadbackEnabled={false}
         isSpeaking={false}
         voiceAutoSend={false}
-        onToggleVoiceReadback={vi.fn()}
         onStopSpeaking={vi.fn()}
         onToggleVoiceAutoSend={vi.fn()}
         onComposerTextChange={vi.fn()}
@@ -95,7 +93,6 @@ describe("Voice UI controls in UnifiedChat and SettingsModal", () => {
         onDeleteChatSession={vi.fn()}
         onToggleSidebar={vi.fn()}
         onToggleBrowser={vi.fn()}
-        onToggleMarkdownViewer={vi.fn()}
         onAddProject={vi.fn()}
         onOpenUrl={vi.fn()}
         onOpenMarkdownFile={vi.fn()}
@@ -113,8 +110,7 @@ describe("Voice UI controls in UnifiedChat and SettingsModal", () => {
 
     expect(htmlIdle).toContain('data-testid="composer-voice-mic-btn"');
     expect(htmlIdle).toContain('data-testid="composer-voice-autosend-btn"');
-    expect(htmlIdle).toContain('data-testid="voice-readback-toggle-btn"');
-    expect(htmlIdle).toContain('aria-pressed="false"');
+    expect(htmlIdle).not.toContain('data-testid="voice-readback-toggle-btn"');
     expect(htmlIdle).not.toContain('data-testid="voice-stop-speaking-btn"');
 
     const htmlSpeaking = renderToStaticMarkup(
@@ -122,10 +118,8 @@ describe("Voice UI controls in UnifiedChat and SettingsModal", () => {
         snapshot={makeSnapshot({ voiceReadbackEnabled: true })}
         composerText=""
         attachments={[]}
-        voiceReadbackEnabled={true}
         isSpeaking={true}
         voiceAutoSend={true}
-        onToggleVoiceReadback={vi.fn()}
         onStopSpeaking={vi.fn()}
         onToggleVoiceAutoSend={vi.fn()}
         onComposerTextChange={vi.fn()}
@@ -139,7 +133,6 @@ describe("Voice UI controls in UnifiedChat and SettingsModal", () => {
         onDeleteChatSession={vi.fn()}
         onToggleSidebar={vi.fn()}
         onToggleBrowser={vi.fn()}
-        onToggleMarkdownViewer={vi.fn()}
         onAddProject={vi.fn()}
         onOpenUrl={vi.fn()}
         onOpenMarkdownFile={vi.fn()}
@@ -155,6 +148,7 @@ describe("Voice UI controls in UnifiedChat and SettingsModal", () => {
       />,
     );
 
+    expect(htmlSpeaking).not.toContain('data-testid="voice-readback-toggle-btn"');
     expect(htmlSpeaking).toContain('data-testid="voice-stop-speaking-btn"');
     expect(htmlSpeaking).toContain("読み上げ停止");
   });

@@ -134,16 +134,13 @@ export const EN_STRINGS = {
 
   // UnifiedChat & History & Mentions
   "chat.toggleSidebarTitle": "Toggle tasks sidebar (⌘B)",
+  "chat.disconnectedStatus": "Disconnected",
   "chat.reconnect": "Reconnect",
   "chat.parallelResponding": "{count} active",
   "chat.stopAll": "Stop all",
   "chat.frontDeskProvider": "Chat Orchestrator (Fast)",
   "chat.workerProvider": "Project Worker (Default)",
-  "chat.settingsTitle": "Settings (Language / Git Worktree / Usage)",
-  "chat.usagePillTitle":
-    "Usage / API Cost — Today: {todayTokens} tokens ({todayCost}) / All-time: {allTokens} tokens ({allCost})",
-  "chat.usagePillEmptyTitle": "Show Usage / API Cost",
-  "chat.toggleMarkdownTitle": "Open/Switch Markdown Viewer (⌘⇧M)",
+  "chat.settingsTitle": "Settings (Language / Voice / Usage / Git Worktree)",
   "chat.toggleRightPaneTitle": "Toggle right pane (Browser / Markdown) (⌘\\)",
   "chat.openImageTitle": "View image: {label}",
   "chat.loadOlderMessages": "Load older messages ({count} more)",
@@ -297,6 +294,7 @@ export const EN_STRINGS = {
   // SettingsModal
   "settings.title": "Conductor Settings",
   "settings.usageTabTitle": "Usage / API Cost",
+  "settings.usageSummaryOpenBtn": "Open Usage & Budgets",
   "settings.generalTab": "General",
   "settings.tabsAria": "Settings tabs",
   "settings.closeAria": "Close settings",
@@ -557,10 +555,6 @@ export const EN_STRINGS = {
   // Voice Input & Readback (OS-standard STT & TTS)
   "voice.stopSpeaking": "Stop speaking",
   "voice.stopSpeakingTitle": "Stop voice readback",
-  "voice.readbackOnTitle": "Voice Readback: ON (reads completed replies and task completion notices — click to turn OFF)",
-  "voice.readbackOffTitle": "Voice Readback: OFF (click to enable automatic readback of completed replies and task notices)",
-  "voice.readbackDisableAria": "Disable voice readback",
-  "voice.readbackEnableAria": "Enable voice readback",
   "voice.listeningLabel": "Listening ({locale})",
   "voice.listeningHint": "Speak now... (Option+Space to stop / Esc to cancel)",
   "voice.dismissErrorAria": "Dismiss voice input error",

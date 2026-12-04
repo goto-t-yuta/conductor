@@ -14,7 +14,6 @@ import type {
   PreferredLanguage,
   Project,
   ProjectFileEntry,
-  RightPaneMode,
   ScheduledJob,
   SubagentGuardrailConfig,
   UsageBudgetSettings,
@@ -709,7 +708,6 @@ export const App: React.FC = () => {
     activeUnifiedTab?.kind === "code" ? activeUnifiedTab.codeTab.filePath : null;
   const isMarkdownPaneVisible =
     Boolean(snapshot?.showBrowserPane) && activeUnifiedTab?.kind === "markdown";
-  const derivedRightPaneMode: RightPaneMode = activeUnifiedTab?.kind ?? "browser";
 
   // Keep native Electron BrowserManager active tab & WebContentsView visibility in sync
   useEffect(() => {
@@ -2336,16 +2334,6 @@ export const App: React.FC = () => {
     [],
   );
 
-  const handleToggleVoiceReadback = useCallback(() => {
-    const snap = snapshotRef.current;
-    if (!snap) return;
-    const next = !snap.voiceReadbackEnabled;
-    if (!next) {
-      handleStopSpeaking();
-    }
-    void window.conductor.setVoiceReadbackEnabled(next);
-  }, [handleStopSpeaking]);
-
   const handleToggleVoiceAutoSend = useCallback(() => {
     setVoiceAutoSend((prev) => {
       const next = !prev;
@@ -2910,8 +2898,6 @@ export const App: React.FC = () => {
           newChatConfirmTrigger={newChatConfirmTrigger}
           onToggleSidebar={handleToggleSidebar}
           onToggleBrowser={handleToggleBrowserPane}
-          rightPaneMode={derivedRightPaneMode}
-          onToggleMarkdownViewer={handleToggleMarkdownViewer}
           onAddProject={handleAddProjectDialog}
           onOpenUrl={handleOpenChatUrl}
           onOpenUrlNewTab={handleOpenChatUrlNewTab}
@@ -2936,10 +2922,8 @@ export const App: React.FC = () => {
           onOpenTailnetSettings={handleOpenTailnetSettings}
           onSelectTailnetNode={handleSelectTailnetNode}
           onCheckAllTailnetNodesHealth={handleCheckAllTailnetNodesHealth}
-          voiceReadbackEnabled={Boolean(snapshot.voiceReadbackEnabled)}
           isSpeaking={isSpeaking}
           voiceAutoSend={voiceAutoSend}
-          onToggleVoiceReadback={handleToggleVoiceReadback}
           onStopSpeaking={handleStopSpeaking}
           onToggleVoiceAutoSend={handleToggleVoiceAutoSend}
           appUpdate={appUpdate}

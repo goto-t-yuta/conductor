@@ -299,7 +299,6 @@ describe("Memoization boundaries & uncontrolled ChatComposer isolation", () => {
         onDeleteChatSession={vi.fn()}
         onToggleSidebar={vi.fn()}
         onToggleBrowser={vi.fn()}
-        onToggleMarkdownViewer={vi.fn()}
         onAddProject={vi.fn()}
         onOpenUrl={vi.fn()}
         onOpenMarkdownFile={vi.fn()}

@@ -8,14 +8,12 @@ import type {
   Project,
   ScheduledJob,
   ToolActivityChip,
-  UsageRecord,
 } from "../../../shared/types.js";
 import type { ResolvedMessageMentionBadge } from "../../../shared/mentions.js";
 
 export const EMPTY_PROJECTS: Project[] = [];
 export const EMPTY_TASKS: AgentTask[] = [];
 export const EMPTY_MENTIONS: ExplicitMentionTarget[] = [];
-export const EMPTY_USAGE_RECORDS: UsageRecord[] = [];
 export const EMPTY_ATTACHMENTS: ChatAttachment[] = [];
 export const EMPTY_TOOL_CHIPS: ToolActivityChip[] = [];
 export const EMPTY_MENTION_BADGES: ResolvedMessageMentionBadge[] = [];

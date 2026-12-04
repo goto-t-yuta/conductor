@@ -134,16 +134,13 @@ export const JA_STRINGS = {
 
   // UnifiedChat & History & Mentions
   "chat.toggleSidebarTitle": "タスク一覧を表示/非表示 (⌘B)",
+  "chat.disconnectedStatus": "切断されました",
   "chat.reconnect": "再接続",
   "chat.parallelResponding": "{count}件 並列応答中",
   "chat.stopAll": "全停止",
   "chat.frontDeskProvider": "チャット窓口（高速レスポンス）",
   "chat.workerProvider": "プロジェクト実行ワーカー（既定）",
-  "chat.settingsTitle": "設定 (言語 / Git Worktree / Usage)",
-  "chat.usagePillTitle":
-    "Usage / API利用料 — 今日: {todayTokens} tokens ({todayCost}) / 累計: {allTokens} tokens ({allCost})",
-  "chat.usagePillEmptyTitle": "Usage / API利用料を表示",
-  "chat.toggleMarkdownTitle": "Markdown Viewer を開く/切替 (⌘⇧M)",
+  "chat.settingsTitle": "設定 (言語 / 音声 / Usage / Git Worktree)",
   "chat.toggleRightPaneTitle": "右ペイン (Browser / Markdown) を表示/非表示 (⌘\\)",
   "chat.openImageTitle": "画像を拡大表示: {label}",
   "chat.loadOlderMessages": "過去のメッセージを読み込む（残り {count} 件）",
@@ -297,6 +294,7 @@ export const JA_STRINGS = {
   // SettingsModal
   "settings.title": "Conductor 設定",
   "settings.usageTabTitle": "Usage / API利用料",
+  "settings.usageSummaryOpenBtn": "詳細・予算を開く",
   "settings.generalTab": "一般設定",
   "settings.tabsAria": "設定タブ",
   "settings.closeAria": "設定を閉じる",
@@ -557,10 +555,6 @@ export const JA_STRINGS = {
   // Voice Input & Readback (OS-standard STT & TTS)
   "voice.stopSpeaking": "読み上げ停止",
   "voice.stopSpeakingTitle": "読み上げを停止",
-  "voice.readbackOnTitle": "音声読み上げ: ON（完了した返信とタスク完了通知を読み上げます・クリックでOFF）",
-  "voice.readbackOffTitle": "音声読み上げ: OFF（クリックで完了返信・タスク完了通知の自動読み上げをON）",
-  "voice.readbackDisableAria": "音声読み上げをオフにする",
-  "voice.readbackEnableAria": "音声読み上げをオンにする",
   "voice.listeningLabel": "音声入力中 ({locale})",
   "voice.listeningHint": "話してください…（⌥Space で停止 / Esc でキャンセル）",
   "voice.dismissErrorAria": "音声入力エラーを閉じる",

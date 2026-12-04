@@ -135,7 +135,6 @@ describe("UnifiedChat rendering resilience", () => {
       onSelectChatSession: noop,
       onDeleteChatSession: noop,
       onToggleSidebar: noop,
-      onToggleMarkdownViewer: noop,
       onToggleBrowser: noop,
       onReconnect: noop,
       onAddProject: noop,
