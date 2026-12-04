@@ -63,7 +63,10 @@ function areAttachmentsEqual(
       x.imagePath !== y.imagePath ||
       x.imageDataUrl !== y.imageDataUrl ||
       x.url !== y.url ||
-      x.metadataText !== y.metadataText
+      x.metadataText !== y.metadataText ||
+      x.inboxItemId !== y.inboxItemId ||
+      x.inboxSource !== y.inboxSource ||
+      x.inboxPriority !== y.inboxPriority
     ) {
       return false;
     }

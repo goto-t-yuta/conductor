@@ -1,4 +1,4 @@
-import type { AgentProvider } from "./types.js";
+import type { AgentProvider, AgentTask, ChatAttachment, Project } from "./types.js";
 
 export type InboxItemPriority = "high" | "medium" | "low";
 export type InboxItemStatus = "open" | "done" | "dismissed" | "converted";
@@ -654,6 +654,108 @@ export function buildInboxTaskWorkerPrompt(
     );
   }
   return lines.join("\n");
+}
+
+export interface BuildInboxChatQuoteOptions {
+  selectedProject?: Pick<Project, "id" | "name" | "path" | "gitBranch"> | null;
+  linkedTask?: Pick<AgentTask, "id" | "taskNumber" | "title" | "status" | "projectName"> | null;
+  attachmentId?: string;
+}
+
+/**
+ * Builds a structured reference context block for quoting an Inbox item in Unified Chat.
+ * Unlike `buildInboxTaskWorkerPrompt`, this frames the item strictly as reference context
+ * so the user can ask questions, discuss, or decide next steps before converting to a task.
+ */
+export function buildInboxItemQuoteMetadata(
+  item: InboxItem,
+  options?: BuildInboxChatQuoteOptions,
+): string {
+  const lines: string[] = [
+    "[Quoted Inbox Item]",
+    `- Inbox Item ID: ${item.id}`,
+    `- Title: ${item.title}`,
+    `- Source: ${item.source}${item.channel ? ` (${item.channel})` : ""}`,
+  ];
+  if (item.sender) lines.push(`- From: ${item.sender}`);
+  lines.push(`- Priority: ${item.priority}`);
+  lines.push(`- Status: ${item.status}`);
+  if (item.dueAt) lines.push(`- Due: ${item.dueAt}`);
+  if (item.sourceUrl) lines.push(`- Original URL: ${item.sourceUrl}`);
+  if (item.tags && item.tags.length > 0) lines.push(`- Tags: ${item.tags.join(", ")}`);
+
+  const selectedProject = options?.selectedProject ?? null;
+  if (selectedProject) {
+    lines.push(
+      `- Selected Project: ${selectedProject.name} (path="${selectedProject.path}"${
+        selectedProject.gitBranch ? `, branch="${selectedProject.gitBranch}"` : ""
+      })`,
+    );
+  } else if (item.suggestedProjectName) {
+    lines.push(`- Suggested Project: ${item.suggestedProjectName}`);
+  }
+
+  const linkedTask = options?.linkedTask ?? null;
+  if (linkedTask) {
+    lines.push(
+      `- Linked Task: T${linkedTask.taskNumber} (id=${linkedTask.id}, status=${linkedTask.status}, title="${linkedTask.title}")`,
+    );
+  }
+
+  if (item.summary) {
+    lines.push("", "Summary:", item.summary);
+  }
+  if (item.suggestedPrompt) {
+    lines.push("", "Suggested Action / Prompt (reference only):", item.suggestedPrompt);
+  }
+  return lines.join("\n");
+}
+
+/**
+ * Creates a `ChatAttachment` representing a quoted Inbox item for Unified Chat.
+ */
+export function buildInboxItemChatAttachment(
+  item: InboxItem,
+  options?: BuildInboxChatQuoteOptions,
+): ChatAttachment {
+  const source = item.source.trim();
+  const title = item.title.trim();
+  const label = source ? `[${source}] ${title}` : title;
+  const safeUrl =
+    item.sourceUrl && isSafeInboxExternalUrl(item.sourceUrl) ? item.sourceUrl.trim() : undefined;
+  const id = options?.attachmentId?.trim() || `inbox-quote:${item.id}`;
+  return {
+    id,
+    kind: "inboxItem",
+    label,
+    ...(safeUrl ? { url: safeUrl } : {}),
+    metadataText: buildInboxItemQuoteMetadata(item, options),
+    inboxItemId: item.id,
+    ...(source ? { inboxSource: source } : {}),
+    inboxPriority: item.priority,
+  };
+}
+
+/**
+ * Inserts or updates a quoted Inbox item attachment in place, preventing duplicates
+ * when the user clicks "Quote in chat" multiple times for the same Inbox item.
+ */
+export function upsertInboxItemAttachment(
+  attachments: readonly ChatAttachment[],
+  nextAttachment: ChatAttachment,
+): ChatAttachment[] {
+  const existingIdx = attachments.findIndex(
+    (att) =>
+      att.kind === "inboxItem" &&
+      ((nextAttachment.inboxItemId && att.inboxItemId === nextAttachment.inboxItemId) ||
+        att.id === nextAttachment.id),
+  );
+  if (existingIdx === -1) {
+    return [...attachments, nextAttachment];
+  }
+  const next = [...attachments];
+  next[existingIdx] = nextAttachment;
+  return next;
 }
 
 // MARK: - Cron Expression Evaluator (5-field standard cron: min hour dom month dow)

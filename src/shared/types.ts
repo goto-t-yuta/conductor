@@ -527,7 +527,13 @@ export interface SyncTaskLandStatusResult {
   message: string;
 }
 
-export type ChatAttachmentKind = "image" | "browserElement" | "browserURL" | "taskRef" | "consoleErrors";
+export type ChatAttachmentKind =
+  | "image"
+  | "browserElement"
+  | "browserURL"
+  | "taskRef"
+  | "consoleErrors"
+  | "inboxItem";
 
 export interface ChatAttachment {
   id: string;
@@ -537,6 +543,12 @@ export interface ChatAttachment {
   imageDataUrl?: string;
   url?: string;
   metadataText?: string;
+  /** Optional Inbox item ID when `kind === "inboxItem"` (used for deduplication and UI rendering). */
+  inboxItemId?: string;
+  /** Optional source label (e.g. "Slack", "Teams", "GitHub") when `kind === "inboxItem"`. */
+  inboxSource?: string;
+  /** Optional Inbox item priority when `kind === "inboxItem"`. */
+  inboxPriority?: InboxItemPriority;
 }
 
 export type ChatMessageRole = "user" | "assistant" | "taskEvent" | "system";

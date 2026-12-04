@@ -1,7 +1,6 @@
-import React, { useCallback, useMemo, useState } from "react";
+import React, { useCallback, useState } from "react";
 import {
-  BarChart3,
-  BookOpen,
+  AlertTriangle,
   Inbox,
   Loader2,
   PanelLeft,
@@ -9,26 +8,14 @@ import {
   RefreshCw,
   Settings,
   Square,
-  Volume2,
-  VolumeX,
 } from "lucide-react";
 import type {
   AgentProvider,
   AppUpdateState,
   ChatSessionSummary,
   ProviderStatus,
-  RightPaneMode,
   TailnetStateSnapshot,
-  UsageBudgetSettings,
-  UsageRecord,
 } from "../../../shared/types.js";
-import {
-  evaluateUsageBudget,
-  formatTokenCount,
-  formatUsdCost,
-  normalizeUsageBudgetSettings,
-  summarizeAllUsagePeriods,
-} from "../../../shared/usage.js";
 import { t, type UiLocale } from "../../../shared/i18n.js";
 import { isMacDesktopPlatform } from "../../lib/platform.js";
 import { ChatSessionControls } from "../ChatHistoryMenu.js";
@@ -46,16 +33,12 @@ export interface UnifiedChatHeaderProps {
   chatEffort: string | null;
   workerModel: string | null;
   workerEffort: string | null;
-  usageRecords: UsageRecord[];
-  usageBudgets?: UsageBudgetSettings;
   chatSessions: ChatSessionSummary[];
   activeChatSessionId: string;
   activeMessageCount: number;
   showBrowserPane: boolean;
-  rightPaneMode?: RightPaneMode;
   locale: UiLocale;
   newChatConfirmTrigger?: number;
-  voiceReadbackEnabled: boolean;
   isSpeaking: boolean;
   appUpdate: AppUpdateState | null;
   tailnet?: TailnetStateSnapshot;
@@ -71,8 +54,6 @@ export interface UnifiedChatHeaderProps {
   onSetChatModel: (model: string, effort?: string) => void;
   onSetWorkerModel: (model: string, effort?: string) => void;
   onOpenInbox?: () => void;
-  onOpenUsage?: () => void;
-  onToggleVoiceReadback?: () => void;
   onOpenSettings?: () => void;
   onOpenTailnetSettings?: () => void;
   onSelectTailnetNode?: (nodeId: string) => void;
@@ -80,7 +61,6 @@ export interface UnifiedChatHeaderProps {
   onSelectChatSession: (sessionId: string) => void;
   onNewChat: () => void;
   onDeleteChatSession: (sessionId: string) => void;
-  onToggleMarkdownViewer: () => void;
   onToggleBrowser: () => void;
 }
 
@@ -96,16 +76,12 @@ export const UnifiedChatHeader: React.FC<UnifiedChatHeaderProps> = React.memo(({
   chatEffort,
   workerModel,
   workerEffort,
-  usageRecords,
-  usageBudgets,
   chatSessions,
   activeChatSessionId,
   activeMessageCount,
   showBrowserPane,
-  rightPaneMode,
   locale,
   newChatConfirmTrigger,
-  voiceReadbackEnabled,
   isSpeaking,
   appUpdate,
   tailnet,
@@ -121,8 +97,6 @@ export const UnifiedChatHeader: React.FC<UnifiedChatHeaderProps> = React.memo(({
   onSetChatModel,
   onSetWorkerModel,
   onOpenInbox,
-  onOpenUsage,
-  onToggleVoiceReadback,
   onOpenSettings,
   onOpenTailnetSettings,
   onSelectTailnetNode,
@@ -130,7 +104,6 @@ export const UnifiedChatHeader: React.FC<UnifiedChatHeaderProps> = React.memo(({
   onSelectChatSession,
   onNewChat,
   onDeleteChatSession,
-  onToggleMarkdownViewer,
   onToggleBrowser,
 }) => {
   const [showModelMenu, setShowModelMenu] = useState(false);
@@ -153,28 +126,7 @@ export const UnifiedChatHeader: React.FC<UnifiedChatHeaderProps> = React.memo(({
     setShowModelMenu(false);
   }, []);
 
-  const usageSummaries = useMemo(
-    () => summarizeAllUsagePeriods(usageRecords),
-    [usageRecords],
-  );
-  const todayUsage = usageSummaries.today;
-  const allTimeUsage = usageSummaries.all;
-  const usageAlertSeverity = useMemo(() => {
-    const budgets = normalizeUsageBudgetSettings(usageBudgets);
-    const w = evaluateUsageBudget(
-      usageSummaries.week.costUsd,
-      usageSummaries.week.totalTokens,
-      budgets.weekly,
-    );
-    const m = evaluateUsageBudget(
-      usageSummaries.month.costUsd,
-      usageSummaries.month.totalTokens,
-      budgets.monthly,
-    );
-    if (w.severity === "exceeded" || m.severity === "exceeded") return "exceeded";
-    if (w.severity === "warning" || m.severity === "warning") return "warning";
-    return "ok";
-  }, [usageSummaries.week, usageSummaries.month, usageBudgets]);
+  const abnormalStatusText = connectionStatus.trim() || t(locale, "chat.disconnectedStatus");
 
   return (
     <header
@@ -182,7 +134,7 @@ export const UnifiedChatHeader: React.FC<UnifiedChatHeaderProps> = React.memo(({
       className="drag-region relative z-20 border-b border-zinc-200/70 dark:border-zinc-800/80 shrink-0 bg-white dark:bg-[#0f1115]"
     >
       <div className="flex flex-wrap @[840px]:flex-nowrap items-center justify-between gap-x-2 @[840px]:px-3">
-        {/* Row 1 Left: Sidebar toggle + Brand + Connection status */}
+        {/* Row 1 Left: Sidebar toggle + abnormal connection warning (hidden when connected) */}
         <div
           className={`no-drag order-1 h-11 flex items-center gap-2 min-w-0 flex-1 @[840px]:flex-initial pr-1 @[840px]:pr-0 ${
             showTaskSidebar || !isMacDesktopPlatform()
@@ -199,25 +151,17 @@ export const UnifiedChatHeader: React.FC<UnifiedChatHeaderProps> = React.memo(({
             <PanelLeft className="w-4 h-4" />
           </button>
 
-          <div className="flex items-center gap-1.5 min-w-0">
-            <span
-              title={connectionStatus}
-              className={`w-2 h-2 rounded-full shrink-0 ${
-                isConnected ? "bg-emerald-500" : "bg-amber-500"
-              }`}
-            />
-            <span className="text-[13px] font-semibold truncate whitespace-nowrap">
-              Conductor
-            </span>
-            {!isConnected && (
-              <span
-                title={connectionStatus}
-                className="text-[11px] text-zinc-400 truncate hidden @[520px]:inline @[840px]:max-w-[140px]"
-              >
-                {connectionStatus}
-              </span>
-            )}
-          </div>
+          {!isConnected && (
+            <div
+              data-testid="chat-connection-warning"
+              role="status"
+              title={abnormalStatusText}
+              className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full bg-amber-500/12 text-amber-700 dark:text-amber-300 border border-amber-500/30 text-[11px] font-medium min-w-0 max-w-[200px]"
+            >
+              <AlertTriangle className="w-3 h-3 text-amber-500 shrink-0" />
+              <span className="truncate whitespace-nowrap">{abnormalStatusText}</span>
+            </div>
+          )}
         </div>
 
         {/* Context & Status Pills: neat sub-toolbar below 840px, inline before icons at 840px+ */}
@@ -345,99 +289,10 @@ export const UnifiedChatHeader: React.FC<UnifiedChatHeaderProps> = React.memo(({
               )}
             </button>
           )}
-
-          {onOpenUsage && (
-            <button
-              type="button"
-              data-testid="open-usage-btn"
-              onClick={onOpenUsage}
-              title={
-                allTimeUsage.totalTokens > 0
-                  ? t(locale, "chat.usagePillTitle", {
-                      todayTokens: formatTokenCount(todayUsage.totalTokens),
-                      todayCost: formatUsdCost(todayUsage.costUsd, {
-                        estimated: todayUsage.hasEstimatedCost,
-                      }),
-                      allTokens: formatTokenCount(allTimeUsage.totalTokens),
-                      allCost: formatUsdCost(allTimeUsage.costUsd, {
-                        estimated: allTimeUsage.hasEstimatedCost,
-                      }),
-                    })
-                  : t(locale, "chat.usagePillEmptyTitle")
-              }
-              className="inline-flex items-center gap-1 px-2 py-1 rounded-full text-[11px] font-medium text-zinc-600 dark:text-zinc-300 bg-zinc-100/80 dark:bg-zinc-800/70 hover:bg-zinc-200/80 dark:hover:bg-zinc-800 hover:text-zinc-900 dark:hover:text-zinc-100 transition-colors cursor-pointer tabular-nums whitespace-nowrap shrink-0"
-            >
-              <BarChart3
-                className={`w-3 h-3 shrink-0 ${
-                  usageAlertSeverity === "exceeded"
-                    ? "text-rose-500"
-                    : usageAlertSeverity === "warning"
-                      ? "text-amber-500"
-                      : "text-indigo-500"
-                }`}
-              />
-              {usageAlertSeverity !== "ok" && (
-                <span
-                  data-testid="usage-pill-alert-dot"
-                  className={`w-1.5 h-1.5 rounded-full shrink-0 ${
-                    usageAlertSeverity === "exceeded" ? "bg-rose-500" : "bg-amber-500"
-                  }`}
-                />
-              )}
-              {todayUsage.totalTokens > 0 ? (
-                <>
-                  <span className="hidden @[480px]:inline @[840px]:hidden @[980px]:inline">
-                    {formatTokenCount(todayUsage.totalTokens)}
-                  </span>
-                  <span className="hidden @[480px]:inline @[840px]:hidden @[980px]:inline text-zinc-400">
-                    ·
-                  </span>
-                  <span>
-                    {formatUsdCost(todayUsage.costUsd, {
-                      estimated: todayUsage.hasEstimatedCost,
-                      compact: true,
-                    })}
-                  </span>
-                </>
-              ) : (
-                <span className="hidden @[420px]:inline">Usage</span>
-              )}
-            </button>
-          )}
         </div>
 
         {/* Row 1 Right: Utility icon buttons */}
         <div className="no-drag order-2 @[840px]:order-3 h-11 flex items-center gap-0.5 shrink-0 pr-3 @[840px]:pr-0">
-          {onToggleVoiceReadback && (
-            <button
-              type="button"
-              data-testid="voice-readback-toggle-btn"
-              aria-pressed={voiceReadbackEnabled}
-              onClick={onToggleVoiceReadback}
-              title={
-                voiceReadbackEnabled
-                  ? t(locale, "voice.readbackOnTitle")
-                  : t(locale, "voice.readbackOffTitle")
-              }
-              aria-label={
-                voiceReadbackEnabled
-                  ? t(locale, "voice.readbackDisableAria")
-                  : t(locale, "voice.readbackEnableAria")
-              }
-              className={`p-1.5 rounded-md transition-colors cursor-pointer shrink-0 ${
-                voiceReadbackEnabled
-                  ? "text-indigo-500 bg-indigo-500/10 hover:bg-indigo-500/20"
-                  : "text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-100 hover:bg-zinc-100 dark:hover:bg-zinc-800"
-              }`}
-            >
-              {voiceReadbackEnabled ? (
-                <Volume2 className="w-4 h-4" />
-              ) : (
-                <VolumeX className="w-4 h-4" />
-              )}
-            </button>
-          )}
-
           {onOpenSettings && (
             <button
               type="button"
@@ -486,19 +341,6 @@ export const UnifiedChatHeader: React.FC<UnifiedChatHeaderProps> = React.memo(({
             onNewChat={onNewChat}
             onDeleteSession={onDeleteChatSession}
           />
-
-          <button
-            type="button"
-            onClick={onToggleMarkdownViewer}
-            title={t(locale, "chat.toggleMarkdownTitle")}
-            className={`p-1.5 rounded-md transition-colors cursor-pointer shrink-0 ${
-              showBrowserPane && rightPaneMode === "markdown"
-                ? "text-indigo-500 bg-indigo-500/10"
-                : "text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-100 hover:bg-zinc-100 dark:hover:bg-zinc-800"
-            }`}
-          >
-            <BookOpen className="w-4 h-4" />
-          </button>
 
           <button
             type="button"

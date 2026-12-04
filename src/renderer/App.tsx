@@ -14,17 +14,18 @@ import type {
   PreferredLanguage,
   Project,
   ProjectFileEntry,
-  RightPaneMode,
   ScheduledJob,
   SubagentGuardrailConfig,
   UsageBudgetSettings,
   UsageRecord,
 } from "../shared/types.js";
-import type {
-  ConvertInboxItemToTaskOptions,
-  ScheduledJobUpsertInput,
-  UpdateInboxItemPatch,
-  UpsertInboxItemInput,
+import {
+  buildInboxItemChatAttachment,
+  upsertInboxItemAttachment,
+  type ConvertInboxItemToTaskOptions,
+  type ScheduledJobUpsertInput,
+  type UpdateInboxItemPatch,
+  type UpsertInboxItemInput,
 } from "../shared/inbox.js";
 import { classifyProjectFile, formatFileTreeIpcError } from "../shared/file-tree.js";
 import { resolveUiLocale, t } from "../shared/i18n.js";
@@ -348,6 +349,7 @@ export const App: React.FC = () => {
   // Questions sidebar unread tracking & chat jump state
   const [unreadReplyIds, setUnreadReplyIds] = useState<Set<string>>(() => new Set());
   const [jumpRequest, setJumpRequest] = useState<ChatJumpRequest | null>(null);
+  const [composerFocusNonce, setComposerFocusNonce] = useState(0);
   const [newChatConfirmTrigger, setNewChatConfirmTrigger] = useState(0);
   const unreadReplyIdsRef = useRef<Set<string>>(new Set());
   const prevStreamingIdsRef = useRef<Set<string>>(new Set());
@@ -706,7 +708,6 @@ export const App: React.FC = () => {
     activeUnifiedTab?.kind === "code" ? activeUnifiedTab.codeTab.filePath : null;
   const isMarkdownPaneVisible =
     Boolean(snapshot?.showBrowserPane) && activeUnifiedTab?.kind === "markdown";
-  const derivedRightPaneMode: RightPaneMode = activeUnifiedTab?.kind ?? "browser";
 
   // Keep native Electron BrowserManager active tab & WebContentsView visibility in sync
   useEffect(() => {
@@ -2333,16 +2334,6 @@ export const App: React.FC = () => {
     [],
   );
 
-  const handleToggleVoiceReadback = useCallback(() => {
-    const snap = snapshotRef.current;
-    if (!snap) return;
-    const next = !snap.voiceReadbackEnabled;
-    if (!next) {
-      handleStopSpeaking();
-    }
-    void window.conductor.setVoiceReadbackEnabled(next);
-  }, [handleStopSpeaking]);
-
   const handleToggleVoiceAutoSend = useCallback(() => {
     setVoiceAutoSend((prev) => {
       const next = !prev;
@@ -2679,6 +2670,61 @@ export const App: React.FC = () => {
     setInboxModalTab(null);
   }, []);
 
+  const requestComposerFocus = useCallback(() => {
+    setComposerFocusNonce((prev) => prev + 1);
+  }, []);
+
+  const handleQuoteInboxItemInChat = useCallback(
+    (
+      item: InboxItem,
+      options?: { projectId?: string | null; linkedTask?: AgentTask | null },
+    ) => {
+      const snap = snapshotRef.current;
+      const projects = snap?.projects ?? [];
+      const tasks = snap?.tasks ?? [];
+      const linkedTask =
+        options?.linkedTask ??
+        (item.relatedTaskId ? tasks.find((task) => task.id === item.relatedTaskId) ?? null : null);
+
+      const explicitProjectId =
+        options && "projectId" in options ? options.projectId ?? null : undefined;
+      let selectedProject: Project | null = null;
+      if (explicitProjectId) {
+        selectedProject = projects.find((p) => p.id === explicitProjectId) ?? null;
+      } else if (explicitProjectId === undefined) {
+        if (item.suggestedProjectId) {
+          selectedProject = projects.find((p) => p.id === item.suggestedProjectId) ?? null;
+        }
+        if (!selectedProject && item.suggestedProjectName) {
+          const normalized = item.suggestedProjectName.trim().toLowerCase();
+          if (normalized) {
+            selectedProject =
+              projects.find((p) => p.name.trim().toLowerCase() === normalized) ?? null;
+          }
+        }
+      }
+      if (!selectedProject && linkedTask?.projectId) {
+        selectedProject = projects.find((p) => p.id === linkedTask.projectId) ?? null;
+      }
+
+      const attachment = buildInboxItemChatAttachment(item, {
+        selectedProject,
+        linkedTask,
+      });
+      updateAttachments((prev) => upsertInboxItemAttachment(prev, attachment));
+
+      if (linkedTask) {
+        handleMentionTask(linkedTask);
+      } else if (selectedProject) {
+        handleMentionProject(selectedProject);
+      }
+
+      setInboxModalTab(null);
+      requestComposerFocus();
+    },
+    [updateAttachments, handleMentionTask, handleMentionProject, requestComposerFocus],
+  );
+
   const handleUpsertInboxItem = useCallback(
     (input: UpsertInboxItemInput) => window.conductor.upsertInboxItem?.(input),
     [],
@@ -2832,6 +2878,7 @@ export const App: React.FC = () => {
         <UnifiedChat
           snapshot={snapshot}
           locale={uiLocale}
+          composerFocusNonce={composerFocusNonce}
           attachments={attachments}
           selectedMentions={selectedMentions}
           jumpRequest={jumpRequest}
@@ -2851,8 +2898,6 @@ export const App: React.FC = () => {
           newChatConfirmTrigger={newChatConfirmTrigger}
           onToggleSidebar={handleToggleSidebar}
           onToggleBrowser={handleToggleBrowserPane}
-          rightPaneMode={derivedRightPaneMode}
-          onToggleMarkdownViewer={handleToggleMarkdownViewer}
           onAddProject={handleAddProjectDialog}
           onOpenUrl={handleOpenChatUrl}
           onOpenUrlNewTab={handleOpenChatUrlNewTab}
@@ -2877,10 +2922,8 @@ export const App: React.FC = () => {
           onOpenTailnetSettings={handleOpenTailnetSettings}
           onSelectTailnetNode={handleSelectTailnetNode}
           onCheckAllTailnetNodesHealth={handleCheckAllTailnetNodesHealth}
-          voiceReadbackEnabled={Boolean(snapshot.voiceReadbackEnabled)}
           isSpeaking={isSpeaking}
           voiceAutoSend={voiceAutoSend}
-          onToggleVoiceReadback={handleToggleVoiceReadback}
           onStopSpeaking={handleStopSpeaking}
           onToggleVoiceAutoSend={handleToggleVoiceAutoSend}
           appUpdate={appUpdate}
@@ -3064,6 +3107,7 @@ export const App: React.FC = () => {
             onUpdateInboxItem={handleUpdateInboxItem}
             onDeleteInboxItem={handleDeleteInboxItem}
             onConvertInboxItemToTask={handleConvertInboxItemToTask}
+            onQuoteInboxItemInChat={handleQuoteInboxItemInChat}
             onOpenExternalUrl={handleInboxOpenExternalUrl}
             onOpenInAppBrowser={handleInboxOpenInAppBrowser}
             onOpenTask={handleInboxOpenTask}

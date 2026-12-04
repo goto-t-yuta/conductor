@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import type { BrowserManager } from "../src/main/browser-manager.js";
 import type { CliTurnCallbacks, RunningCliTurn } from "../src/main/cli-agent-runner.js";
 import { ConductorController } from "../src/main/conductor-controller.js";
+import { buildOrchestratorPromptWithMetaOp } from "../src/main/controller/prompt-helpers.js";
 import {
   LocalMCPServer,
   conductorMCPTools,
@@ -14,12 +15,16 @@ import { RemoteBridgeServer } from "../src/main/remote-server.js";
 import { mergePersistedStates, StateStore } from "../src/main/state-store.js";
 import {
   applyUpsertInboxItem,
+  buildInboxItemChatAttachment,
+  buildInboxItemQuoteMetadata,
   computeNextCronRun,
   filterInboxItems,
   isSafeInboxExternalUrl,
   sortInboxItems,
+  upsertInboxItemAttachment,
   validateCronExpression,
 } from "../src/shared/inbox.js";
+import type { AgentTask, ChatAttachment, InboxItem, Project } from "../src/shared/types.js";
 
 const tempDirs: string[] = [];
 
@@ -641,5 +646,162 @@ describe("StateStore persistence, MCP server, ScheduledJobScheduler, and Task co
       await remote.stop();
       await controller.shutdown();
     }
+  });
+});
+
+describe("Inbox item chat quoting helpers & prompt integration", () => {
+  const sampleProject: Project = {
+    id: "proj-billing",
+    name: "billing-api",
+    path: "/workspace/billing-api",
+    colorHex: "#3B82F6",
+    gitBranch: "main",
+    addedAt: "2026-12-01T00:00:00.000Z",
+  };
+
+  const sampleTask: AgentTask = {
+    id: "task-7",
+    taskNumber: 7,
+    title: "Fix webhook retry",
+    summary: "Working on exponential backoff",
+    projectId: sampleProject.id,
+    projectName: sampleProject.name,
+    projectPath: sampleProject.path,
+    status: "running",
+    currentStep: null,
+    workerThreadId: null,
+    activeTurnId: null,
+    previewURL: null,
+    latestOutput: "",
+    activities: [],
+    createdAt: "2026-12-02T00:00:00.000Z",
+    updatedAt: "2026-12-02T00:05:00.000Z",
+  };
+
+  const sampleItem: InboxItem = {
+    id: "inbox-quote-1",
+    sourceKey: "teams:msg-404",
+    source: "Teams",
+    title: "Confirm production cutover schedule",
+    summary: "Release team asked if 21:00 JST works.",
+    priority: "high",
+    status: "open",
+    sender: "Alex Kim",
+    channel: "Release Ops",
+    dueAt: "2026-12-05T09:00:00.000Z",
+    sourceUrl: "https://teams.microsoft.com/l/message/404",
+    suggestedPrompt: "Draft a reply confirming 21:00 JST.",
+    suggestedProjectId: sampleProject.id,
+    suggestedProjectName: sampleProject.name,
+    tags: ["release", "urgent"],
+    createdAt: "2026-12-04T00:00:00.000Z",
+    updatedAt: "2026-12-04T00:00:00.000Z",
+    lastSeenAt: "2026-12-04T00:00:00.000Z",
+  };
+
+  it("builds structured non-imperative quote metadata and chat attachment with safe URL filtering", () => {
+    const metadata = buildInboxItemQuoteMetadata(sampleItem, {
+      selectedProject: sampleProject,
+      linkedTask: sampleTask,
+    });
+    expect(metadata).toContain("[Quoted Inbox Item]");
+    expect(metadata).toContain("- Inbox Item ID: inbox-quote-1");
+    expect(metadata).toContain("- Title: Confirm production cutover schedule");
+    expect(metadata).toContain("- Source: Teams (Release Ops)");
+    expect(metadata).toContain("- From: Alex Kim");
+    expect(metadata).toContain("- Priority: high");
+    expect(metadata).toContain("- Due: 2026-12-05T09:00:00.000Z");
+    expect(metadata).toContain("- Original URL: https://teams.microsoft.com/l/message/404");
+    expect(metadata).toContain("- Tags: release, urgent");
+    expect(metadata).toContain('- Selected Project: billing-api (path="/workspace/billing-api", branch="main")');
+    expect(metadata).toContain('- Linked Task: T7 (id=task-7, status=running, title="Fix webhook retry")');
+    expect(metadata).toContain("Summary:\nRelease team asked if 21:00 JST works.");
+    expect(metadata).toContain(
+      "Suggested Action / Prompt (reference only):\nDraft a reply confirming 21:00 JST.",
+    );
+    expect(metadata).not.toContain("## Instructions");
+
+    const att = buildInboxItemChatAttachment(sampleItem, { selectedProject: sampleProject });
+    expect(att.kind).toBe("inboxItem");
+    expect(att.id).toBe("inbox-quote:inbox-quote-1");
+    expect(att.label).toBe("[Teams] Confirm production cutover schedule");
+    expect(att.url).toBe("https://teams.microsoft.com/l/message/404");
+    expect(att.inboxItemId).toBe("inbox-quote-1");
+    expect(att.inboxSource).toBe("Teams");
+    expect(att.inboxPriority).toBe("high");
+
+    const unsafeAtt = buildInboxItemChatAttachment({
+      ...sampleItem,
+      sourceUrl: "javascript:alert(1)",
+    });
+    expect(unsafeAtt.url).toBeUndefined();
+  });
+
+  it("deduplicates repeated quotes of the same Inbox item while preserving distinct items and updates selected project", () => {
+    const existingImg: ChatAttachment = {
+      id: "img-1",
+      kind: "image",
+      label: "capture.png",
+    };
+
+    const quoteInitial = buildInboxItemChatAttachment(sampleItem);
+    let list = upsertInboxItemAttachment([existingImg], quoteInitial);
+    expect(list).toHaveLength(2);
+    expect(list[1]?.metadataText).toContain("- Suggested Project: billing-api");
+
+    // Clicking quote again after choosing a project updates in place without duplicating
+    const quoteUpdated = buildInboxItemChatAttachment(sampleItem, {
+      selectedProject: sampleProject,
+    });
+    list = upsertInboxItemAttachment(list, quoteUpdated);
+    expect(list).toHaveLength(2);
+    expect(list[1]?.metadataText).toContain("- Selected Project: billing-api");
+
+    // Quoting a second distinct Inbox item appends alongside the first
+    const secondItem: InboxItem = {
+      ...sampleItem,
+      id: "inbox-quote-2",
+      sourceKey: "slack:msg-999",
+      source: "Slack",
+      title: "Review onboarding copy",
+    };
+    list = upsertInboxItemAttachment(list, buildInboxItemChatAttachment(secondItem));
+    expect(list).toHaveLength(3);
+
+    // Removing the first quote leaves image and second quote intact, and re-quoting works cleanly
+    list = list.filter((a) => a.id !== quoteUpdated.id);
+    expect(list).toHaveLength(2);
+    list = upsertInboxItemAttachment(list, quoteUpdated);
+    expect(list).toHaveLength(3);
+  });
+
+  it("injects quoted Inbox item metadata alongside explicit project mentions in orchestrator prompt", () => {
+    const attachment = buildInboxItemChatAttachment(sampleItem, {
+      selectedProject: sampleProject,
+    });
+    const built = buildOrchestratorPromptWithMetaOp({
+      userText: "この件どう返信するのが良さそう？",
+      attachments: [attachment],
+      preferredLanguage: "ja",
+      projects: [sampleProject],
+      tasks: [sampleTask],
+      messages: [],
+      activeBrowserTab: null,
+      explicitMentions: [
+        {
+          kind: "project",
+          projectId: sampleProject.id,
+          projectName: sampleProject.name,
+          projectPath: sampleProject.path,
+          projectColorHex: sampleProject.colorHex,
+        },
+      ],
+    });
+
+    expect(built.prompt).toContain("[Quoted Inbox Item]");
+    expect(built.prompt).toContain("Confirm production cutover schedule");
+    expect(built.prompt).toContain("[Explicitly Mentioned Context]");
+    expect(built.prompt).toContain("@billing-api");
+    expect(built.prompt).toContain("この件どう返信するのが良さそう？");
   });
 });

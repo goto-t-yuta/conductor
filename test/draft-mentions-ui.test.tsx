@@ -125,8 +125,6 @@ function renderUnifiedChatWithDraft(
       onDeleteChatSession={vi.fn()}
       onToggleSidebar={vi.fn()}
       onToggleBrowser={vi.fn()}
-      rightPaneMode="browser"
-      onToggleMarkdownViewer={vi.fn()}
       onAddProject={vi.fn()}
       onOpenUrl={vi.fn()}
       onOpenMarkdownFile={vi.fn()}

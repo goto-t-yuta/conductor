@@ -43,6 +43,10 @@ export interface InboxTabPanelProps {
     itemId: string,
     options?: ConvertInboxItemToTaskOptions,
   ) => Promise<ConvertInboxItemToTaskResult | void> | void;
+  onQuoteInboxItemInChat?: (
+    item: InboxItem,
+    options?: { projectId?: string | null; linkedTask?: AgentTask | null },
+  ) => void;
   onOpenExternalUrl: (url: string) => Promise<unknown> | void;
   onOpenInAppBrowser?: (url: string) => void;
   onOpenTask: (taskId: string) => void;
@@ -62,6 +66,7 @@ export const InboxTabPanel: React.FC<InboxTabPanelProps> = ({
   onUpdateInboxItem,
   onDeleteInboxItem,
   onConvertInboxItemToTask,
+  onQuoteInboxItemInChat,
   onOpenExternalUrl,
   onOpenInAppBrowser,
   onOpenTask,
@@ -521,6 +526,15 @@ export const InboxTabPanel: React.FC<InboxTabPanelProps> = ({
                   setSelectedProjectByItemId((prev) => ({ ...prev, [itemId]: projectId }))
                 }
                 onConvert={(targetItem) => void handleConvertItem(targetItem)}
+                onQuoteInChat={
+                  onQuoteInboxItemInChat
+                    ? (targetItem) =>
+                        onQuoteInboxItemInChat(targetItem, {
+                          projectId: chosenProjectId || null,
+                          linkedTask,
+                        })
+                    : undefined
+                }
                 onUpdateItem={onUpdateInboxItem}
                 onDeleteItem={onDeleteInboxItem}
                 onOpenExternalUrl={onOpenExternalUrl}

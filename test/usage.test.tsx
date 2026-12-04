@@ -1236,7 +1236,7 @@ describe("Usage UI (Header Pill, SettingsModal Usage Tab, UsagePanel)", () => {
     expect(html).toContain("Usage / API利用料");
   });
 
-  it("renders compact clickable usage pill in UnifiedChat header", () => {
+  it("keeps Usage out of UnifiedChat header and surfaces Usage summary, alert badge, and tab inside SettingsModal", () => {
     const todayRecord = createUsageRecord({
       id: "today-pill",
       timestamp: new Date().toISOString(),
@@ -1280,7 +1280,7 @@ describe("Usage UI (Header Pill, SettingsModal Usage Tab, UsagePanel)", () => {
       lastErrorBanner: null,
     };
 
-    const html = renderToStaticMarkup(
+    const chatHtml = renderToStaticMarkup(
       <UnifiedChat
         snapshot={snapshot}
         composerText=""
@@ -1296,7 +1296,6 @@ describe("Usage UI (Header Pill, SettingsModal Usage Tab, UsagePanel)", () => {
         onDeleteChatSession={vi.fn()}
         onToggleSidebar={vi.fn()}
         onToggleBrowser={vi.fn()}
-        onToggleMarkdownViewer={vi.fn()}
         onAddProject={vi.fn()}
         onOpenUrl={vi.fn()}
         onOpenMarkdownFile={vi.fn()}
@@ -1314,8 +1313,50 @@ describe("Usage UI (Header Pill, SettingsModal Usage Tab, UsagePanel)", () => {
       />,
     );
 
-    expect(html).toContain('data-testid="open-usage-btn"');
-    expect(html).toContain("13.0K");
-    expect(html).toContain("~$0.04");
+    expect(chatHtml).not.toContain('data-testid="open-usage-btn"');
+
+    const settingsGeneralHtml = renderToStaticMarkup(
+      <SettingsModal
+        defaultIntegrationMode="feature-branch"
+        projects={[]}
+        initialTab="general"
+        usageRecords={[todayRecord]}
+        usageBudgets={{
+          weekly: { unit: "usd", limit: 0.01 },
+          monthly: { unit: "usd", limit: 100 },
+        }}
+        locale="ja"
+        onClose={vi.fn()}
+        onSetDefaultIntegrationMode={vi.fn()}
+        onSetProjectIntegrationMode={vi.fn()}
+      />,
+    );
+
+    expect(settingsGeneralHtml).toContain('data-testid="settings-tab-usage"');
+    expect(settingsGeneralHtml).toContain('data-testid="settings-tab-usage-today"');
+    expect(settingsGeneralHtml).toContain('data-testid="settings-usage-alert-dot"');
+    expect(settingsGeneralHtml).toContain('data-testid="settings-usage-summary-section"');
+    expect(settingsGeneralHtml).toContain('data-testid="settings-usage-summary-alert-badge"');
+    expect(settingsGeneralHtml).toContain('data-testid="settings-open-usage-tab-btn"');
+    expect(settingsGeneralHtml).toContain("13.0K");
+    expect(settingsGeneralHtml).toContain("~$0.04");
+    expect(settingsGeneralHtml).toContain("上限超過");
+
+    const settingsGeneralEnHtml = renderToStaticMarkup(
+      <SettingsModal
+        defaultIntegrationMode="feature-branch"
+        projects={[]}
+        initialTab="general"
+        usageRecords={[todayRecord]}
+        locale="en"
+        onClose={vi.fn()}
+        onSetDefaultIntegrationMode={vi.fn()}
+        onSetProjectIntegrationMode={vi.fn()}
+      />,
+    );
+    expect(settingsGeneralEnHtml).toContain("Open Usage &amp; Budgets");
+    expect(settingsGeneralEnHtml.replace("日本語 (Japanese)", "")).not.toMatch(
+      /[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff]/,
+    );
   });
 });

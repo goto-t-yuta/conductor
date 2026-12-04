@@ -111,10 +111,8 @@ function renderChat(options: {
       snapshot={makeSnapshot(options.snapshot)}
       composerText=""
       attachments={[]}
-      voiceReadbackEnabled={true}
       isSpeaking={options.isSpeaking ?? true}
       voiceAutoSend={true}
-      onToggleVoiceReadback={vi.fn()}
       onStopSpeaking={vi.fn()}
       onToggleVoiceAutoSend={vi.fn()}
       onOpenUsage={vi.fn()}
@@ -130,7 +128,6 @@ function renderChat(options: {
       onDeleteChatSession={vi.fn()}
       onToggleSidebar={vi.fn()}
       onToggleBrowser={vi.fn()}
-      onToggleMarkdownViewer={vi.fn()}
       onAddProject={vi.fn()}
       onOpenUrl={vi.fn()}
       onOpenMarkdownFile={vi.fn()}
@@ -192,11 +189,6 @@ describe("UnifiedChat narrow-pane responsive header & composer layout", () => {
     expect(modelBtn![0]).toContain("min-w-0");
     expect(modelBtn![0]).toContain("gpt-5.4-super-long-model-name");
 
-    const usageBtn = html.match(/<button[^>]*data-testid="open-usage-btn"[^>]*>/);
-    expect(usageBtn).not.toBeNull();
-    expect(usageBtn![0]).toContain("whitespace-nowrap");
-    expect(usageBtn![0]).toContain("shrink-0");
-
     const stopSpeakingBtn = html.match(
       /<button[^>]*data-testid="voice-stop-speaking-btn"[^>]*>/,
     );
@@ -208,6 +200,45 @@ describe("UnifiedChat narrow-pane responsive header & composer layout", () => {
     expect(reconnectBtn).not.toBeNull();
     expect(reconnectBtn![0]).toContain("whitespace-nowrap");
     expect(reconnectBtn![0]).toContain("shrink-0");
+  });
+
+  it("omits always-on brand/status, markdown toggle, usage pill, and voice readback toggle from ChatHeader while showing abnormal connection warning only when disconnected", () => {
+    const htmlConnected = renderChat({
+      snapshot: { isConnected: true, connectionStatus: "Codex 利用可能" },
+      isSpeaking: false,
+    });
+    const connectedHeader = htmlConnected.match(
+      /<header[^>]*data-testid="chat-header"[^>]*>[\s\S]*?<\/header>/,
+    )?.[0];
+    expect(connectedHeader).toBeDefined();
+    expect(connectedHeader).not.toContain(">Conductor<");
+    expect(connectedHeader).not.toContain('data-testid="chat-connection-warning"');
+    expect(connectedHeader).not.toContain('data-testid="chat-reconnect-btn"');
+    expect(connectedHeader).not.toContain('data-testid="open-usage-btn"');
+    expect(connectedHeader).not.toContain('data-testid="voice-readback-toggle-btn"');
+    expect(connectedHeader).not.toContain('data-testid="voice-stop-speaking-btn"');
+    expect(connectedHeader).not.toContain("Markdown Viewer を開く/切替");
+    expect(connectedHeader).toContain('data-testid="open-settings-btn"');
+
+    const htmlDisconnected = renderChat({
+      snapshot: { isConnected: false, connectionStatus: "接続エラー" },
+      isSpeaking: false,
+    });
+    const disconnectedHeader = htmlDisconnected.match(
+      /<header[^>]*data-testid="chat-header"[^>]*>[\s\S]*?<\/header>/,
+    )?.[0];
+    expect(disconnectedHeader).toBeDefined();
+    expect(disconnectedHeader).toContain('data-testid="chat-connection-warning"');
+    expect(disconnectedHeader).toContain("接続エラー");
+    expect(disconnectedHeader).toContain('data-testid="chat-reconnect-btn"');
+    expect(disconnectedHeader).not.toContain(">Conductor<");
+
+    const htmlEmptyDisconnected = renderChat({
+      snapshot: { isConnected: false, connectionStatus: "   ", preferredLanguage: "en" },
+      isSpeaking: false,
+    });
+    expect(htmlEmptyDisconnected).toContain('data-testid="chat-connection-warning"');
+    expect(htmlEmptyDisconnected).toContain("Disconnected");
   });
 
   it("preserves macOS traffic-light clearance only on row 1 left when sidebar is hidden", () => {

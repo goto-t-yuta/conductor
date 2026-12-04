@@ -361,6 +361,7 @@ function sanitizeAttachments(
     "browserURL",
     "taskRef",
     "consoleErrors",
+    "inboxItem",
   ]);
   const out: ChatAttachment[] = [];
   for (const item of raw) {
@@ -413,6 +414,17 @@ function sanitizeAttachments(
       label,
       ...(typeof rec.url === "string" ? { url: rec.url } : {}),
       ...(typeof rec.metadataText === "string" ? { metadataText: rec.metadataText } : {}),
+      ...(typeof rec.inboxItemId === "string" && rec.inboxItemId.trim()
+        ? { inboxItemId: rec.inboxItemId.trim() }
+        : {}),
+      ...(typeof rec.inboxSource === "string" && rec.inboxSource.trim()
+        ? { inboxSource: rec.inboxSource.trim() }
+        : {}),
+      ...(rec.inboxPriority === "high" ||
+      rec.inboxPriority === "medium" ||
+      rec.inboxPriority === "low"
+        ? { inboxPriority: rec.inboxPriority }
+        : {}),
     });
   }
   return { ok: true, attachments: out };

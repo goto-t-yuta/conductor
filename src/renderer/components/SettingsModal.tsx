@@ -1,7 +1,14 @@
 import React, { useEffect, useMemo, useState } from "react";
-import { BarChart3, Network, Settings, X } from "lucide-react";
+import { BarChart3, ChevronRight, Network, Settings, X } from "lucide-react";
 import { resolveUiLocale, t, type UiLocale } from "../../shared/i18n.js";
 import { DEFAULT_PREFERRED_LANGUAGE } from "../../shared/language.js";
+import {
+  evaluateUsageBudget,
+  formatTokenCount,
+  formatUsdCost,
+  normalizeUsageBudgetSettings,
+  summarizeAllUsagePeriods,
+} from "../../shared/usage.js";
 import type {
   AppUpdateState,
   IntegrationMode,
@@ -178,6 +185,29 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   );
   const globalOption = getIntegrationModeOption(defaultIntegrationMode, activeLocale);
 
+  const usageSummaries = useMemo(
+    () => summarizeAllUsagePeriods(usageRecords),
+    [usageRecords],
+  );
+  const todayUsage = usageSummaries.today;
+  const allTimeUsage = usageSummaries.all;
+  const usageAlertSeverity = useMemo(() => {
+    const budgets = normalizeUsageBudgetSettings(usageBudgets);
+    const w = evaluateUsageBudget(
+      usageSummaries.week.costUsd,
+      usageSummaries.week.totalTokens,
+      budgets.weekly,
+    );
+    const m = evaluateUsageBudget(
+      usageSummaries.month.costUsd,
+      usageSummaries.month.totalTokens,
+      budgets.monthly,
+    );
+    if (w.severity === "exceeded" || m.severity === "exceeded") return "exceeded";
+    if (w.severity === "warning" || m.severity === "warning") return "warning";
+    return "ok";
+  }, [usageSummaries.week, usageSummaries.month, usageBudgets]);
+
   return (
     <div
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 backdrop-blur-[2px] p-6"
@@ -261,8 +291,36 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     : "text-zinc-500 dark:text-zinc-400 hover:text-zinc-800 dark:hover:text-zinc-200"
                 }`}
               >
-                <BarChart3 className="w-3 h-3" />
+                <BarChart3
+                  className={`w-3 h-3 shrink-0 ${
+                    usageAlertSeverity === "exceeded"
+                      ? "text-rose-500"
+                      : usageAlertSeverity === "warning"
+                        ? "text-amber-500"
+                        : ""
+                  }`}
+                />
                 <span>{t(activeLocale, "settings.usageTabTitle")}</span>
+                {usageAlertSeverity !== "ok" && (
+                  <span
+                    data-testid="settings-usage-alert-dot"
+                    aria-hidden="true"
+                    className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                      usageAlertSeverity === "exceeded" ? "bg-rose-500" : "bg-amber-500"
+                    }`}
+                  />
+                )}
+                {todayUsage.totalTokens > 0 && (
+                  <span
+                    data-testid="settings-tab-usage-today"
+                    className="px-1.5 py-0.2 rounded-full text-[10px] tabular-nums bg-indigo-500/12 text-indigo-600 dark:text-indigo-300"
+                  >
+                    {formatUsdCost(todayUsage.costUsd, {
+                      estimated: todayUsage.hasEstimatedCost,
+                      compact: true,
+                    })}
+                  </span>
+                )}
               </button>
             </div>
 
@@ -335,6 +393,89 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 onSetVoiceReadbackEnabled={onSetVoiceReadbackEnabled}
                 onSetVoiceAutoSend={onSetVoiceAutoSend}
               />
+
+              {/* Usage / API Cost Quick Overview */}
+              <section
+                data-testid="settings-usage-summary-section"
+                className="space-y-2.5 border-t border-zinc-200 dark:border-zinc-800 pt-5"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <h3 className="text-[12.5px] font-semibold text-zinc-900 dark:text-zinc-100 flex items-center gap-1.5">
+                    <BarChart3
+                      className={`w-3.5 h-3.5 shrink-0 ${
+                        usageAlertSeverity === "exceeded"
+                          ? "text-rose-500"
+                          : usageAlertSeverity === "warning"
+                            ? "text-amber-500"
+                            : "text-indigo-500"
+                      }`}
+                    />
+                    <span>{t(activeLocale, "settings.usageTabTitle")}</span>
+                    {usageAlertSeverity !== "ok" && (
+                      <span
+                        data-testid="settings-usage-summary-alert-badge"
+                        className={`px-1.5 py-0.5 rounded text-[10px] font-semibold ${
+                          usageAlertSeverity === "exceeded"
+                            ? "bg-rose-500/15 text-rose-700 dark:text-rose-300"
+                            : "bg-amber-500/15 text-amber-700 dark:text-amber-300"
+                        }`}
+                      >
+                        {usageAlertSeverity === "exceeded"
+                          ? t(activeLocale, "usage.statusExceeded")
+                          : t(activeLocale, "usage.statusWarning")}
+                      </span>
+                    )}
+                  </h3>
+                </div>
+
+                <div className="p-3 rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50/70 dark:bg-zinc-900/50 flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex flex-wrap items-center gap-4 tabular-nums">
+                    <div>
+                      <div className="text-[10.5px] font-medium text-zinc-500 dark:text-zinc-400">
+                        {t(activeLocale, "usage.periodToday")}
+                      </div>
+                      <div
+                        data-testid="settings-usage-summary-today"
+                        className="text-[12.5px] font-semibold text-zinc-900 dark:text-zinc-100"
+                      >
+                        {formatTokenCount(todayUsage.totalTokens)}{" "}
+                        <span className="text-zinc-400 font-normal">·</span>{" "}
+                        {formatUsdCost(todayUsage.costUsd, {
+                          estimated: todayUsage.hasEstimatedCost,
+                          compact: true,
+                        })}
+                      </div>
+                    </div>
+                    <div className="h-6 w-px bg-zinc-200 dark:bg-zinc-800" />
+                    <div>
+                      <div className="text-[10.5px] font-medium text-zinc-500 dark:text-zinc-400">
+                        {t(activeLocale, "usage.periodAll")}
+                      </div>
+                      <div
+                        data-testid="settings-usage-summary-all"
+                        className="text-[12.5px] font-semibold text-zinc-900 dark:text-zinc-100"
+                      >
+                        {formatTokenCount(allTimeUsage.totalTokens)}{" "}
+                        <span className="text-zinc-400 font-normal">·</span>{" "}
+                        {formatUsdCost(allTimeUsage.costUsd, {
+                          estimated: allTimeUsage.hasEstimatedCost,
+                          compact: true,
+                        })}
+                      </div>
+                    </div>
+                  </div>
+
+                  <button
+                    type="button"
+                    data-testid="settings-open-usage-tab-btn"
+                    onClick={() => setActiveTab("usage")}
+                    className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg text-[11.5px] font-medium bg-indigo-500/10 hover:bg-indigo-500/20 text-indigo-700 dark:text-indigo-300 border border-indigo-500/25 transition-colors cursor-pointer shrink-0"
+                  >
+                    <span>{t(activeLocale, "settings.usageSummaryOpenBtn")}</span>
+                    <ChevronRight className="w-3.5 h-3.5 shrink-0" />
+                  </button>
+                </div>
+              </section>
 
               {/* Remote Access / Tailscale Mobile Bridge */}
               {remoteAccess && (

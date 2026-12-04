@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   ArrowUp,
   Image as ImageIcon,
+  Inbox,
   Mic,
   MicOff,
   Paperclip,
@@ -686,6 +687,52 @@ export const ChatComposer: React.FC<ChatComposerProps> = React.memo(({
                     });
                   }
                 : undefined;
+              if (att.kind === "inboxItem") {
+                const sourcePrefix = att.inboxSource ? `[${att.inboxSource}] ` : "";
+                const displayTitle =
+                  sourcePrefix && att.label.startsWith(sourcePrefix)
+                    ? att.label.slice(sourcePrefix.length)
+                    : att.label;
+                return (
+                  <div
+                    key={att.id}
+                    data-testid={
+                      att.inboxItemId
+                        ? `composer-inbox-quote-${att.inboxItemId}`
+                        : "composer-inbox-quote"
+                    }
+                    data-attachment-kind="inboxItem"
+                    title={att.metadataText || att.label}
+                    className="inline-flex items-center gap-1.5 pl-2 pr-1 py-1 rounded-lg max-w-full min-w-0 bg-indigo-500/[0.08] dark:bg-indigo-500/[0.15] border border-indigo-500/25 dark:border-indigo-400/30 text-[11.5px] text-zinc-800 dark:text-zinc-100"
+                  >
+                    <Inbox className="w-3.5 h-3.5 text-indigo-500 dark:text-indigo-400 shrink-0" />
+                    {att.inboxSource && (
+                      <span className="px-1.5 py-0.5 rounded text-[10px] font-semibold leading-none bg-indigo-500/15 dark:bg-indigo-500/25 text-indigo-700 dark:text-indigo-300 shrink-0">
+                        {att.inboxSource}
+                      </span>
+                    )}
+                    <span className="max-w-[220px] sm:max-w-[280px] truncate font-medium">
+                      {displayTitle}
+                    </span>
+                    <button
+                      type="button"
+                      data-testid={
+                        att.inboxItemId
+                          ? `composer-inbox-quote-remove-${att.inboxItemId}`
+                          : undefined
+                      }
+                      onClick={() => onRemoveAttachment(att.id)}
+                      title={t(locale, "chat.removeInboxAttachmentTitle")}
+                      aria-label={t(locale, "chat.removeAttachmentAria", {
+                        label: att.label,
+                      })}
+                      className="p-0.5 rounded text-zinc-400 hover:text-zinc-700 dark:hover:text-zinc-100 hover:bg-zinc-200/70 dark:hover:bg-zinc-700/70 transition-colors cursor-pointer shrink-0"
+                    >
+                      <X className="w-3 h-3" />
+                    </button>
+                  </div>
+                );
+              }
               return (
                 <div
                   key={att.id}
