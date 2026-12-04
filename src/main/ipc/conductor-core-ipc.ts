@@ -122,7 +122,7 @@ export function registerConductorCoreIpcHandlers(
     getController()?.regenerateRemoteAccessToken(),
   );
   ipcMain.handle("conductor:refreshRemoteAccessStatus", () =>
-    getController()?.refreshRemoteAccessStatus(),
+    getController()?.refreshRemoteAccessStatusAsync(),
   );
   ipcMain.handle("conductor:getTailnetState", () => getController()?.getTailnetState());
   ipcMain.handle("conductor:upsertTailnetNode", (_e, input: TailnetNodeUpsertInput) =>
@@ -140,7 +140,9 @@ export function registerConductorCoreIpcHandlers(
   ipcMain.handle("conductor:checkAllTailnetNodesHealth", () =>
     getController()?.checkAllTailnetNodesHealth(),
   );
-  ipcMain.handle("conductor:discoverTailnetPeers", () => getController()?.discoverTailnetPeers());
+  ipcMain.handle("conductor:discoverTailnetPeers", () =>
+    getController()?.discoverTailnetPeersAsync(),
+  );
   ipcMain.handle("conductor:clearUsageRecords", () => getController()?.clearUsageRecords());
   ipcMain.handle("conductor:setUsageBudgets", (_e, budgets: UsageBudgetSettings) =>
     getController()?.setUsageBudgets(budgets),

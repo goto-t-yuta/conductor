@@ -3,6 +3,7 @@ import path from "node:path";
 import type { ImageReadResult } from "../shared/types.js";
 import {
   inspectLocalTypedFile,
+  inspectLocalTypedFileAsync,
   resolveLocalTypedPath,
   type LocalFileErrorCode,
   type ResolvedLocalPath,
@@ -89,6 +90,27 @@ export function inspectLocalImageFile(
   });
 }
 
+export async function inspectLocalImageFileAsync(
+  input: string,
+  baseFilePath?: string,
+): Promise<InspectedLocalImage> {
+  return inspectLocalTypedFileAsync(input, {
+    baseFilePath,
+    emptyPathError: "画像ファイルパスが空です。",
+    notFoundError: "画像ファイルが見つかりません。",
+    accessErrorPrefix: "画像ファイルにアクセスできません",
+    statErrorPrefix: "画像情報を取得できません",
+    invalidSymlinkError: "リンク先が画像ファイルではないため読み込みを拒否しました。",
+    isAllowedPath: isAllowedImageExtension,
+    unsupportedFormatError: (filePath) =>
+      `対応していない画像形式です: ${path.basename(filePath)}`,
+    extractMeta: (realPath) => {
+      const mimeType = getMimeTypeForImagePath(realPath);
+      return mimeType ? { mimeType } : null;
+    },
+  });
+}
+
 export function buildConductorImageUrl(filePath: string, mtimeMs?: number): string {
   const base = `conductor-media://local/image?path=${encodeURIComponent(filePath)}`;
   if (typeof mtimeMs === "number" && Number.isFinite(mtimeMs) && mtimeMs > 0) {
@@ -122,6 +144,27 @@ export function resolveLocalImageMediaUrl(
   };
 }
 
+export async function resolveLocalImageMediaUrlAsync(
+  input: string,
+  baseFilePath?: string,
+): Promise<ImageReadResult> {
+  const inspected = await inspectLocalImageFileAsync(input, baseFilePath);
+  if (!inspected.ok) {
+    return { ok: false, filePath: inspected.filePath, error: inspected.error };
+  }
+
+  const mediaUrl = buildConductorImageUrl(inspected.filePath, inspected.mtimeMs);
+  return {
+    ok: true,
+    filePath: inspected.filePath,
+    fileName: inspected.fileName,
+    dataUrl: mediaUrl,
+    mediaUrl,
+    mimeType: inspected.mimeType,
+    sizeBytes: inspected.sizeBytes,
+  };
+}
+
 export function readLocalImageFile(
   input: string,
   baseFilePath?: string,
@@ -133,6 +176,35 @@ export function readLocalImageFile(
 
   try {
     const buf = fs.readFileSync(inspected.realPath);
+    const dataUrl = `data:${inspected.mimeType};base64,${buf.toString("base64")}`;
+    return {
+      ok: true,
+      filePath: inspected.filePath,
+      fileName: inspected.fileName,
+      dataUrl,
+      mimeType: inspected.mimeType,
+      sizeBytes: inspected.sizeBytes,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      filePath: inspected.filePath,
+      error: `画像を読み込めませんでした: ${(err as Error).message}`,
+    };
+  }
+}
+
+export async function readLocalImageFileAsync(
+  input: string,
+  baseFilePath?: string,
+): Promise<ImageReadResult> {
+  const inspected = await inspectLocalImageFileAsync(input, baseFilePath);
+  if (!inspected.ok) {
+    return { ok: false, filePath: inspected.filePath, error: inspected.error };
+  }
+
+  try {
+    const buf = await fs.promises.readFile(inspected.realPath);
     const dataUrl = `data:${inspected.mimeType};base64,${buf.toString("base64")}`;
     return {
       ok: true,

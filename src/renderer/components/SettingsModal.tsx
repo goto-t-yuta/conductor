@@ -116,7 +116,9 @@ export interface SettingsModalProps {
   onSetApplyUpdateOnQuit?: (enabled: boolean) => void;
 }
 
-export const SettingsModal: React.FC<SettingsModalProps> = ({
+const EMPTY_USAGE_RECORDS: UsageRecord[] = [];
+
+export const SettingsModal: React.FC<SettingsModalProps> = React.memo(function SettingsModal({
   defaultIntegrationMode,
   autoLandOnComplete = true,
   preferredLanguage = DEFAULT_PREFERRED_LANGUAGE,
@@ -127,7 +129,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   locale,
   projects,
   initialTab = "general",
-  usageRecords = [],
+  usageRecords = EMPTY_USAGE_RECORDS,
   usageBudgets,
   providerQuotas,
   subagentGuardrails,
@@ -161,7 +163,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onOpenUpdateReleasePage,
   onInstallAndRestartUpdate,
   onSetApplyUpdateOnQuit,
-}) => {
+}) {
   const [activeTab, setActiveTab] = useState<SettingsModalTab>(initialTab);
   const activeLocale = locale ?? resolveUiLocale(preferredLanguage);
 
@@ -547,4 +549,4 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       </div>
     </div>
   );
-};
+});

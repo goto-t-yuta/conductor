@@ -12,13 +12,13 @@ import {
   openImageInDefaultApp,
   saveImageAs,
 } from "../image-actions.js";
-import { resolveLocalImageMediaUrl } from "../image-viewer.js";
+import { resolveLocalImageMediaUrlAsync } from "../image-viewer.js";
 import {
-  readLocalMarkdownFile,
-  writeLocalMarkdownFile,
+  readLocalMarkdownFileAsync,
+  writeLocalMarkdownFileAsync,
   type MarkdownFileWatcher,
 } from "../markdown-viewer.js";
-import { readLocalVideoFile } from "../media-viewer.js";
+import { readLocalVideoFileAsync } from "../media-viewer.js";
 import type { IpcMainHandleLike } from "../project-files.js";
 import type { TerminalManager } from "../terminal-manager.js";
 
@@ -108,15 +108,15 @@ export function registerWorkspaceToolsIpcHandlers(
       const controller = getController();
       return controller?.isRemoteTailnetActive()
         ? controller.getTailnetManager().readRemoteMarkdownFile(filePathOrUrl, baseFilePath)
-        : readLocalMarkdownFile(
+        : readLocalMarkdownFileAsync(
             resolveFallbackFilePathOrUrl(filePathOrUrl),
             baseFilePath ? resolveFallbackFilePathOrUrl(baseFilePath) : baseFilePath,
           );
     },
   );
 
-  ipcMain.handle("markdown:write-file", (_e, filePathOrUrl: string, content: string) => {
-    const result = writeLocalMarkdownFile(filePathOrUrl, content);
+  ipcMain.handle("markdown:write-file", async (_e, filePathOrUrl: string, content: string) => {
+    const result = await writeLocalMarkdownFileAsync(filePathOrUrl, content);
     if (result.ok && result.document) {
       getMarkdownWatcher()?.recordKnownDocument(result.document);
     }
@@ -136,7 +136,7 @@ export function registerWorkspaceToolsIpcHandlers(
     const controller = getController();
     return controller?.isRemoteTailnetActive()
       ? controller.getTailnetManager().readRemoteImageFile(filePathOrUrl)
-      : resolveLocalImageMediaUrl(
+      : resolveLocalImageMediaUrlAsync(
           resolveFallbackFilePathOrUrl(filePathOrUrl),
           baseFilePath ? resolveFallbackFilePathOrUrl(baseFilePath) : baseFilePath,
         );
@@ -174,7 +174,7 @@ export function registerWorkspaceToolsIpcHandlers(
     }),
   );
   ipcMain.handle("media:readVideo", (_e, filePathOrUrl: string, baseFilePath?: string) =>
-    readLocalVideoFile(
+    readLocalVideoFileAsync(
       resolveFallbackFilePathOrUrl(filePathOrUrl),
       baseFilePath ? resolveFallbackFilePathOrUrl(baseFilePath) : baseFilePath,
     ),

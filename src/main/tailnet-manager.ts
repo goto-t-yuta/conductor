@@ -58,6 +58,7 @@ import type {
 } from "../shared/types.js";
 import {
   discoverTailnetPeersFromCli,
+  discoverTailnetPeersFromCliAsync,
   type DiscoveredTailnetPeerRaw,
   type TailscaleNetworkInfo,
 } from "./remote-server.js";
@@ -171,6 +172,7 @@ export class TailnetConnectionManager {
 
   private readonly localHostname: string;
   private readonly getLocalNetworkInfo: () => TailscaleNetworkInfo;
+  private readonly hasCustomDiscoverPeers: boolean;
   private readonly discoverPeersFn: () => DiscoveredTailnetPeerRaw[];
   private readonly onNodesChanged?: (nodes: TailnetNodeConfig[]) => void;
   private readonly onStateChanged?: () => void;
@@ -184,6 +186,7 @@ export class TailnetConnectionManager {
     this.getLocalNetworkInfo =
       options.getLocalNetworkInfo ??
       (() => ({ tailscaleIp: null, magicDnsName: null, lanIp: null }));
+    this.hasCustomDiscoverPeers = typeof options.discoverPeers === "function";
     this.discoverPeersFn = options.discoverPeers ?? (() => discoverTailnetPeersFromCli());
     this.onNodesChanged = options.onNodesChanged;
     this.onStateChanged = options.onStateChanged;
@@ -419,6 +422,19 @@ export class TailnetConnectionManager {
   public discoverPeers(): TailnetStateSnapshot {
     try {
       this.discoveredPeersRaw = this.discoverPeersFn();
+    } catch {
+      this.discoveredPeersRaw = [];
+    }
+    this.lastDiscoveryAt = new Date().toISOString();
+    this.emitStateChanged();
+    return this.getStateSnapshot();
+  }
+
+  public async discoverPeersAsync(): Promise<TailnetStateSnapshot> {
+    try {
+      this.discoveredPeersRaw = this.hasCustomDiscoverPeers
+        ? this.discoverPeersFn()
+        : await discoverTailnetPeersFromCliAsync();
     } catch {
       this.discoveredPeersRaw = [];
     }

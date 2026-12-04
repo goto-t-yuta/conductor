@@ -8,6 +8,7 @@ import type { VideoReadResult } from "../shared/types.js";
 import { inspectLocalImageFile } from "./image-viewer.js";
 import {
   inspectLocalTypedFile,
+  inspectLocalTypedFileAsync,
   resolveLocalTypedPath,
   type LocalFileErrorCode,
   type ResolvedLocalPath,
@@ -419,11 +420,52 @@ export function inspectLocalVideoFile(
   });
 }
 
+export async function inspectLocalVideoFileAsync(
+  input: string,
+  baseFilePath?: string,
+): Promise<InspectedLocalVideo> {
+  return inspectLocalTypedFileAsync(input, {
+    baseFilePath,
+    emptyPathError: "動画ファイルパスが空です。",
+    notFoundError: "動画ファイルが見つかりません。",
+    accessErrorPrefix: "動画ファイルにアクセスできません",
+    statErrorPrefix: "動画情報を取得できません",
+    invalidSymlinkError: "リンク先が動画ファイルではないため読み込みを拒否しました。",
+    isAllowedPath: isAllowedVideoExtension,
+    unsupportedFormatError: (filePath) =>
+      `対応していない動画形式です: ${path.basename(filePath)}`,
+    extractMeta: (realPath) => {
+      const mimeType = getMimeTypeForVideoPath(realPath);
+      const playbackContentType = getPlaybackContentTypeForVideoPath(realPath);
+      return mimeType && playbackContentType ? { mimeType, playbackContentType } : null;
+    },
+  });
+}
+
 export function readLocalVideoFile(
   input: string,
   baseFilePath?: string,
 ): VideoReadResult {
   const inspected = inspectLocalVideoFile(input, baseFilePath);
+  if (!inspected.ok) {
+    return { ok: false, filePath: inspected.filePath, error: inspected.error };
+  }
+
+  return {
+    ok: true,
+    filePath: inspected.filePath,
+    fileName: inspected.fileName,
+    mediaUrl: buildConductorMediaUrl(inspected.realPath),
+    mimeType: inspected.mimeType,
+    sizeBytes: inspected.sizeBytes,
+  };
+}
+
+export async function readLocalVideoFileAsync(
+  input: string,
+  baseFilePath?: string,
+): Promise<VideoReadResult> {
+  const inspected = await inspectLocalVideoFileAsync(input, baseFilePath);
   if (!inspected.ok) {
     return { ok: false, filePath: inspected.filePath, error: inspected.error };
   }
