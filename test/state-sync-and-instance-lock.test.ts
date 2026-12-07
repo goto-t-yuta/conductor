@@ -1,3 +1,4 @@
+import { spawn, type ChildProcess } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -7,7 +8,12 @@ import type { CodexAppServerClient } from "../src/main/codex-client.js";
 import { ConductorController } from "../src/main/conductor-controller.js";
 import {
   DataDirectoryLock,
+  defaultInspectProcess,
+  doesExecutableMatchLockOwner,
+  evaluateExistingLockOwner,
   formatDataDirectoryLockConflictMessage,
+  parsePosixPsOutputLine,
+  parsePsUtcLstart,
   resolveConductorUserDataPath,
 } from "../src/main/instance-lock.js";
 import { buildRemoteSnapshot, RemoteBridgeServer } from "../src/main/remote-server.js";
@@ -234,6 +240,548 @@ describe("Single-instance & dev/prod userData isolation (instance-lock)", () => 
     expect(mainEntry).toContain('app.on("second-instance"');
     expect(mainEntry).toContain("new DataDirectoryLock(");
     expect(mainEntry).toContain("dataDirectoryLock?.release()");
+  });
+
+  it("reclaims legacy instance.lock after macOS reboot when PID is reused by sharedfilelistd or system daemons", () => {
+    const dataDir = makeTempDir("conductor-pid-reuse-reboot-");
+    const lockPath = path.join(dataDir, "instance.lock");
+
+    // Simulate pre-reboot legacy `instance.lock` (no `kernelLock` field, PID 669)
+    fs.writeFileSync(
+      lockPath,
+      `${JSON.stringify(
+        {
+          pid: 669,
+          instanceId: "old-pre-reboot-instance",
+          isPackaged: true,
+          execPath: "/Applications/Conductor.app/Contents/MacOS/Conductor",
+          startedAt: "2026-12-06T14:00:00.000Z",
+          appVersion: "0.1.0",
+          mode: "prod",
+        },
+        null,
+        2,
+      )}\n`,
+      "utf8",
+    );
+
+    // After reboot, PID 669 is alive under the same user UID (501) as macOS `sharedfilelistd`
+    const lock = new DataDirectoryLock(dataDir, {
+      pid: 3274,
+      uid: 501,
+      instanceId: "new-post-reboot-instance",
+      isPackaged: true,
+      execPath: "/Applications/Conductor.app/Contents/MacOS/Conductor",
+      mode: "prod",
+      platform: "darwin",
+      enableKernelLock: false,
+      inspectProcess: (pid) => {
+        if (pid === 669) {
+          return {
+            alive: true,
+            uid: 501,
+            executable: "/System/Library/CoreServices/sharedfilelistd",
+            commandLine: "/System/Library/CoreServices/sharedfilelistd",
+            startedAtMs: Date.parse("2026-12-07T02:26:35.000Z"),
+          };
+        }
+        return { alive: false };
+      },
+    });
+
+    const res = lock.acquire();
+    expect(res.ok).toBe(true);
+    if (res.ok) {
+      expect(res.reclaimedStale).toBe(true);
+      expect(res.reclaimedReason).toBe("executable_mismatch");
+      expect(res.metadata.pid).toBe(3274);
+      expect(res.metadata.instanceId).toBe("new-post-reboot-instance");
+    }
+    expect(lock.readOwner()?.pid).toBe(3274);
+    lock.release();
+    expect(fs.existsSync(lockPath)).toBe(false);
+  });
+
+  it("reclaims stale locks across UID mismatch, EPERM other-user PIDs, Electron helpers, other Electron apps, start-time mismatch, and self-PID reuse", () => {
+    // 1. UID mismatch (e.g. PID reused by root launchd / daemon)
+    {
+      const dataDir = makeTempDir("conductor-lock-uid-");
+      fs.writeFileSync(
+        path.join(dataDir, "instance.lock"),
+        JSON.stringify({
+          pid: 669,
+          uid: 501,
+          instanceId: "old-uid-lock",
+          isPackaged: true,
+          execPath: "/Applications/Conductor.app/Contents/MacOS/Conductor",
+          startedAt: "2026-12-06T14:00:00.000Z",
+        }),
+      );
+      const lock = new DataDirectoryLock(dataDir, {
+        pid: 4100,
+        uid: 501,
+        platform: "darwin",
+        enableKernelLock: false,
+        inspectProcess: () => ({
+          alive: true,
+          permissionDenied: true,
+          uid: 0,
+          executable: "/sbin/launchd",
+        }),
+      });
+      const res = lock.acquire();
+      expect(res.ok).toBe(true);
+      if (res.ok) {
+        expect(res.reclaimedStale).toBe(true);
+        expect(res.reclaimedReason).toBe("uid_mismatch");
+      }
+      lock.release();
+    }
+
+    // 2. EPERM with hidden process info (e.g. Linux hidepid=2 when another user owns reused PID)
+    {
+      const dataDir = makeTempDir("conductor-lock-eperm-");
+      fs.writeFileSync(
+        path.join(dataDir, "instance.lock"),
+        JSON.stringify({
+          pid: 900,
+          instanceId: "old-eperm-lock",
+          isPackaged: true,
+          execPath: "/opt/Conductor/conductor",
+          startedAt: "2026-12-06T14:00:00.000Z",
+        }),
+      );
+      const lock = new DataDirectoryLock(dataDir, {
+        pid: 4200,
+        uid: 1000,
+        platform: "linux",
+        enableKernelLock: false,
+        inspectProcess: () => ({
+          alive: true,
+          permissionDenied: true,
+        }),
+      });
+      const res = lock.acquire();
+      expect(res.ok).toBe(true);
+      if (res.ok) {
+        expect(res.reclaimedStale).toBe(true);
+        expect(res.reclaimedReason).toBe("permission_denied_other_user");
+      }
+      lock.release();
+    }
+
+    // 3. Chromium / Electron helper subprocess reusing PID (`--type=renderer`)
+    {
+      const dataDir = makeTempDir("conductor-lock-helper-");
+      fs.writeFileSync(
+        path.join(dataDir, "instance.lock"),
+        JSON.stringify({
+          pid: 3278,
+          uid: 501,
+          instanceId: "old-main-lock",
+          isPackaged: true,
+          execPath: "/Applications/Conductor.app/Contents/MacOS/Conductor",
+          startedAt: "2026-12-07T02:30:18.000Z",
+        }),
+      );
+      const lock = new DataDirectoryLock(dataDir, {
+        pid: 4300,
+        uid: 501,
+        platform: "darwin",
+        enableKernelLock: false,
+        inspectProcess: () => ({
+          alive: true,
+          uid: 501,
+          executable:
+            "/Applications/Conductor.app/Contents/Frameworks/Conductor Helper (Renderer).app/Contents/MacOS/Conductor Helper (Renderer)",
+          commandLine:
+            "/Applications/Conductor.app/Contents/Frameworks/Conductor Helper (Renderer).app/Contents/MacOS/Conductor Helper (Renderer) --type=renderer",
+          startedAtMs: Date.parse("2026-12-07T02:30:18.000Z"),
+        }),
+      });
+      const res = lock.acquire();
+      expect(res.ok).toBe(true);
+      if (res.ok) {
+        expect(res.reclaimedStale).toBe(true);
+        expect(res.reclaimedReason).toBe("helper_process");
+      }
+      lock.release();
+    }
+
+    // 4. Another Electron app (e.g. VS Code) reusing PID
+    {
+      const dataDir = makeTempDir("conductor-lock-vscode-");
+      fs.writeFileSync(
+        path.join(dataDir, "instance.lock"),
+        JSON.stringify({
+          pid: 5120,
+          uid: 501,
+          instanceId: "old-dev-lock",
+          isPackaged: false,
+          execPath: "/Users/dev/conductor/node_modules/electron/dist/Electron.app/Contents/MacOS/Electron",
+          startedAt: "2026-12-07T02:00:00.000Z",
+        }),
+      );
+      const lock = new DataDirectoryLock(dataDir, {
+        pid: 5900,
+        uid: 501,
+        platform: "darwin",
+        enableKernelLock: false,
+        inspectProcess: () => ({
+          alive: true,
+          uid: 501,
+          executable: "/Applications/Visual Studio Code.app/Contents/MacOS/Electron",
+          startedAtMs: Date.parse("2026-12-07T02:00:00.000Z"),
+        }),
+      });
+      const res = lock.acquire();
+      expect(res.ok).toBe(true);
+      if (res.ok) {
+        expect(res.reclaimedStale).toBe(true);
+        expect(res.reclaimedReason).toBe("executable_mismatch");
+      }
+      lock.release();
+    }
+
+    // 5. Same executable path, but OS process started minutes AFTER the lock was written
+    {
+      const dataDir = makeTempDir("conductor-lock-starttime-");
+      fs.writeFileSync(
+        path.join(dataDir, "instance.lock"),
+        JSON.stringify({
+          pid: 6100,
+          uid: 501,
+          instanceId: "old-crashed-conductor",
+          isPackaged: true,
+          execPath: "/Applications/Conductor.app/Contents/MacOS/Conductor",
+          startedAt: "2026-12-07T01:00:00.000Z",
+        }),
+      );
+      const lock = new DataDirectoryLock(dataDir, {
+        pid: 6200,
+        uid: 501,
+        platform: "darwin",
+        enableKernelLock: false,
+        inspectProcess: () => ({
+          alive: true,
+          uid: 501,
+          executable: "/Applications/Conductor.app/Contents/MacOS/Conductor",
+          startedAtMs: Date.parse("2026-12-07T01:05:00.000Z"),
+        }),
+      });
+      const res = lock.acquire();
+      expect(res.ok).toBe(true);
+      if (res.ok) {
+        expect(res.reclaimedStale).toBe(true);
+        expect(res.reclaimedReason).toBe("start_time_mismatch");
+      }
+      lock.release();
+    }
+
+    // 6. Self-PID reuse: pre-reboot lock happens to carry `process.pid` with an older `instanceId`
+    {
+      const dataDir = makeTempDir("conductor-lock-selfpid-");
+      fs.writeFileSync(
+        path.join(dataDir, "instance.lock"),
+        JSON.stringify({
+          pid: process.pid,
+          instanceId: "stale-instance-with-same-pid",
+          isPackaged: true,
+          execPath: process.execPath,
+          startedAt: "2026-12-06T00:00:00.000Z",
+        }),
+      );
+      const lock = new DataDirectoryLock(dataDir, {
+        enableKernelLock: false,
+      });
+      const res = lock.acquire();
+      expect(res.ok).toBe(true);
+      if (res.ok) {
+        expect(res.reclaimedStale).toBe(true);
+        expect(res.reclaimedReason).toBe("self_pid_reused");
+      }
+      // A second distinct DataDirectoryLock instance in the SAME live JS process MUST still be blocked
+      const intraProcessConflict = new DataDirectoryLock(dataDir, {
+        enableKernelLock: false,
+      });
+      expect(intraProcessConflict.acquire().ok).toBe(false);
+      lock.release();
+    }
+  });
+
+  it("blocks acquisition when a genuinely matching Conductor owner is alive (including across sleep/wake)", () => {
+    const dataDir = makeTempDir("conductor-lock-genuine-");
+    // Owner started 8 hours ago (and machine may have slept in between), `lstart` matches `startedAt`
+    fs.writeFileSync(
+      path.join(dataDir, "instance.lock"),
+      JSON.stringify({
+        pid: 3274,
+        uid: 501,
+        instanceId: "live-conductor-owner",
+        isPackaged: true,
+        execPath: "/Applications/Conductor.app/Contents/MacOS/Conductor",
+        startedAt: "2026-12-07T02:30:18.313Z",
+      }),
+    );
+
+    const challenger = new DataDirectoryLock(dataDir, {
+      pid: 8800,
+      uid: 501,
+      instanceId: "second-launch",
+      isPackaged: false,
+      execPath: "/Users/dev/conductor/node_modules/electron/dist/Electron.app/Contents/MacOS/Electron",
+      platform: "darwin",
+      enableKernelLock: false,
+      inspectProcess: (pid) => {
+        if (pid === 3274) {
+          return {
+            alive: true,
+            uid: 501,
+            executable: "/Applications/Conductor.app/Contents/MacOS/Conductor",
+            commandLine: "/Applications/Conductor.app/Contents/MacOS/Conductor",
+            startedAtMs: Date.parse("2026-12-07T02:30:18.000Z"),
+          };
+        }
+        return { alive: false };
+      },
+    });
+
+    const res = challenger.acquire();
+    expect(res.ok).toBe(false);
+    if (!res.ok) {
+      expect(res.existingOwner?.pid).toBe(3274);
+      expect(res.existingOwner?.instanceId).toBe("live-conductor-owner");
+    }
+    expect(challenger.readOwner()?.instanceId).toBe("live-conductor-owner");
+  });
+
+  it("parses POSIX ps output, Windows/Linux executable names, and inspects the real current OS process", () => {
+    expect(parsePsUtcLstart("Mon Dec  7 02:30:18 2026")).toBe(
+      Date.UTC(2026, 11, 7, 2, 30, 18, 0),
+    );
+    expect(parsePsUtcLstart("Thu Dec 17 23:59:59 2026")).toBe(
+      Date.UTC(2026, 11, 17, 23, 59, 59, 0),
+    );
+
+    const parsedSharedFileList = parsePosixPsOutputLine(
+      "  669   501 Sun Dec  6 23:34:13 2026     /System/Library/CoreServices/sharedfilelistd",
+    );
+    expect(parsedSharedFileList).toEqual({
+      pid: 669,
+      uid: 501,
+      startedAtMs: Date.UTC(2026, 11, 6, 23, 34, 13, 0),
+      executable: "/System/Library/CoreServices/sharedfilelistd",
+    });
+
+    const parsedSpacedPath = parsePosixPsOutputLine(
+      " 3274   501 Mon Dec  7 02:30:18 2026     /Users/tester/Library/Application Support/Conductor/Conductor",
+    );
+    expect(parsedSpacedPath?.executable).toBe(
+      "/Users/tester/Library/Application Support/Conductor/Conductor",
+    );
+
+    expect(
+      doesExecutableMatchLockOwner(
+        "C:\\Users\\tester\\AppData\\Local\\Programs\\Conductor\\Conductor.exe",
+        "Conductor.exe",
+        "win32",
+      ),
+    ).toBe(true);
+    expect(
+      doesExecutableMatchLockOwner(
+        "C:\\Users\\tester\\AppData\\Local\\Programs\\Conductor\\Conductor.exe",
+        "svchost.exe",
+        "win32",
+      ),
+    ).toBe(false);
+    expect(
+      doesExecutableMatchLockOwner(
+        "/opt/Conductor/conductor-desktop-bin",
+        "/opt/Conductor/conductor-desktop-bin (deleted)",
+        "linux",
+      ),
+    ).toBe(true);
+    expect(
+      doesExecutableMatchLockOwner(
+        "/opt/Conductor/conductor-desktop-bin",
+        "conductor-deskt", // 15-char Linux TASK_COMM_LEN truncation
+        "linux",
+      ),
+    ).toBe(true);
+
+    // Inspect the actual running test runner process on the current OS
+    const selfInfo = defaultInspectProcess(process.pid);
+    expect(selfInfo.alive).toBe(true);
+    if (typeof process.getuid === "function") {
+      expect(selfInfo.uid).toBe(process.getuid());
+    }
+    expect(selfInfo.executable).toBeTruthy();
+    const selfEval = evaluateExistingLockOwner(
+      {
+        pid: process.pid,
+        instanceId: "self-check",
+        isPackaged: false,
+        execPath: process.execPath,
+        startedAt: new Date(Date.now() - Math.round(process.uptime() * 1000)).toISOString(),
+        ...(typeof process.getuid === "function" ? { uid: process.getuid() } : {}),
+      },
+      selfInfo,
+    );
+    expect(selfEval).toEqual({ active: true });
+
+    // Verify Windows `tasklist.exe /FO CSV /NH` parsing via injected `execFileSyncImpl`
+    const winInfo = defaultInspectProcess(process.pid, {
+      platform: "win32",
+      execFileSyncImpl: (() =>
+        `"Conductor.exe","${process.pid}","Console","1","125,000 K"\r\n`) as unknown as typeof import("node:child_process").execFileSync,
+    });
+    expect(winInfo.alive).toBe(true);
+    expect(winInfo.executable).toBe("Conductor.exe");
+  });
+
+  it("respects corruptLockGraceMs for fresh partial writes and reclaims expired corrupt/empty locks", () => {
+    const dataDir = makeTempDir("conductor-corrupt-lock-");
+    const lockPath = path.join(dataDir, "instance.lock");
+    fs.writeFileSync(lockPath, "{truncated-json", "utf8");
+
+    // Fresh corrupt file within grace period -> should NOT be deleted immediately
+    const impatient = new DataDirectoryLock(dataDir, {
+      corruptLockGraceMs: 60_000,
+      enableKernelLock: false,
+    });
+    expect(impatient.acquire().ok).toBe(false);
+
+    // Backdate mtime past grace period -> MUST reclaim cleanly
+    const oldTime = new Date(Date.now() - 10_000);
+    fs.utimesSync(lockPath, oldTime, oldTime);
+
+    const reclaimer = new DataDirectoryLock(dataDir, {
+      corruptLockGraceMs: 2_000,
+    });
+    const res = reclaimer.acquire();
+    expect(res.ok).toBe(true);
+    if (res.ok) {
+      expect(res.reclaimedStale).toBe(true);
+      expect(res.reclaimedReason).toBe("corrupt_lock_expired");
+    }
+    reclaimer.release();
+    expect(fs.existsSync(lockPath)).toBe(false);
+  });
+
+  it("enforces cross-process exclusion for live child processes and reclaims lock after SIGKILL crash (including Darwin kernel O_EXLOCK)", async () => {
+    const dataDir = makeTempDir("conductor-real-proc-lock-");
+    const lockPath = path.join(dataDir, "instance.lock");
+    const isDarwin = process.platform === "darwin";
+
+    const childScript = `
+      const fs = require("node:fs");
+      const lockPath = process.argv[1];
+      const isDarwin = process.platform === "darwin";
+      const flags = isDarwin
+        ? (fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_RDWR | fs.constants.O_NONBLOCK | 0x0020 | 0x01000000)
+        : "wx";
+      const fd = fs.openSync(lockPath, flags, 0o600);
+      const meta = {
+        pid: process.pid,
+        instanceId: "live-child-holder",
+        isPackaged: false,
+        execPath: process.execPath,
+        startedAt: new Date().toISOString(),
+        ...(typeof process.getuid === "function" ? { uid: process.getuid() } : {}),
+        ...(isDarwin ? { kernelLock: "darwin-exlock" } : {}),
+      };
+      const payload = Buffer.from(JSON.stringify(meta, null, 2) + "\\n", "utf8");
+      if (isDarwin) {
+        fs.writeSync(fd, payload, 0, payload.length, 0);
+        // Keep fd open to hold O_EXLOCK until killed
+      } else {
+        fs.writeFileSync(fd, payload);
+        fs.closeSync(fd);
+      }
+      process.stdout.write("LOCKED\\n");
+      setInterval(() => {}, 1000);
+    `;
+
+    const child: ChildProcess = spawn(process.execPath, ["-e", childScript, lockPath], {
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+
+    try {
+      await new Promise<void>((resolve, reject) => {
+        let out = "";
+        child.stdout?.on("data", (chunk: Buffer) => {
+          out += chunk.toString("utf8");
+          if (out.includes("LOCKED")) resolve();
+        });
+        child.once("error", reject);
+        child.once("exit", (code, sig) => {
+          if (!out.includes("LOCKED")) {
+            reject(new Error(`Child exited prematurely: code=${code} sig=${sig}`));
+          }
+        });
+      });
+
+      // 1. While child is genuinely alive, parent MUST be blocked from acquiring the lock
+      const blockedLock = new DataDirectoryLock(dataDir);
+      const blockedRes = blockedLock.acquire();
+      expect(blockedRes.ok).toBe(false);
+      if (!blockedRes.ok) {
+        expect(blockedRes.existingOwner?.pid).toBe(child.pid);
+        expect(blockedRes.existingOwner?.instanceId).toBe("live-child-holder");
+      }
+
+      // 2. Abruptly kill the child (`SIGKILL`) so `instance.lock` stays on disk
+      const exitPromise = new Promise<void>((resolve) => {
+        child.once("exit", () => resolve());
+      });
+      child.kill("SIGKILL");
+      await exitPromise;
+      expect(fs.existsSync(lockPath)).toBe(true);
+
+      // 3. On macOS, even if PID reuse made `inspectProcess` report an identical live process,
+      //    the released kernel `O_EXLOCK` immediately proves the lock is stale (`kernel_lock_unheld`)!
+      if (isDarwin) {
+        const kernelReclaimLock = new DataDirectoryLock(dataDir, {
+          enableKernelLock: true,
+          inspectProcess: () => ({
+            alive: true,
+            uid: process.getuid?.(),
+            executable: process.execPath,
+            startedAtMs: Date.now(),
+          }),
+        });
+        const kernelRes = kernelReclaimLock.acquire();
+        expect(kernelRes.ok).toBe(true);
+        if (kernelRes.ok) {
+          expect(kernelRes.reclaimedStale).toBe(true);
+          expect(kernelRes.reclaimedReason).toBe("kernel_lock_unheld");
+          expect(kernelRes.metadata.kernelLock).toBe("darwin-exlock");
+        }
+        // Verify another instance is blocked while `kernelReclaimLock` holds `O_EXLOCK`
+        const secondAttempt = new DataDirectoryLock(dataDir);
+        expect(secondAttempt.acquire().ok).toBe(false);
+
+        kernelReclaimLock.release();
+        expect(fs.existsSync(lockPath)).toBe(false);
+      } else {
+        const standardReclaimLock = new DataDirectoryLock(dataDir);
+        const reclaimRes = standardReclaimLock.acquire();
+        expect(reclaimRes.ok).toBe(true);
+        if (reclaimRes.ok) {
+          expect(reclaimRes.reclaimedStale).toBe(true);
+        }
+        standardReclaimLock.release();
+        expect(fs.existsSync(lockPath)).toBe(false);
+      }
+    } finally {
+      if (child.exitCode === null && child.signalCode === null) {
+        try {
+          child.kill("SIGKILL");
+        } catch {
+          // ignore
+        }
+      }
+    }
   });
 });
 
