@@ -2344,7 +2344,6 @@ export const App: React.FC = () => {
 
   const handleOpenUsage = useCallback(() => {
     setSettingsModalTab("usage");
-    void window.conductor.refreshProviderQuotas();
   }, []);
 
   const handleOpenInbox = useCallback(() => {

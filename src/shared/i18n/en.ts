@@ -774,8 +774,8 @@ export const EN_STRINGS = {
   "usage.resetsAt": "Resets: {time}",
   "usage.creditsUnlimited": "Credits: Unlimited",
   "usage.creditsBalance": "Credits balance: {balance}",
-  "usage.providerQuotaFallbackNote":
-    "Providers without an official quota API (such as AGY) are tracked via the local weekly & monthly budget gauges above.",
+  "usage.quotaNotFetched": "Not available",
+  "usage.quotaUnavailable": "Could not retrieve quotas. Try refreshing.",
   "usage.trendTitle": "Usage Trend",
   "usage.trendDaily": "Daily (14d)",
   "usage.trendWeekly": "Weekly (8w)",

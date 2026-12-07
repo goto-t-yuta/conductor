@@ -35,12 +35,14 @@ export interface UsageBudgetStatus {
 export interface ProviderQuotaWindow {
   /** Window identifier (e.g. "primary", "secondary", "five_hour", "seven_day"). */
   id: string;
+  /** Provider-supplied model group sharing this quota. */
+  groupName?: string;
   /** Window duration in minutes when known (e.g. 300 = 5h, 10080 = 7d). */
   windowDurationMins: number | null;
   /** Percentage of quota consumed (0..100+). */
-  usedPercent: number;
+  usedPercent: number | null;
   /** Remaining percentage (0..100). */
-  remainingPercent: number;
+  remainingPercent: number | null;
   /** ISO-8601 reset timestamp when known. */
   resetsAt: string | null;
 }
@@ -1185,7 +1187,9 @@ export function mergeProviderQuotaSnapshot(
   prev: ProviderQuotaSnapshot | undefined,
   next: ProviderQuotaSnapshot,
 ): ProviderQuotaSnapshot {
-  if (!prev || prev.provider !== next.provider) {
+  // AGY usage returns a complete snapshot, unlike incremental Codex/Claude events.
+  // Replacing it also clears stale windows after failed or partial reads.
+  if (!prev || prev.provider !== next.provider || next.provider === "agy") {
     return next;
   }
 
@@ -1198,6 +1202,7 @@ export function mergeProviderQuotaSnapshot(
     const existing = mergedWindowsMap.get(w.id);
     mergedWindowsMap.set(w.id, {
       id: w.id,
+      ...(w.groupName ? { groupName: w.groupName } : {}),
       windowDurationMins: w.windowDurationMins ?? existing?.windowDurationMins ?? null,
       usedPercent: w.usedPercent,
       remainingPercent: w.remainingPercent,

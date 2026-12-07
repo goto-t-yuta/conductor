@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { readAgyUsageQuota, unavailableAgyQuota } from "./agy-usage.js";
 import type {
   AgentProvider,
   AgentTask,
@@ -460,6 +461,8 @@ export class ConductorController {
   >();
   private readonly jobClaudeMcpConfigPaths = new Map<string, string>();
   private providerQuotas: ProviderQuotasMap = {};
+  private providerQuotaRefreshInFlight: Promise<ProviderQuotasMap> | null = null;
+  private readonly agyQuotaReader: typeof readAgyUsageQuota;
   private readonly codexThreadLastTotalUsage = new Map<string, NormalizedRawUsage>();
   private readonly codexWorkerPendingUsage = new Map<string, TokenUsage>();
   private readonly codexWorkerOutputTrackers = new Map<
@@ -573,6 +576,7 @@ export class ConductorController {
     orchestratorClient?: CodexAppServerClient;
     agyOrchestratorClient?: AgyAcpClient;
     workerClient?: CodexAppServerClient;
+    agyQuotaReader?: typeof readAgyUsageQuota;
     subagentCodexClient?: CodexAppServerClient;
     agyWorkerClient?: AgyAcpClient;
     subagentExecutor?: SubagentExecutor;
@@ -599,6 +603,7 @@ export class ConductorController {
     this.orchestratorClient = options.orchestratorClient ?? new CodexAppServerClient("orchestrator");
     this.agyOrchestratorClient = options.agyOrchestratorClient ?? new AgyAcpClient("orchestrator");
     this.workerClient = options.workerClient ?? new CodexAppServerClient("worker");
+    this.agyQuotaReader = options.agyQuotaReader ?? readAgyUsageQuota;
     this.subagentCodexClient = options.subagentCodexClient ?? new CodexAppServerClient("subagent");
     this.agyWorkerClient = options.agyWorkerClient ?? new AgyAcpClient("worker");
     this.runClaudeOrchestratorTurn = options.claudeOrchestratorRunner ?? runClaudeTurn;
@@ -1533,14 +1538,24 @@ export class ConductorController {
     );
   }
 
-  public async refreshProviderQuotas(): Promise<ProviderQuotasMap> {
+  public refreshProviderQuotas(): Promise<ProviderQuotasMap> {
+    if (!this.providerQuotaRefreshInFlight) {
+      this.providerQuotaRefreshInFlight = this.fetchProviderQuotas().finally(() => {
+        this.providerQuotaRefreshInFlight = null;
+      });
+    }
+    return this.providerQuotaRefreshInFlight;
+  }
+
+  private async fetchProviderQuotas(): Promise<ProviderQuotasMap> {
     const codexClient = this.orchestratorClient.isConnected()
       ? this.orchestratorClient
       : this.workerClient.isConnected()
         ? this.workerClient
         : null;
 
-    if (codexClient && typeof codexClient.readAccountRateLimits === "function") {
+    const readCodex = async () => {
+      if (!codexClient || typeof codexClient.readAccountRateLimits !== "function") return;
       try {
         const snapshot = await codexClient.readAccountRateLimits();
         if (snapshot) {
@@ -1550,7 +1565,15 @@ export class ConductorController {
       } catch {
         // Non-fatal: Codex quota endpoint may be unavailable for API-key or offline sessions
       }
-    }
+    };
+
+    const readAgy = async () => {
+      const snapshot = await this.agyQuotaReader().catch(() => unavailableAgyQuota());
+      this.providerQuotas = mergeProviderQuotasOp(this.providerQuotas, snapshot);
+      this.broadcastSnapshot();
+    };
+    // Publish each provider as it finishes; a slow CLI must not delay the other.
+    await Promise.all([readCodex(), readAgy()]);
 
     return this.providerQuotas;
   }

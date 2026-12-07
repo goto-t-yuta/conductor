@@ -604,6 +604,7 @@ function areProviderQuotaSnapshotsEqual(
       wa.windowDurationMins !== wb.windowDurationMins ||
       wa.usedPercent !== wb.usedPercent ||
       wa.remainingPercent !== wb.remainingPercent ||
+      wa.groupName !== wb.groupName ||
       wa.resetsAt !== wb.resetsAt
     ) {
       return false;

@@ -774,8 +774,8 @@ export const JA_STRINGS = {
   "usage.resetsAt": "リセット: {time}",
   "usage.creditsUnlimited": "クレジット: 無制限",
   "usage.creditsBalance": "クレジット残高: {balance}",
-  "usage.providerQuotaFallbackNote":
-    "AGY など公式クォータ API のないプロバイダーは、上の週次・月次予算ゲージ（ローカル集計）で消費割合を管理できます。",
+  "usage.quotaNotFetched": "未取得",
+  "usage.quotaUnavailable": "取得できませんでした。再取得してください。",
   "usage.trendTitle": "使用量推移",
   "usage.trendDaily": "日別 (14日)",
   "usage.trendWeekly": "週別 (8週)",
