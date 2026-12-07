@@ -213,6 +213,8 @@ async function createWindow(): Promise<void> {
     const nextBrowserManager = new BrowserManager({
       window: mainWindow,
       store: stateStore,
+      resolvePathFallback: resolveFallbackFilePathOrUrl,
+      getPreferredLanguage: () => controller?.getActiveDesktopSnapshot()?.preferredLanguage,
       onTabsChanged: (reason) => {
         if (browserManager !== nextBrowserManager) return;
         controller?.notifyBrowserChanged({ persist: reason !== "transient" });
@@ -397,6 +399,11 @@ if (!gotSingleInstanceLock) {
       }
       app.exit(0);
       return;
+    }
+    if (lockResult.reclaimedStale) {
+      console.info(
+        `[Conductor] Reclaimed stale data directory lock at ${lockResult.lockPath}${lockResult.reclaimedReason ? ` (${lockResult.reclaimedReason})` : ""}.`,
+      );
     }
     dataDirectoryLock = lock;
 

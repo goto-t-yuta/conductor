@@ -30,6 +30,7 @@ import {
 } from "../../../shared/task-status.js";
 import { getQuickStatusTransition, getTaskCardSubtitle } from "../../lib/task-sidebar.js";
 import { BranchTooltip } from "../BranchTooltip.js";
+import { getGlobalLinkContextMenu, handleLinkContextMenu } from "../LinkContextMenu.js";
 import { ProjectBranchBadge } from "../ProjectBranchBadge.js";
 
 function TaskStatusIcon({ status }: { status: AgentTask["status"] }) {
@@ -214,6 +215,15 @@ export const TaskCard: React.FC<TaskCardProps> = ({
               onClick={(e) => {
                 e.stopPropagation();
                 onOpenPreview(task.previewURL!);
+              }}
+              onContextMenu={(e) => {
+                const linkMenuCtx = getGlobalLinkContextMenu();
+                if (!linkMenuCtx) return;
+                handleLinkContextMenu(e, {
+                  href: task.previewURL!,
+                  onLinkContextMenu: linkMenuCtx.openLinkContextMenu,
+                  onOpenInAppBrowser: (url) => onOpenPreview(url),
+                });
               }}
               title={t(locale, "sidebar.openInBrowserTitle")}
               className="p-1 rounded hover:bg-zinc-200/70 dark:hover:bg-zinc-700 text-zinc-500 cursor-pointer"

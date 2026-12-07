@@ -229,7 +229,7 @@ import {
 import {
   buildCliFallbackFollowUpPrompt,
   buildCliSteerPrompt,
-  getGitDiffStat,
+  getGitDiffStatAsync,
   readRecentAgyTranscriptExcerpt,
   resolveAgyTranscriptPath,
   resolveTaskWorkingDir,
@@ -1636,6 +1636,12 @@ export class ConductorController {
     return this.getRemoteAccessStatus();
   }
 
+  public async refreshRemoteAccessStatusAsync(): Promise<RemoteAccessStatus> {
+    await this.remoteServer?.refreshNetworkAsync();
+    this.broadcastSnapshot();
+    return this.getRemoteAccessStatus();
+  }
+
   public getTailnetManager(): TailnetConnectionManager {
     return this.tailnetManager;
   }
@@ -1674,6 +1680,10 @@ export class ConductorController {
 
   public discoverTailnetPeers(): TailnetStateSnapshot {
     return this.tailnetManager.discoverPeers();
+  }
+
+  public async discoverTailnetPeersAsync(): Promise<TailnetStateSnapshot> {
+    return this.tailnetManager.discoverPeersAsync();
   }
 
   public saveRemoteImageAttachment(args: {
@@ -7632,7 +7642,9 @@ export class ConductorController {
           : null;
         const resolvedFinalReport = resolveTaskFinalReport(hydratedTask);
         const progressEntries = getTaskProgressMessages(hydratedTask);
-        const gitStatusSummary = gitDir ? await getGitStatusSummaryAsync(gitDir) : null;
+        const [gitStatusSummary, gitDiffStat] = gitDir
+          ? await Promise.all([getGitStatusSummaryAsync(gitDir), getGitDiffStatAsync(gitDir)])
+          : [null, null];
         return {
           text: JSON.stringify(
             {
@@ -7648,7 +7660,7 @@ export class ConductorController {
                 timestamp: p.timestamp,
               })),
               git_status: gitStatusSummary,
-              git_diff_stat: gitDir ? getGitDiffStat(gitDir) : null,
+              git_diff_stat: gitDiffStat,
               transcript_path: transcriptPath,
               recent_transcript_excerpt: recentTranscriptExcerpt,
               recent_activities: hydratedTask.activities.slice(-20),

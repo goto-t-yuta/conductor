@@ -54,7 +54,7 @@ export interface InboxModalProps {
   onCancelScheduledJob?: (jobId: string) => Promise<unknown> | void;
 }
 
-export const InboxModal: React.FC<InboxModalProps> = ({
+export const InboxModal: React.FC<InboxModalProps> = React.memo(function InboxModal({
   items,
   jobs,
   projects,
@@ -76,7 +76,7 @@ export const InboxModal: React.FC<InboxModalProps> = ({
   onToggleScheduledJob,
   onRunScheduledJobNow,
   onCancelScheduledJob,
-}) => {
+}) {
   const [activeTab, setActiveTab] = useState<InboxModalTab>(initialTab);
   const onCloseRef = useRef(onClose);
 
@@ -281,4 +281,4 @@ export const InboxModal: React.FC<InboxModalProps> = ({
       </div>
     </div>
   );
-};
+});

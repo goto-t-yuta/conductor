@@ -24,6 +24,7 @@ import {
 import { t, type UiLocale } from "../../../shared/i18n.js";
 import { formatTaskCode } from "../../../shared/mentions.js";
 import type { AgentTask, Project } from "../../../shared/types.js";
+import { getGlobalLinkContextMenu, handleLinkContextMenu } from "../LinkContextMenu.js";
 import { ProjectBranchBadge } from "../ProjectBranchBadge.js";
 import {
   formatDateTime,
@@ -78,6 +79,19 @@ export const InboxItemCard: React.FC<InboxItemCardProps> = ({
     hasSafeUrl && isHttpUrl(item.sourceUrl) && onOpenInAppBrowser,
   );
   const selectedProj = chosenProjectId ? projectsById.get(chosenProjectId) ?? null : null;
+
+  const handleSourceUrlContextMenu = (e: React.MouseEvent<HTMLElement>) => {
+    const linkMenuCtx = getGlobalLinkContextMenu();
+    if (!linkMenuCtx || !item.sourceUrl) return;
+    handleLinkContextMenu(e, {
+      href: item.sourceUrl,
+      onLinkContextMenu: linkMenuCtx.openLinkContextMenu,
+      onOpenInAppBrowser: onOpenInAppBrowser,
+      onOpenExternalUrl: (url) => {
+        void onOpenExternalUrl(url);
+      },
+    });
+  };
 
   return (
     <div
@@ -204,6 +218,7 @@ export const InboxItemCard: React.FC<InboxItemCardProps> = ({
                 type="button"
                 data-testid={`inbox-open-url-${item.id}`}
                 onClick={() => void onOpenExternalUrl(item.sourceUrl!)}
+                onContextMenu={handleSourceUrlContextMenu}
                 className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11.5px] font-medium bg-zinc-100 dark:bg-zinc-800 border border-zinc-200 dark:border-zinc-700 text-zinc-700 dark:text-zinc-200 hover:border-indigo-500/50 hover:text-indigo-600 dark:hover:text-indigo-300 transition-colors cursor-pointer"
               >
                 <ExternalLink className="w-3 h-3" />
@@ -214,6 +229,7 @@ export const InboxItemCard: React.FC<InboxItemCardProps> = ({
                   type="button"
                   data-testid={`inbox-open-browser-${item.id}`}
                   onClick={() => onOpenInAppBrowser?.(item.sourceUrl!)}
+                  onContextMenu={handleSourceUrlContextMenu}
                   title={t(locale, "inbox.openInAppBrowser")}
                   aria-label={t(locale, "inbox.openInAppBrowser")}
                   className="p-1.5 rounded-lg bg-zinc-100 dark:bg-zinc-800 border border-zinc-200 dark:border-zinc-700 text-zinc-600 dark:text-zinc-300 hover:border-indigo-500/50 hover:text-indigo-600 dark:hover:text-indigo-300 transition-colors cursor-pointer"

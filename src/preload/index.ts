@@ -67,6 +67,7 @@ const api: ConductorAPI = {
   rescanProjects: () => ipcRenderer.invoke("conductor:rescanProjects"),
   removeProject: (projectId) => ipcRenderer.invoke("conductor:removeProject", projectId),
   openPathInFinder: (p) => ipcRenderer.invoke("conductor:openPathInFinder", p),
+  openPathInDefaultApp: (p) => ipcRenderer.invoke("conductor:openPathInDefaultApp", p),
 
   sendMessage: (payload: SendMessagePayload) => ipcRenderer.invoke("conductor:sendMessage", payload),
   stopMessage: (messageId) => ipcRenderer.invoke("conductor:stopMessage", messageId),

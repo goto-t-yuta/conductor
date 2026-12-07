@@ -138,6 +138,7 @@ export const ChatComposer: React.FC<ChatComposerProps> = React.memo(({
   const [activeMention, setActiveMention] = useState<ActiveMentionQuery | null>(null);
   const activeMentionRef = useRef<ActiveMentionQuery | null>(activeMention);
   activeMentionRef.current = activeMention;
+  const lastSyncedMentionInputRef = useRef<{ text: string; caret: number } | null>(null);
 
   const [activeMentionIndex, setActiveMentionIndex] = useState(0);
   const [dismissedMentionKey, setDismissedMentionKey] = useState<string | null>(null);
@@ -184,6 +185,11 @@ export const ChatComposer: React.FC<ChatComposerProps> = React.memo(({
   }, []);
 
   const syncActiveMention = useCallback((text: string, caret: number) => {
+    const last = lastSyncedMentionInputRef.current;
+    if (last && last.text === text && last.caret === caret) {
+      return;
+    }
+    lastSyncedMentionInputRef.current = { text, caret };
     caretPosRef.current = caret;
     if (!text.includes("@")) {
       if (activeMentionRef.current !== null) {
@@ -205,6 +211,7 @@ export const ChatComposer: React.FC<ChatComposerProps> = React.memo(({
     composerHandleRef.current = {
       setDraftText: (nextText: string) => {
         applyComposerTextUpdate(nextText);
+        lastSyncedMentionInputRef.current = null;
         setDismissedMentionKey(null);
         syncActiveMention(nextText, nextText.length);
         textareaRef.current?.focus();
@@ -375,6 +382,7 @@ export const ChatComposer: React.FC<ChatComposerProps> = React.memo(({
         latestComposerTextRef.current.trim().length > 0
       ) {
         const textToSend = latestComposerTextRef.current;
+        lastSyncedMentionInputRef.current = null;
         setDismissedMentionKey(null);
         activeMentionRef.current = null;
         setActiveMention(null);
@@ -485,6 +493,7 @@ export const ChatComposer: React.FC<ChatComposerProps> = React.memo(({
         composerWrapperRef.current &&
         !composerWrapperRef.current.contains(ev.target as Node)
       ) {
+        lastSyncedMentionInputRef.current = null;
         setDismissedMentionKey(mentionKey);
       }
     };
@@ -517,6 +526,7 @@ export const ChatComposer: React.FC<ChatComposerProps> = React.memo(({
       const postSelectionMention = nextText.includes("@")
         ? detectActiveMention(nextText, nextCaret)
         : null;
+      lastSyncedMentionInputRef.current = null;
       setDismissedMentionKey(
         postSelectionMention
           ? `${postSelectionMention.start}:${postSelectionMention.rawQuery}`
@@ -548,6 +558,7 @@ export const ChatComposer: React.FC<ChatComposerProps> = React.memo(({
         tasks,
         caretPosRef.current,
       );
+      lastSyncedMentionInputRef.current = null;
       setDismissedMentionKey(null);
       if (removedCount > 0) {
         pendingCaretRef.current = nextCaret;
@@ -639,6 +650,7 @@ export const ChatComposer: React.FC<ChatComposerProps> = React.memo(({
     }
     const textToSend = latestComposerTextRef.current;
     if (!textToSend.trim() && attachmentsRef.current.length === 0) return;
+    lastSyncedMentionInputRef.current = null;
     setDismissedMentionKey(null);
     activeMentionRef.current = null;
     setActiveMention(null);
@@ -945,6 +957,7 @@ export const ChatComposer: React.FC<ChatComposerProps> = React.memo(({
             if (showMentionPopover) {
               if (e.key === "Escape") {
                 e.preventDefault();
+                lastSyncedMentionInputRef.current = null;
                 setDismissedMentionKey(mentionKey);
                 return;
               }

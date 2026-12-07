@@ -64,7 +64,9 @@ import {
   detectLanIpv4FromInterfaces,
   detectTailscaleIpv4FromInterfaces,
   detectTailscaleNetwork,
+  detectTailscaleNetworkAsync,
   discoverTailnetPeersFromCli,
+  discoverTailnetPeersFromCliAsync,
   isTailscaleIpv4,
   type DiscoveredTailnetPeerRaw,
   type RemoteAccessUrls,
@@ -105,7 +107,9 @@ export {
   detectLanIpv4FromInterfaces,
   detectTailscaleIpv4FromInterfaces,
   detectTailscaleNetwork,
+  detectTailscaleNetworkAsync,
   discoverTailnetPeersFromCli,
+  discoverTailnetPeersFromCliAsync,
   getMobileFallbackHtmlBuffer,
   isStrictLoopbackHost,
   isTailscaleIpv4,
@@ -670,6 +674,7 @@ interface TerminalWsClientState {
  */
 export class RemoteBridgeServer {
   private readonly controller: RemoteBridgeController;
+  private readonly hasCustomDetectNetwork: boolean;
   private readonly detectNetworkFn: () => TailscaleNetworkInfo;
   private readonly onClientsChanged?: (count: number) => void;
   private readonly sseThrottleMs: number;
@@ -701,6 +706,7 @@ export class RemoteBridgeServer {
       options.token && options.token.trim().length > 0
         ? options.token.trim()
         : generateRemoteAccessToken();
+    this.hasCustomDetectNetwork = typeof options.detectNetwork === "function";
     this.detectNetworkFn = options.detectNetwork ?? (() => detectTailscaleNetwork());
     this.onClientsChanged = options.onClientsChanged;
     this.sseThrottleMs = Math.max(0, options.sseThrottleMs ?? DEFAULT_SSE_THROTTLE_MS);
@@ -756,6 +762,19 @@ export class RemoteBridgeServer {
     return this.networkInfo;
   }
 
+  public async refreshNetworkAsync(): Promise<TailscaleNetworkInfo> {
+    if (this.hasCustomDetectNetwork) {
+      this.networkInfo = this.safeDetectNetwork();
+      return this.networkInfo;
+    }
+    try {
+      this.networkInfo = await detectTailscaleNetworkAsync();
+    } catch {
+      this.networkInfo = { tailscaleIp: null, magicDnsName: null, lanIp: null };
+    }
+    return this.networkInfo;
+  }
+
   public getStatus(enabled?: boolean): RemoteAccessStatus {
     const running = this.isRunning();
     const port = this.actualPort ?? this.configuredPort;
@@ -801,7 +820,7 @@ export class RemoteBridgeServer {
     const nextHost = config?.host ?? this.host;
 
     if (this.server && this.configuredPort === nextPort && this.host === nextHost) {
-      this.refreshNetwork();
+      await this.refreshNetworkAsync();
       return this.getStatus(true);
     }
 
@@ -812,7 +831,7 @@ export class RemoteBridgeServer {
     this.configuredPort = nextPort;
     this.host = nextHost;
     this.lastError = null;
-    this.refreshNetwork();
+    await this.refreshNetworkAsync();
 
     const server = http.createServer((req, res) => {
       void this.handleRequest(req, res);

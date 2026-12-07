@@ -33,6 +33,7 @@ import { UserMessageMentionBadges } from "../MentionBadges.js";
 import { MessageRenderErrorBoundary } from "./MessageRenderErrorBoundary.js";
 import { MessageToolChips } from "./MessageToolChips.js";
 import { MemoTaskEventCard } from "./TaskEventCard.js";
+import { useThrottledStreamingText } from "./useThrottledStreamingText.js";
 import {
   areTaskEventRenderFieldsEqual,
   EMPTY_ATTACHMENTS,
@@ -135,6 +136,10 @@ const MessageRow: React.FC<MessageRowProps> = React.memo(({
   onStop,
 }) => {
   const [showReasoning, setShowReasoning] = useState(false);
+  const throttledAssistantText = useThrottledStreamingText(
+    message.text,
+    message.role === "assistant" && Boolean(message.isStreaming),
+  );
   const imageMenuCtx = useImageContextMenu();
   const mentionBadges = useMemo(
     () =>
@@ -383,13 +388,13 @@ const MessageRow: React.FC<MessageRowProps> = React.memo(({
       )}
 
       <div className="pl-7">
-        {message.text ? (
+        {throttledAssistantText ? (
           <MessageRenderErrorBoundary
-            resetKey={`${message.id}:${message.text.length}`}
-            fallbackText={message.text}
+            resetKey={`${message.id}:${throttledAssistantText.length}`}
+            fallbackText={throttledAssistantText}
           >
             <MarkdownView
-              content={message.text}
+              content={throttledAssistantText}
               locale={locale}
               onOpenUrl={onOpenUrl}
               onOpenUrlNewTab={onOpenUrlNewTab}

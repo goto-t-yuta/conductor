@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   ArrowLeft,
@@ -7,6 +7,7 @@ import {
   Code2,
   Crosshair,
   ExternalLink,
+  FolderOpen,
   Globe,
   Link2,
   RotateCw,
@@ -15,6 +16,8 @@ import {
 import type { BrowserTab } from "../../shared/types.js";
 import { t, type UiLocale } from "../../shared/i18n.js";
 import { hideBrowserBounds, syncBrowserBounds } from "../lib/browser-bounds-client.js";
+import { extractLocalFilePathFromFileUrl } from "../lib/markdown-utils.js";
+import { getDesktopPlatform } from "../lib/platform.js";
 
 export interface InAppBrowserPaneProps {
   activeTab: BrowserTab | null;
@@ -33,6 +36,21 @@ export interface InAppBrowserPaneProps {
   onAttachUrl?: () => void;
   onAttachErrors: () => void;
   onOpenExternal: () => void;
+  onRevealInFinder?: (filePath: string) => void;
+  platform?: string;
+}
+
+export function resolveBrowserToolbarRevealLabel(
+  locale: UiLocale,
+  platform: string = getDesktopPlatform(),
+): string {
+  if (platform === "win32") {
+    return t(locale, "browser.revealInExplorer");
+  }
+  if (platform === "darwin") {
+    return t(locale, "browser.revealInFinder");
+  }
+  return t(locale, "browser.revealInFolder");
 }
 
 export const InAppBrowserPane: React.FC<InAppBrowserPaneProps> = React.memo(({
@@ -51,6 +69,8 @@ export const InAppBrowserPane: React.FC<InAppBrowserPaneProps> = React.memo(({
   onAttachUrl,
   onAttachErrors,
   onOpenExternal,
+  onRevealInFinder,
+  platform,
 }) => {
   const [urlInput, setUrlInput] = useState(activeTab?.url ?? "");
   const canvasRef = useRef<HTMLDivElement>(null);
@@ -122,6 +142,14 @@ export const InAppBrowserPane: React.FC<InAppBrowserPaneProps> = React.memo(({
   }, []);
 
   const totalErrors = (activeTab?.consoleErrorCount ?? 0) + (activeTab?.networkErrorCount ?? 0);
+  const activeLocalFilePath = useMemo(
+    () => extractLocalFilePathFromFileUrl(activeTab?.url),
+    [activeTab?.url],
+  );
+  const revealInFinderLabel = useMemo(
+    () => resolveBrowserToolbarRevealLabel(locale, platform),
+    [locale, platform],
+  );
 
   return (
     <div className="flex-1 flex flex-col min-h-0">
@@ -174,6 +202,26 @@ export const InAppBrowserPane: React.FC<InAppBrowserPaneProps> = React.memo(({
             className="w-full px-2.5 py-1 rounded-lg text-[12px] bg-white dark:bg-[#0f1115] border border-zinc-200 dark:border-zinc-800 focus:border-indigo-500/60 outline-none select-text"
           />
         </form>
+
+        {activeLocalFilePath && (
+          <button
+            type="button"
+            data-testid="browser-reveal-in-finder-btn"
+            data-local-path={activeLocalFilePath}
+            onClick={() => {
+              if (onRevealInFinder) {
+                onRevealInFinder(activeLocalFilePath);
+              } else if (typeof window !== "undefined" && window.conductor?.openPathInFinder) {
+                void window.conductor.openPathInFinder(activeLocalFilePath);
+              }
+            }}
+            title={revealInFinderLabel}
+            aria-label={revealInFinderLabel}
+            className="p-1.5 rounded-md text-indigo-600 dark:text-indigo-400 hover:bg-indigo-500/12 dark:hover:bg-indigo-500/15 transition-colors cursor-pointer shrink-0"
+          >
+            <FolderOpen className="w-3.5 h-3.5" />
+          </button>
+        )}
 
         <button
           type="button"

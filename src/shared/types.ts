@@ -941,6 +941,7 @@ export interface ConductorAPI {
   rescanProjects(): Promise<void>;
   removeProject(projectId: string): Promise<void>;
   openPathInFinder(path: string): Promise<void>;
+  openPathInDefaultApp?(path: string): Promise<{ ok: boolean; error?: string }>;
 
   // Chat (100% non-blocking)
   sendMessage(payload: SendMessagePayload): Promise<void>;

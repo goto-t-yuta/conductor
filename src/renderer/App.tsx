@@ -417,18 +417,20 @@ export const App: React.FC = () => {
   useEffect(() => {
     if (!snapshot) return;
     const readbackEnabled = Boolean(snapshot.voiceReadbackEnabled);
+    if (!readbackEnabled) {
+      if (voiceTrackerRef.current.initialized) {
+        voiceTrackerRef.current = createInitialVoiceReadbackTracker();
+      }
+      return;
+    }
     const { nextState, utterances } = collectVoiceReadbackUtterances(voiceTrackerRef.current, {
       sessionId: snapshot.activeChatSessionId,
       messages: snapshot.messages,
-      tasks: snapshot.tasks,
+      tasks: snapshotRef.current?.tasks ?? EMPTY_APP_TASKS,
       preferredLanguage: snapshot.preferredLanguage,
       readbackEnabled,
     });
     voiceTrackerRef.current = nextState;
-
-    if (!readbackEnabled) {
-      return;
-    }
 
     if (utterances.length > 0) {
       voiceQueueRef.current.push(...utterances);
@@ -437,7 +439,6 @@ export const App: React.FC = () => {
   }, [
     snapshot?.activeChatSessionId,
     snapshot?.messages,
-    snapshot?.tasks,
     snapshot?.preferredLanguage,
     snapshot?.voiceReadbackEnabled,
     drainVoiceQueue,
@@ -747,6 +748,9 @@ export const App: React.FC = () => {
       },
     [switcherData.all, activeProjectScope, activeProjectTabs.length],
   );
+
+  const activeProjectIdRef = useRef<string | null>(null);
+  activeProjectIdRef.current = activeProjectItem.project?.id ?? null;
 
   const projectRecentMdFiles = useStableProjectRecentMdFiles({
     recentMdFiles,
@@ -1368,13 +1372,13 @@ export const App: React.FC = () => {
       image: MarkdownOpenedImage,
       context?: { message?: ChatMessage; projectId?: string | null },
     ) => {
-      const fallbackProjectId = context?.projectId ?? activeProjectItem.project?.id ?? null;
+      const fallbackProjectId = context?.projectId ?? activeProjectIdRef.current ?? null;
       handleOpenImageAttachment(buildAttachmentFromMarkdownImage(image), {
         message: context?.message,
         projectId: fallbackProjectId,
       });
     },
-    [activeProjectItem.project?.id, handleOpenImageAttachment],
+    [handleOpenImageAttachment],
   );
 
   const handleImageLoadError = useCallback(
@@ -2476,6 +2480,21 @@ export const App: React.FC = () => {
     void window.conductor.openPathInFinder(fp);
   }, []);
 
+  const handleOpenPathInDefaultApp = useCallback(
+    (fp: string) => window.conductor.openPathInDefaultApp?.(fp),
+    [],
+  );
+
+  const handleOpenCodeFileFromLink = useCallback(
+    (fp: string) => {
+      void loadCodeFileIntoTab(fp, {
+        switchToViewer: true,
+        activateTab: true,
+      });
+    },
+    [loadCodeFileIntoTab],
+  );
+
   const handleCheckForUpdates = useCallback(() => {
     void window.conductor.updaterCheckForUpdates?.().then((state) => {
       if (state) setAppUpdate(state);
@@ -2586,6 +2605,17 @@ export const App: React.FC = () => {
       });
     },
     [handleOpenMarkdownFile],
+  );
+
+  const handleInspectorOpenCodeFile = useCallback(
+    (filePath: string) => {
+      void loadCodeFileIntoTab(filePath, {
+        switchToViewer: true,
+        activateTab: true,
+        fallbackProjectId: selectedTaskProjectRef.current?.id ?? null,
+      });
+    },
+    [loadCodeFileIntoTab],
   );
 
   const handleInspectorOpenImage = useCallback(
@@ -2885,6 +2915,10 @@ export const App: React.FC = () => {
       onOpenInAppBrowser={handleOpenRightPaneUrl}
       onOpenInAppBrowserNewTab={handleOpenRightPaneUrlNewTab}
       onOpenExternalUrl={handleOpenExternalUrl}
+      onOpenMarkdownFile={handleOpenMarkdownFile}
+      onOpenCodeFile={handleOpenCodeFileFromLink}
+      onOpenInDefaultApp={handleOpenPathInDefaultApp}
+      onRevealInFinder={handleRevealInFinder}
     >
       <ImageContextMenuProvider locale={uiLocale} onRevealInFinder={handleRevealInFinder}>
       <div
@@ -3083,6 +3117,7 @@ export const App: React.FC = () => {
             onOpenPreviewUrl={handleInspectorOpenPreviewUrl}
             onOpenPreviewUrlNewTab={handleInspectorOpenPreviewUrlNewTab}
             onOpenMarkdownFile={handleInspectorOpenMarkdownFile}
+            onOpenCodeFile={handleInspectorOpenCodeFile}
             onOpenImage={handleInspectorOpenImage}
             onMentionInChat={handleInspectorMentionInChat}
             onStopWorker={handleInspectorStopWorker}

@@ -37,6 +37,10 @@ export { MessageRenderErrorBoundary } from "./chat/MessageRenderErrorBoundary.js
 export { MessageToolChips, type MessageToolChipsProps } from "./chat/MessageToolChips.js";
 export { ScrollToBottomButton, type ScrollToBottomButtonProps } from "./chat/ScrollToBottomButton.js";
 export { TaskEventCard, type TaskEventCardProps } from "./chat/TaskEventCard.js";
+export {
+  DEFAULT_STREAMING_MARKDOWN_THROTTLE_MS,
+  useThrottledStreamingText,
+} from "./chat/useThrottledStreamingText.js";
 export type { ChatJumpRequest } from "./chat/useChatScroll.js";
 
 interface UnifiedChatProps {

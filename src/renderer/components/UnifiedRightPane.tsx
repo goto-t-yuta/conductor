@@ -27,6 +27,7 @@ import type {
 import type { CodeViewerPaneProps } from "./CodeViewerPane.js";
 import type { ImageViewerPaneProps } from "./ImageViewerPane.js";
 import { InAppBrowserPane } from "./InAppBrowserPane.js";
+import { handleLinkContextMenu, useLinkContextMenu } from "./LinkContextMenu.js";
 import type { MarkdownOpenedImage } from "./MarkdownView.js";
 import type { MarkdownViewerPaneProps } from "./MarkdownViewerPane.js";
 import { ProjectFileTree } from "./ProjectFileTree.js";
@@ -176,6 +177,8 @@ export const UnifiedRightPane: React.FC<UnifiedRightPaneProps> = React.memo(({
   onOpenExternalUrl,
   onRevealInFinder,
 }) => {
+  const linkMenuCtx = useLinkContextMenu();
+  const paneRef = useRef<HTMLElement>(null);
   const [projectMenuOpen, setProjectMenuOpen] = useState(false);
   const [showFileTree, setShowFileTree] = useState(initialShowFileTree);
   const [fileTreeWidth, setFileTreeWidth] = useState(216);
@@ -194,7 +197,15 @@ export const UnifiedRightPane: React.FC<UnifiedRightPaneProps> = React.memo(({
     [tabs],
   );
 
-  const effectiveHideNativeView = hideNativeView || projectMenuOpen || isDraggingOver;
+  const isRightPaneContextMenuOpen = useMemo(() => {
+    if (!linkMenuCtx?.isOpen || typeof linkMenuCtx.anchorX !== "number") return false;
+    const el = paneRef.current;
+    if (!el) return true;
+    return linkMenuCtx.anchorX >= el.getBoundingClientRect().left - 8;
+  }, [linkMenuCtx?.isOpen, linkMenuCtx?.anchorX]);
+
+  const effectiveHideNativeView =
+    hideNativeView || projectMenuOpen || isDraggingOver || isRightPaneContextMenuOpen;
 
   const activeFilePath =
     activeTab?.kind === "markdown"
@@ -362,6 +373,7 @@ export const UnifiedRightPane: React.FC<UnifiedRightPaneProps> = React.memo(({
 
   return (
     <section
+      ref={paneRef}
       data-testid="unified-right-pane"
       onDragEnter={handleDragEnter}
       onDragLeave={handleDragLeave}
@@ -407,6 +419,14 @@ export const UnifiedRightPane: React.FC<UnifiedRightPaneProps> = React.memo(({
         >
           {tabs.map((tab) => {
             const isActive = tab.id === activeTab?.id;
+            const tabContextHref =
+              tab.kind === "browser"
+                ? tab.browserTab.url
+                : tab.kind === "markdown"
+                  ? tab.markdownTab.filePath
+                  : tab.kind === "code"
+                    ? tab.codeTab.filePath
+                    : undefined;
             return (
               <div
                 key={tab.id}
@@ -415,6 +435,32 @@ export const UnifiedRightPane: React.FC<UnifiedRightPaneProps> = React.memo(({
                 data-testid={`unified-tab-${tab.kind}`}
                 data-tab-id={tab.id}
                 onClick={() => onSelectTab(tab)}
+                onContextMenu={(e) => {
+                  if (!linkMenuCtx || !tabContextHref) return;
+                  handleLinkContextMenu(e, {
+                    href: tabContextHref,
+                    selection: null,
+                    showOpenInApp: tab.kind === "browser" ? !isActive : false,
+                    onLinkContextMenu: linkMenuCtx.openLinkContextMenu,
+                    onOpenInAppBrowser:
+                      tab.kind === "browser" && !isActive ? () => onSelectTab(tab) : onOpenUrl,
+                    onOpenInAppBrowserNewTab: onOpenUrlNewTab,
+                    onOpenExternalUrl,
+                    onOpenMarkdownFile:
+                      tab.kind === "markdown"
+                        ? isActive
+                          ? undefined
+                          : () => onSelectTab(tab)
+                        : onOpenMarkdownFile,
+                    onOpenCodeFile:
+                      tab.kind === "code"
+                        ? isActive
+                          ? undefined
+                          : () => onSelectTab(tab)
+                        : undefined,
+                    onRevealInFinder,
+                  });
+                }}
                 title={tab.subtitle || tab.title}
                 className={`no-drag group flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11.5px] max-w-[175px] cursor-pointer transition-colors shrink-0 ${
                   isActive
@@ -644,6 +690,7 @@ export const UnifiedRightPane: React.FC<UnifiedRightPaneProps> = React.memo(({
               onAttachUrl={onBrowserAttachUrl}
               onAttachErrors={onBrowserAttachErrors}
               onOpenExternal={onBrowserOpenExternal}
+              onRevealInFinder={onRevealInFinder}
             />
           ) : activeTab.kind === "markdown" ? (
             <Suspense fallback={null}>

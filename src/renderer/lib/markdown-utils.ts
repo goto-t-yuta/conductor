@@ -3,6 +3,7 @@ import { formatTaskCode, parseAndResolveMentions } from "../../shared/mentions.j
 
 export const MARKDOWN_EXT_REGEX = /\.(?:md|markdown|mdown|mkd|mdx)$/i;
 export const HTML_EXT_REGEX = /\.(?:html|htm)$/i;
+export const PDF_EXT_REGEX = /\.pdf$/i;
 export const IMAGE_EXT_REGEX = /\.(?:png|jpe?g|jfif|webp|gif|bmp|svg|ico|avif)$/i;
 export const VIDEO_EXT_REGEX = /\.(?:mp4|webm|mov)$/i;
 export const IMAGE_OR_VIDEO_EXT_REGEX =
@@ -10,6 +11,8 @@ export const IMAGE_OR_VIDEO_EXT_REGEX =
 
 const UNWRAPPED_SPACED_MEDIA_RE =
   /!\[([^\]\r\n]*)\]\(((?:\/|\\|~\/|~\\|\.\.?[\\/]|file:\/\/|[a-zA-Z]:[\\/])[^)\r\n<>]*?[ \t][^)\r\n<>]*?)\)/g;
+const UNWRAPPED_SPACED_FILE_LINK_RE =
+  /(?<!!)\[([^\]\r\n]+)\]\((file:\/\/[^)\r\n<>]*?[ \t][^)\r\n<>]*?)\)/g;
 
 /**
  * Wraps bare local image/video destinations containing spaces (such as macOS
@@ -18,7 +21,9 @@ const UNWRAPPED_SPACED_MEDIA_RE =
  * parses them as real media elements instead of literal text.
  */
 export function normalizeMarkdownSpacedMediaDestinations(markdown: string): string {
-  if (!markdown.includes("![") || !/[ \t]/.test(markdown)) {
+  const hasMedia = markdown.includes("![");
+  const hasFileLink = /\]\(file:\/\//i.test(markdown);
+  if ((!hasMedia && !hasFileLink) || !/[ \t]/.test(markdown)) {
     return markdown;
   }
 
@@ -32,26 +37,44 @@ export function normalizeMarkdownSpacedMediaDestinations(markdown: string): stri
     let lineChanged = false;
     const nextParts = parts.map((part, idx) => {
       if (idx % 2 === 1) return part; // inside inline code
-      if (!part.includes("![")) return part;
-      const replaced = part.replace(
-        UNWRAPPED_SPACED_MEDIA_RE,
-        (fullMatch, alt: string, rawInside: string) => {
-          const trimmed = rawInside.trim();
-          // Split optional trailing Markdown title ("..." or '...') if present
-          const titleMatch = /^(.*?\S)\s+("[^"\r\n]*"|'[^'\r\n]*')$/.exec(trimmed);
-          const dest = (titleMatch ? titleMatch[1] : trimmed) ?? trimmed;
-          const title = titleMatch ? titleMatch[2] : null;
-          if (!/[ \t]/.test(dest)) {
-            return fullMatch;
-          }
-          if (!IMAGE_OR_VIDEO_EXT_REGEX.test(dest)) {
-            return fullMatch;
-          }
-          lineChanged = true;
-          return title ? `![${alt}](<${dest}> ${title})` : `![${alt}](<${dest}>)`;
-        },
-      );
-      return replaced;
+      let current = part;
+      if (current.includes("![")) {
+        current = current.replace(
+          UNWRAPPED_SPACED_MEDIA_RE,
+          (fullMatch, alt: string, rawInside: string) => {
+            const trimmed = rawInside.trim();
+            // Split optional trailing Markdown title ("..." or '...') if present
+            const titleMatch = /^(.*?\S)\s+("[^"\r\n]*"|'[^'\r\n]*')$/.exec(trimmed);
+            const dest = (titleMatch ? titleMatch[1] : trimmed) ?? trimmed;
+            const title = titleMatch ? titleMatch[2] : null;
+            if (!/[ \t]/.test(dest)) {
+              return fullMatch;
+            }
+            if (!IMAGE_OR_VIDEO_EXT_REGEX.test(dest)) {
+              return fullMatch;
+            }
+            lineChanged = true;
+            return title ? `![${alt}](<${dest}> ${title})` : `![${alt}](<${dest}>)`;
+          },
+        );
+      }
+      if (/\]\(file:\/\//i.test(current)) {
+        current = current.replace(
+          UNWRAPPED_SPACED_FILE_LINK_RE,
+          (fullMatch, label: string, rawInside: string) => {
+            const trimmed = rawInside.trim();
+            const titleMatch = /^(.*?\S)\s+("[^"\r\n]*"|'[^'\r\n]*')$/.exec(trimmed);
+            const dest = (titleMatch ? titleMatch[1] : trimmed) ?? trimmed;
+            const title = titleMatch ? titleMatch[2] : null;
+            if (!/[ \t]/.test(dest)) {
+              return fullMatch;
+            }
+            lineChanged = true;
+            return title ? `[${label}](<${dest}> ${title})` : `[${label}](<${dest}>)`;
+          },
+        );
+      }
+      return current;
     });
     if (lineChanged) {
       changed = true;
@@ -524,6 +547,39 @@ export function isHtmlPathOrUrl(raw: string): boolean {
   return HTML_EXT_REGEX.test(pathPart);
 }
 
+export function isPdfPathOrUrl(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (!trimmed) return false;
+  const pathPart = safeDecodeURIComponent(stripQueryAndHash(trimmed));
+  return PDF_EXT_REGEX.test(pathPart);
+}
+
+export function stripTrailingLineColumnSuffix(filePath: string): string {
+  const trimmed = filePath.trim();
+  if (!trimmed) return "";
+  const match = /^(.+?[^:\\/]):\d+(?::\d+)?$/.exec(trimmed);
+  if (match?.[1] && !/^[a-zA-Z]$/.test(match[1])) {
+    return match[1];
+  }
+  return trimmed;
+}
+
+/**
+ * Extracts a normalized decoded local filesystem path from a `file://` URL
+ * (stripping `?query`, `#hash`, and optional `:line(:col)` suffixes), or returns
+ * `null` for `http://`, `https://`, `about:blank`, empty, or malformed URLs.
+ */
+export function extractLocalFilePathFromFileUrl(rawUrl: string | null | undefined): string | null {
+  if (typeof rawUrl !== "string") return null;
+  const trimmed = rawUrl.trim();
+  if (!trimmed || trimmed.includes("\0") || !/^file:\/\//i.test(trimmed)) {
+    return null;
+  }
+  const parsed = fileUrlToLocalPath(trimmed);
+  if (!parsed) return null;
+  return stripTrailingLineColumnSuffix(parsed) || null;
+}
+
 export function isImagePathOrUrl(raw: string): boolean {
   const trimmed = raw.trim();
   if (!trimmed) return false;
@@ -531,7 +587,7 @@ export function isImagePathOrUrl(raw: string): boolean {
   return IMAGE_EXT_REGEX.test(pathPart);
 }
 
-function extractQueryAndHash(raw: string): string {
+export function extractQueryAndHash(raw: string): string {
   const qIdx = raw.indexOf("?");
   const hIdx = raw.indexOf("#");
   if (qIdx === -1 && hIdx === -1) return "";
@@ -540,7 +596,7 @@ function extractQueryAndHash(raw: string): string {
   return raw.slice(Math.min(qIdx, hIdx));
 }
 
-function normalizeFileHrefUrl(rawUrl: string): string {
+export function normalizeFileHrefUrl(rawUrl: string): string {
   try {
     const parsed = new URL(rawUrl);
     if (parsed.protocol.toLowerCase() === "file:") {
@@ -552,7 +608,7 @@ function normalizeFileHrefUrl(rawUrl: string): string {
   return rawUrl;
 }
 
-function localPathToFileUrl(localPath: string, queryAndHash = ""): string | null {
+export function localPathToFileUrl(localPath: string, queryAndHash = ""): string | null {
   const normalized = stripLeadingSlashBeforeWindowsDrivePath(localPath).replace(/\\/g, "/");
   if (!normalized || normalized.includes("\0")) return null;
   if (normalized.startsWith("/")) {

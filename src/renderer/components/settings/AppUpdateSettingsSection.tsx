@@ -19,6 +19,7 @@ import {
   formatBytes,
   formatPlatformArchLabel,
 } from "../../../shared/updater.js";
+import { handleLinkContextMenu, useLinkContextMenu } from "../LinkContextMenu.js";
 
 export interface AppUpdateSettingsSectionProps {
   appUpdate: AppUpdateState;
@@ -90,6 +91,14 @@ export const AppUpdateSettingsSection: React.FC<AppUpdateSettingsSectionProps> =
   onSetApplyUpdateOnQuit,
 }) => {
   const [copiedGatekeeperCmd, setCopiedGatekeeperCmd] = useState(false);
+  const linkMenuCtx = useLinkContextMenu();
+  const handleReleaseUrlContextMenu = (e: React.MouseEvent<HTMLElement>, url?: string) => {
+    if (!linkMenuCtx || !url) return;
+    handleLinkContextMenu(e, {
+      href: url,
+      onLinkContextMenu: linkMenuCtx.openLinkContextMenu,
+    });
+  };
 
   const handleCopyGatekeeperCmd = () => {
     void navigator.clipboard?.writeText(MACOS_GATEKEEPER_FIX_COMMAND);
@@ -282,6 +291,7 @@ export const AppUpdateSettingsSection: React.FC<AppUpdateSettingsSectionProps> =
             <button
               type="button"
               onClick={() => onOpenUpdateReleasePage?.(release?.htmlUrl)}
+              onContextMenu={(e) => handleReleaseUrlContextMenu(e, release?.htmlUrl)}
               className="inline-flex items-center gap-1 text-[11px] font-medium hover:underline cursor-pointer shrink-0"
             >
               <span>{t(locale, "update.openReleasePageBtn")}</span>
@@ -580,6 +590,7 @@ export const AppUpdateSettingsSection: React.FC<AppUpdateSettingsSectionProps> =
                   type="button"
                   data-testid="app-update-open-release-btn"
                   onClick={() => onOpenUpdateReleasePage?.(release.htmlUrl)}
+                  onContextMenu={(e) => handleReleaseUrlContextMenu(e, release.htmlUrl)}
                   className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-[11.5px] font-medium bg-white dark:bg-zinc-800 border border-zinc-200 dark:border-zinc-700 hover:border-indigo-500/60 text-zinc-700 dark:text-zinc-200 cursor-pointer"
                 >
                   <ExternalLink className="w-3.5 h-3.5" />
