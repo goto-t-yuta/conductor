@@ -5,7 +5,7 @@ import rehypeKatex from "rehype-katex";
 import rehypeRaw from "rehype-raw";
 import rehypeSanitize from "rehype-sanitize";
 import remarkGfm from "remark-gfm";
-import remarkMath from "remark-math";
+import { remarkConductorMath } from "../src/renderer/lib/remark-conductor-math.js";
 import { describe, expect, it, vi } from "vitest";
 import type { AgentTask, AppSnapshot, Project } from "../src/shared/types.js";
 import {
@@ -141,7 +141,7 @@ function collectElementsByType(
 
 function renderMarkdownTree(markdown: string): React.ReactElement {
   return ReactMarkdown({
-    remarkPlugins: [remarkGfm, remarkMath],
+    remarkPlugins: [remarkGfm, remarkConductorMath],
     rehypePlugins: [rehypeRaw, [rehypeSanitize, CONDUCTOR_SANITIZE_SCHEMA], rehypeKatex],
     urlTransform: conductorUrlTransform,
     components: STABLE_MARKDOWN_COMPONENTS,
