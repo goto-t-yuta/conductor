@@ -353,6 +353,13 @@ export const JA_STRINGS = {
   "browser.urlPlaceholder": "localhost:3000 や URL を入力...",
   "browser.devToolsTitle": "Chrome DevTools を開閉 (⌘⌥I)",
   "browser.devToolsAria": "Chrome DevTools を開閉",
+  "browser.revealInFinder": "Finder で表示",
+  "browser.revealInExplorer": "エクスプローラーで表示",
+  "browser.revealInFolder": "フォルダで表示",
+  "browser.openInDefaultApp": "既定のアプリで開く",
+  "browser.copyFilePath": "ファイルパスをコピー",
+  "browser.openLinkInNewTab": "リンクを新しいタブで開く",
+  "browser.inspectElement": "要素を検証",
   "browser.openExternal": "外部ブラウザで開く",
   "browser.screenshotBtn": "スクショ",
   "browser.screenshotTitle": "画面スクショをチャットに添付 (⌘⇧S)",
@@ -410,13 +417,22 @@ export const JA_STRINGS = {
   "markdown.openHtmlInBrowserTitle": "右ペインの In-App Browser で開く",
   "markdown.imageZoomTitle": "クリックで拡大表示",
 
-  // External link context menu
+  // External & local link context menu
   "linkMenu.ariaLabel": "リンクの操作メニュー",
   "linkMenu.openInAppBrowser": "右ペイン（内蔵ブラウザ）で開く",
   "linkMenu.openInNewTab": "右ペインの新規タブで開く",
+  "linkMenu.openInMarkdownViewer": "右ペイン（Markdown Viewer）で開く",
+  "linkMenu.openInCodeViewer": "右ペイン（コードビューア）で開く",
   "linkMenu.openInDefaultBrowser": "デフォルトブラウザで開く",
+  "linkMenu.openInDefaultApp": "既定のアプリで開く",
+  "linkMenu.revealInFinder": "Finder で表示",
+  "linkMenu.revealInExplorer": "エクスプローラーで表示",
+  "linkMenu.revealInFolder": "フォルダで表示",
   "linkMenu.copyUrl": "リンクの URL をコピー",
+  "linkMenu.copyPath": "ファイルパスをコピー",
   "linkMenu.copiedToast": "リンクの URL をコピーしました",
+  "linkMenu.copiedPathToast": "ファイルパスをコピーしました",
+  "linkMenu.openFailedToast": "既定のアプリで開けませんでした",
 
   // Image context menu
   "imageMenu.ariaLabel": "画像の操作メニュー",

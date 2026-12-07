@@ -353,6 +353,13 @@ export const EN_STRINGS = {
   "browser.urlPlaceholder": "Enter localhost:3000 or URL...",
   "browser.devToolsTitle": "Toggle Chrome DevTools (⌘⌥I)",
   "browser.devToolsAria": "Toggle Chrome DevTools",
+  "browser.revealInFinder": "Reveal in Finder",
+  "browser.revealInExplorer": "Show in Explorer",
+  "browser.revealInFolder": "Show in Folder",
+  "browser.openInDefaultApp": "Open in Default App",
+  "browser.copyFilePath": "Copy File Path",
+  "browser.openLinkInNewTab": "Open Link in New Tab",
+  "browser.inspectElement": "Inspect Element",
   "browser.openExternal": "Open in external browser",
   "browser.screenshotBtn": "Screenshot",
   "browser.screenshotTitle": "Attach page screenshot to chat (⌘⇧S)",
@@ -410,13 +417,22 @@ export const EN_STRINGS = {
   "markdown.openHtmlInBrowserTitle": "Open in In-App Browser",
   "markdown.imageZoomTitle": "Click to enlarge",
 
-  // External link context menu
+  // External & local link context menu
   "linkMenu.ariaLabel": "Link actions menu",
   "linkMenu.openInAppBrowser": "Open in In-App Browser",
   "linkMenu.openInNewTab": "Open in New Browser Tab",
+  "linkMenu.openInMarkdownViewer": "Open in Markdown Viewer",
+  "linkMenu.openInCodeViewer": "Open in Code Viewer",
   "linkMenu.openInDefaultBrowser": "Open in Default Browser",
+  "linkMenu.openInDefaultApp": "Open in Default App",
+  "linkMenu.revealInFinder": "Reveal in Finder",
+  "linkMenu.revealInExplorer": "Show in Explorer",
+  "linkMenu.revealInFolder": "Show in Folder",
   "linkMenu.copyUrl": "Copy Link URL",
+  "linkMenu.copyPath": "Copy File Path",
   "linkMenu.copiedToast": "Link URL copied",
+  "linkMenu.copiedPathToast": "File path copied",
+  "linkMenu.openFailedToast": "Failed to open in default app",
 
   // Image context menu
   "imageMenu.ariaLabel": "Image actions menu",

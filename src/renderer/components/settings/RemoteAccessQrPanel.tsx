@@ -19,6 +19,7 @@ import {
   type ResolvedPairingTarget,
   type TailscaleAddressKind,
 } from "../../../shared/remote-access.js";
+import { getGlobalLinkContextMenu, handleLinkContextMenu } from "../LinkContextMenu.js";
 import { QrCodeSvg } from "../QrCodeSvg.js";
 
 export interface RemoteAccessQrPanelProps {
@@ -49,7 +50,16 @@ export const RemoteAccessQrPanel: React.FC<RemoteAccessQrPanelProps> = ({
   onRefreshRemoteAccessStatus,
   onSetRemoteAccessEnabled,
   onOpenExternalLink,
-}) => (
+}) => {
+  const handleQrLinkContextMenu = (e: React.MouseEvent<HTMLAnchorElement>, url: string) => {
+    const linkMenuCtx = getGlobalLinkContextMenu();
+    if (!linkMenuCtx) return;
+    handleLinkContextMenu(e, {
+      href: url,
+      onLinkContextMenu: linkMenuCtx.openLinkContextMenu,
+    });
+  };
+  return (
   <div
     data-testid="remote-access-qr-panel"
     className="p-3.5 rounded-xl bg-zinc-50/80 dark:bg-zinc-900/60 border border-zinc-200 dark:border-zinc-800 space-y-3"
@@ -104,6 +114,7 @@ export const RemoteAccessQrPanel: React.FC<RemoteAccessQrPanelProps> = ({
             data-testid="remote-access-apk-url"
             title={ANDROID_APK_DOWNLOAD_URL}
             onClick={(e) => onOpenExternalLink(e, ANDROID_APK_DOWNLOAD_URL)}
+            onContextMenu={(e) => handleQrLinkContextMenu(e, ANDROID_APK_DOWNLOAD_URL)}
             className="block px-2 py-1.5 rounded-md bg-zinc-100/90 dark:bg-zinc-900 border border-zinc-200/80 dark:border-zinc-800 hover:border-indigo-500/50 font-mono text-[9.5px] leading-snug break-all text-indigo-600 dark:text-indigo-400 hover:underline"
           >
             {ANDROID_APK_DOWNLOAD_URL}
@@ -132,6 +143,7 @@ export const RemoteAccessQrPanel: React.FC<RemoteAccessQrPanelProps> = ({
               rel="noopener noreferrer"
               data-testid="remote-access-releases-link"
               onClick={(e) => onOpenExternalLink(e, ANDROID_RELEASES_PAGE_URL)}
+              onContextMenu={(e) => handleQrLinkContextMenu(e, ANDROID_RELEASES_PAGE_URL)}
               className="inline-flex items-center gap-1 text-[10px] text-zinc-500 dark:text-zinc-400 hover:text-indigo-600 dark:hover:text-indigo-400 hover:underline transition-colors shrink-0"
             >
               <span>{t(locale, "remote.step1ReleasesLink")}</span>
@@ -411,4 +423,5 @@ export const RemoteAccessQrPanel: React.FC<RemoteAccessQrPanelProps> = ({
       </div>
     </div>
   </div>
-);
+  );
+};

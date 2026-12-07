@@ -9,16 +9,68 @@ import React, {
   useState,
 } from "react";
 import { createPortal } from "react-dom";
-import { Check, Copy, ExternalLink, PanelRight, SquarePlus } from "lucide-react";
+import {
+  AlertTriangle,
+  Check,
+  Copy,
+  ExternalLink,
+  FileCode2,
+  FileText,
+  FolderOpen,
+  PanelRight,
+  SquarePlus,
+} from "lucide-react";
+import { classifyProjectFile, extractFileExtension } from "../../shared/file-tree.js";
 import { t, type UiLocale } from "../../shared/i18n.js";
 import { isSafeInboxExternalUrl } from "../../shared/inbox.js";
-import { classifyLinkHref } from "../lib/markdown-utils.js";
+import {
+  classifyLinkHref,
+  extractLocalFilePathFromFileUrl,
+  extractQueryAndHash,
+  isHtmlPathOrUrl,
+  isImagePathOrUrl,
+  isMarkdownPathOrUrl,
+  isPdfPathOrUrl,
+  isWindowsDrivePath,
+  localPathToFileUrl,
+  normalizeFileHrefUrl,
+  resolveMarkdownImagePath,
+  stripLeadingSlashBeforeWindowsDrivePath,
+  stripTrailingLineColumnSuffix,
+} from "../lib/markdown-utils.js";
+import { getDesktopPlatform } from "../lib/platform.js";
 
 export type LinkContextMenuActionId =
   | "open-in-app"
   | "open-in-new-tab"
+  | "open-in-markdown-viewer"
+  | "open-in-code-viewer"
   | "open-external"
-  | "copy-url";
+  | "open-in-default-app"
+  | "reveal-in-finder"
+  | "copy-url"
+  | "copy-path";
+
+export type LocalLinkSubtype = "html" | "pdf" | "markdown" | "code" | "image" | "file";
+
+export type ResolvedLinkContextMenuTarget =
+  | {
+      kind: "web";
+      url: string;
+      displayHeader: string;
+    }
+  | {
+      kind: "local";
+      localSubtype: LocalLinkSubtype;
+      /** Decoded filesystem path (query/hash and :line:col stripped) for Finder / Default App / Copy Path. */
+      filePath: string;
+      /** Normalized file:// URL (preserving query/hash when available) for In-App Browser. */
+      fileUrl: string | null;
+      /** Original target + optional baseFilePath for Markdown Viewer (preserving #heading anchor). */
+      rawTarget: string;
+      baseFilePath?: string;
+      displayHeader: string;
+    };
 
 export interface LinkContextMenuItemDescriptor {
   id: LinkContextMenuActionId;
@@ -29,17 +81,29 @@ export interface LinkContextMenuItemDescriptor {
 
 export interface OpenLinkContextMenuRequest {
   url: string;
+  target?: ResolvedLinkContextMenuTarget;
   x: number;
   y: number;
   linkText?: string;
+  showOpenInApp?: boolean;
+  showNewTab?: boolean;
   onOpenInAppBrowser?: (url: string) => void;
   onOpenInAppBrowserNewTab?: (url: string) => void;
   onOpenExternalUrl?: (url: string) => void;
+  onOpenMarkdownFile?: (target: string, baseFilePath?: string) => void;
+  onOpenCodeFile?: (filePath: string) => void;
+  onOpenInDefaultApp?: (
+    filePath: string,
+  ) => Promise<{ ok: boolean; error?: string } | void> | void;
+  onRevealInFinder?: (filePath: string) => void;
 }
 
 export interface LinkContextMenuContextValue {
   openLinkContextMenu: (request: OpenLinkContextMenuRequest) => void;
   closeLinkContextMenu: () => void;
+  isOpen?: boolean;
+  anchorX?: number | null;
+  registerPeerMenuCloser?: (closer: () => void) => () => void;
 }
 
 export interface SelectionLike {
@@ -62,15 +126,79 @@ export interface HandleExternalLinkContextMenuParams {
   linkText?: string;
   selection?: SelectionLike | null;
   targetNode?: Node | null;
+  showOpenInApp?: boolean;
+  showNewTab?: boolean;
   onLinkContextMenu?: (request: OpenLinkContextMenuRequest) => void;
   onOpenInAppBrowser?: (url: string) => void;
   onOpenInAppBrowserNewTab?: (url: string) => void;
   onOpenExternalUrl?: (url: string) => void;
 }
 
+export interface HandleLinkContextMenuParams extends HandleExternalLinkContextMenuParams {
+  onOpenMarkdownFile?: (target: string, baseFilePath?: string) => void;
+  onOpenCodeFile?: (filePath: string) => void;
+  onOpenInDefaultApp?: (
+    filePath: string,
+  ) => Promise<{ ok: boolean; error?: string } | void> | void;
+  onRevealInFinder?: (filePath: string) => void;
+}
+
 export interface HandleExternalLinkContextMenuResult {
   handled: boolean;
   url: string | null;
+}
+
+export interface HandleLinkContextMenuResult {
+  handled: boolean;
+  url: string | null;
+  target: ResolvedLinkContextMenuTarget | null;
+}
+
+const URL_SCHEME_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:/;
+
+const EXTENSIONLESS_TEXT_BASENAMES = new Set([
+  "dockerfile",
+  "makefile",
+  "justfile",
+  "gemfile",
+  "rakefile",
+  "procfile",
+  "license",
+  "readme",
+  "changelog",
+  ".gitignore",
+  ".gitattributes",
+  ".editorconfig",
+  ".npmrc",
+  ".nvmrc",
+  ".env",
+  ".eslintrc",
+  ".prettierrc",
+]);
+
+function isLikelyCodeViewerFile(filePath: string): boolean {
+  if (classifyProjectFile(filePath) !== "code") {
+    return false;
+  }
+  const base = (filePath.split(/[/\\]/).pop() ?? "").toLowerCase();
+  if (!base) return false;
+  if (
+    EXTENSIONLESS_TEXT_BASENAMES.has(base) ||
+    base.startsWith(".env.") ||
+    base.startsWith("dockerfile.")
+  ) {
+    return true;
+  }
+  return extractFileExtension(base).length > 0;
+}
+
+function classifyLocalLinkSubtype(filePath: string): LocalLinkSubtype {
+  if (isHtmlPathOrUrl(filePath)) return "html";
+  if (isPdfPathOrUrl(filePath)) return "pdf";
+  if (isMarkdownPathOrUrl(filePath)) return "markdown";
+  if (isImagePathOrUrl(filePath)) return "image";
+  if (isLikelyCodeViewerFile(filePath)) return "code";
+  return "file";
 }
 
 /**
@@ -87,6 +215,141 @@ export function resolveExternalLinkContextMenuUrl(
     return null;
   }
   return isSafeInboxExternalUrl(classified.url) ? classified.url : null;
+}
+
+/**
+ * Classifies an anchor `href` (web `http://`/`https://` URL, `file://` URL, absolute
+ * POSIX/Windows/`~/` path, or relative local path when `baseFilePath` is provided)
+ * into a structured target for `LinkContextMenu`, or returns `null` for in-page
+ * `#anchors` and non-file/unsafe schemes (`mailto:`, `tel:`, `javascript:`, `data:`, etc.).
+ */
+export function resolveLinkContextMenuTarget(
+  href: string | undefined,
+  baseFilePath?: string,
+): ResolvedLinkContextMenuTarget | null {
+  if (!href) return null;
+  const trimmed = href.trim();
+  if (!trimmed || trimmed.includes("\0")) return null;
+
+  const webUrl = resolveExternalLinkContextMenuUrl(trimmed, baseFilePath);
+  if (webUrl) {
+    return {
+      kind: "web",
+      url: webUrl,
+      displayHeader: webUrl,
+    };
+  }
+
+  const classified = classifyLinkHref(trimmed, baseFilePath);
+  if (classified.kind === "anchor") {
+    return null;
+  }
+
+  if (classified.kind === "localHtml") {
+    const filePath = stripTrailingLineColumnSuffix(
+      classified.filePath ?? extractLocalFilePathFromFileUrl(classified.url) ?? "",
+    );
+    if (!filePath) return null;
+    return {
+      kind: "local",
+      localSubtype: "html",
+      filePath,
+      fileUrl: classified.url,
+      rawTarget: trimmed,
+      ...(baseFilePath ? { baseFilePath } : {}),
+      displayHeader: filePath,
+    };
+  }
+
+  if (classified.kind === "markdown") {
+    const resolved = resolveMarkdownImagePath(classified.target, classified.baseFilePath);
+    const filePath = stripTrailingLineColumnSuffix(resolved ?? "");
+    if (!filePath) return null;
+    const queryAndHash = extractQueryAndHash(classified.target);
+    const fileUrl = /^file:\/\//i.test(classified.target)
+      ? normalizeFileHrefUrl(classified.target)
+      : localPathToFileUrl(filePath, queryAndHash);
+    return {
+      kind: "local",
+      localSubtype: "markdown",
+      filePath,
+      fileUrl,
+      rawTarget: classified.target,
+      ...(classified.baseFilePath ? { baseFilePath: classified.baseFilePath } : {}),
+      displayHeader: filePath,
+    };
+  }
+
+  if (classified.kind === "image") {
+    const resolved =
+      classified.resolvedPath ??
+      resolveMarkdownImagePath(classified.target, classified.baseFilePath);
+    const filePath = stripTrailingLineColumnSuffix(resolved ?? "");
+    if (!filePath) return null;
+    const fileUrl = /^file:\/\//i.test(classified.target)
+      ? normalizeFileHrefUrl(classified.target)
+      : localPathToFileUrl(filePath, extractQueryAndHash(classified.target));
+    return {
+      kind: "local",
+      localSubtype: "image",
+      filePath,
+      fileUrl,
+      rawTarget: classified.target,
+      ...(classified.baseFilePath ? { baseFilePath: classified.baseFilePath } : {}),
+      displayHeader: filePath,
+    };
+  }
+
+  if (/^file:\/\//i.test(trimmed)) {
+    const filePath = extractLocalFilePathFromFileUrl(trimmed);
+    if (!filePath) return null;
+    const queryAndHash = extractQueryAndHash(trimmed);
+    const fileUrl = localPathToFileUrl(filePath, queryAndHash) ?? normalizeFileHrefUrl(trimmed);
+    return {
+      kind: "local",
+      localSubtype: classifyLocalLinkSubtype(filePath),
+      filePath,
+      fileUrl,
+      rawTarget: trimmed,
+      ...(baseFilePath ? { baseFilePath } : {}),
+      displayHeader: filePath,
+    };
+  }
+
+  const normalizedDrive = stripLeadingSlashBeforeWindowsDrivePath(trimmed);
+  const isWinDrive = isWindowsDrivePath(trimmed);
+  const hasScheme = !isWinDrive && URL_SCHEME_RE.test(trimmed);
+  if (hasScheme) {
+    return null;
+  }
+
+  const effectiveTarget = isWinDrive ? normalizedDrive : trimmed;
+  const isAbsoluteOrHome =
+    isWinDrive ||
+    (trimmed.startsWith("/") && !trimmed.startsWith("//")) ||
+    trimmed === "~" ||
+    trimmed.startsWith("~/") ||
+    trimmed.startsWith("~\\");
+
+  if (!isAbsoluteOrHome && !baseFilePath?.trim()) {
+    return null;
+  }
+
+  const resolved = resolveMarkdownImagePath(effectiveTarget, baseFilePath);
+  const filePath = stripTrailingLineColumnSuffix(resolved ?? "");
+  if (!filePath) return null;
+
+  const queryAndHash = extractQueryAndHash(effectiveTarget);
+  const fileUrl = localPathToFileUrl(filePath, queryAndHash);
+  return {
+    kind: "local",
+    localSubtype: classifyLocalLinkSubtype(filePath),
+    filePath,
+    fileUrl,
+    rawTarget: effectiveTarget,
+    ...(baseFilePath ? { baseFilePath } : {}),
+    displayHeader: filePath,
+  };
 }
 
 /**
@@ -148,12 +411,67 @@ export function handleExternalLinkContextMenu(
     x: event.clientX,
     y: event.clientY,
     linkText: params.linkText,
+    ...(params.showOpenInApp !== undefined ? { showOpenInApp: params.showOpenInApp } : {}),
+    ...(params.showNewTab !== undefined ? { showNewTab: params.showNewTab } : {}),
     onOpenInAppBrowser: params.onOpenInAppBrowser,
     onOpenInAppBrowserNewTab: params.onOpenInAppBrowserNewTab,
     onOpenExternalUrl: params.onOpenExternalUrl,
   });
 
   return { handled: true, url };
+}
+
+/**
+ * Intercepts `contextmenu` on both web (`http://` / `https://`) and local file
+ * (`file://`, `/...`, `~/...`, Windows drive, or relative with `baseFilePath`) links
+ * unless the user has selected non-empty text overlapping the link.
+ */
+export function handleLinkContextMenu(
+  event: LinkContextMenuEventLike,
+  params: HandleLinkContextMenuParams,
+): HandleLinkContextMenuResult {
+  if (!params.onLinkContextMenu) {
+    return { handled: false, url: null, target: null };
+  }
+  const target = resolveLinkContextMenuTarget(params.href, params.baseFilePath);
+  if (!target) {
+    return { handled: false, url: null, target: null };
+  }
+
+  const activeSelection =
+    params.selection !== undefined
+      ? params.selection
+      : typeof window !== "undefined" && typeof window.getSelection === "function"
+        ? window.getSelection()
+        : null;
+  const targetNode = params.targetNode ?? event.currentTarget ?? null;
+
+  if (shouldIgnoreLinkContextMenuForSelection(activeSelection, targetNode)) {
+    return { handled: false, url: null, target: null };
+  }
+
+  const effectiveUrl = target.kind === "web" ? target.url : (target.fileUrl ?? target.filePath);
+
+  event.preventDefault();
+  event.stopPropagation?.();
+  params.onLinkContextMenu({
+    url: effectiveUrl,
+    target,
+    x: event.clientX,
+    y: event.clientY,
+    linkText: params.linkText,
+    ...(params.showOpenInApp !== undefined ? { showOpenInApp: params.showOpenInApp } : {}),
+    ...(params.showNewTab !== undefined ? { showNewTab: params.showNewTab } : {}),
+    onOpenInAppBrowser: params.onOpenInAppBrowser,
+    onOpenInAppBrowserNewTab: params.onOpenInAppBrowserNewTab,
+    onOpenExternalUrl: params.onOpenExternalUrl,
+    onOpenMarkdownFile: params.onOpenMarkdownFile,
+    onOpenCodeFile: params.onOpenCodeFile,
+    onOpenInDefaultApp: params.onOpenInDefaultApp,
+    onRevealInFinder: params.onRevealInFinder,
+  });
+
+  return { handled: true, url: effectiveUrl, target };
 }
 
 export interface LinkContextMenuPositionInput {
@@ -200,19 +518,98 @@ export function computeLinkContextMenuPosition(
   };
 }
 
+export function resolveLinkRevealInFolderLabel(
+  locale: UiLocale,
+  platform: string = getDesktopPlatform(),
+): string {
+  if (platform === "win32") {
+    return t(locale, "linkMenu.revealInExplorer");
+  }
+  if (platform === "darwin") {
+    return t(locale, "linkMenu.revealInFinder");
+  }
+  return t(locale, "linkMenu.revealInFolder");
+}
+
+export interface BuildLinkContextMenuItemsOptions {
+  target?: ResolvedLinkContextMenuTarget;
+  showOpenInApp?: boolean;
+  showNewTab?: boolean;
+  canOpenMarkdownViewer?: boolean;
+  canOpenCodeViewer?: boolean;
+  platform?: string;
+}
+
 export function buildLinkContextMenuItems(
   locale: UiLocale,
-  options?: {
-    showNewTab?: boolean;
-  },
+  options?: BuildLinkContextMenuItemsOptions,
 ): LinkContextMenuItemDescriptor[] {
-  const items: LinkContextMenuItemDescriptor[] = [
-    {
+  const target = options?.target;
+
+  if (target?.kind === "local") {
+    const items: LinkContextMenuItemDescriptor[] = [];
+    const canOpenInBrowser =
+      (target.localSubtype === "html" || target.localSubtype === "pdf") && Boolean(target.fileUrl);
+
+    if (canOpenInBrowser) {
+      if (options?.showOpenInApp !== false) {
+        items.push({
+          id: "open-in-app",
+          label: t(locale, "linkMenu.openInAppBrowser"),
+          testId: "link-context-menu-open-in-app",
+        });
+      }
+      if (options?.showNewTab !== false) {
+        items.push({
+          id: "open-in-new-tab",
+          label: t(locale, "linkMenu.openInNewTab"),
+          testId: "link-context-menu-open-in-new-tab",
+        });
+      }
+    } else if (target.localSubtype === "markdown" && options?.canOpenMarkdownViewer) {
+      items.push({
+        id: "open-in-markdown-viewer",
+        label: t(locale, "linkMenu.openInMarkdownViewer"),
+        testId: "link-context-menu-open-markdown",
+      });
+    } else if (target.localSubtype === "code" && options?.canOpenCodeViewer) {
+      items.push({
+        id: "open-in-code-viewer",
+        label: t(locale, "linkMenu.openInCodeViewer"),
+        testId: "link-context-menu-open-code",
+      });
+    }
+
+    items.push(
+      {
+        id: "open-in-default-app",
+        label: t(locale, "linkMenu.openInDefaultApp"),
+        testId: "link-context-menu-open-default-app",
+        separatorBefore: items.length > 0,
+      },
+      {
+        id: "reveal-in-finder",
+        label: resolveLinkRevealInFolderLabel(locale, options?.platform),
+        testId: "link-context-menu-reveal-in-finder",
+      },
+      {
+        id: "copy-path",
+        label: t(locale, "linkMenu.copyPath"),
+        testId: "link-context-menu-copy-path",
+        separatorBefore: true,
+      },
+    );
+    return items;
+  }
+
+  const items: LinkContextMenuItemDescriptor[] = [];
+  if (options?.showOpenInApp !== false) {
+    items.push({
       id: "open-in-app",
       label: t(locale, "linkMenu.openInAppBrowser"),
       testId: "link-context-menu-open-in-app",
-    },
-  ];
+    });
+  }
   if (options?.showNewTab !== false) {
     items.push({
       id: "open-in-new-tab",
@@ -281,38 +678,73 @@ export function getActiveNativeBrowserSafeRightBound(clickX: number): number | n
 }
 
 const LinkContextMenuContext = createContext<LinkContextMenuContextValue | null>(null);
+let activeGlobalLinkContextMenu: LinkContextMenuContextValue | null = null;
 
 export function useLinkContextMenu(): LinkContextMenuContextValue | null {
   return useContext(LinkContextMenuContext);
 }
 
+export function getGlobalLinkContextMenu(): LinkContextMenuContextValue | null {
+  return activeGlobalLinkContextMenu;
+}
+
 export interface LinkContextMenuPopupProps {
   url: string;
+  target?: ResolvedLinkContextMenuTarget;
   x: number;
   y: number;
   locale?: UiLocale;
+  platform?: string;
+  showOpenInApp?: boolean;
   showNewTab?: boolean;
+  canOpenMarkdownViewer?: boolean;
+  canOpenCodeViewer?: boolean;
   onSelectAction: (action: LinkContextMenuActionId) => void;
   onClose: () => void;
 }
 
 const DEFAULT_MENU_WIDTH = 256;
-const DEFAULT_MENU_HEIGHT = 188;
+const DEFAULT_MENU_HEIGHT = 216;
 
 export const LinkContextMenuPopup: React.FC<LinkContextMenuPopupProps> = ({
   url,
+  target,
   x,
   y,
   locale = "ja",
+  platform,
+  showOpenInApp = true,
   showNewTab = true,
+  canOpenMarkdownViewer = false,
+  canOpenCodeViewer = false,
   onSelectAction,
   onClose,
 }) => {
   const menuRef = useRef<HTMLDivElement>(null);
   const itemRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const effectiveTarget = useMemo<ResolvedLinkContextMenuTarget>(
+    () => target ?? resolveLinkContextMenuTarget(url) ?? { kind: "web", url, displayHeader: url },
+    [target, url],
+  );
   const items = useMemo(
-    () => buildLinkContextMenuItems(locale, { showNewTab }),
-    [locale, showNewTab],
+    () =>
+      buildLinkContextMenuItems(locale, {
+        target: effectiveTarget,
+        showOpenInApp,
+        showNewTab,
+        canOpenMarkdownViewer,
+        canOpenCodeViewer,
+        platform,
+      }),
+    [
+      locale,
+      effectiveTarget,
+      showOpenInApp,
+      showNewTab,
+      canOpenMarkdownViewer,
+      canOpenCodeViewer,
+      platform,
+    ],
   );
 
   const [position, setPosition] = useState<{ left: number; top: number }>(() => {
@@ -345,7 +777,7 @@ export const LinkContextMenuPopup: React.FC<LinkContextMenuPopupProps> = ({
         safeRightBound: getActiveNativeBrowserSafeRightBound(x),
       }),
     );
-  }, [x, y, url, locale, showNewTab]);
+  }, [x, y, url, effectiveTarget, locale, showOpenInApp, showNewTab, items.length]);
 
   useEffect(() => {
     if (typeof window === "undefined") return;
@@ -405,9 +837,17 @@ export const LinkContextMenuPopup: React.FC<LinkContextMenuPopupProps> = ({
         return <PanelRight className="w-3.5 h-3.5 text-indigo-500 dark:text-indigo-400 shrink-0" />;
       case "open-in-new-tab":
         return <SquarePlus className="w-3.5 h-3.5 text-indigo-500 dark:text-indigo-400 shrink-0" />;
+      case "open-in-markdown-viewer":
+        return <FileText className="w-3.5 h-3.5 text-emerald-500 dark:text-emerald-400 shrink-0" />;
+      case "open-in-code-viewer":
+        return <FileCode2 className="w-3.5 h-3.5 text-sky-500 dark:text-sky-400 shrink-0" />;
       case "open-external":
+      case "open-in-default-app":
         return <ExternalLink className="w-3.5 h-3.5 text-zinc-500 dark:text-zinc-400 shrink-0" />;
+      case "reveal-in-finder":
+        return <FolderOpen className="w-3.5 h-3.5 text-zinc-500 dark:text-zinc-400 shrink-0" />;
       case "copy-url":
+      case "copy-path":
         return <Copy className="w-3.5 h-3.5 text-zinc-500 dark:text-zinc-400 shrink-0" />;
     }
   };
@@ -433,20 +873,22 @@ export const LinkContextMenuPopup: React.FC<LinkContextMenuPopupProps> = ({
         aria-label={t(locale, "linkMenu.ariaLabel")}
         data-testid="link-context-menu"
         data-link-url={url}
+        data-link-kind={effectiveTarget.kind}
+        data-link-path={effectiveTarget.kind === "local" ? effectiveTarget.filePath : undefined}
         style={{ left: `${position.left}px`, top: `${position.top}px` }}
         onClick={(e) => e.stopPropagation()}
         onContextMenu={(e) => {
           e.preventDefault();
           e.stopPropagation();
         }}
-        className="fixed z-[81] min-w-[236px] max-w-[300px] rounded-xl bg-white dark:bg-[#191d26] border border-zinc-200/90 dark:border-zinc-700/90 shadow-2xl py-1.5 text-zinc-800 dark:text-zinc-100 select-none"
+        className="fixed z-[81] min-w-[236px] max-w-[316px] rounded-xl bg-white dark:bg-[#191d26] border border-zinc-200/90 dark:border-zinc-700/90 shadow-2xl py-1.5 text-zinc-800 dark:text-zinc-100 select-none"
       >
         <div
           data-testid="link-context-menu-url"
-          title={url}
+          title={effectiveTarget.displayHeader}
           className="px-3 pt-1 pb-1.5 mb-1 border-b border-zinc-200/75 dark:border-zinc-800 text-[10.5px] font-mono text-zinc-400 dark:text-zinc-500 truncate"
         >
-          {url}
+          {effectiveTarget.displayHeader}
         </div>
         {items.map((item, idx) => (
           <React.Fragment key={item.id}>
@@ -479,11 +921,22 @@ export const LinkContextMenuPopup: React.FC<LinkContextMenuPopupProps> = ({
   );
 };
 
+interface LinkToastState {
+  message: string;
+  tone: "success" | "error";
+}
+
 export interface LinkContextMenuProviderProps {
   locale: UiLocale;
   onOpenInAppBrowser: (url: string) => void;
   onOpenInAppBrowserNewTab?: (url: string) => void;
   onOpenExternalUrl: (url: string) => void;
+  onOpenMarkdownFile?: (target: string, baseFilePath?: string) => void;
+  onOpenCodeFile?: (filePath: string) => void;
+  onOpenInDefaultApp?: (
+    filePath: string,
+  ) => Promise<{ ok: boolean; error?: string } | void> | void;
+  onRevealInFinder?: (filePath: string) => void;
   children: React.ReactNode;
 }
 
@@ -492,21 +945,34 @@ export const LinkContextMenuProvider: React.FC<LinkContextMenuProviderProps> = (
   onOpenInAppBrowser,
   onOpenInAppBrowserNewTab,
   onOpenExternalUrl,
+  onOpenMarkdownFile,
+  onOpenCodeFile,
+  onOpenInDefaultApp,
+  onRevealInFinder,
   children,
 }) => {
   const [activeMenu, setActiveMenu] = useState<OpenLinkContextMenuRequest | null>(null);
-  const [copiedToastVisible, setCopiedToastVisible] = useState(false);
+  const [toast, setToast] = useState<LinkToastState | null>(null);
   const toastTimerRef = useRef<number | null>(null);
+  const peerClosersRef = useRef<Set<() => void>>(new Set());
 
   const handlersRef = useRef({
     onOpenInAppBrowser,
     onOpenInAppBrowserNewTab,
     onOpenExternalUrl,
+    onOpenMarkdownFile,
+    onOpenCodeFile,
+    onOpenInDefaultApp,
+    onRevealInFinder,
   });
   handlersRef.current = {
     onOpenInAppBrowser,
     onOpenInAppBrowserNewTab,
     onOpenExternalUrl,
+    onOpenMarkdownFile,
+    onOpenCodeFile,
+    onOpenInDefaultApp,
+    onRevealInFinder,
   };
 
   useEffect(() => {
@@ -521,87 +987,216 @@ export const LinkContextMenuProvider: React.FC<LinkContextMenuProviderProps> = (
     setActiveMenu(null);
   }, []);
 
+  const registerPeerMenuCloser = useCallback((closer: () => void) => {
+    peerClosersRef.current.add(closer);
+    return () => {
+      peerClosersRef.current.delete(closer);
+    };
+  }, []);
+
   const openLinkContextMenu = useCallback((request: OpenLinkContextMenuRequest) => {
+    for (const closePeer of peerClosersRef.current) {
+      closePeer();
+    }
     setActiveMenu(request);
   }, []);
 
-  const showCopiedToast = useCallback(() => {
-    setCopiedToastVisible(true);
+  const showToast = useCallback((message: string, tone: "success" | "error" = "success") => {
+    setToast({ message, tone });
     if (typeof window !== "undefined") {
       if (toastTimerRef.current !== null) {
         window.clearTimeout(toastTimerRef.current);
       }
       toastTimerRef.current = window.setTimeout(() => {
         toastTimerRef.current = null;
-        setCopiedToastVisible(false);
-      }, 1600);
+        setToast(null);
+      }, tone === "error" ? 2400 : 1600);
     }
   }, []);
 
+  const activeTarget = useMemo<ResolvedLinkContextMenuTarget | null>(() => {
+    if (!activeMenu) return null;
+    return (
+      activeMenu.target ??
+      resolveLinkContextMenuTarget(activeMenu.url) ?? {
+        kind: "web",
+        url: activeMenu.url,
+        displayHeader: activeMenu.url,
+      }
+    );
+  }, [activeMenu]);
+
   const handleSelectAction = useCallback(
     (action: LinkContextMenuActionId) => {
-      if (!activeMenu) return;
-      const target = activeMenu;
+      if (!activeMenu || !activeTarget) return;
+      const req = activeMenu;
+      const resolved = activeTarget;
       setActiveMenu(null);
 
+      const browserUrl =
+        resolved.kind === "web" ? resolved.url : (resolved.fileUrl ?? req.url);
+
       if (action === "open-in-app") {
-        const fn = target.onOpenInAppBrowser ?? handlersRef.current.onOpenInAppBrowser;
-        fn(target.url);
-      } else if (action === "open-in-new-tab") {
+        const fn = req.onOpenInAppBrowser ?? handlersRef.current.onOpenInAppBrowser;
+        fn(browserUrl);
+        return;
+      }
+
+      if (action === "open-in-new-tab") {
         const fn =
-          target.onOpenInAppBrowserNewTab ??
+          req.onOpenInAppBrowserNewTab ??
           handlersRef.current.onOpenInAppBrowserNewTab ??
-          target.onOpenInAppBrowser ??
+          req.onOpenInAppBrowser ??
           handlersRef.current.onOpenInAppBrowser;
-        fn(target.url);
-      } else if (action === "open-external") {
-        const fn = target.onOpenExternalUrl ?? handlersRef.current.onOpenExternalUrl;
-        fn(target.url);
-      } else if (action === "copy-url") {
-        void copyTextToClipboard(target.url).then((ok) => {
+        fn(browserUrl);
+        return;
+      }
+
+      if (action === "open-in-markdown-viewer" && resolved.kind === "local") {
+        const fn = req.onOpenMarkdownFile ?? handlersRef.current.onOpenMarkdownFile;
+        fn?.(resolved.rawTarget, resolved.baseFilePath);
+        return;
+      }
+
+      if (action === "open-in-code-viewer" && resolved.kind === "local") {
+        const fn = req.onOpenCodeFile ?? handlersRef.current.onOpenCodeFile;
+        fn?.(resolved.filePath);
+        return;
+      }
+
+      if (action === "open-external") {
+        const fn = req.onOpenExternalUrl ?? handlersRef.current.onOpenExternalUrl;
+        fn(resolved.kind === "web" ? resolved.url : req.url);
+        return;
+      }
+
+      if (action === "open-in-default-app" && resolved.kind === "local") {
+        const customFn = req.onOpenInDefaultApp ?? handlersRef.current.onOpenInDefaultApp;
+        void (async () => {
+          try {
+            if (customFn) {
+              const res = await customFn(resolved.filePath);
+              if (res && typeof res === "object" && "ok" in res && !res.ok) {
+                showToast(res.error || t(locale, "linkMenu.openFailedToast"), "error");
+              }
+              return;
+            }
+            const conductor = typeof window !== "undefined" ? window.conductor : undefined;
+            if (conductor?.openPathInDefaultApp) {
+              const res = await conductor.openPathInDefaultApp(resolved.filePath);
+              if (!res.ok) {
+                showToast(res.error || t(locale, "linkMenu.openFailedToast"), "error");
+              }
+              return;
+            }
+            showToast(t(locale, "linkMenu.openFailedToast"), "error");
+          } catch (err) {
+            showToast(
+              err instanceof Error && err.message
+                ? err.message
+                : t(locale, "linkMenu.openFailedToast"),
+              "error",
+            );
+          }
+        })();
+        return;
+      }
+
+      if (action === "reveal-in-finder" && resolved.kind === "local") {
+        const fn = req.onRevealInFinder ?? handlersRef.current.onRevealInFinder;
+        if (fn) {
+          fn(resolved.filePath);
+        } else if (typeof window !== "undefined" && window.conductor?.openPathInFinder) {
+          void window.conductor.openPathInFinder(resolved.filePath);
+        }
+        return;
+      }
+
+      if (action === "copy-url") {
+        const valueToCopy = resolved.kind === "web" ? resolved.url : req.url;
+        void copyTextToClipboard(valueToCopy).then((ok) => {
           if (ok) {
-            showCopiedToast();
+            showToast(t(locale, "linkMenu.copiedToast"), "success");
+          }
+        });
+        return;
+      }
+
+      if (action === "copy-path" && resolved.kind === "local") {
+        void copyTextToClipboard(resolved.filePath).then((ok) => {
+          if (ok) {
+            showToast(t(locale, "linkMenu.copiedPathToast"), "success");
           }
         });
       }
     },
-    [activeMenu, showCopiedToast],
+    [activeMenu, activeTarget, locale, showToast],
   );
+
+  const activeIsOpen = activeMenu !== null;
+  const activeAnchorX = activeMenu?.x ?? null;
 
   const contextValue = useMemo<LinkContextMenuContextValue>(
     () => ({
       openLinkContextMenu,
       closeLinkContextMenu,
+      isOpen: activeIsOpen,
+      anchorX: activeAnchorX,
+      registerPeerMenuCloser,
     }),
-    [openLinkContextMenu, closeLinkContextMenu],
+    [openLinkContextMenu, closeLinkContextMenu, activeIsOpen, activeAnchorX, registerPeerMenuCloser],
   );
 
-  const showNewTab = Boolean(
-    activeMenu?.onOpenInAppBrowserNewTab || handlersRef.current.onOpenInAppBrowserNewTab,
+  useEffect(() => {
+    activeGlobalLinkContextMenu = contextValue;
+    return () => {
+      if (activeGlobalLinkContextMenu === contextValue) {
+        activeGlobalLinkContextMenu = null;
+      }
+    };
+  }, [contextValue]);
+
+  const showOpenInApp = activeMenu?.showOpenInApp ?? true;
+  const showNewTab =
+    activeMenu?.showNewTab ??
+    Boolean(activeMenu?.onOpenInAppBrowserNewTab || handlersRef.current.onOpenInAppBrowserNewTab);
+  const canOpenMarkdownViewer = Boolean(
+    activeMenu?.onOpenMarkdownFile || handlersRef.current.onOpenMarkdownFile,
+  );
+  const canOpenCodeViewer = Boolean(
+    activeMenu?.onOpenCodeFile || handlersRef.current.onOpenCodeFile,
   );
 
   const overlay = (
     <>
-      {activeMenu && (
+      {activeMenu && activeTarget && (
         <LinkContextMenuPopup
           url={activeMenu.url}
+          target={activeTarget}
           x={activeMenu.x}
           y={activeMenu.y}
           locale={locale}
+          showOpenInApp={showOpenInApp}
           showNewTab={showNewTab}
+          canOpenMarkdownViewer={canOpenMarkdownViewer}
+          canOpenCodeViewer={canOpenCodeViewer}
           onSelectAction={handleSelectAction}
           onClose={closeLinkContextMenu}
         />
       )}
-      {copiedToastVisible && (
+      {toast && (
         <div
           role="status"
           aria-live="polite"
           data-testid="link-context-menu-toast"
           className="fixed bottom-5 left-1/2 -translate-x-1/2 z-[82] pointer-events-none inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-zinc-900/95 dark:bg-zinc-100 text-white dark:text-zinc-900 text-[12px] font-medium shadow-lg border border-zinc-700/60 dark:border-zinc-300/60"
         >
-          <Check className="w-3.5 h-3.5 text-emerald-400 dark:text-emerald-600 shrink-0" />
-          <span>{t(locale, "linkMenu.copiedToast")}</span>
+          {toast.tone === "error" ? (
+            <AlertTriangle className="w-3.5 h-3.5 text-rose-400 dark:text-rose-600 shrink-0" />
+          ) : (
+            <Check className="w-3.5 h-3.5 text-emerald-400 dark:text-emerald-600 shrink-0" />
+          )}
+          <span>{toast.message}</span>
         </div>
       )}
     </>

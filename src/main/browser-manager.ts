@@ -1,17 +1,23 @@
 import crypto from "node:crypto";
-import { BrowserWindow, WebContentsView, shell } from "electron";
+import { BrowserWindow, Menu, WebContentsView, clipboard, shell } from "electron";
 import {
   areBrowserBoundsEqual,
   HIDDEN_BROWSER_BOUNDS,
   normalizeBrowserBounds,
 } from "../shared/browser-bounds.js";
+import { resolveUiLocale } from "../shared/i18n.js";
 import type {
   BrowserBounds,
   BrowserConsoleEntry,
   BrowserNetworkError,
   BrowserTab,
   ChatAttachment,
+  PreferredLanguage,
 } from "../shared/types.js";
+import {
+  buildBrowserViewContextMenuTemplate,
+  extractNormalizedLocalPathFromBrowserUrl,
+} from "./browser-context-menu.js";
 import { getCdpSelectAllModifier } from "./browser-detector.js";
 import { normalizeUrl, shortTitleFromUrl } from "./shell-env.js";
 import type { StateStore } from "./state-store.js";
@@ -138,6 +144,8 @@ export class BrowserManager {
   private readonly store: StateStore;
   private readonly onTabsChanged: (reason?: BrowserTabsChangeReason) => void;
   private readonly onElementPicked: (attachment: ChatAttachment) => void;
+  private readonly resolvePathFallback?: (pathOrUrl: string) => string;
+  private readonly getPreferredLanguage?: () => PreferredLanguage | null | undefined;
 
   private tabs = new Map<string, ManagedTab>();
   private tabOrder: string[] = [];
@@ -153,11 +161,15 @@ export class BrowserManager {
     store: StateStore;
     onTabsChanged: (reason?: BrowserTabsChangeReason) => void;
     onElementPicked: (attachment: ChatAttachment) => void;
+    resolvePathFallback?: (pathOrUrl: string) => string;
+    getPreferredLanguage?: () => PreferredLanguage | null | undefined;
   }) {
     this.win = options.window;
     this.store = options.store;
     this.onTabsChanged = options.onTabsChanged;
     this.onElementPicked = options.onElementPicked;
+    this.resolvePathFallback = options.resolvePathFallback;
+    this.getPreferredLanguage = options.getPreferredLanguage;
   }
 
   public restore(
@@ -430,9 +442,25 @@ export class BrowserManager {
 
   public openExternal(): void {
     const url = this.activeManaged()?.meta.url;
-    if (url) {
-      void shell.openExternal(url);
+    if (!url) return;
+    const localPath = extractNormalizedLocalPathFromBrowserUrl(url, {
+      resolvePathFallback: this.resolvePathFallback,
+    });
+    if (localPath) {
+      void shell.openPath(localPath);
+      return;
     }
+    void shell.openExternal(url);
+  }
+
+  public revealActiveLocalFileInFinder(): boolean {
+    const url = this.activeManaged()?.meta.url;
+    const localPath = extractNormalizedLocalPathFromBrowserUrl(url, {
+      resolvePathFallback: this.resolvePathFallback,
+    });
+    if (!localPath) return false;
+    shell.showItemInFolder(localPath);
+    return true;
   }
 
   public async setElementPicker(enabled: boolean): Promise<void> {
@@ -866,6 +894,62 @@ export class BrowserManager {
     });
     wc.on("did-navigate-in-page", syncMeta);
     wc.on("page-title-updated", syncMeta);
+
+    wc.on("context-menu", (_event, params) => {
+      if (this.win.isDestroyed()) return;
+      const locale = resolveUiLocale(this.getPreferredLanguage?.());
+      const template = buildBrowserViewContextMenuTemplate(
+        {
+          x: params.x,
+          y: params.y,
+          pageURL: params.pageURL || wc.getURL() || managed.meta.url || "",
+          linkURL: params.linkURL,
+          selectionText: params.selectionText,
+          isEditable: params.isEditable,
+          canGoBack: wc.navigationHistory.canGoBack(),
+          canGoForward: wc.navigationHistory.canGoForward(),
+          editFlags: params.editFlags,
+          locale,
+          resolvePathFallback: this.resolvePathFallback,
+        },
+        {
+          onBack: () => {
+            if (wc.navigationHistory.canGoBack()) wc.navigationHistory.goBack();
+          },
+          onForward: () => {
+            if (wc.navigationHistory.canGoForward()) wc.navigationHistory.goForward();
+          },
+          onReload: () => {
+            if (wc.isLoading()) wc.stop();
+            else wc.reload();
+          },
+          onOpenLinkInNewTab: (targetUrl) => {
+            this.createTab(targetUrl, undefined, undefined, true, managed.meta.projectId ?? null);
+          },
+          onOpenExternalUrl: (targetUrl) => {
+            void shell.openExternal(targetUrl);
+          },
+          onOpenPathInDefaultApp: (targetPath) => {
+            void shell.openPath(targetPath);
+          },
+          onRevealInFinder: (targetPath) => {
+            shell.showItemInFolder(targetPath);
+          },
+          onCopyText: (text) => {
+            clipboard.writeText(text);
+          },
+          onCut: () => wc.cut(),
+          onCopy: () => wc.copy(),
+          onPaste: () => wc.paste(),
+          onSelectAll: () => wc.selectAll(),
+          onInspectElement: (x, y) => wc.inspectElement(x, y),
+        },
+      );
+      if (template.length > 0) {
+        const menu = Menu.buildFromTemplate(template);
+        menu.popup({ window: this.win });
+      }
+    });
 
     // Intercept Orca-style picker console message cleanly
     wc.on("console-message", (_event, _level, message) => {

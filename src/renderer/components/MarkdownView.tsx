@@ -37,7 +37,7 @@ import {
   type OpenImageContextMenuRequest,
 } from "./ImageContextMenu.js";
 import {
-  handleExternalLinkContextMenu,
+  handleLinkContextMenu,
   shouldIgnoreLinkContextMenuForSelection,
   useLinkContextMenu,
   type OpenLinkContextMenuRequest,
@@ -1315,7 +1315,7 @@ const StableMarkdownAnchor: React.FC<{ href?: string; children?: React.ReactNode
         }
         const openMenu = handlers.onLinkContextMenu ?? linkMenuCtx?.openLinkContextMenu;
         if (!openMenu) return;
-        handleExternalLinkContextMenu(e, {
+        handleLinkContextMenu(e, {
           href,
           baseFilePath: ctx.baseFilePath,
           linkText: extractNodeText(children),
@@ -1323,6 +1323,7 @@ const StableMarkdownAnchor: React.FC<{ href?: string; children?: React.ReactNode
           onOpenInAppBrowser: handlers.onOpenUrl,
           onOpenInAppBrowserNewTab: handlers.onOpenUrlNewTab,
           onOpenExternalUrl: handlers.onOpenExternalUrl,
+          onOpenMarkdownFile: handlers.onOpenMarkdownFile,
         });
       }}
     >

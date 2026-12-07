@@ -2480,6 +2480,21 @@ export const App: React.FC = () => {
     void window.conductor.openPathInFinder(fp);
   }, []);
 
+  const handleOpenPathInDefaultApp = useCallback(
+    (fp: string) => window.conductor.openPathInDefaultApp?.(fp),
+    [],
+  );
+
+  const handleOpenCodeFileFromLink = useCallback(
+    (fp: string) => {
+      void loadCodeFileIntoTab(fp, {
+        switchToViewer: true,
+        activateTab: true,
+      });
+    },
+    [loadCodeFileIntoTab],
+  );
+
   const handleCheckForUpdates = useCallback(() => {
     void window.conductor.updaterCheckForUpdates?.().then((state) => {
       if (state) setAppUpdate(state);
@@ -2590,6 +2605,17 @@ export const App: React.FC = () => {
       });
     },
     [handleOpenMarkdownFile],
+  );
+
+  const handleInspectorOpenCodeFile = useCallback(
+    (filePath: string) => {
+      void loadCodeFileIntoTab(filePath, {
+        switchToViewer: true,
+        activateTab: true,
+        fallbackProjectId: selectedTaskProjectRef.current?.id ?? null,
+      });
+    },
+    [loadCodeFileIntoTab],
   );
 
   const handleInspectorOpenImage = useCallback(
@@ -2889,6 +2915,10 @@ export const App: React.FC = () => {
       onOpenInAppBrowser={handleOpenRightPaneUrl}
       onOpenInAppBrowserNewTab={handleOpenRightPaneUrlNewTab}
       onOpenExternalUrl={handleOpenExternalUrl}
+      onOpenMarkdownFile={handleOpenMarkdownFile}
+      onOpenCodeFile={handleOpenCodeFileFromLink}
+      onOpenInDefaultApp={handleOpenPathInDefaultApp}
+      onRevealInFinder={handleRevealInFinder}
     >
       <ImageContextMenuProvider locale={uiLocale} onRevealInFinder={handleRevealInFinder}>
       <div
@@ -3087,6 +3117,7 @@ export const App: React.FC = () => {
             onOpenPreviewUrl={handleInspectorOpenPreviewUrl}
             onOpenPreviewUrlNewTab={handleInspectorOpenPreviewUrlNewTab}
             onOpenMarkdownFile={handleInspectorOpenMarkdownFile}
+            onOpenCodeFile={handleInspectorOpenCodeFile}
             onOpenImage={handleInspectorOpenImage}
             onMentionInChat={handleInspectorMentionInChat}
             onStopWorker={handleInspectorStopWorker}

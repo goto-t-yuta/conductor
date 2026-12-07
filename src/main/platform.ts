@@ -721,14 +721,37 @@ export function normalizePathForOsShell(
   homeDir: string = os.homedir(),
 ): string {
   const trimmed = targetPath.trim();
-  if (!trimmed) return "";
+  if (!trimmed || trimmed.includes("\0")) return "";
   const fromFileUrl = /^file:\/\//i.test(trimmed)
     ? (parseFileUrlToLocalPath(trimmed, platform)?.filePath ?? trimmed)
-    : trimmed;
+    : trimmed.split(/[?#]/)[0] ?? trimmed;
   const cleaned = stripLeadingSlashBeforeWindowsDrive(fromFileUrl, platform);
   const expanded = expandHomePath(cleaned, homeDir, platform);
   if (!expanded) return "";
   return platform === "win32" ? path.win32.normalize(expanded) : path.posix.normalize(expanded);
+}
+
+/**
+ * Strips a trailing `:line` or `:line:column` suffix (e.g. `/repo/src/App.tsx:42:10`
+ * -> `/repo/src/App.tsx`) unless a literal file with that exact suffix exists on disk,
+ * while preserving Windows drive roots (`C:` / `C:\`).
+ */
+export function resolveExistingPathWithLineSuffixFallback(
+  normalizedPath: string,
+  options?: {
+    existsSyncImpl?: (candidate: string) => boolean;
+  },
+): string {
+  if (!normalizedPath) return "";
+  const exists = options?.existsSyncImpl ?? fs.existsSync;
+  if (exists(normalizedPath)) {
+    return normalizedPath;
+  }
+  const lineColMatch = /^(.+?[^:\\/]):\d+(?::\d+)?$/.exec(normalizedPath);
+  if (lineColMatch?.[1] && !/^[a-zA-Z]$/.test(lineColMatch[1])) {
+    return lineColMatch[1];
+  }
+  return normalizedPath;
 }
 
 /**

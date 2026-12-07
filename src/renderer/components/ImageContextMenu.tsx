@@ -591,6 +591,10 @@ export const ImageContextMenuProvider: React.FC<ImageContextMenuProviderProps> =
     setActiveMenu(null);
   }, []);
 
+  useEffect(() => {
+    return linkMenuCtx?.registerPeerMenuCloser?.(closeImageContextMenu);
+  }, [linkMenuCtx, closeImageContextMenu]);
+
   const openImageContextMenu = useCallback((request: OpenImageContextMenuRequest) => {
     const target = normalizeImageContextMenuTarget(request);
     if (!target.hasImageSource) return;

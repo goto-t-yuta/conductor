@@ -4,6 +4,7 @@ import type { WorkerProgressEntry } from "../../../shared/types.js";
 import { t, type UiLocale } from "../../../shared/i18n.js";
 import type { MarkdownImageCache } from "../../lib/markdown-image-cache.js";
 import type { MarkdownVideoCache } from "../../lib/markdown-video-cache.js";
+import type { OpenLinkContextMenuRequest } from "../LinkContextMenu.js";
 import { MarkdownView, type MarkdownOpenedImage } from "../MarkdownView.js";
 
 export const INITIAL_VISIBLE_PROGRESS_LOG_ITEMS = 15;
@@ -29,6 +30,7 @@ interface ProgressLogItemProps {
   videoCache?: MarkdownVideoCache;
   onOpenUrl: (url: string) => void;
   onOpenUrlNewTab: (url: string) => void;
+  onLinkContextMenu?: (request: OpenLinkContextMenuRequest) => void;
   onOpenMarkdownFile?: (target: string, baseFilePath?: string) => void;
   onOpenImage?: (image: MarkdownOpenedImage) => void;
 }
@@ -43,6 +45,7 @@ const ProgressLogItem: React.FC<ProgressLogItemProps> = React.memo(function Prog
   videoCache,
   onOpenUrl,
   onOpenUrlNewTab,
+  onLinkContextMenu,
   onOpenMarkdownFile,
   onOpenImage,
 }) {
@@ -67,6 +70,7 @@ const ProgressLogItem: React.FC<ProgressLogItemProps> = React.memo(function Prog
         videoCache={videoCache}
         onOpenUrl={onOpenUrl}
         onOpenUrlNewTab={onOpenUrlNewTab}
+        onLinkContextMenu={onLinkContextMenu}
         onOpenMarkdownFile={onOpenMarkdownFile}
         onOpenImage={onOpenImage}
       />
@@ -89,6 +93,7 @@ export interface InspectorOutputSectionProps {
   videoCache?: MarkdownVideoCache;
   onOpenUrl: (url: string) => void;
   onOpenUrlNewTab: (url: string) => void;
+  onLinkContextMenu?: (request: OpenLinkContextMenuRequest) => void;
   onOpenMarkdownFile?: (target: string, baseFilePath?: string) => void;
   onOpenImage?: (image: MarkdownOpenedImage) => void;
 }
@@ -109,6 +114,7 @@ export const InspectorOutputSection: React.FC<InspectorOutputSectionProps> = Rea
     videoCache,
     onOpenUrl,
     onOpenUrlNewTab,
+    onLinkContextMenu,
     onOpenMarkdownFile,
     onOpenImage,
   }) {
@@ -220,6 +226,7 @@ export const InspectorOutputSection: React.FC<InspectorOutputSectionProps> = Rea
                     videoCache={videoCache}
                     onOpenUrl={onOpenUrl}
                     onOpenUrlNewTab={onOpenUrlNewTab}
+                    onLinkContextMenu={onLinkContextMenu}
                     onOpenMarkdownFile={onOpenMarkdownFile}
                     onOpenImage={onOpenImage}
                   />
@@ -244,6 +251,7 @@ export const InspectorOutputSection: React.FC<InspectorOutputSectionProps> = Rea
                   videoCache={videoCache}
                   onOpenUrl={onOpenUrl}
                   onOpenUrlNewTab={onOpenUrlNewTab}
+                  onLinkContextMenu={onLinkContextMenu}
                   onOpenMarkdownFile={onOpenMarkdownFile}
                   onOpenImage={onOpenImage}
                 />
@@ -276,6 +284,7 @@ export const InspectorOutputSection: React.FC<InspectorOutputSectionProps> = Rea
                 videoCache={videoCache}
                 onOpenUrl={onOpenUrl}
                 onOpenUrlNewTab={onOpenUrlNewTab}
+                onLinkContextMenu={onLinkContextMenu}
                 onOpenMarkdownFile={onOpenMarkdownFile}
                 onOpenImage={onOpenImage}
               />
@@ -339,6 +348,7 @@ export const InspectorOutputSection: React.FC<InspectorOutputSectionProps> = Rea
                     videoCache={videoCache}
                     onOpenUrl={onOpenUrl}
                     onOpenUrlNewTab={onOpenUrlNewTab}
+                    onLinkContextMenu={onLinkContextMenu}
                     onOpenMarkdownFile={onOpenMarkdownFile}
                     onOpenImage={onOpenImage}
                   />

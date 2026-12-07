@@ -22,7 +22,7 @@ import type { MarkdownImageCache } from "../lib/markdown-image-cache.js";
 import type { MarkdownVideoCache } from "../lib/markdown-video-cache.js";
 import { buildTaskMarkdownBasePath } from "../lib/task-event.js";
 import {
-  handleExternalLinkContextMenu,
+  handleLinkContextMenu,
   useLinkContextMenu,
   type OpenLinkContextMenuRequest,
 } from "./LinkContextMenu.js";
@@ -99,6 +99,7 @@ export interface TaskInspectorModalProps {
   onOpenPreviewUrl: (url: string) => void;
   onOpenPreviewUrlNewTab?: (url: string) => void;
   onOpenMarkdownFile?: (target: string, baseFilePath?: string) => void;
+  onOpenCodeFile?: (filePath: string) => void;
   onOpenImage?: (image: MarkdownOpenedImage) => void;
   onMentionInChat: () => void;
   onStopWorker: () => void;
@@ -127,6 +128,7 @@ export const TaskInspectorModal: React.FC<TaskInspectorModalProps> = React.memo(
     onOpenPreviewUrl,
     onOpenPreviewUrlNewTab,
     onOpenMarkdownFile,
+    onOpenCodeFile,
     onOpenImage,
     onMentionInChat,
     onStopWorker,
@@ -447,32 +449,6 @@ export const TaskInspectorModal: React.FC<TaskInspectorModalProps> = React.memo(
       [onOpenPreviewUrlNewTab, onOpenPreviewUrl, onClose],
     );
 
-    const handleInspectorUrlButtonContextMenu = useCallback(
-      (e: React.MouseEvent<HTMLElement>, url: string) => {
-        if (!linkMenuCtx) return;
-        handleExternalLinkContextMenu(e, {
-          href: url,
-          onLinkContextMenu: linkMenuCtx.openLinkContextMenu,
-          onOpenInAppBrowser: handleOpenLatestOutputUrl,
-          onOpenInAppBrowserNewTab: handleOpenLatestOutputUrlNewTab,
-        });
-      },
-      [linkMenuCtx, handleOpenLatestOutputUrl, handleOpenLatestOutputUrlNewTab],
-    );
-
-    const handleUserActionLinkContextMenu = useMemo(
-      () =>
-        linkMenuCtx
-          ? (req: OpenLinkContextMenuRequest) =>
-              linkMenuCtx.openLinkContextMenu({
-                ...req,
-                onOpenInAppBrowser: handleOpenLatestOutputUrl,
-                onOpenInAppBrowserNewTab: handleOpenLatestOutputUrlNewTab,
-              })
-          : undefined,
-      [linkMenuCtx, handleOpenLatestOutputUrl, handleOpenLatestOutputUrlNewTab],
-    );
-
     const handleOpenLatestOutputMarkdownFile = useMemo(
       () =>
         onOpenMarkdownFile
@@ -482,6 +458,59 @@ export const TaskInspectorModal: React.FC<TaskInspectorModalProps> = React.memo(
             }
           : undefined,
       [onOpenMarkdownFile, onClose],
+    );
+
+    const handleOpenLatestOutputCodeFile = useMemo(
+      () =>
+        onOpenCodeFile
+          ? (filePath: string) => {
+              onOpenCodeFile(filePath);
+              onClose();
+            }
+          : undefined,
+      [onOpenCodeFile, onClose],
+    );
+
+    const handleInspectorUrlButtonContextMenu = useCallback(
+      (e: React.MouseEvent<HTMLElement>, url: string) => {
+        if (!linkMenuCtx) return;
+        handleLinkContextMenu(e, {
+          href: url,
+          onLinkContextMenu: linkMenuCtx.openLinkContextMenu,
+          onOpenInAppBrowser: handleOpenLatestOutputUrl,
+          onOpenInAppBrowserNewTab: handleOpenLatestOutputUrlNewTab,
+          onOpenMarkdownFile: handleOpenLatestOutputMarkdownFile,
+          onOpenCodeFile: handleOpenLatestOutputCodeFile,
+        });
+      },
+      [
+        linkMenuCtx,
+        handleOpenLatestOutputUrl,
+        handleOpenLatestOutputUrlNewTab,
+        handleOpenLatestOutputMarkdownFile,
+        handleOpenLatestOutputCodeFile,
+      ],
+    );
+
+    const handleInspectorMarkdownLinkContextMenu = useMemo(
+      () =>
+        linkMenuCtx
+          ? (req: OpenLinkContextMenuRequest) =>
+              linkMenuCtx.openLinkContextMenu({
+                ...req,
+                onOpenInAppBrowser: handleOpenLatestOutputUrl,
+                onOpenInAppBrowserNewTab: handleOpenLatestOutputUrlNewTab,
+                onOpenMarkdownFile: handleOpenLatestOutputMarkdownFile,
+                onOpenCodeFile: handleOpenLatestOutputCodeFile,
+              })
+          : undefined,
+      [
+        linkMenuCtx,
+        handleOpenLatestOutputUrl,
+        handleOpenLatestOutputUrlNewTab,
+        handleOpenLatestOutputMarkdownFile,
+        handleOpenLatestOutputCodeFile,
+      ],
     );
 
     const handleMentionAndClose = useCallback(() => {
@@ -564,10 +593,10 @@ export const TaskInspectorModal: React.FC<TaskInspectorModalProps> = React.memo(
                 locale={locale}
                 baseFilePath={taskMarkdownBasePath}
                 onReplyInChat={handleMentionAndClose}
-                onOpenPreviewUrl={onOpenPreviewUrl}
+                onOpenPreviewUrl={handleOpenLatestOutputUrl}
                 onOpenUrlNewTab={handleOpenLatestOutputUrlNewTab}
-                onLinkContextMenu={handleUserActionLinkContextMenu}
-                onOpenMarkdownFile={onOpenMarkdownFile}
+                onLinkContextMenu={handleInspectorMarkdownLinkContextMenu}
+                onOpenMarkdownFile={handleOpenLatestOutputMarkdownFile}
                 onOpenImage={onOpenImage}
                 imageCache={imageCache}
                 videoCache={videoCache}
@@ -675,6 +704,7 @@ export const TaskInspectorModal: React.FC<TaskInspectorModalProps> = React.memo(
               videoCache={videoCache}
               onOpenUrl={handleOpenLatestOutputUrl}
               onOpenUrlNewTab={handleOpenLatestOutputUrlNewTab}
+              onLinkContextMenu={handleInspectorMarkdownLinkContextMenu}
               onOpenMarkdownFile={handleOpenLatestOutputMarkdownFile}
               onOpenImage={onOpenImage}
             />

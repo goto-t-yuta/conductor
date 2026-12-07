@@ -1,3 +1,4 @@
+import fs from "node:fs";
 import { dialog, shell, type BrowserWindow } from "electron";
 import type {
   AgentProvider,
@@ -8,7 +9,10 @@ import type {
   UsageBudgetSettings,
 } from "../../shared/types.js";
 import type { ConductorController } from "../conductor-controller.js";
-import { normalizePathForOsShell } from "../platform.js";
+import {
+  normalizePathForOsShell,
+  resolveExistingPathWithLineSuffixFallback,
+} from "../platform.js";
 import type { IpcMainHandleLike } from "../project-files.js";
 
 export interface ConductorCoreIpcContext {
@@ -91,10 +95,37 @@ export function registerConductorCoreIpcHandlers(
     getController()?.removeProject(projectId),
   );
   ipcMain.handle("conductor:openPathInFinder", (_e, targetPath: string) => {
+    if (typeof targetPath !== "string") return;
     const resolvedTarget = resolveFallbackFilePathOrUrl(targetPath);
-    const normalized = normalizePathForOsShell(resolvedTarget);
+    const normalized = resolveExistingPathWithLineSuffixFallback(
+      normalizePathForOsShell(resolvedTarget),
+    );
     if (normalized) {
       shell.showItemInFolder(normalized);
+    }
+  });
+  ipcMain.handle("conductor:openPathInDefaultApp", async (_e, targetPath: string) => {
+    if (typeof targetPath !== "string" || !targetPath.trim()) {
+      return { ok: false, error: "File path is empty" };
+    }
+    const resolvedTarget = resolveFallbackFilePathOrUrl(targetPath);
+    const normalized = resolveExistingPathWithLineSuffixFallback(
+      normalizePathForOsShell(resolvedTarget),
+    );
+    if (!normalized) {
+      return { ok: false, error: "Invalid file path" };
+    }
+    if (!fs.existsSync(normalized)) {
+      return { ok: false, error: `File not found: ${normalized}` };
+    }
+    try {
+      const errMsg = await shell.openPath(normalized);
+      if (errMsg && errMsg.trim()) {
+        return { ok: false, error: errMsg.trim() };
+      }
+      return { ok: true };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : String(err) };
     }
   });
 
