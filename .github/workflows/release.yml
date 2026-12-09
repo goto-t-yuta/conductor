@@ -77,8 +77,19 @@ jobs:
           }
 
           if [ -n "${RAW_CSC_LINK}" ]; then
-            write_env CSC_LINK "${RAW_CSC_LINK}"
+            TRIMMED_CSC_LINK="$(printf '%s' "${RAW_CSC_LINK}" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
+            case "${TRIMMED_CSC_LINK}" in
+              https://*|data:*|/*|./*|../*)
+                NORMALIZED_CSC_LINK="${TRIMMED_CSC_LINK}"
+                ;;
+              *)
+                CLEAN_B64="$(printf '%s' "${TRIMMED_CSC_LINK}" | tr -d '\r\n ')"
+                NORMALIZED_CSC_LINK="data:application/x-pkcs12;base64,${CLEAN_B64}"
+                ;;
+            esac
+            write_env CSC_LINK "${NORMALIZED_CSC_LINK}"
             echo "CSC_IDENTITY_AUTO_DISCOVERY=true" >> "$GITHUB_ENV"
+            echo "CONDUCTOR_REQUIRE_CERT_SIGNING=true" >> "$GITHUB_ENV"
           else
             echo "CSC_IDENTITY_AUTO_DISCOVERY=false" >> "$GITHUB_ENV"
           fi
@@ -94,6 +105,44 @@ jobs:
 
       - name: Build and package (${{ matrix.platform }})
         run: pnpm run ${{ matrix.package_script }}
+
+      - name: Verify macOS app bundle signature and Bundle ID
+        if: matrix.platform == 'macos'
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          MAC_APPS=(release/mac*/Conductor.app)
+          if [ "${#MAC_APPS[@]}" -eq 0 ]; then
+            echo "ERROR: No packaged Conductor.app bundles found under release/mac*/" >&2
+            exit 1
+          fi
+          for app in "${MAC_APPS[@]}"; do
+            echo "=== Verifying ${app} ==="
+            SIGN_INFO="$(codesign -dv --verbose=4 "${app}" 2>&1)"
+            echo "${SIGN_INFO}"
+            if ! printf '%s\n' "${SIGN_INFO}" | grep -Fxq "Identifier=com.conductor.app"; then
+              echo "ERROR: ${app} does not have Identifier=com.conductor.app!" >&2
+              exit 1
+            fi
+            if printf '%s\n' "${SIGN_INFO}" | grep -Fxq "Info.plist=not bound"; then
+              echo "ERROR: ${app} has unbound Info.plist!" >&2
+              exit 1
+            fi
+            REQ_INFO="$(codesign -d -r- "${app}" 2>&1)"
+            echo "${REQ_INFO}"
+            if [ "${CONDUCTOR_REQUIRE_CERT_SIGNING:-false}" = "true" ]; then
+              if printf '%s\n' "${SIGN_INFO}" | grep -Fxq "Signature=adhoc"; then
+                echo "ERROR: CSC_LINK was configured, but ${app} was only ad-hoc signed!" >&2
+                exit 1
+              fi
+              if printf '%s\n' "${REQ_INFO}" | grep -q 'cdhash H"'; then
+                echo "ERROR: Designated requirement for ${app} still depends on cdhash!" >&2
+                exit 1
+              fi
+            fi
+            codesign --verify --deep --strict --verbose=2 "${app}"
+          done
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4
@@ -274,7 +323,7 @@ jobs:
           TAG: ${{ steps.meta.outputs.tag }}
         run: |
           set -euo pipefail
-          MACOS_INSTALL_NOTE='> **macOS (unsigned build)**: After dragging `Conductor.app` to `/Applications`, if Gatekeeper says *"Conductor is damaged"*, run `xattr -cr /Applications/Conductor.app` in Terminal and reopen the app.'
+          MACOS_INSTALL_NOTE='> **macOS (non-notarized build)**: After dragging `Conductor.app` to `/Applications`, if Gatekeeper says *"Conductor is damaged"* or blocks first launch, run `xattr -cr /Applications/Conductor.app` (or `xattr -dr com.apple.quarantine /Applications/Conductor.app`) in Terminal and reopen the app.'
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" artifacts/* --clobber
           else

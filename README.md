@@ -104,10 +104,10 @@ Download installers directly from the **[Conductor Product Page](https://goto-t-
 
 > **Note**: Unless code-signing secrets (`CSC_LINK` / `WIN_CSC_LINK`) are configured in repository settings, desktop CI releases are unsigned and macOS Gatekeeper or Windows SmartScreen may prompt for confirmation on first launch. The Android APK is built with debug signing so it can be sideloaded directly onto Android devices without a release keystore.
 
-### Installing on macOS (Unsigned Builds)
+### Installing on macOS (Non-Notarized Builds)
 
 1. Download the `.dmg` for your Mac (`arm64` Apple Silicon or `x64` Intel) from [GitHub Releases](https://github.com/goto-t-yuta/conductor/releases) and drag `Conductor.app` into `/Applications`.
-2. Because CI builds are currently unsigned, macOS Gatekeeper may report **"Conductor is damaged and can't be opened"** on first launch. Clear the quarantine extended attribute in Terminal:
+2. Unless notarized with an Apple Developer ID certificate, macOS Gatekeeper may report **"Conductor is damaged and can't be opened"** on first launch. Clear the quarantine extended attribute in Terminal:
 
 ```bash
 xattr -cr /Applications/Conductor.app
@@ -116,6 +116,27 @@ xattr -cr /Applications/Conductor.app
 *(Alternatively, run `xattr -dr com.apple.quarantine /Applications/Conductor.app` to remove only the quarantine flag.)*
 
 3. Open **Conductor** normally from `/Applications` or Spotlight.
+
+### Persistent macOS Code Signing (Preserving TCC Permissions Across Updates)
+
+macOS ties TCC privacy grants (`Documents` folder, Full Disk Access, Microphone, etc.) to the app's Bundle ID (`com.conductor.app`) and its code signature **Designated Requirement**. To prevent macOS from resetting permissions on every local rebuild or self-update, generate a persistent self-signed code signing certificate (`Conductor Local Signing`) once and reuse it locally and in GitHub Actions:
+
+```bash
+# 1. Create ~/.config/conductor/signing/conductor-local-signing.{p12,pass,crt}
+#    and import into ~/Library/Keychains/login.keychain-db (idempotent; never overwrites an existing cert)
+pnpm signing:setup
+
+# 2. (Optional) Mark the certificate as Always Trust for Code Signing in Keychain Access
+#    (triggers a macOS Touch ID / login password prompt)
+pnpm signing:trust
+
+# 3. Print safe 'gh secret set' commands so GitHub Actions (CSC_LINK / CSC_KEY_PASSWORD)
+#    signs CI releases with the exact same certificate
+pnpm signing:github-secrets
+
+# 4. Inspect current local certificate & /Applications/Conductor.app signature state
+pnpm signing:status
+```
 
 ---
 

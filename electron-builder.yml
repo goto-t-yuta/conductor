@@ -29,8 +29,17 @@ mac:
   darkModeSupport: true
   hardenedRuntime: false
   gatekeeperAssess: false
+  identity: "-"
+  sign: ./scripts/mac-sign.mjs
+  entitlements: build/entitlements.mac.plist
+  entitlementsInherit: build/entitlements.mac.plist
+  signIgnore:
+    - "node_modules/node-pty/prebuilds/win32-"
   extendInfo:
     NSMicrophoneUsageDescription: Conductor uses the microphone for voice input.
+    NSDocumentsFolderUsageDescription: Conductor accesses project repositories and Markdown files in your Documents folder.
+    NSDesktopFolderUsageDescription: Conductor accesses project files and attachments on your Desktop when selected.
+    NSDownloadsFolderUsageDescription: Conductor downloads application updates and accesses selected files in Downloads.
   target:
     - target: dmg
       arch:
