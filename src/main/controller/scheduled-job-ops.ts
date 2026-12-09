@@ -16,7 +16,7 @@ import {
   isValidScheduleKind,
   validateCronExpression,
 } from "../../shared/inbox.js";
-import { strongestAgyModel } from "../cli-agent-runner.js";
+import { resolveValidAgyModel, strongestAgyModel } from "../cli-agent-runner.js";
 import type { MCPToolResult } from "../local-mcp-server.js";
 import { appendUrlQueryParam } from "./prompt-helpers.js";
 
@@ -300,13 +300,17 @@ export function resolveScheduledJobExecutionConfig(
   jobScopedMcpUrl: string | null;
 } {
   const chosenProvider: AgentProvider = job.provider ?? options.workerProvider;
-  const effectiveModel =
+  const rawEffectiveModel =
     job.model ??
     (chosenProvider === options.workerProvider
       ? options.workerModel
       : chosenProvider === "agy"
         ? strongestAgyModel(options.providers.agy.models)
         : options.providers[chosenProvider].models[0]?.model ?? null);
+  const effectiveModel =
+    chosenProvider === "agy"
+      ? resolveValidAgyModel(rawEffectiveModel, options.providers.agy.models, "strong")
+      : rawEffectiveModel;
   const effectiveEffort = chosenProvider === options.workerProvider ? options.workerEffort : null;
   const jobScopedMcpUrl =
     options.mcpUrl && options.mcpToken

@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import type { ModelOption } from "../shared/types.js";
 import { normalizeRawTokenUsage, type NormalizedRawUsage } from "../shared/usage.js";
+import { normalizeAgyModelDefaults } from "./cli-agent-runner.js";
 import { prepareSpawnCommand, terminateProcessTree } from "./platform.js";
 import { enrichedEnvironment, resolveAgyExecutable } from "./shell-env.js";
 
@@ -261,10 +262,10 @@ export function parseAgyAvailableModels(rawModels: unknown): ModelOption[] {
       description: asString(item?.description) ?? "",
       supportedEfforts: [],
       defaultEffort: "",
-      isDefault: id === "gemini-3.8-flash-low" || id === "gemini-4-neon-high",
+      isDefault: false,
     });
   }
-  return parsed;
+  return normalizeAgyModelDefaults(parsed);
 }
 
 /**

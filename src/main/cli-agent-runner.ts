@@ -277,62 +277,404 @@ export function defaultClaudeModels(): ModelOption[] {
   ];
 }
 
-export async function listAgyModels(): Promise<ModelOption[]> {
-  const agyBin = resolveAgyExecutable();
-  if (!agyBin) return [];
+export const AGY_MODELS_CACHE_FILENAME = "agy-models-cache.json";
+const AGY_MODELS_DEFAULT_TIMEOUT_MS = 20_000;
+const AGY_MODELS_DEFAULT_RETRIES = 1;
+const AGY_MODELS_DEFAULT_RETRY_DELAY_MS = 600;
+const AGY_MODELS_MEMORY_CACHE_TTL_MS = 5 * 60_000;
+const AGY_MODEL_ID_PATTERN = /^[a-z0-9][a-z0-9._-]*$/i;
+const ANSI_ESCAPE_PATTERN = /\x1b\[[0-9;?]*[ -/]*[@-~]/g;
+
+/**
+ * Retired AGY model IDs that no longer exist on the AGY backend and cause
+ * `Unknown model ID` / `is not recognized as a known model` errors if persisted.
+ */
+export const DEPRECATED_AGY_MODEL_IDS: ReadonlySet<string> = new Set([
+  "gemini-3.8-flash-low",
+  "gemini-3.8-flash-medium",
+  "gemini-3.8-flash-high",
+]);
+
+export type AgyModelsSource =
+  | "live"
+  | "memory-cache"
+  | "disk-cache"
+  | "fallback"
+  | "unavailable";
+
+export interface ListAgyModelsOptions {
+  /** Directory to read/write persistent model cache (`agy-models-cache.json`), e.g. `store.baseDir`. */
+  cacheDir?: string | null;
+  /** Bypass in-memory live cache and force a fresh `agy models` probe. */
+  forceRefresh?: boolean;
+  /** Per-attempt timeout in milliseconds (default: 20_000). */
+  timeoutMs?: number;
+  /** Number of retry attempts after an initial failure (default: 1). */
+  retries?: number;
+  /** Delay in ms before retrying a failed probe (default: 600). */
+  retryDelayMs?: number;
+  /** Optional dependency overrides for deterministic unit testing. */
+  resolveExecutable?: () => string | null;
+  runProbe?: (agyBin: string, timeoutMs: number) => Promise<string>;
+  now?: () => number;
+}
+
+export interface ListAgyModelsResult {
+  models: ModelOption[];
+  source: AgyModelsSource;
+}
+
+interface AgyModelsMemoryCacheEntry {
+  agyBin: string;
+  models: ModelOption[];
+  expiresAt: number;
+}
+
+let agyModelsMemoryCache: AgyModelsMemoryCacheEntry | null = null;
+const agyModelsInFlight = new Map<string, Promise<ModelOption[] | null>>();
+
+export function clearAgyModelsMemoryCache(): void {
+  agyModelsMemoryCache = null;
+  agyModelsInFlight.clear();
+}
+
+export function isAgyUnknownModelError(errorOrMessage: unknown): boolean {
+  const msg =
+    errorOrMessage instanceof Error
+      ? errorOrMessage.message
+      : typeof errorOrMessage === "string"
+        ? errorOrMessage
+        : "";
+  if (!msg) return false;
+  return /unknown model id|not recognized as a known model|invalid model selection|unsupported model/i.test(
+    msg,
+  );
+}
+
+export function normalizeAgyModelDefaults(models: readonly ModelOption[]): ModelOption[] {
+  if (models.length === 0) return [];
+  const defaultId =
+    models.find((m) => m.model === "gemini-4-neon-low")?.model ??
+    models.find((m) => m.model === "gemini-4-neon-high")?.model ??
+    models.find((m) => m.isDefault)?.model ??
+    models[0]!.model;
+  return models.map((m) => ({
+    ...m,
+    isDefault: m.model === defaultId,
+  }));
+}
+
+export function parseAgyModelsOutput(stdout: string): ModelOption[] {
+  if (!stdout) return [];
+  const parsed: ModelOption[] = [];
+  const seen = new Set<string>();
+
+  for (const rawLine of stdout.split(/\r?\n/)) {
+    // If TTY spinner frames were overwritten with `\r`, keep only the final visible segment
+    const afterCr = rawLine.includes("\r") ? (rawLine.split("\r").at(-1) ?? "") : rawLine;
+    const line = afterCr.replace(ANSI_ESCAPE_PATTERN, "").trim();
+    if (!line) continue;
+    if (
+      line.includes("Fetching available models") ||
+      line.startsWith("Fetching") ||
+      line.startsWith("Usage:") ||
+      line.startsWith("Flags:") ||
+      line.startsWith("Available models:") ||
+      /^error:/i.test(line)
+    ) {
+      continue;
+    }
+
+    let id = "";
+    let displayName = "";
+    const tabIdx = line.indexOf("\t");
+    if (tabIdx !== -1) {
+      id = line.slice(0, tabIdx).trim();
+      displayName = line.slice(tabIdx + 1).trim() || id;
+    } else {
+      const spaceMatch = line.match(/^(\S+)(?:\s{2,}(.+))?$/);
+      if (!spaceMatch) continue;
+      id = spaceMatch[1]?.trim() ?? "";
+      displayName = spaceMatch[2]?.trim() || id;
+    }
+
+    if (!id || !AGY_MODEL_ID_PATTERN.test(id) || seen.has(id)) continue;
+    seen.add(id);
+    parsed.push({
+      id,
+      model: id,
+      displayName,
+      description: "",
+      supportedEfforts: [],
+      defaultEffort: "",
+      isDefault: false,
+    });
+  }
+
+  return normalizeAgyModelDefaults(parsed);
+}
+
+export function loadCachedAgyModels(cacheDir: string | null | undefined): ModelOption[] | null {
+  if (!cacheDir) return null;
+  try {
+    const filePath = path.join(cacheDir, AGY_MODELS_CACHE_FILENAME);
+    if (!fs.existsSync(filePath)) return null;
+    const raw = JSON.parse(fs.readFileSync(filePath, "utf8")) as unknown;
+    const rec = asRecord(raw);
+    const list = Array.isArray(rec?.models) ? rec.models : Array.isArray(raw) ? raw : null;
+    if (!list) return null;
+
+    const valid: ModelOption[] = [];
+    const seen = new Set<string>();
+    for (const entry of list) {
+      const item = asRecord(entry);
+      const modelId = (asString(item?.model) ?? asString(item?.id))?.trim() ?? "";
+      if (
+        !modelId ||
+        !AGY_MODEL_ID_PATTERN.test(modelId) ||
+        DEPRECATED_AGY_MODEL_IDS.has(modelId) ||
+        seen.has(modelId)
+      ) {
+        continue;
+      }
+      seen.add(modelId);
+      valid.push({
+        id: asString(item?.id)?.trim() || modelId,
+        model: modelId,
+        displayName: asString(item?.displayName)?.trim() || modelId,
+        description: asString(item?.description) ?? "",
+        supportedEfforts: Array.isArray(item?.supportedEfforts)
+          ? item.supportedEfforts.filter((e): e is string => typeof e === "string")
+          : [],
+        defaultEffort: asString(item?.defaultEffort) ?? "",
+        isDefault: Boolean(item?.isDefault),
+      });
+    }
+    return valid.length > 0 ? normalizeAgyModelDefaults(valid) : null;
+  } catch {
+    return null;
+  }
+}
+
+export function saveCachedAgyModels(
+  cacheDir: string | null | undefined,
+  models: readonly ModelOption[],
+): void {
+  if (!cacheDir || models.length === 0) return;
+  const sanitized = models.filter(
+    (m) =>
+      typeof m.model === "string" &&
+      AGY_MODEL_ID_PATTERN.test(m.model.trim()) &&
+      !DEPRECATED_AGY_MODEL_IDS.has(m.model.trim()),
+  );
+  if (sanitized.length === 0) return;
+  const normalized = normalizeAgyModelDefaults(sanitized);
+  const filePath = path.join(cacheDir, AGY_MODELS_CACHE_FILENAME);
+  const tmpPath = `${filePath}.tmp-${process.pid}-${Date.now()}`;
+  const payload = JSON.stringify(
+    {
+      version: 1,
+      updatedAt: new Date().toISOString(),
+      models: normalized,
+    },
+    null,
+    2,
+  );
+  try {
+    fs.mkdirSync(cacheDir, { recursive: true });
+    fs.writeFileSync(tmpPath, payload, "utf8");
+    try {
+      fs.renameSync(tmpPath, filePath);
+    } catch {
+      fs.writeFileSync(filePath, payload, "utf8");
+      try {
+        fs.unlinkSync(tmpPath);
+      } catch {
+        // ignore temp cleanup failure
+      }
+    }
+  } catch {
+    // Non-fatal if cache directory is read-only or ephemeral
+    try {
+      if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+    } catch {
+      // ignore
+    }
+  }
+}
+
+function defaultRunAgyModelsProbe(agyBin: string, timeoutMs: number): Promise<string> {
   const env = enrichedEnvironment();
   const prepared = prepareSpawnCommand(agyBin, ["models"], { env });
   const effectiveEnv = prepared.envPatch ? { ...env, ...prepared.envPatch } : env;
-  return new Promise((resolve) => {
+  return new Promise((resolve, reject) => {
     execFile(
       prepared.command,
       prepared.args,
       {
         encoding: "utf8",
-        timeout: 10_000,
+        timeout: timeoutMs,
+        maxBuffer: 2 * 1024 * 1024,
         env: effectiveEnv,
         shell: prepared.shell,
         windowsHide: prepared.windowsHide,
       },
       (err, stdout) => {
-        if (err || !stdout) {
-          resolve(fallbackAgyModels());
+        if (err) {
+          // Even on non-zero exit or signal, check if full valid model table was already printed
+          const salvaged = stdout ? parseAgyModelsOutput(stdout) : [];
+          if (salvaged.length > 0) {
+            resolve(stdout);
+            return;
+          }
+          reject(err);
           return;
         }
-        const parsed: ModelOption[] = [];
-        for (const rawLine of stdout.split(/\r?\n/)) {
-          const line = rawLine.trim();
-          if (!line || line.startsWith("Fetching")) continue;
-          const parts = line.split("\t");
-          const id = parts[0]?.trim();
-          const displayName = (parts[1] ?? id)?.trim();
-          if (!id) continue;
-          parsed.push({
-            id,
-            model: id,
-            displayName,
-            description: "",
-            supportedEfforts: [],
-            defaultEffort: "",
-            isDefault: id === "gemini-3.8-flash-low" || id === "gemini-4-neon-high",
-          });
-        }
-        resolve(parsed.length > 0 ? parsed : fallbackAgyModels());
+        resolve(stdout ?? "");
       },
     );
   });
 }
 
-function fallbackAgyModels(): ModelOption[] {
+async function probeLiveAgyModelsWithRetry(
+  agyBin: string,
+  options: {
+    timeoutMs: number;
+    retries: number;
+    retryDelayMs: number;
+    runProbe: (agyBin: string, timeoutMs: number) => Promise<string>;
+  },
+): Promise<ModelOption[] | null> {
+  const totalAttempts = Math.max(1, 1 + Math.max(0, options.retries));
+  for (let attempt = 0; attempt < totalAttempts; attempt += 1) {
+    try {
+      const stdout = await options.runProbe(agyBin, options.timeoutMs);
+      const parsed = parseAgyModelsOutput(stdout);
+      if (parsed.length > 0) {
+        return parsed;
+      }
+    } catch {
+      // retry below if attempts remain
+    }
+    if (attempt + 1 < totalAttempts && options.retryDelayMs > 0) {
+      await new Promise((r) => setTimeout(r, options.retryDelayMs));
+    }
+  }
+  return null;
+}
+
+export async function listAgyModelsWithMeta(
+  options: ListAgyModelsOptions = {},
+): Promise<ListAgyModelsResult> {
+  const resolveBin = options.resolveExecutable ?? resolveAgyExecutable;
+  const agyBin = resolveBin();
+  if (!agyBin) {
+    return { models: [], source: "unavailable" };
+  }
+
+  const hasCustomProbe = Boolean(options.runProbe || options.resolveExecutable);
+  const nowFn = options.now ?? Date.now;
+  const now = nowFn();
+
+  if (
+    !hasCustomProbe &&
+    !options.forceRefresh &&
+    agyModelsMemoryCache &&
+    agyModelsMemoryCache.agyBin === agyBin &&
+    now < agyModelsMemoryCache.expiresAt &&
+    agyModelsMemoryCache.models.length > 0
+  ) {
+    return {
+      models: agyModelsMemoryCache.models.map((m) => ({ ...m })),
+      source: "memory-cache",
+    };
+  }
+
+  const timeoutMs = options.timeoutMs ?? AGY_MODELS_DEFAULT_TIMEOUT_MS;
+  const retries = options.retries ?? AGY_MODELS_DEFAULT_RETRIES;
+  const retryDelayMs = options.retryDelayMs ?? AGY_MODELS_DEFAULT_RETRY_DELAY_MS;
+  const runProbe = options.runProbe ?? defaultRunAgyModelsProbe;
+
+  let liveModels: ModelOption[] | null = null;
+  if (!hasCustomProbe) {
+    let inflight = agyModelsInFlight.get(agyBin);
+    if (!inflight) {
+      inflight = probeLiveAgyModelsWithRetry(agyBin, {
+        timeoutMs,
+        retries,
+        retryDelayMs,
+        runProbe,
+      }).finally(() => {
+        agyModelsInFlight.delete(agyBin);
+      });
+      agyModelsInFlight.set(agyBin, inflight);
+    }
+    liveModels = await inflight;
+  } else {
+    liveModels = await probeLiveAgyModelsWithRetry(agyBin, {
+      timeoutMs,
+      retries,
+      retryDelayMs,
+      runProbe,
+    });
+  }
+
+  if (liveModels && liveModels.length > 0) {
+    if (!hasCustomProbe) {
+      agyModelsMemoryCache = {
+        agyBin,
+        models: liveModels,
+        expiresAt: nowFn() + AGY_MODELS_MEMORY_CACHE_TTL_MS,
+      };
+    }
+    if (options.cacheDir) {
+      saveCachedAgyModels(options.cacheDir, liveModels);
+    }
+    return {
+      models: liveModels.map((m) => ({ ...m })),
+      source: "live",
+    };
+  }
+
+  // Never cache failed probes in agyModelsMemoryCache so subsequent calls retry promptly.
+  const diskCached = loadCachedAgyModels(options.cacheDir);
+  if (diskCached && diskCached.length > 0) {
+    return {
+      models: diskCached,
+      source: "disk-cache",
+    };
+  }
+
+  return {
+    models: fallbackAgyModels(),
+    source: "fallback",
+  };
+}
+
+export async function listAgyModels(options: ListAgyModelsOptions = {}): Promise<ModelOption[]> {
+  const result = await listAgyModelsWithMeta(options);
+  return result.models;
+}
+
+export function fallbackAgyModels(): ModelOption[] {
   return [
     {
-      id: "gemini-3.8-flash-low",
-      model: "gemini-3.8-flash-low",
-      displayName: "Gemini 3.8 Flash (Low)",
+      id: "gemini-4-neon-low",
+      model: "gemini-4-neon-low",
+      displayName: "Gemini 4 Neon (Low)",
       description: "Fast responses",
       supportedEfforts: [],
       defaultEffort: "",
       isDefault: true,
+    },
+    {
+      id: "gemini-4-neon-medium",
+      model: "gemini-4-neon-medium",
+      displayName: "Gemini 4 Neon (Medium)",
+      description: "Balanced coding",
+      supportedEfforts: [],
+      defaultEffort: "",
+      isDefault: false,
     },
     {
       id: "gemini-4-neon-high",
@@ -343,31 +685,93 @@ function fallbackAgyModels(): ModelOption[] {
       defaultEffort: "",
       isDefault: false,
     },
+    {
+      id: "gemini-4-carbon-high",
+      model: "gemini-4-carbon-high",
+      displayName: "Gemini 4 Carbon (High)",
+      description: "Deep reasoning",
+      supportedEfforts: [],
+      defaultEffort: "",
+      isDefault: false,
+    },
+    {
+      id: "gemini-4-hydrogen-low",
+      model: "gemini-4-hydrogen-low",
+      displayName: "Gemini 4 Hydrogen (Low)",
+      description: "Fast responses",
+      supportedEfforts: [],
+      defaultEffort: "",
+      isDefault: false,
+    },
+    {
+      id: "gemini-4-hydrogen-high",
+      model: "gemini-4-hydrogen-high",
+      displayName: "Gemini 4 Hydrogen (High)",
+      description: "Deep coding",
+      supportedEfforts: [],
+      defaultEffort: "",
+      isDefault: false,
+    },
   ];
 }
 
-export function fastestAgyModel(models: ModelOption[]): string | null {
+export function fastestAgyModel(models: readonly ModelOption[]): string | null {
   for (const preferred of [
-    "gemini-3.8-flash-low",
     "gemini-4-neon-low",
     "gemini-4-hydrogen-low",
-    "gemini-3.8-flash-medium",
+    "gemini-4-carbon-low",
+    "gemini-4-neon-medium",
+    "gemini-4-hydrogen-medium",
+    "gemini-4-carbon-medium",
   ]) {
     if (models.some((m) => m.model === preferred)) return preferred;
   }
+  const anyLow = models.find((m) => /-low$/i.test(m.model));
+  if (anyLow) return anyLow.model;
+  const def = models.find((m) => m.isDefault);
+  if (def) return def.model;
   return models[0]?.model ?? null;
 }
 
-export function strongestAgyModel(models: ModelOption[]): string | null {
+export function strongestAgyModel(models: readonly ModelOption[]): string | null {
   for (const preferred of [
     "gemini-4-neon-high",
     "gemini-4-hydrogen-high",
     "gemini-4-carbon-high",
-    "gemini-3.8-flash-high",
+    "gemini-4-neon-xhigh",
+    "gemini-4-hydrogen-xhigh",
   ]) {
     if (models.some((m) => m.model === preferred)) return preferred;
   }
+  const anyHigh = models.find((m) => /-(?:xhigh|high)$/i.test(m.model));
+  if (anyHigh) return anyHigh.model;
   return models[0]?.model ?? null;
+}
+
+/**
+ * Resolves a requested AGY model ID against an authoritative available model list,
+ * automatically recovering from retired/unknown model IDs (e.g. `gemini-3.8-flash-low`).
+ */
+export function resolveValidAgyModel(
+  requestedModel: string | null | undefined,
+  availableModels: readonly ModelOption[],
+  prefer: "fast" | "strong" = "fast",
+): string | null {
+  const trimmed = typeof requestedModel === "string" ? requestedModel.trim() : "";
+  if (availableModels.length > 0) {
+    if (trimmed && availableModels.some((m) => m.model === trimmed)) {
+      return trimmed;
+    }
+    return prefer === "fast"
+      ? fastestAgyModel(availableModels)
+      : strongestAgyModel(availableModels);
+  }
+  if (!trimmed) return null;
+  if (DEPRECATED_AGY_MODEL_IDS.has(trimmed)) {
+    const fallback = fallbackAgyModels();
+    return prefer === "fast" ? fastestAgyModel(fallback) : strongestAgyModel(fallback);
+  }
+  return trimmed;
 }
 
 /**
@@ -978,84 +1382,83 @@ export function runAgyTurn(
       options.imagePaths.map((p) => `- ${p}`).join("\n");
   }
 
-  const args: string[] = [
-    "--output-format",
-    "stream-json",
-    "--dangerously-skip-permissions",
-  ];
-  if (options.model) {
-    args.push("--model", options.model);
-  }
-  if (options.effort) {
-    args.push("--effort", options.effort);
-  }
-  if (options.conversationId) {
-    args.push("--conversation", options.conversationId);
-  }
-  args.push(`-p=${effectivePrompt}`);
-
-  const env = enrichedEnvironment();
-  const prepared = prepareSpawnCommand(agyBin, args, { env });
-  const proc = spawn(prepared.command, prepared.args, {
-    cwd: options.cwd,
-    stdio: ["ignore", "pipe", "pipe"],
-    env: prepared.envPatch ? { ...env, ...prepared.envPatch } : env,
-    shell: prepared.shell,
-    windowsHide: prepared.windowsHide,
-  });
-
-  const parser = createAgyStreamParser(callbacks);
-  let stdoutBuf = "";
-  let stderrBuf = "";
   let cancelled = false;
-  let exited = false;
-  let cancelForceKill: (() => void) | null = null;
-  let resolveExit!: () => void;
-  const exitPromise = new Promise<void>((resolve) => {
-    resolveExit = resolve;
+  let activeCancel: (() => void) | null = null;
+  let resolveOverallExit!: () => void;
+  const overallExitPromise = new Promise<void>((resolve) => {
+    resolveOverallExit = resolve;
   });
 
-  const markExited = () => {
-    if (exited) return;
-    exited = true;
-    if (cancelForceKill) {
-      cancelForceKill();
-      cancelForceKill = null;
+  const initialModel = options.model?.trim() ? options.model.trim() : null;
+
+  const launchAttempt = (modelToUse: string | null, allowUnknownModelRetry: boolean): void => {
+    const args: string[] = [
+      "--output-format",
+      "stream-json",
+      "--dangerously-skip-permissions",
+    ];
+    if (modelToUse) {
+      args.push("--model", modelToUse);
     }
-    resolveExit();
-  };
-
-  proc.stdout.setEncoding("utf8");
-  proc.stdout.on("data", (chunk: string) => {
-    stdoutBuf += chunk;
-    let idx = stdoutBuf.indexOf("\n");
-    while (idx !== -1) {
-      const line = stdoutBuf.slice(0, idx).trim();
-      stdoutBuf = stdoutBuf.slice(idx + 1);
-      if (line) parser.handleLine(line);
-      idx = stdoutBuf.indexOf("\n");
+    if (options.effort) {
+      args.push("--effort", options.effort);
     }
-  });
+    if (options.conversationId) {
+      args.push("--conversation", options.conversationId);
+    }
+    args.push(`-p=${effectivePrompt}`);
 
-  proc.stderr.setEncoding("utf8");
-  proc.stderr.on("data", (chunk: string) => {
-    stderrBuf = (stderrBuf + chunk).slice(-3000);
-  });
+    const env = enrichedEnvironment();
+    const prepared = prepareSpawnCommand(agyBin, args, { env });
+    const proc = spawn(prepared.command, prepared.args, {
+      cwd: options.cwd,
+      stdio: ["ignore", "pipe", "pipe"],
+      env: prepared.envPatch ? { ...env, ...prepared.envPatch } : env,
+      shell: prepared.shell,
+      windowsHide: prepared.windowsHide,
+    });
 
-  proc.on("error", (err) => {
-    markExited();
-    parser.finalizeOnExit({ cancelled, exitCode: null, errorMessage: err.message });
-  });
+    let sawTextOutput = false;
+    let exited = false;
+    let cancelForceKill: (() => void) | null = null;
 
-  proc.on("exit", (code) => {
-    markExited();
-    if (stdoutBuf.trim()) parser.handleLine(stdoutBuf.trim());
-    parser.finalizeOnExit({ cancelled, exitCode: code, stderrText: stderrBuf });
-  });
+    const parser = createAgyStreamParser({
+      ...callbacks,
+      onTextDelta: (delta) => {
+        sawTextOutput = true;
+        callbacks.onTextDelta?.(delta);
+      },
+      onComplete: (outcome) => {
+        if (
+          !outcome.ok &&
+          !cancelled &&
+          !sawTextOutput &&
+          allowUnknownModelRetry &&
+          modelToUse !== null &&
+          isAgyUnknownModelError(outcome.errorMessage)
+        ) {
+          // Automatically recover by omitting `--model` so AGY uses its valid server default
+          launchAttempt(null, false);
+          return;
+        }
+        resolveOverallExit();
+        callbacks.onComplete?.(outcome);
+      },
+    });
 
-  return {
-    cancel() {
-      cancelled = true;
+    let stdoutBuf = "";
+    let stderrBuf = "";
+
+    const markExited = () => {
+      if (exited) return;
+      exited = true;
+      if (cancelForceKill) {
+        cancelForceKill();
+        cancelForceKill = null;
+      }
+    };
+
+    activeCancel = () => {
       if (!exited && !proc.killed) {
         cancelForceKill?.();
         cancelForceKill = terminateProcessTree(proc, {
@@ -1064,8 +1467,49 @@ export function runAgyTurn(
           isExited: () => exited,
         });
       }
+    };
+
+    if (cancelled) {
+      activeCancel();
+    }
+
+    proc.stdout.setEncoding("utf8");
+    proc.stdout.on("data", (chunk: string) => {
+      stdoutBuf += chunk;
+      let idx = stdoutBuf.indexOf("\n");
+      while (idx !== -1) {
+        const line = stdoutBuf.slice(0, idx).trim();
+        stdoutBuf = stdoutBuf.slice(idx + 1);
+        if (line) parser.handleLine(line);
+        idx = stdoutBuf.indexOf("\n");
+      }
+    });
+
+    proc.stderr.setEncoding("utf8");
+    proc.stderr.on("data", (chunk: string) => {
+      stderrBuf = (stderrBuf + chunk).slice(-3000);
+    });
+
+    proc.on("error", (err) => {
+      markExited();
+      parser.finalizeOnExit({ cancelled, exitCode: null, errorMessage: err.message });
+    });
+
+    proc.on("exit", (code) => {
+      markExited();
+      if (stdoutBuf.trim()) parser.handleLine(stdoutBuf.trim());
+      parser.finalizeOnExit({ cancelled, exitCode: code, stderrText: stderrBuf });
+    });
+  };
+
+  launchAttempt(initialModel, Boolean(initialModel));
+
+  return {
+    cancel() {
+      cancelled = true;
+      activeCancel?.();
     },
-    waitForExit: () => exitPromise,
+    waitForExit: () => overallExitPromise,
   };
 }
 

@@ -4,7 +4,11 @@ import fs from "node:fs";
 import path from "node:path";
 import type { ModelOption } from "../../shared/types.js";
 import { estimateUsageCostUsd } from "../../shared/usage.js";
-import { fastestAgyModel, strongestAgyModel } from "../cli-agent-runner.js";
+import {
+  fastestAgyModel,
+  resolveValidAgyModel,
+  strongestAgyModel,
+} from "../cli-agent-runner.js";
 import { parsePorcelainStatusZ } from "../git-worktree.js";
 import { PathLeaseRegistry } from "./path-lease-registry.js";
 import {
@@ -166,6 +170,12 @@ export function resolveSubagentModelAndEffort(options: {
 }): { model: string | null; effort: string | null } {
   const { provider, tier, parentModel, parentEffort, availableModels = [] } = options;
   if (tier === "inherit") {
+    if (provider === "agy") {
+      return {
+        model: resolveValidAgyModel(parentModel, availableModels, "strong"),
+        effort: parentEffort,
+      };
+    }
     return { model: parentModel, effort: parentEffort };
   }
 
@@ -181,21 +191,25 @@ export function resolveSubagentModelAndEffort(options: {
   }
 
   // AGY
+  const validParentModel = parentModel
+    ? resolveValidAgyModel(parentModel, availableModels, tier === "fast" ? "fast" : "strong")
+    : null;
   if (tier === "fast") {
     return {
-      model: fastestAgyModel(availableModels) ?? parentModel,
+      model: fastestAgyModel(availableModels) ?? validParentModel,
       effort: null,
     };
   }
   if (tier === "strong") {
     return {
-      model: strongestAgyModel(availableModels) ?? parentModel,
+      model: strongestAgyModel(availableModels) ?? validParentModel,
       effort: null,
     };
   }
-  // balanced: prefer parent model if present, otherwise strongest/first available
+  // balanced: prefer valid parent model if present, otherwise strongest/first available
   return {
-    model: parentModel ?? strongestAgyModel(availableModels) ?? availableModels[0]?.model ?? null,
+    model:
+      validParentModel ?? strongestAgyModel(availableModels) ?? availableModels[0]?.model ?? null,
     effort: null,
   };
 }
