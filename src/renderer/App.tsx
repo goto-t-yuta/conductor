@@ -7,6 +7,9 @@ import type {
   BrowserTab,
   ChatAttachment,
   ChatMessage,
+  DesktopPetControlInput,
+  DesktopPetCustomizeInput,
+  DesktopPetRoomTheme,
   ExplicitMentionTarget,
   InboxItem,
   IntegrationMode,
@@ -2027,6 +2030,9 @@ export const App: React.FC = () => {
         case "open-inbox":
           setInboxModalTab((prev) => (prev === null ? "inbox" : null));
           break;
+        case "open-desktop-pet-settings":
+          setSettingsModalTab((prev) => (prev === "pet" ? null : "pet"));
+          break;
       }
     });
   }, [
@@ -2771,6 +2777,30 @@ export const App: React.FC = () => {
     void window.conductor.refreshRemoteAccessStatus();
   }, []);
 
+  const handleSetDesktopPetEnabled = useCallback((enabled: boolean) => {
+    return window.conductor.desktopPetSetEnabled(enabled);
+  }, []);
+
+  const handleSetDesktopPetStopOnQuit = useCallback((stopOnQuit: boolean) => {
+    return window.conductor.desktopPetSetStopOnQuit(stopOnQuit);
+  }, []);
+
+  const handleControlDesktopPet = useCallback((input: DesktopPetControlInput) => {
+    return window.conductor.desktopPetControl(input);
+  }, []);
+
+  const handleCustomizeDesktopPet = useCallback((input: DesktopPetCustomizeInput) => {
+    return window.conductor.desktopPetCustomize(input);
+  }, []);
+
+  const handleApplyDesktopPetRoomPreset = useCallback((theme: DesktopPetRoomTheme) => {
+    return window.conductor.desktopPetApplyRoomPreset(theme);
+  }, []);
+
+  const handleOpenDesktopPetFolder = useCallback(() => {
+    return window.conductor.desktopPetOpenFolder();
+  }, []);
+
   const handleCloseInboxModal = useCallback(() => {
     setInboxModalTab(null);
   }, []);
@@ -3204,6 +3234,13 @@ export const App: React.FC = () => {
             onOpenUpdateReleasePage={handleOpenUpdateReleasePage}
             onInstallAndRestartUpdate={handleInstallAndRestartUpdate}
             onSetApplyUpdateOnQuit={handleSetApplyUpdateOnQuit}
+            desktopPet={snapshot.desktopPet}
+            onSetDesktopPetEnabled={handleSetDesktopPetEnabled}
+            onSetDesktopPetStopOnQuit={handleSetDesktopPetStopOnQuit}
+            onControlDesktopPet={handleControlDesktopPet}
+            onCustomizeDesktopPet={handleCustomizeDesktopPet}
+            onApplyDesktopPetRoomPreset={handleApplyDesktopPetRoomPreset}
+            onOpenDesktopPetFolder={handleOpenDesktopPetFolder}
           />
         </Suspense>
       )}

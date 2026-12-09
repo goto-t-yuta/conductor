@@ -105,6 +105,15 @@ export function createApplicationMenu(deps: AppMenuDeps): void {
           accelerator: "CmdOrCtrl+Shift+I",
           click: () => sendToRenderer("conductor:shortcut", "open-inbox"),
         },
+        ...(isMac
+          ? [
+              {
+                label: "デスクトップペット設定を開く...",
+                accelerator: "CmdOrCtrl+Shift+D",
+                click: () => sendToRenderer("conductor:shortcut", "open-desktop-pet-settings"),
+              },
+            ]
+          : []),
         { type: "separator" },
         {
           label: "ブラウザ要素選択モード",

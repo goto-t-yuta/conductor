@@ -1,6 +1,9 @@
 import { app, clipboard, dialog, nativeImage, shell, type BrowserWindow } from "electron";
 import type {
   BrowserBounds,
+  DesktopPetControlInput,
+  DesktopPetCustomizeInput,
+  DesktopPetRoomTheme,
   ImageActionInput,
   TerminalCreateOptions,
 } from "../../shared/types.js";
@@ -217,4 +220,33 @@ export function registerWorkspaceToolsIpcHandlers(
   ipcMain.handle("updater:setApplyOnQuit", (_e, enabled: boolean) =>
     getAppUpdater().setApplyOnQuit(Boolean(enabled)),
   );
+
+  // Desktop Pet (macOS native companion) IPC
+  ipcMain.handle("desktopPet:getState", () => getController()?.getDesktopPetState());
+  ipcMain.handle("desktopPet:setEnabled", (_e, enabled: boolean) =>
+    getController()?.setDesktopPetEnabled(Boolean(enabled)),
+  );
+  ipcMain.handle("desktopPet:setStopOnQuit", (_e, stopOnQuit: boolean) =>
+    getController()?.setDesktopPetStopOnQuit(Boolean(stopOnQuit)),
+  );
+  ipcMain.handle("desktopPet:control", (_e, input: DesktopPetControlInput) =>
+    getController()?.controlDesktopPet(input),
+  );
+  ipcMain.handle("desktopPet:customize", (_e, input: DesktopPetCustomizeInput) =>
+    getController()?.customizeDesktopPet(input),
+  );
+  ipcMain.handle("desktopPet:applyRoomPreset", (_e, theme: DesktopPetRoomTheme) =>
+    getController()?.applyDesktopPetRoomPreset(theme),
+  );
+  ipcMain.handle("desktopPet:openFolder", async () => {
+    const dir = getController()?.ensureDesktopPetFolderPath();
+    if (!dir) {
+      return { ok: false, path: "", error: "Controller not initialized" };
+    }
+    const errMsg = await shell.openPath(dir);
+    if (errMsg && errMsg.trim()) {
+      return { ok: false, path: dir, error: errMsg.trim() };
+    }
+    return { ok: true, path: dir };
+  });
 }

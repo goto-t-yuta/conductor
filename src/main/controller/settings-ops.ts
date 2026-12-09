@@ -1,3 +1,11 @@
+import {
+  isValidDesktopPetDisplayMode,
+  isValidDesktopPetScale,
+  type DesktopPetDisplayMode,
+  type DesktopPetPreferences,
+  type DesktopPetScale,
+  type DesktopPetState,
+} from "../../shared/desktop-pet.js";
 import type {
   AgentProvider,
   AppUpdateState,
@@ -49,7 +57,8 @@ export type SettingsSection =
   | "layout"
   | "remote_access"
   | "tailnet"
-  | "app_update";
+  | "app_update"
+  | "desktop_pet";
 
 const VALID_SETTINGS_SECTIONS: ReadonlySet<SettingsSection> = new Set([
   "all",
@@ -63,6 +72,7 @@ const VALID_SETTINGS_SECTIONS: ReadonlySet<SettingsSection> = new Set([
   "remote_access",
   "tailnet",
   "app_update",
+  "desktop_pet",
 ]);
 
 const VALID_PROVIDERS: ReadonlySet<AgentProvider> = new Set(["codex", "agy", "claude"]);
@@ -224,6 +234,13 @@ export interface SettingsOpsContext {
   discoverTailnetPeersAsync(): Promise<TailnetStateSnapshot>;
 
   getAppUpdater(): AppUpdaterSettingsAdapter | null;
+
+  getDesktopPetState?(): DesktopPetState;
+  setDesktopPetEnabled?(enabled: boolean): Promise<DesktopPetState>;
+  setDesktopPetStopOnQuit?(stopOnQuit: boolean): DesktopPetState;
+  updateDesktopPetPreferences?(
+    patch: Partial<Omit<DesktopPetPreferences, "version">>,
+  ): Promise<DesktopPetState>;
 }
 
 export function buildSettingsMcpPayload(
@@ -372,6 +389,39 @@ export function buildSettingsMcpPayload(
     }
   }
 
+  if (include("desktop_pet")) {
+    const pet = ctx.getDesktopPetState?.();
+    if (pet) {
+      out.desktop_pet = {
+        supported: pet.supported,
+        enabled: pet.enabled,
+        stop_on_quit: pet.stopOnQuit,
+        running: pet.running,
+        pid: pet.pid,
+        app_bundle_exists: pet.appBundleExists,
+        display_mode: pet.preferences.displayMode,
+        is_pet_visible: pet.preferences.isPetVisible,
+        show_room_background: pet.preferences.showRoomBackground,
+        scale: pet.preferences.scale,
+        walk_enabled: pet.preferences.walkEnabled,
+        auto_evacuate_to_menu_bar: pet.preferences.autoEvacuateToMenuBar,
+        join_all_spaces: pet.preferences.joinAllSpaces,
+        room_theme: pet.roomConfig.theme,
+        room_time_of_day: pet.roomConfig.timeOfDay,
+        room_weather: pet.roomConfig.weather,
+        character_name: pet.characterConfig.name,
+        hair_style: pet.characterConfig.hairStyle,
+        outfit_style: pet.characterConfig.outfitStyle,
+        accessories: pet.characterConfig.accessories,
+        custom_sprites: pet.customSprites,
+        data_dir: pet.paths.dataDir,
+        last_error: pet.lastError,
+      };
+    } else {
+      out.desktop_pet = { supported: false };
+    }
+  }
+
   return out;
 }
 
@@ -468,6 +518,22 @@ const KEY_ALIASES: Record<string, string> = {
   applyUpdateOnQuit: "apply_update_on_quit",
   check_for_updates: "check_for_updates",
   checkForUpdates: "check_for_updates",
+  desktop_pet_enabled: "desktop_pet_enabled",
+  desktopPetEnabled: "desktop_pet_enabled",
+  desktop_pet_stop_on_quit: "desktop_pet_stop_on_quit",
+  desktopPetStopOnQuit: "desktop_pet_stop_on_quit",
+  desktop_pet_display_mode: "desktop_pet_display_mode",
+  desktopPetDisplayMode: "desktop_pet_display_mode",
+  desktop_pet_scale: "desktop_pet_scale",
+  desktopPetScale: "desktop_pet_scale",
+  desktop_pet_show_room: "desktop_pet_show_room",
+  desktopPetShowRoom: "desktop_pet_show_room",
+  desktop_pet_walk_enabled: "desktop_pet_walk_enabled",
+  desktopPetWalkEnabled: "desktop_pet_walk_enabled",
+  desktop_pet_auto_evacuate: "desktop_pet_auto_evacuate",
+  desktopPetAutoEvacuate: "desktop_pet_auto_evacuate",
+  desktop_pet_join_all_spaces: "desktop_pet_join_all_spaces",
+  desktopPetJoinAllSpaces: "desktop_pet_join_all_spaces",
 };
 
 const CANONICAL_SETTING_KEYS = [...new Set(Object.values(KEY_ALIASES))];
@@ -1124,6 +1190,71 @@ export async function applyUpdateSettingsOp(
     }
   }
 
+  // --- 9. Desktop Pet ---
+  let nextDesktopPetEnabled: boolean | undefined;
+  if ("desktop_pet_enabled" in normalized) {
+    if (typeof normalized.desktop_pet_enabled !== "boolean") {
+      errors.push("`desktop_pet_enabled` must be a boolean.");
+    } else {
+      nextDesktopPetEnabled = normalized.desktop_pet_enabled;
+    }
+  }
+
+  let nextDesktopPetStopOnQuit: boolean | undefined;
+  if ("desktop_pet_stop_on_quit" in normalized) {
+    if (typeof normalized.desktop_pet_stop_on_quit !== "boolean") {
+      errors.push("`desktop_pet_stop_on_quit` must be a boolean.");
+    } else {
+      nextDesktopPetStopOnQuit = normalized.desktop_pet_stop_on_quit;
+    }
+  }
+
+  const nextDesktopPetPrefs: Partial<Omit<DesktopPetPreferences, "version">> = {};
+  if ("desktop_pet_display_mode" in normalized) {
+    if (!isValidDesktopPetDisplayMode(normalized.desktop_pet_display_mode)) {
+      errors.push(
+        "`desktop_pet_display_mode` must be one of: full_wallpaper_room, gadget_room, floating.",
+      );
+    } else {
+      nextDesktopPetPrefs.displayMode = normalized.desktop_pet_display_mode as DesktopPetDisplayMode;
+    }
+  }
+  if ("desktop_pet_scale" in normalized) {
+    if (!isValidDesktopPetScale(normalized.desktop_pet_scale)) {
+      errors.push("`desktop_pet_scale` must be 2, 3, 4, or 5.");
+    } else {
+      nextDesktopPetPrefs.scale = normalized.desktop_pet_scale as DesktopPetScale;
+    }
+  }
+  if ("desktop_pet_show_room" in normalized) {
+    if (typeof normalized.desktop_pet_show_room !== "boolean") {
+      errors.push("`desktop_pet_show_room` must be a boolean.");
+    } else {
+      nextDesktopPetPrefs.showRoomBackground = normalized.desktop_pet_show_room;
+    }
+  }
+  if ("desktop_pet_walk_enabled" in normalized) {
+    if (typeof normalized.desktop_pet_walk_enabled !== "boolean") {
+      errors.push("`desktop_pet_walk_enabled` must be a boolean.");
+    } else {
+      nextDesktopPetPrefs.walkEnabled = normalized.desktop_pet_walk_enabled;
+    }
+  }
+  if ("desktop_pet_auto_evacuate" in normalized) {
+    if (typeof normalized.desktop_pet_auto_evacuate !== "boolean") {
+      errors.push("`desktop_pet_auto_evacuate` must be a boolean.");
+    } else {
+      nextDesktopPetPrefs.autoEvacuateToMenuBar = normalized.desktop_pet_auto_evacuate;
+    }
+  }
+  if ("desktop_pet_join_all_spaces" in normalized) {
+    if (typeof normalized.desktop_pet_join_all_spaces !== "boolean") {
+      errors.push("`desktop_pet_join_all_spaces` must be a boolean.");
+    } else {
+      nextDesktopPetPrefs.joinAllSpaces = normalized.desktop_pet_join_all_spaces;
+    }
+  }
+
   if (errors.length > 0) {
     return {
       text: JSON.stringify(
@@ -1275,6 +1406,38 @@ export async function applyUpdateSettingsOp(
   if (shouldCheckForUpdates && updater) {
     await updater.checkForUpdates({ silent: false });
     updatedFields.push("check_for_updates");
+  }
+
+  if (nextDesktopPetStopOnQuit !== undefined && ctx.setDesktopPetStopOnQuit) {
+    ctx.setDesktopPetStopOnQuit(nextDesktopPetStopOnQuit);
+    updatedFields.push("desktop_pet_stop_on_quit");
+  }
+
+  if (Object.keys(nextDesktopPetPrefs).length > 0 && ctx.updateDesktopPetPreferences) {
+    await ctx.updateDesktopPetPreferences(nextDesktopPetPrefs);
+    if (nextDesktopPetPrefs.displayMode !== undefined) {
+      updatedFields.push("desktop_pet_display_mode");
+    }
+    if (nextDesktopPetPrefs.scale !== undefined) {
+      updatedFields.push("desktop_pet_scale");
+    }
+    if (nextDesktopPetPrefs.showRoomBackground !== undefined) {
+      updatedFields.push("desktop_pet_show_room");
+    }
+    if (nextDesktopPetPrefs.walkEnabled !== undefined) {
+      updatedFields.push("desktop_pet_walk_enabled");
+    }
+    if (nextDesktopPetPrefs.autoEvacuateToMenuBar !== undefined) {
+      updatedFields.push("desktop_pet_auto_evacuate");
+    }
+    if (nextDesktopPetPrefs.joinAllSpaces !== undefined) {
+      updatedFields.push("desktop_pet_join_all_spaces");
+    }
+  }
+
+  if (nextDesktopPetEnabled !== undefined && ctx.setDesktopPetEnabled) {
+    await ctx.setDesktopPetEnabled(nextDesktopPetEnabled);
+    updatedFields.push("desktop_pet_enabled");
   }
 
   return {

@@ -182,6 +182,16 @@ export type {
   VoiceSpeakResult,
 } from "./voice.js";
 
+export * from "./desktop-pet.js";
+import type {
+  DesktopPetControlInput,
+  DesktopPetControlResult,
+  DesktopPetCustomizeInput,
+  DesktopPetCustomizeResult,
+  DesktopPetRoomTheme,
+  DesktopPetState,
+} from "./desktop-pet.js";
+
 export type AgentProvider = "codex" | "agy" | "claude";
 
 export interface ProviderStatus {
@@ -828,6 +838,7 @@ export interface AppSnapshot {
   subagentGuardrails?: SubagentGuardrailConfig;
   inboxItems?: InboxItem[];
   scheduledJobs?: ScheduledJob[];
+  desktopPet?: DesktopPetState;
   lastErrorBanner: string | null;
 }
 
@@ -889,6 +900,8 @@ export interface PersistedState {
   subagentGuardrails?: SubagentGuardrailConfig;
   inboxItems?: InboxItem[];
   scheduledJobs?: ScheduledJob[];
+  desktopPetEnabled?: boolean;
+  desktopPetStopOnQuit?: boolean;
 }
 
 export interface TaskStatusUpdateResult {
@@ -1092,6 +1105,15 @@ export interface ConductorAPI {
   updaterInstallAndRestart(): Promise<{ ok: boolean; cancelled?: boolean; error?: string }>;
   updaterSetApplyOnQuit(enabled: boolean): Promise<AppUpdateState>;
   onUpdaterStateChanged(listener: (state: AppUpdateState) => void): () => void;
+
+  // Desktop Pet (macOS native companion)
+  desktopPetGetState(): Promise<DesktopPetState>;
+  desktopPetSetEnabled(enabled: boolean): Promise<DesktopPetState>;
+  desktopPetSetStopOnQuit(stopOnQuit: boolean): Promise<DesktopPetState>;
+  desktopPetControl(input: DesktopPetControlInput): Promise<DesktopPetControlResult>;
+  desktopPetCustomize(input: DesktopPetCustomizeInput): Promise<DesktopPetCustomizeResult>;
+  desktopPetApplyRoomPreset(theme: DesktopPetRoomTheme): Promise<DesktopPetCustomizeResult>;
+  desktopPetOpenFolder(): Promise<{ ok: boolean; path: string; error?: string }>;
 
   getPathForFile(file: File): string;
 }

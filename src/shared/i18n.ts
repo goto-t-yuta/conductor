@@ -226,6 +226,12 @@ export function getFriendlyToolLabel(name: string, locale: UiLocale = "ja"): str
         return "Get settings";
       case "update_settings":
         return "Update settings";
+      case "get_desktop_pet_status":
+        return "Get Desktop Pet status";
+      case "control_desktop_pet":
+        return "Control Desktop Pet";
+      case "customize_desktop_pet":
+        return "Customize Desktop Pet";
       case "list_tailnet_nodes":
         return "List Tailnet nodes";
       case "upsert_tailnet_node":
@@ -316,6 +322,12 @@ export function getFriendlyToolLabel(name: string, locale: UiLocale = "ja"): str
       return "設定を確認";
     case "update_settings":
       return "設定を更新";
+    case "get_desktop_pet_status":
+      return "デスクトップペット状態を確認";
+    case "control_desktop_pet":
+      return "デスクトップペットを操作";
+    case "customize_desktop_pet":
+      return "デスクトップペットを模様替え・着せ替え";
     case "list_tailnet_nodes":
       return "Tailnet ノード一覧を取得";
     case "upsert_tailnet_node":

@@ -9,6 +9,9 @@ import type {
   ChatAttachment,
   ConductorAPI,
   ConvertInboxItemToTaskOptions,
+  DesktopPetControlInput,
+  DesktopPetCustomizeInput,
+  DesktopPetRoomTheme,
   ImageActionInput,
   InboxFilterCriteria,
   IntegrationMode,
@@ -245,6 +248,19 @@ const api: ConductorAPI = {
     ipcRenderer.on("updater:stateChanged", handler);
     return () => ipcRenderer.off("updater:stateChanged", handler);
   },
+
+  desktopPetGetState: () => ipcRenderer.invoke("desktopPet:getState"),
+  desktopPetSetEnabled: (enabled: boolean) =>
+    ipcRenderer.invoke("desktopPet:setEnabled", enabled),
+  desktopPetSetStopOnQuit: (stopOnQuit: boolean) =>
+    ipcRenderer.invoke("desktopPet:setStopOnQuit", stopOnQuit),
+  desktopPetControl: (input: DesktopPetControlInput) =>
+    ipcRenderer.invoke("desktopPet:control", input),
+  desktopPetCustomize: (input: DesktopPetCustomizeInput) =>
+    ipcRenderer.invoke("desktopPet:customize", input),
+  desktopPetApplyRoomPreset: (theme: DesktopPetRoomTheme) =>
+    ipcRenderer.invoke("desktopPet:applyRoomPreset", theme),
+  desktopPetOpenFolder: () => ipcRenderer.invoke("desktopPet:openFolder"),
 
   getPathForFile: (file: File) => {
     try {

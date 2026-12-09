@@ -286,6 +286,22 @@ async function cleanupEphemeralKeychain(keychainPath, tmpDir) {
  * BEFORE signing so executable bits are sealed cleanly across both arm64 and x64 packages.
  */
 function ensureUnpackedDarwinHelpersExecutable(appPath) {
+  const petBinaryPath = path.join(
+    appPath,
+    "Contents",
+    "Resources",
+    "ConductorPet.app",
+    "Contents",
+    "MacOS",
+    "ConductorPetApp",
+  );
+  if (fs.existsSync(petBinaryPath)) {
+    const mode = fs.statSync(petBinaryPath).mode & 0o777;
+    if ((mode & 0o111) === 0) {
+      fs.chmodSync(petBinaryPath, 0o755);
+    }
+  }
+
   const prebuildsRoot = path.join(
     appPath,
     "Contents",

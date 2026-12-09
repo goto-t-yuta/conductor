@@ -172,7 +172,11 @@ pnpm test           # Run Vitest unit & UI test suite
 pnpm build          # Bundle main, preload, and renderer into dist/
 pnpm check          # Run typecheck + test + build together
 pnpm start          # Build and launch the Electron app
-pnpm package:mac    # Package macOS .dmg & .zip into release/
+pnpm typecheck      # Typecheck main + renderer
+pnpm test           # Run Vitest test suite
+pnpm test:pet       # Run macOS Swift Desktop Pet unit tests (no-op on Win/Linux)
+pnpm build          # Production build (dist/main, dist/renderer, and macOS dist/ConductorPet.app)
+pnpm package:mac    # Package macOS .dmg & .zip (with universal ConductorPet.app) into release/
 pnpm package:win    # Package Windows NSIS .exe & portable .exe into release/
 pnpm package:linux  # Package Linux .AppImage & .deb into release/
 ```
@@ -192,6 +196,7 @@ pnpm package:linux  # Package Linux .AppImage & .deb into release/
 | `⌘ ⇧ M` | Switch right pane to Markdown Viewer |
 | `⌘ ⇧ P` | Toggle In-App Browser DOM Element Picker |
 | `⌘ ⇧ S` | Capture In-App Browser screenshot and attach to chat |
+| `⌘ ⇧ D` | Open Desktop Pet Studio in Settings (macOS) |
 | `⌘ ⌥ I` | Toggle Chrome DevTools for the active In-App Browser tab |
 | `⌘ ⇧ ⌥ I` | Toggle Conductor UI DevTools |
 
@@ -205,6 +210,7 @@ Open **Settings** from the top bar to configure:
 - **Git Worktree Integration Mode**: global default (`feature-branch`, `per-task-pr`, or `direct`) plus per-project overrides.
 - **Auto-Land on Complete**: toggle automatic landing of finished task worktrees.
 - **Provider & Model Selection**: pick Chat and Worker providers (`Codex`, `AGY`, `Claude`), models, and reasoning effort independently from the header bar.
+- **Desktop Pet Companion (macOS)**: built-in pixel-art room & mascot companion synced with live tasks/Inbox and hot-reloadable via Settings, MCP tools (`get_desktop_pet_status`, `control_desktop_pet`, `customize_desktop_pet`), or `./scripts/conductor-pet` (see [`docs/desktop-pet.md`](./docs/desktop-pet.md)).
 
 All runtime state (projects, tasks, chat history, attachments, and managed worktrees) is stored locally on your machine under:
 
@@ -220,13 +226,17 @@ No telemetry is collected, and the embedded MCP server binds strictly to `127.0.
 
 ```text
 src/
-├── main/        # Electron main process, ConductorController, MCP server, Git worktrees, CDP browser
+├── main/        # Electron main process, ConductorController, MCP server, Git worktrees, CDP browser, DesktopPetManager
 ├── preload/     # Context-isolated IPC bridge (window.conductor)
-├── renderer/    # React 19 + Tailwind v4 3-pane UI, Markdown/Image viewers, @ mentions
-└── shared/      # Shared types, mention parser, task status guards, language & session helpers
+├── renderer/    # React 19 + Tailwind v4 3-pane UI, Markdown/Image viewers, @ mentions, Settings & Desktop Pet Studio
+└── shared/      # Shared types, mention parser, task status guards, language, session & Desktop Pet helpers
+native/
+└── desktop-pet/ # macOS native Swift/AppKit pixel-art room & mascot companion (ConductorPet.app)
+mobile/
+└── android/     # Native Android companion app (Kotlin / Jetpack Compose)
 test/            # Vitest unit & component test suite
-scripts/         # esbuild main bundler & dev runner
-docs/        # Product landing page (GitHub Pages) & sanitized UI screenshots
+scripts/         # esbuild main bundler, Swift pet builder, CLI helper & dev runner
+docs/            # Product landing page (GitHub Pages), architecture docs & UI screenshots
 ```
 
 ---

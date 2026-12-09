@@ -658,6 +658,7 @@ export function conductorMCPTools(): MCPToolDefinition[] {
       inputSchema: schema({}),
     },
     ...settingsMCPTools(),
+    ...desktopPetMCPTools(),
     ...tailnetMCPTools(),
     ...inboxMCPTools(),
     ...scheduledJobMCPTools(),
@@ -695,7 +696,7 @@ export function settingsMCPTools(): MCPToolDefinition[] {
         "Read Conductor's current settings, available providers & model catalogs, language, voice/TTS notification settings, global & per-project Git worktree integration modes, auto-land toggle, parallel subagent guardrails, usage budgets & quota display mode, layout visibility, Remote Access status, Tailnet multi-node state, and App Update status. Secret tokens are always masked.",
       inputSchema: schema({
         section: s(
-          "Optional section filter: all (default) | models | language | voice | integration | subagents | usage | layout | remote_access | tailnet | app_update",
+          "Optional section filter: all (default) | models | language | voice | integration | subagents | usage | layout | remote_access | tailnet | app_update | desktop_pet",
         ),
         include_model_catalog: b(
           "Include full per-provider model lists and supported efforts when reading models (default: true)",
@@ -813,6 +814,179 @@ export function settingsMCPTools(): MCPToolDefinition[] {
           "Enable or disable automatic installation of a staged app update on quit",
         ),
         check_for_updates: b("Set true to trigger an immediate GitHub Releases app update check"),
+        desktop_pet_enabled: b(
+          "macOS Desktop Pet: enable (auto-start with Conductor & launch now) or disable (stop now)",
+        ),
+        desktop_pet_stop_on_quit: b(
+          "macOS Desktop Pet: automatically quit ConductorPet.app when Conductor quits",
+        ),
+        desktop_pet_display_mode: s(
+          "macOS Desktop Pet display mode: full_wallpaper_room | gadget_room | floating",
+        ),
+        desktop_pet_scale: n("macOS Desktop Pet pixel scale multiplier: 2 | 3 | 4 | 5"),
+        desktop_pet_show_room: b("macOS Desktop Pet: show or hide pixel-art room background"),
+        desktop_pet_walk_enabled: b("macOS Desktop Pet: enable or disable autonomous room strolling"),
+        desktop_pet_auto_evacuate: b(
+          "macOS Desktop Pet: automatically evacuate to macOS menu bar when desktop is occluded",
+        ),
+        desktop_pet_join_all_spaces: b("macOS Desktop Pet: appear across all macOS Spaces"),
+      }),
+    },
+  ];
+}
+
+/**
+ * Orchestrator MCP tools for controlling and hot-reloading Conductor's built-in macOS Desktop Pet
+ * (`conductor-data/desktop-pet/`).
+ */
+export function desktopPetMCPTools(): MCPToolDefinition[] {
+  const s = (description: string) => ({ type: "string", description });
+  const b = (description: string) => ({ type: "boolean", description });
+  const n = (description: string) => ({ type: "number", description });
+  const nullableString = (description: string) => ({
+    type: ["string", "null"],
+    description,
+  });
+  const schema = (properties: Record<string, unknown>, required: string[] = []) => ({
+    type: "object",
+    properties,
+    required,
+  });
+
+  return [
+    {
+      name: "get_desktop_pet_status",
+      description:
+        "Inspect Conductor's built-in macOS Desktop Pet (`conductor-data/desktop-pet/`): running status, PID, window preferences (display mode, scale, walk, menu-bar auto-evacuation), current `room_config.json`, `character_config.json`, custom sprites in `custom_sprites/`, and hot-reload counters.",
+      inputSchema: schema({}),
+    },
+    {
+      name: "control_desktop_pet",
+      description:
+        "Control Conductor's built-in macOS Desktop Pet lifecycle and runtime actions: start, stop, restart, reload configs, speak a speech-bubble message (`say`), update window preferences (`full_wallpaper_room` | `gadget_room` | `floating`, scale 2-5, walk, auto-evacuation), open summary popover / room customizer, or capture a live PNG snapshot (`capture_snapshot`).",
+      inputSchema: schema({
+        action: s(
+          "Action: start | stop | restart | reload | say | update_preferences | open_popover | open_room_customizer | capture_snapshot",
+        ),
+        enabled: b("Optional: update persistent auto-start enabled setting"),
+        stop_on_quit: b("Optional: update stop-on-Conductor-quit setting"),
+        text: s("Speech-bubble text when action is 'say'"),
+        duration_seconds: n("Speech-bubble display duration in seconds (default 5)"),
+        display_mode: s(
+          "Display mode when action is 'update_preferences': full_wallpaper_room | gadget_room | floating",
+        ),
+        scale: n("Pixel scale multiplier (2, 3, 4, or 5) when action is 'update_preferences'"),
+        visible: b("Show or hide desktop pet window"),
+        show_room: b("Show or hide pixel-art room background"),
+        walk_enabled: b("Enable or disable autonomous strolling"),
+        auto_evacuate: b("Automatically move to macOS menu bar when desktop is covered"),
+        join_all_spaces: b("Join all macOS Spaces"),
+        output_path: s("Destination PNG path when action is 'capture_snapshot'"),
+      }),
+    },
+    {
+      name: "customize_desktop_pet",
+      description:
+        "Hot-reload Conductor's macOS Desktop Pet room and/or character appearance immediately (~50-100ms via FSEvents, zero restart). Supports natural-language `room_prompt`, structured `room` config (theme, time, weather, lighting, furniture, custom colors, custom background PNG), structured `character` config (name, hairStyle, hairColor, eyeColor, outfitStyle, outfitColor, ribbonColor, accessories, customDialogues), and installing/clearing custom 48x48 pixel-art PNGs in `custom_sprites/`.",
+      inputSchema: schema({
+        room_prompt: s(
+          "Natural-language room makeover prompt in Japanese or English (e.g. '夜のサイバーパンクな書斎、デュアルモニターと猫を追加')",
+        ),
+        reset_room: b("Reset room_config.json to default cozy_wood room"),
+        room: {
+          type: "object",
+          description: "Structured partial patch merged into room_config.json",
+          properties: {
+            theme: s(
+              "cozy_wood | cafe | cyberpunk | botanical | pastel | washitsu | minimal",
+            ),
+            time_of_day: s("auto | morning | day | sunset | night"),
+            weather: s("clear | rain | snow"),
+            lighting: s("natural | warm | neon | dim"),
+            furniture: {
+              type: "object",
+              properties: {
+                has_window: b("Show window"),
+                has_desk: b("Show PC desk"),
+                dual_monitor: b("Dual-monitor PC setup"),
+                has_bookshelf: b("Show bookshelf"),
+                plant_level: n("Houseplant level 0..3"),
+                has_rug: b("Show rug"),
+                lounge_type: s("sofa | bed | kotatsu | none"),
+                has_cat: b("Add pixel cat"),
+                has_coffee_corner: b("Show coffee corner"),
+                has_floor_lamp: b("Show floor lamp"),
+                has_wall_art: b("Show wall art"),
+                has_wall_clock: b("Show wall clock"),
+                has_aquarium: b("Show aquarium"),
+              },
+            },
+            custom_colors: {
+              type: ["object", "null"],
+              properties: {
+                wall_hex: nullableString("#RRGGBB wall tint"),
+                floor_hex: nullableString("#RRGGBB floor tint"),
+                rug_hex: nullableString("#RRGGBB rug tint"),
+                accent_hex: nullableString("#RRGGBB accent tint"),
+              },
+            },
+            custom_background_image_path: nullableString(
+              "Custom background PNG path (absolute, ~/..., relative to desktop-pet/, or null to clear)",
+            ),
+          },
+        },
+        reset_character: b("Reset character_config.json to default Conductor-chan"),
+        character: {
+          type: "object",
+          description: "Structured partial patch merged into character_config.json",
+          properties: {
+            name: s("Character display name"),
+            hair_style: s("twintails | short_bob | long_straight | ponytail | twin_buns"),
+            hair_color: s("#RRGGBB or color preset (sakura, blonde, silver, black, mint, lavender, etc.)"),
+            eye_color: s("#RRGGBB or color preset (sapphire, emerald, ruby, amber, lavender, etc.)"),
+            skin_tone: nullableString("#RRGGBB, preset (fair, peach, warm, tan), or null for default"),
+            outfit_style: s("conductor_uniform | hoodie | maid | cardigan | sailor"),
+            outfit_color: s("#RRGGBB or color preset"),
+            ribbon_color: s("#RRGGBB or color preset"),
+            collar_bow_color: nullableString("#RRGGBB, preset, or null for default"),
+            shoe_color: nullableString("#RRGGBB, preset, or null for default"),
+            accessories: {
+              type: "array",
+              items: { type: "string" },
+              description:
+                "Overlay accessories: cat_ears | headphones | glasses | beret | crown | halo | flower_clip | scarf",
+            },
+            use_custom_sprites: b("Prefer custom PNGs in custom_sprites/ when true"),
+            custom_dialogues: {
+              type: ["object", "null"],
+              properties: {
+                greeting: nullableString("Reaction line shown right after hot-reload"),
+                idle: { type: "array", items: { type: "string" } },
+                working: { type: "array", items: { type: "string" } },
+                needs_input: { type: "array", items: { type: "string" } },
+                needs_review: { type: "array", items: { type: "string" } },
+                failed: { type: "array", items: { type: "string" } },
+                sleep: { type: "array", items: { type: "string" } },
+                picked_up: { type: "array", items: { type: "string" } },
+                landing: { type: "array", items: { type: "string" } },
+              },
+            },
+          },
+        },
+        install_sprites: {
+          type: "array",
+          description:
+            "Copy custom pixel-art PNG files into custom_sprites/ (e.g. target_name: 'idle_0.png', 'idle.png', 'spritesheet.png', 'menubar_icon.png')",
+          items: {
+            type: "object",
+            properties: {
+              target_name: s("Target filename inside custom_sprites/"),
+              source_path: s("Local path to source PNG file"),
+            },
+            required: ["target_name", "source_path"],
+          },
+        },
+        clear_custom_sprites: b("Remove all custom PNGs from custom_sprites/"),
       }),
     },
   ];

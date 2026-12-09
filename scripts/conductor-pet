@@ -1,0 +1,747 @@
+#!/usr/bin/env python3
+"""
+conductor-pet: Integrated CLI helper for Conductor's embedded macOS Desktop Pet (ConductorPet.app).
+
+Manages lifecycle (start / stop / restart / status) and atomic hot-reload edits of:
+  ~/Library/Application Support/Conductor/conductor-data/desktop-pet/
+    ├── preferences.json
+    ├── room_config.json
+    ├── character_config.json
+    ├── custom_sprites/
+    ├── status.json
+    └── command.json
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import time
+import uuid
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+REPO_ROOT = SCRIPT_DIR.parent
+DEV_APP_BUNDLE = REPO_ROOT / "dist" / "ConductorPet.app"
+INSTALLED_APP_BUNDLE = Path("/Applications/Conductor.app/Contents/Resources/ConductorPet.app")
+BUILD_SCRIPT = REPO_ROOT / "scripts" / "build-pet.mjs"
+
+
+def resolve_app_bundle() -> Path:
+    explicit = os.environ.get("CONDUCTOR_PET_APP", "").strip()
+    if explicit:
+        return Path(explicit).expanduser().resolve()
+    if (DEV_APP_BUNDLE / "Contents" / "MacOS" / "ConductorPetApp").is_file():
+        return DEV_APP_BUNDLE
+    if (INSTALLED_APP_BUNDLE / "Contents" / "MacOS" / "ConductorPetApp").is_file():
+        return INSTALLED_APP_BUNDLE
+    return DEV_APP_BUNDLE
+
+
+def resolve_data_dir() -> Path:
+    explicit = os.environ.get("CONDUCTOR_PET_DIR", "").strip()
+    if explicit:
+        return Path(explicit).expanduser().resolve()
+    conductor_data = os.environ.get("CONDUCTOR_DATA_DIR", "").strip()
+    if conductor_data:
+        return (Path(conductor_data).expanduser() / "desktop-pet").resolve()
+    return (
+        Path.home()
+        / "Library"
+        / "Application Support"
+        / "Conductor"
+        / "conductor-data"
+        / "desktop-pet"
+    ).resolve()
+
+
+def default_preferences() -> Dict[str, Any]:
+    return {
+        "autoEvacuateToMenuBar": True,
+        "displayMode": "full_wallpaper_room",
+        "isPetVisible": True,
+        "joinAllSpaces": True,
+        "manualStayInMenuBar": False,
+        "scale": 3,
+        "showRoomBackground": True,
+        "version": 1,
+        "walkEnabled": True,
+    }
+
+
+def default_room_config() -> Dict[str, Any]:
+    return {
+        "furniture": {
+            "dualMonitor": False,
+            "hasAquarium": False,
+            "hasBookshelf": True,
+            "hasCat": False,
+            "hasCoffeeCorner": True,
+            "hasDesk": True,
+            "hasFloorLamp": True,
+            "hasRug": True,
+            "hasWallArt": True,
+            "hasWallClock": True,
+            "hasWindow": True,
+            "loungeType": "sofa",
+            "plantLevel": 1,
+        },
+        "lighting": "warm",
+        "theme": "cozy_wood",
+        "timeOfDay": "auto",
+        "version": 1,
+        "weather": "clear",
+    }
+
+
+def default_character_config() -> Dict[str, Any]:
+    return {
+        "accessories": [],
+        "eyeColor": "#3A88D8",
+        "hairColor": "#EC94A0",
+        "hairStyle": "twintails",
+        "name": "コンダクターちゃん",
+        "outfitColor": "#344274",
+        "outfitStyle": "conductor_uniform",
+        "ribbonColor": "#4ED2F8",
+        "useCustomSprites": True,
+        "version": 1,
+    }
+
+
+def atomic_write_json(path: Path, payload: Dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.parent / f".{path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
+    text = json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def read_json_if_exists(path: Path) -> Optional[Dict[str, Any]]:
+    if not path.is_file():
+        return None
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+
+
+def ensure_initialized(data_dir: Path) -> Dict[str, str]:
+    sprites_dir = data_dir / "custom_sprites"
+    data_dir.mkdir(parents=True, exist_ok=True)
+    sprites_dir.mkdir(parents=True, exist_ok=True)
+
+    prefs_file = data_dir / "preferences.json"
+    if not prefs_file.exists():
+        atomic_write_json(prefs_file, default_preferences())
+
+    room_file = data_dir / "room_config.json"
+    if not room_file.exists():
+        legacy_room = (
+            Path.home()
+            / "Library"
+            / "Application Support"
+            / "ConductorPet"
+            / "room_config.json"
+        )
+        migrated = read_json_if_exists(legacy_room)
+        atomic_write_json(
+            room_file, migrated if isinstance(migrated, dict) else default_room_config()
+        )
+
+    char_file = data_dir / "character_config.json"
+    if not char_file.exists():
+        atomic_write_json(char_file, default_character_config())
+
+    app_bundle = resolve_app_bundle()
+    return {
+        "dataDir": str(data_dir),
+        "preferences": str(prefs_file),
+        "roomConfig": str(room_file),
+        "characterConfig": str(char_file),
+        "customSpritesDir": str(sprites_dir),
+        "statusFile": str(data_dir / "status.json"),
+        "commandFile": str(data_dir / "command.json"),
+        "appBundle": str(app_bundle),
+    }
+
+
+def running_pids() -> List[int]:
+    try:
+        out = subprocess.check_output(["pgrep", "-x", "ConductorPetApp"], text=True)
+        return [int(line.strip()) for line in out.splitlines() if line.strip().isdigit()]
+    except subprocess.CalledProcessError:
+        return []
+
+
+def collect_status(data_dir: Path) -> Dict[str, Any]:
+    paths = ensure_initialized(data_dir)
+    pids = running_pids()
+    status_json = read_json_if_exists(data_dir / "status.json") or {}
+    prefs_json = read_json_if_exists(data_dir / "preferences.json") or default_preferences()
+    room_json = read_json_if_exists(data_dir / "room_config.json") or default_room_config()
+    char_json = (
+        read_json_if_exists(data_dir / "character_config.json") or default_character_config()
+    )
+    sprites_dir = data_dir / "custom_sprites"
+    custom_pngs = (
+        sorted(
+            p.name
+            for p in sprites_dir.iterdir()
+            if p.is_file() and not p.name.startswith(".") and p.suffix.lower() == ".png"
+        )
+        if sprites_dir.is_dir()
+        else []
+    )
+
+    is_running = len(pids) > 0
+    active_pid = pids[0] if is_running else None
+
+    return {
+        "running": is_running,
+        "pid": active_pid,
+        "allPids": pids,
+        "paths": paths,
+        "preferences": prefs_json,
+        "runtimeStatus": status_json,
+        "roomConfig": room_json,
+        "characterConfig": char_json,
+        "customSprites": custom_pngs,
+    }
+
+
+def send_ipc_command(data_dir: Path, payload: Dict[str, Any]) -> Path:
+    ensure_initialized(data_dir)
+    cmd = dict(payload)
+    cmd.setdefault("id", str(uuid.uuid4()))
+    cmd_path = data_dir / "command.json"
+    atomic_write_json(cmd_path, cmd)
+    return cmd_path
+
+
+def stop_running_instances(data_dir: Path, timeout: float = 4.0) -> List[int]:
+    pids = running_pids()
+    for pid in pids:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if not running_pids():
+            break
+        time.sleep(0.1)
+
+    for pid in running_pids():
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+
+    status_path = data_dir / "status.json"
+    existing = read_json_if_exists(status_path)
+    if isinstance(existing, dict):
+        existing["running"] = False
+        atomic_write_json(status_path, existing)
+
+    return pids
+
+
+def start_app(data_dir: Path, force_build: bool = False) -> Dict[str, Any]:
+    ensure_initialized(data_dir)
+    target_bundle = resolve_app_bundle()
+    if force_build or not (target_bundle / "Contents" / "MacOS" / "ConductorPetApp").is_file():
+        cmd = ["node", str(BUILD_SCRIPT)]
+        if force_build:
+            cmd.append("--force")
+        subprocess.run(cmd, cwd=str(REPO_ROOT), check=True)
+        target_bundle = DEV_APP_BUNDLE
+
+    existing_pids = running_pids()
+    if existing_pids:
+        st = read_json_if_exists(data_dir / "status.json") or {}
+        if st.get("bundlePath") == str(target_bundle):
+            return collect_status(data_dir)
+        stop_running_instances(data_dir)
+
+    env = dict(os.environ)
+    env["CONDUCTOR_PET_DIR"] = str(data_dir)
+    env["CONDUCTOR_DATA_DIR"] = str(data_dir.parent)
+
+    bin_path = target_bundle / "Contents" / "MacOS" / "ConductorPetApp"
+    subprocess.Popen(
+        [str(bin_path)],
+        env=env,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    deadline = time.time() + 6.0
+    while time.time() < deadline:
+        pids = running_pids()
+        st = read_json_if_exists(data_dir / "status.json")
+        if (
+            pids
+            and isinstance(st, dict)
+            and st.get("running") is True
+            and st.get("pid") in pids
+        ):
+            break
+        time.sleep(0.12)
+    return collect_status(data_dir)
+
+
+def deep_merge(base: Dict[str, Any], patch: Dict[str, Any]) -> Dict[str, Any]:
+    out = dict(base)
+    for k, v in patch.items():
+        if v is None:
+            out.pop(k, None)
+        elif isinstance(v, dict) and isinstance(out.get(k), dict):
+            out[k] = deep_merge(out[k], v)
+        else:
+            out[k] = v
+    return out
+
+
+def parse_bool(val: str) -> bool:
+    lowered = val.strip().lower()
+    if lowered in ("1", "true", "yes", "on"):
+        return True
+    if lowered in ("0", "false", "no", "off"):
+        return False
+    raise argparse.ArgumentTypeError(f"Expected boolean (true/false), got: {val}")
+
+
+def print_output(data: Any, as_json: bool) -> None:
+    if as_json:
+        print(json.dumps(data, ensure_ascii=False, indent=2, sort_keys=True))
+    else:
+        if isinstance(data, dict) and "running" in data and "paths" in data:
+            state_str = f"RUNNING (PID {data['pid']})" if data["running"] else "STOPPED"
+            room = data.get("roomConfig", {})
+            char = data.get("characterConfig", {})
+            rt = data.get("runtimeStatus", {})
+            print(f"ConductorPet: {state_str}")
+            print(f"  App bundle    : {data['paths']['appBundle']}")
+            print(f"  Data dir      : {data['paths']['dataDir']}")
+            print(
+                f"  Room          : theme={room.get('theme')} time={room.get('timeOfDay')} "
+                f"weather={room.get('weather')} bg={room.get('customBackgroundImagePath')}"
+            )
+            print(
+                f"  Character     : name={char.get('name')} hair={char.get('hairStyle')}({char.get('hairColor')}) "
+                f"eyes={char.get('eyeColor')} outfit={char.get('outfitStyle')}({char.get('outfitColor')}) "
+                f"accessories={char.get('accessories', [])}"
+            )
+            print(f"  Custom sprites: {data.get('customSprites', [])}")
+            if rt:
+                print(
+                    f"  Hot reloads   : {rt.get('hotReloadCount', 0)} "
+                    f"(last={rt.get('lastHotReloadAt')}, error={rt.get('lastReloadError')})"
+                )
+        else:
+            print(json.dumps(data, ensure_ascii=False, indent=2, sort_keys=True))
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Conductor integrated Desktop Pet CLI")
+    sub = parser.add_subparsers(dest="subcommand", required=True)
+
+    for simple in ("paths", "init", "status"):
+        p = sub.add_parser(simple)
+        p.add_argument("--json", action="store_true")
+
+    p_start = sub.add_parser("start")
+    p_start.add_argument("--build", action="store_true", help="Build ConductorPet.app before starting")
+    p_start.add_argument("--json", action="store_true")
+
+    p_stop = sub.add_parser("stop")
+    p_stop.add_argument("--json", action="store_true")
+
+    p_restart = sub.add_parser("restart")
+    p_restart.add_argument("--build", action="store_true", help="Rebuild ConductorPet.app before restarting")
+    p_restart.add_argument("--json", action="store_true")
+
+    p_reload = sub.add_parser("reload")
+    p_reload.add_argument("--json", action="store_true")
+
+    p_say = sub.add_parser("say")
+    p_say.add_argument("text")
+    p_say.add_argument("--duration", type=float, default=5.0)
+    p_say.add_argument("--json", action="store_true")
+
+    p_mode = sub.add_parser("mode")
+    p_mode.add_argument("display_mode", choices=["full_wallpaper_room", "gadget_room", "floating"])
+    p_mode.add_argument("--json", action="store_true")
+
+    p_prefs = sub.add_parser("set-preferences")
+    p_prefs.add_argument("--display-mode", choices=["full_wallpaper_room", "gadget_room", "floating"])
+    p_prefs.add_argument("--visible", type=parse_bool)
+    p_prefs.add_argument("--show-room", type=parse_bool)
+    p_prefs.add_argument("--scale", type=int, choices=[2, 3, 4, 5])
+    p_prefs.add_argument("--walk", type=parse_bool)
+    p_prefs.add_argument("--auto-evacuate", type=parse_bool)
+    p_prefs.add_argument("--all-spaces", type=parse_bool)
+    p_prefs.add_argument("--json", action="store_true")
+
+    p_room = sub.add_parser("set-room")
+    p_room.add_argument("--reset", action="store_true")
+    p_room.add_argument("--prompt", help="Apply natural-language room prompt via IPC if running")
+    p_room.add_argument("--theme")
+    p_room.add_argument("--time")
+    p_room.add_argument("--weather")
+    p_room.add_argument("--lighting")
+    p_room.add_argument("--lounge")
+    p_room.add_argument("--cat", type=parse_bool)
+    p_room.add_argument("--aquarium", type=parse_bool)
+    p_room.add_argument("--dual-monitor", type=parse_bool)
+    p_room.add_argument("--plants", type=int)
+    p_room.add_argument("--bg-image", help="Path to custom background PNG (or 'none' to clear)")
+    p_room.add_argument("--wall-color")
+    p_room.add_argument("--floor-color")
+    p_room.add_argument("--rug-color")
+    p_room.add_argument("--accent-color")
+    p_room.add_argument("--patch", help="Raw JSON object merged into room_config.json")
+    p_room.add_argument("--json", action="store_true")
+
+    p_char = sub.add_parser("set-character")
+    p_char.add_argument("--reset", action="store_true")
+    p_char.add_argument("--name")
+    p_char.add_argument("--hair-style")
+    p_char.add_argument("--hair-color")
+    p_char.add_argument("--eye-color")
+    p_char.add_argument("--skin-tone")
+    p_char.add_argument("--outfit-style")
+    p_char.add_argument("--outfit-color")
+    p_char.add_argument("--ribbon-color")
+    p_char.add_argument("--bow-color")
+    p_char.add_argument("--shoe-color")
+    p_char.add_argument("--accessories", help="Comma-separated list (e.g. cat_ears,glasses) or 'none'")
+    p_char.add_argument("--greeting")
+    p_char.add_argument("--use-custom-sprites", type=parse_bool)
+    p_char.add_argument("--patch", help="Raw JSON object merged into character_config.json")
+    p_char.add_argument("--json", action="store_true")
+
+    p_sp = sub.add_parser("install-sprite")
+    p_sp.add_argument("target_name", help="Target filename in custom_sprites/ (e.g. idle_0.png or idle.png)")
+    p_sp.add_argument("source_png", help="Source PNG path")
+    p_sp.add_argument("--json", action="store_true")
+
+    p_clear = sub.add_parser("clear-sprites")
+    p_clear.add_argument("--json", action="store_true")
+
+    p_snap = sub.add_parser("capture-snapshot")
+    p_snap.add_argument("output_png", help="Output PNG path rendered directly from live running ConductorPet.app")
+    p_snap.add_argument("--json", action="store_true")
+
+    args = parser.parse_args()
+    data_dir = resolve_data_dir()
+
+    if args.subcommand == "paths":
+        paths = ensure_initialized(data_dir)
+        print_output(paths, args.json)
+        return 0
+
+    if args.subcommand == "init":
+        paths = ensure_initialized(data_dir)
+        print_output({"initialized": True, "paths": paths}, args.json)
+        return 0
+
+    if args.subcommand == "status":
+        print_output(collect_status(data_dir), args.json)
+        return 0
+
+    if args.subcommand == "start":
+        st = start_app(data_dir, force_build=args.build)
+        print_output(st, args.json)
+        return 0
+
+    if args.subcommand == "stop":
+        stopped = stop_running_instances(data_dir)
+        print_output({"stoppedPids": stopped, "running": False}, args.json)
+        return 0
+
+    if args.subcommand == "restart":
+        stop_running_instances(data_dir)
+        st = start_app(data_dir, force_build=args.build)
+        print_output(st, args.json)
+        return 0
+
+    if args.subcommand == "reload":
+        send_ipc_command(data_dir, {"action": "reload"})
+        time.sleep(0.2)
+        print_output(collect_status(data_dir), args.json)
+        return 0
+
+    if args.subcommand == "say":
+        cmd_path = send_ipc_command(
+            data_dir,
+            {"action": "say", "text": args.text, "durationSeconds": args.duration},
+        )
+        print_output({"sent": True, "commandFile": str(cmd_path), "text": args.text}, args.json)
+        return 0
+
+    if args.subcommand == "mode":
+        ensure_initialized(data_dir)
+        prefs_path = data_dir / "preferences.json"
+        prefs = read_json_if_exists(prefs_path) or default_preferences()
+        prefs["displayMode"] = args.display_mode
+        if args.display_mode == "full_wallpaper_room":
+            prefs["showRoomBackground"] = True
+        atomic_write_json(prefs_path, prefs)
+        if running_pids():
+            time.sleep(0.22)
+        print_output(collect_status(data_dir), args.json)
+        return 0
+
+    if args.subcommand == "set-preferences":
+        ensure_initialized(data_dir)
+        prefs_path = data_dir / "preferences.json"
+        prefs = read_json_if_exists(prefs_path) or default_preferences()
+        if args.display_mode is not None:
+            prefs["displayMode"] = args.display_mode
+            if args.display_mode == "full_wallpaper_room":
+                prefs["showRoomBackground"] = True
+        if args.visible is not None:
+            prefs["isPetVisible"] = args.visible
+        if args.show_room is not None:
+            prefs["showRoomBackground"] = args.show_room
+            if not args.show_room and prefs.get("displayMode") == "full_wallpaper_room":
+                prefs["displayMode"] = "gadget_room"
+        if args.scale is not None:
+            prefs["scale"] = args.scale
+        if args.walk is not None:
+            prefs["walkEnabled"] = args.walk
+        if args.auto_evacuate is not None:
+            prefs["autoEvacuateToMenuBar"] = args.auto_evacuate
+        if args.all_spaces is not None:
+            prefs["joinAllSpaces"] = args.all_spaces
+        atomic_write_json(prefs_path, prefs)
+        if running_pids():
+            time.sleep(0.22)
+        print_output(collect_status(data_dir), args.json)
+        return 0
+
+    if args.subcommand == "set-room":
+        ensure_initialized(data_dir)
+        if args.prompt and running_pids():
+            send_ipc_command(data_dir, {"action": "apply_room_prompt", "prompt": args.prompt})
+            time.sleep(0.22)
+            if not any(
+                [
+                    args.reset,
+                    args.theme,
+                    args.time,
+                    args.weather,
+                    args.lighting,
+                    args.lounge,
+                    args.cat is not None,
+                    args.aquarium is not None,
+                    args.dual_monitor is not None,
+                    args.plants is not None,
+                    args.bg_image is not None,
+                    args.wall_color,
+                    args.floor_color,
+                    args.rug_color,
+                    args.accent_color,
+                    args.patch,
+                ]
+            ):
+                print_output(collect_status(data_dir), args.json)
+                return 0
+
+        room_path = data_dir / "room_config.json"
+        cfg = (
+            default_room_config()
+            if args.reset
+            else (read_json_if_exists(room_path) or default_room_config())
+        )
+        cfg.setdefault("furniture", dict(default_room_config()["furniture"]))
+
+        if args.theme:
+            cfg["theme"] = args.theme
+        if args.time:
+            cfg["timeOfDay"] = args.time
+        if args.weather:
+            cfg["weather"] = args.weather
+        if args.lighting:
+            cfg["lighting"] = args.lighting
+        if args.lounge:
+            cfg["furniture"]["loungeType"] = args.lounge
+        if args.cat is not None:
+            cfg["furniture"]["hasCat"] = args.cat
+        if args.aquarium is not None:
+            cfg["furniture"]["hasAquarium"] = args.aquarium
+        if args.dual_monitor is not None:
+            cfg["furniture"]["dualMonitor"] = args.dual_monitor
+        if args.plants is not None:
+            cfg["furniture"]["plantLevel"] = max(0, min(3, args.plants))
+        if args.bg_image is not None:
+            if args.bg_image.lower() in ("none", "null", ""):
+                cfg.pop("customBackgroundImagePath", None)
+            else:
+                cfg["customBackgroundImagePath"] = args.bg_image
+
+        custom_colors = dict(cfg.get("customColors") or {})
+        if args.wall_color:
+            custom_colors["wallHex"] = args.wall_color
+        if args.floor_color:
+            custom_colors["floorHex"] = args.floor_color
+        if args.rug_color:
+            custom_colors["rugHex"] = args.rug_color
+        if args.accent_color:
+            custom_colors["accentHex"] = args.accent_color
+        if custom_colors:
+            cfg["customColors"] = custom_colors
+
+        if args.patch:
+            patch_obj = json.loads(args.patch)
+            cfg = deep_merge(cfg, patch_obj)
+
+        atomic_write_json(room_path, cfg)
+        if running_pids():
+            time.sleep(0.22)
+        print_output(collect_status(data_dir), args.json)
+        return 0
+
+    if args.subcommand == "set-character":
+        ensure_initialized(data_dir)
+        char_path = data_dir / "character_config.json"
+        cfg = (
+            default_character_config()
+            if args.reset
+            else (read_json_if_exists(char_path) or default_character_config())
+        )
+
+        if args.name:
+            cfg["name"] = args.name
+        if args.hair_style:
+            cfg["hairStyle"] = args.hair_style
+        if args.hair_color:
+            cfg["hairColor"] = args.hair_color
+        if args.eye_color:
+            cfg["eyeColor"] = args.eye_color
+        if args.skin_tone is not None:
+            if args.skin_tone.lower() in ("none", "default", ""):
+                cfg.pop("skinTone", None)
+            else:
+                cfg["skinTone"] = args.skin_tone
+        if args.outfit_style:
+            cfg["outfitStyle"] = args.outfit_style
+        if args.outfit_color:
+            cfg["outfitColor"] = args.outfit_color
+        if args.ribbon_color:
+            cfg["ribbonColor"] = args.ribbon_color
+        if args.bow_color is not None:
+            if args.bow_color.lower() in ("none", "default", ""):
+                cfg.pop("collarBowColor", None)
+            else:
+                cfg["collarBowColor"] = args.bow_color
+        if args.shoe_color is not None:
+            if args.shoe_color.lower() in ("none", "default", ""):
+                cfg.pop("shoeColor", None)
+            else:
+                cfg["shoeColor"] = args.shoe_color
+        if args.accessories is not None:
+            raw_acc = args.accessories.strip()
+            if raw_acc.lower() in ("none", ""):
+                cfg["accessories"] = []
+            else:
+                cfg["accessories"] = [
+                    item.strip() for item in raw_acc.split(",") if item.strip()
+                ]
+        if args.greeting is not None:
+            dialogues = dict(cfg.get("customDialogues") or {})
+            if args.greeting == "":
+                dialogues.pop("greeting", None)
+            else:
+                dialogues["greeting"] = args.greeting
+            cfg["customDialogues"] = dialogues
+        if args.use_custom_sprites is not None:
+            cfg["useCustomSprites"] = args.use_custom_sprites
+
+        if args.patch:
+            patch_obj = json.loads(args.patch)
+            cfg = deep_merge(cfg, patch_obj)
+
+        atomic_write_json(char_path, cfg)
+        if running_pids():
+            time.sleep(0.22)
+        print_output(collect_status(data_dir), args.json)
+        return 0
+
+    if args.subcommand == "install-sprite":
+        ensure_initialized(data_dir)
+        src = Path(args.source_png).expanduser().resolve()
+        if not src.is_file():
+            sys.stderr.write(f"Source PNG not found: {src}\n")
+            return 1
+        target_name = (
+            args.target_name
+            if args.target_name.lower().endswith(".png")
+            else f"{args.target_name}.png"
+        )
+        dst = data_dir / "custom_sprites" / Path(target_name).name
+        tmp = dst.parent / f".{dst.name}.{os.getpid()}.tmp"
+        shutil.copy2(src, tmp)
+        os.replace(tmp, dst)
+        if running_pids():
+            time.sleep(0.22)
+        print_output(collect_status(data_dir), args.json)
+        return 0
+
+    if args.subcommand == "clear-sprites":
+        ensure_initialized(data_dir)
+        sprites_dir = data_dir / "custom_sprites"
+        removed: List[str] = []
+        for p in sorted(sprites_dir.glob("*.png")):
+            removed.append(p.name)
+            p.unlink(missing_ok=True)
+        if running_pids():
+            time.sleep(0.22)
+        st = collect_status(data_dir)
+        st["removedSprites"] = removed
+        print_output(st, args.json)
+        return 0
+
+    if args.subcommand == "capture-snapshot":
+        out_path = Path(args.output_png).expanduser().resolve()
+        if out_path.exists():
+            out_path.unlink()
+        send_ipc_command(
+            data_dir,
+            {"action": "capture_snapshot", "outputPath": str(out_path)},
+        )
+        deadline = time.time() + 4.0
+        while time.time() < deadline:
+            if out_path.is_file() and out_path.stat().st_size > 0:
+                break
+            time.sleep(0.08)
+        if not out_path.is_file():
+            sys.stderr.write(
+                "Timed out waiting for live snapshot from ConductorPet.app (is it running?)\n"
+            )
+            return 1
+        print_output(
+            {
+                "captured": True,
+                "outputPath": str(out_path),
+                "bytes": out_path.stat().st_size,
+            },
+            args.json,
+        )
+        return 0
+
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

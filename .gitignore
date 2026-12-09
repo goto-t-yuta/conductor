@@ -8,6 +8,8 @@ dist/
 out/
 release/
 build/*.iconset/
+native/desktop-pet/.build/
+.build/
 *.tsbuildinfo
 
 # Local runtime & Conductor state

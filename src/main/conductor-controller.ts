@@ -317,6 +317,27 @@ import {
   type ScheduledJobMcpContext,
 } from "./controller/scheduled-job-ops.js";
 import {
+  DEFAULT_DESKTOP_PET_ENABLED_MACOS,
+  DEFAULT_DESKTOP_PET_STOP_ON_QUIT,
+  type DesktopPetControlInput,
+  type DesktopPetControlResult,
+  type DesktopPetCustomizeInput,
+  type DesktopPetCustomizeResult,
+  type DesktopPetPreferences,
+  type DesktopPetRoomTheme,
+  type DesktopPetState,
+} from "../shared/desktop-pet.js";
+import {
+  DesktopPetManager,
+  type DesktopPetManagerOptions,
+} from "./desktop-pet-manager.js";
+import {
+  handleControlDesktopPetMcpOp,
+  handleCustomizeDesktopPetMcpOp,
+  handleGetDesktopPetStatusMcpOp,
+  type DesktopPetOpsContext,
+} from "./controller/desktop-pet-ops.js";
+import {
   applyUpdateSettingsOp,
   handleGetSettingsMcpOp,
   handleTailnetMcpToolCallOp,
@@ -604,6 +625,10 @@ export class ConductorController {
   private readonly repoRootCache = new Map<string, { root: string; expiresAt: number }>();
   private readonly getAppUpdaterAdapter: () => AppUpdaterSettingsAdapter | null;
   private readonly onVoiceReadbackDisabled?: () => void;
+  private readonly desktopPetManager: DesktopPetManager;
+  private desktopPetEnabled: boolean =
+    process.platform === "darwin" ? DEFAULT_DESKTOP_PET_ENABLED_MACOS : false;
+  private desktopPetStopOnQuit: boolean = DEFAULT_DESKTOP_PET_STOP_ON_QUIT;
 
   constructor(options: {
     store: StateStore;
@@ -635,6 +660,7 @@ export class ConductorController {
     scheduledJobTimeoutMs?: number;
     appUpdater?: AppUpdaterSettingsAdapter | (() => AppUpdaterSettingsAdapter | null) | null;
     onVoiceReadbackDisabled?: () => void;
+    desktopPetOptions?: Partial<DesktopPetManagerOptions>;
   }) {
     this.store = options.store;
     this.browser = options.browser;
@@ -669,6 +695,18 @@ export class ConductorController {
     this.detectRemoteNetwork = options.detectRemoteNetwork;
 
     this.loadPersisted();
+
+    this.desktopPetManager = new DesktopPetManager({
+      conductorDataDir: this.store.baseDir,
+      enabled: this.desktopPetEnabled,
+      stopOnQuit: this.desktopPetStopOnQuit,
+      ...options.desktopPetOptions,
+      onStateChange: () => {
+        if (!this.isShuttingDown) {
+          this.scheduleBroadcast();
+        }
+      },
+    });
 
     this.subagentManager = new SubagentManager(
       {
@@ -904,6 +942,7 @@ export class ConductorController {
       subagentGuardrails: this.subagentGuardrails,
       inboxItems: this.inboxItems,
       scheduledJobs: this.scheduledJobs,
+      desktopPet: this.desktopPetManager.getState(),
       lastErrorBanner: this.lastErrorBanner,
     };
   }
@@ -1024,6 +1063,12 @@ export class ConductorController {
       this.persist();
       this.broadcastSnapshot();
       this.scheduledJobScheduler.start();
+      void this.desktopPetManager
+        .syncOnConductorStart({
+          enabled: this.desktopPetEnabled,
+          stopOnQuit: this.desktopPetStopOnQuit,
+        })
+        .catch(() => {});
 
       if (this.pendingAutoResumeTaskIds.length > 0 && !this.isShuttingDown) {
         void this.resumePendingInterruptedTasks();
@@ -1615,6 +1660,7 @@ export class ConductorController {
     this.activeJobCodexTurns.clear();
     this.activeJobAgySessions.clear();
     this.tailnetManager.dispose();
+    await this.desktopPetManager.syncOnConductorShutdown();
     if (this.remoteServer) {
       await this.remoteServer.stop();
     }
@@ -1627,6 +1673,78 @@ export class ConductorController {
     await this.store.flushAsyncSaves();
     this.flushPendingPersist();
     await this.orchestratorMetricsLogger.close();
+  }
+
+  // MARK: - Desktop Pet (macOS Companion)
+
+  public getDesktopPetState(): DesktopPetState {
+    return this.desktopPetManager.getState();
+  }
+
+  public async setDesktopPetEnabled(enabled: boolean): Promise<DesktopPetState> {
+    this.desktopPetEnabled = Boolean(enabled);
+    this.schedulePersist();
+    const state = await this.desktopPetManager.setEnabled(this.desktopPetEnabled);
+    this.broadcastSnapshot();
+    return state;
+  }
+
+  public setDesktopPetStopOnQuit(stopOnQuit: boolean): DesktopPetState {
+    this.desktopPetStopOnQuit = Boolean(stopOnQuit);
+    this.schedulePersist();
+    const state = this.desktopPetManager.setStopOnQuit(this.desktopPetStopOnQuit);
+    this.broadcastSnapshot();
+    return state;
+  }
+
+  public async updateDesktopPetPreferences(
+    patch: Partial<Omit<DesktopPetPreferences, "version">>,
+  ): Promise<DesktopPetState> {
+    const state = await this.desktopPetManager.updatePreferences(patch);
+    this.broadcastSnapshot();
+    return state;
+  }
+
+  public async controlDesktopPet(
+    input: DesktopPetControlInput,
+  ): Promise<DesktopPetControlResult> {
+    if (input.action === "start" && !this.desktopPetEnabled) {
+      this.desktopPetEnabled = true;
+      this.schedulePersist();
+    }
+    const res = await this.desktopPetManager.control(input);
+    this.broadcastSnapshot();
+    return res;
+  }
+
+  public async customizeDesktopPet(
+    input: DesktopPetCustomizeInput,
+  ): Promise<DesktopPetCustomizeResult> {
+    const res = await this.desktopPetManager.customize(input);
+    this.broadcastSnapshot();
+    return res;
+  }
+
+  public async applyDesktopPetRoomPreset(
+    theme: DesktopPetRoomTheme,
+  ): Promise<DesktopPetCustomizeResult> {
+    const res = await this.desktopPetManager.applyRoomPreset(theme);
+    this.broadcastSnapshot();
+    return res;
+  }
+
+  public ensureDesktopPetFolderPath(): string {
+    return this.desktopPetManager.ensureInitializedSync().dataDir;
+  }
+
+  private buildDesktopPetOpsContext(): DesktopPetOpsContext {
+    return {
+      getDesktopPetState: () => this.getDesktopPetState(),
+      setDesktopPetEnabled: (enabled) => this.setDesktopPetEnabled(enabled),
+      setDesktopPetStopOnQuit: (stopOnQuit) => this.setDesktopPetStopOnQuit(stopOnQuit),
+      controlDesktopPet: (input) => this.controlDesktopPet(input),
+      customizeDesktopPet: (input) => this.customizeDesktopPet(input),
+    };
   }
 
   // MARK: - Settings & Layout
@@ -8229,6 +8347,15 @@ export class ConductorController {
       case "update_settings":
         return applyUpdateSettingsOp(args, this.buildSettingsOpsContext());
 
+      case "get_desktop_pet_status":
+        return handleGetDesktopPetStatusMcpOp(this.buildDesktopPetOpsContext());
+
+      case "control_desktop_pet":
+        return handleControlDesktopPetMcpOp(args, this.buildDesktopPetOpsContext());
+
+      case "customize_desktop_pet":
+        return handleCustomizeDesktopPetMcpOp(args, this.buildDesktopPetOpsContext());
+
       case "list_tailnet_nodes":
       case "upsert_tailnet_node":
       case "remove_tailnet_node":
@@ -8334,6 +8461,10 @@ export class ConductorController {
       checkAllTailnetNodesHealth: () => this.checkAllTailnetNodesHealth(),
       discoverTailnetPeersAsync: () => this.discoverTailnetPeersAsync(),
       getAppUpdater: () => this.getAppUpdaterAdapter(),
+      getDesktopPetState: () => this.getDesktopPetState(),
+      setDesktopPetEnabled: (enabled) => this.setDesktopPetEnabled(enabled),
+      setDesktopPetStopOnQuit: (stopOnQuit) => this.setDesktopPetStopOnQuit(stopOnQuit),
+      updateDesktopPetPreferences: (patch) => this.updateDesktopPetPreferences(patch),
     };
   }
 
@@ -11024,6 +11155,16 @@ export class ConductorController {
     this.scheduledJobs = normalizePersistedScheduledJobs(saved.scheduledJobs, {
       resetRunningToIdle: true,
     });
+    this.desktopPetEnabled =
+      typeof saved.desktopPetEnabled === "boolean"
+        ? saved.desktopPetEnabled
+        : process.platform === "darwin"
+          ? DEFAULT_DESKTOP_PET_ENABLED_MACOS
+          : false;
+    this.desktopPetStopOnQuit =
+      typeof saved.desktopPetStopOnQuit === "boolean"
+        ? saved.desktopPetStopOnQuit
+        : DEFAULT_DESKTOP_PET_STOP_ON_QUIT;
     this.browser.restore(saved.browserTabs, saved.activeBrowserTabId);
     if (normalized.changed || normalizedChats.changed || resumePrep.changed) {
       this.persist();
@@ -11069,6 +11210,8 @@ export class ConductorController {
       subagentGuardrails: this.subagentGuardrails,
       inboxItems: this.inboxItems,
       scheduledJobs: this.scheduledJobs,
+      desktopPetEnabled: this.desktopPetEnabled,
+      desktopPetStopOnQuit: this.desktopPetStopOnQuit,
     };
   }
 

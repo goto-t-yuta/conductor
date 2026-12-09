@@ -19,12 +19,17 @@ files:
   - build/icon.ico
   - node_modules/node-pty/**/*
   - "!dist/**/*.map"
+  - "!dist/ConductorPet.app"
+  - "!dist/ConductorPet.app/**/*"
   - "!node_modules/!(node-pty)/**/*"
 
 artifactName: ${productName}-${version}-${os}-${arch}.${ext}
 
 mac:
   icon: build/icon.icns
+  extraResources:
+    - from: dist/ConductorPet.app
+      to: ConductorPet.app
   category: public.app-category.developer-tools
   darkModeSupport: true
   hardenedRuntime: false
