@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState } from "react";
-import { BarChart3, ChevronRight, Network, Settings, X } from "lucide-react";
+import { BarChart3, ChevronRight, Network, Settings, Sparkles, X } from "lucide-react";
 import { resolveUiLocale, t, type UiLocale } from "../../shared/i18n.js";
 import { DEFAULT_PREFERRED_LANGUAGE } from "../../shared/language.js";
 import {
@@ -11,10 +11,15 @@ import {
 } from "../../shared/usage.js";
 import type {
   AppUpdateState,
+  DesktopPetControlInput,
+  DesktopPetCustomizeInput,
+  DesktopPetRoomTheme,
+  DesktopPetState,
   IntegrationMode,
   PreferredLanguage,
   Project,
   ProviderQuotasMap,
+  QuotaDisplayMode,
   RemoteAccessStatus,
   SubagentGuardrailConfig,
   TailnetNodeMutationResult,
@@ -53,10 +58,16 @@ import {
   VoiceSettingsSection,
   type VoiceSettingsSectionProps,
 } from "./settings/VoiceSettingsSection.js";
+import {
+  DesktopPetPanel,
+  DesktopPetSummaryCard,
+} from "./settings/DesktopPetSettingsPanel.js";
 
 export {
   AppUpdateSettingsSection,
   type AppUpdateSettingsSectionProps,
+  DesktopPetPanel,
+  DesktopPetSummaryCard,
   LanguageSettingsSection,
   type LanguageSettingsSectionProps,
   RemoteAccessSettingsSection,
@@ -65,7 +76,7 @@ export {
   type VoiceSettingsSectionProps,
 };
 
-export type SettingsModalTab = "general" | "tailnet" | "usage";
+export type SettingsModalTab = "general" | "pet" | "tailnet" | "usage";
 
 export interface SettingsModalProps {
   defaultIntegrationMode: IntegrationMode;
@@ -80,10 +91,12 @@ export interface SettingsModalProps {
   initialTab?: SettingsModalTab;
   usageRecords?: UsageRecord[];
   usageBudgets?: UsageBudgetSettings;
+  quotaDisplayMode?: QuotaDisplayMode;
   providerQuotas?: ProviderQuotasMap;
   subagentGuardrails?: SubagentGuardrailConfig;
   onClearUsage?: () => void;
   onUpdateUsageBudgets?: (budgets: UsageBudgetSettings) => void;
+  onUpdateQuotaDisplayMode?: (mode: QuotaDisplayMode) => void;
   onUpdateSubagentGuardrails?: (patch: Partial<SubagentGuardrailConfig>) => void;
   onRefreshProviderQuotas?: () => void | Promise<unknown>;
   onClose: () => void;
@@ -114,6 +127,13 @@ export interface SettingsModalProps {
   onOpenUpdateReleasePage?: (url?: string) => void;
   onInstallAndRestartUpdate?: () => void;
   onSetApplyUpdateOnQuit?: (enabled: boolean) => void;
+  desktopPet?: DesktopPetState | null;
+  onSetDesktopPetEnabled?: (enabled: boolean) => void | Promise<unknown>;
+  onSetDesktopPetStopOnQuit?: (stopOnQuit: boolean) => void | Promise<unknown>;
+  onControlDesktopPet?: (input: DesktopPetControlInput) => void | Promise<unknown>;
+  onCustomizeDesktopPet?: (input: DesktopPetCustomizeInput) => void | Promise<unknown>;
+  onApplyDesktopPetRoomPreset?: (theme: DesktopPetRoomTheme) => void | Promise<unknown>;
+  onOpenDesktopPetFolder?: () => void | Promise<unknown>;
 }
 
 const EMPTY_USAGE_RECORDS: UsageRecord[] = [];
@@ -131,10 +151,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = React.memo(function S
   initialTab = "general",
   usageRecords = EMPTY_USAGE_RECORDS,
   usageBudgets,
+  quotaDisplayMode,
   providerQuotas,
   subagentGuardrails,
   onClearUsage,
   onUpdateUsageBudgets,
+  onUpdateQuotaDisplayMode,
   onUpdateSubagentGuardrails,
   onRefreshProviderQuotas,
   onClose,
@@ -163,6 +185,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = React.memo(function S
   onOpenUpdateReleasePage,
   onInstallAndRestartUpdate,
   onSetApplyUpdateOnQuit,
+  desktopPet,
+  onSetDesktopPetEnabled,
+  onSetDesktopPetStopOnQuit,
+  onControlDesktopPet,
+  onCustomizeDesktopPet,
+  onApplyDesktopPetRoomPreset,
+  onOpenDesktopPetFolder,
 }) {
   const [activeTab, setActiveTab] = useState<SettingsModalTab>(initialTab);
   const activeLocale = locale ?? resolveUiLocale(preferredLanguage);
@@ -217,7 +246,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = React.memo(function S
     >
       <div
         className={`w-full ${
-          activeTab === "usage" || activeTab === "tailnet" ? "max-w-3xl" : "max-w-2xl"
+          activeTab === "usage" || activeTab === "tailnet" || activeTab === "pet"
+            ? "max-w-3xl"
+            : "max-w-2xl"
         } max-h-[84vh] flex flex-col rounded-2xl bg-white dark:bg-[#161a22] border border-zinc-200 dark:border-zinc-800 shadow-2xl overflow-hidden`}
         onClick={(e) => e.stopPropagation()}
       >
@@ -227,6 +258,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = React.memo(function S
             <BarChart3 className="w-4 h-4 text-indigo-500 shrink-0" />
           ) : activeTab === "tailnet" ? (
             <Network className="w-4 h-4 text-indigo-500 shrink-0" />
+          ) : activeTab === "pet" ? (
+            <Sparkles className="w-4 h-4 text-indigo-500 shrink-0" />
           ) : (
             <Settings className="w-4 h-4 text-indigo-500 shrink-0" />
           )}
@@ -235,7 +268,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = React.memo(function S
               ? t(activeLocale, "settings.usageTabTitle")
               : activeTab === "tailnet"
                 ? t(activeLocale, "settings.tailnetTabTitle")
-                : t(activeLocale, "settings.title")}
+                : activeTab === "pet"
+                  ? t(activeLocale, "settings.petTabTitle")
+                  : t(activeLocale, "settings.title")}
           </h2>
 
           <div className="flex-1 flex items-center justify-end gap-2">
@@ -259,6 +294,28 @@ export const SettingsModal: React.FC<SettingsModalProps> = React.memo(function S
                 <Settings className="w-3 h-3" />
                 <span>{t(activeLocale, "settings.generalTab")}</span>
               </button>
+              {desktopPet?.supported && (
+                <button
+                  type="button"
+                  role="tab"
+                  data-testid="settings-tab-pet"
+                  aria-selected={activeTab === "pet"}
+                  onClick={() => setActiveTab("pet")}
+                  className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-[11.5px] font-medium transition-colors cursor-pointer ${
+                    activeTab === "pet"
+                      ? "bg-white dark:bg-zinc-800 text-zinc-900 dark:text-zinc-100 shadow-xs"
+                      : "text-zinc-500 dark:text-zinc-400 hover:text-zinc-800 dark:hover:text-zinc-200"
+                  }`}
+                >
+                  <Sparkles className="w-3 h-3" />
+                  <span>{t(activeLocale, "settings.petTabTitle")}</span>
+                  <span
+                    className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                      desktopPet.running ? "bg-emerald-500" : "bg-zinc-400"
+                    }`}
+                  />
+                </button>
+              )}
               {tailnet && (
                 <button
                   type="button"
@@ -343,10 +400,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = React.memo(function S
             <UsagePanel
               usageRecords={usageRecords}
               usageBudgets={usageBudgets}
+              quotaDisplayMode={quotaDisplayMode}
               providerQuotas={providerQuotas}
               locale={activeLocale}
               onClearUsage={onClearUsage}
               onUpdateBudgets={onUpdateUsageBudgets}
+              onUpdateQuotaDisplayMode={onUpdateQuotaDisplayMode}
               onRefreshProviderQuotas={onRefreshProviderQuotas}
             />
           ) : activeTab === "tailnet" && tailnet ? (
@@ -359,6 +418,17 @@ export const SettingsModal: React.FC<SettingsModalProps> = React.memo(function S
               onCheckNodeHealth={onCheckTailnetNodeHealth}
               onCheckAllNodesHealth={onCheckAllTailnetNodesHealth}
               onDiscoverPeers={onDiscoverTailnetPeers}
+            />
+          ) : activeTab === "pet" && desktopPet?.supported ? (
+            <DesktopPetPanel
+              desktopPet={desktopPet}
+              locale={activeLocale}
+              onSetEnabled={onSetDesktopPetEnabled}
+              onSetStopOnQuit={onSetDesktopPetStopOnQuit}
+              onControl={onControlDesktopPet}
+              onCustomize={onCustomizeDesktopPet}
+              onApplyRoomPreset={onApplyDesktopPetRoomPreset}
+              onOpenFolder={onOpenDesktopPetFolder}
             />
           ) : (
             <>
@@ -395,6 +465,17 @@ export const SettingsModal: React.FC<SettingsModalProps> = React.memo(function S
                 onSetVoiceReadbackEnabled={onSetVoiceReadbackEnabled}
                 onSetVoiceAutoSend={onSetVoiceAutoSend}
               />
+
+              {/* Desktop Pet (macOS Companion) Quick Controls */}
+              {desktopPet?.supported && (
+                <DesktopPetSummaryCard
+                  desktopPet={desktopPet}
+                  locale={activeLocale}
+                  onSetEnabled={onSetDesktopPetEnabled}
+                  onControl={onControlDesktopPet}
+                  onOpenStudioTab={() => setActiveTab("pet")}
+                />
+              )}
 
               {/* Usage / API Cost Quick Overview */}
               <section

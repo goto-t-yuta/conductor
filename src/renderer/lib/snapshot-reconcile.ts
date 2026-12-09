@@ -604,6 +604,7 @@ function areProviderQuotaSnapshotsEqual(
       wa.windowDurationMins !== wb.windowDurationMins ||
       wa.usedPercent !== wb.usedPercent ||
       wa.remainingPercent !== wb.remainingPercent ||
+      wa.groupName !== wb.groupName ||
       wa.resetsAt !== wb.resetsAt
     ) {
       return false;
@@ -1015,6 +1016,7 @@ export function reconcileAppSnapshot(
     prev.autoLandOnComplete === next.autoLandOnComplete &&
     prev.preferredLanguage === next.preferredLanguage &&
     prev.voiceReadbackEnabled === next.voiceReadbackEnabled &&
+    prev.voiceAutoSend === next.voiceAutoSend &&
     prev.remoteAccessEnabled === next.remoteAccessEnabled &&
     prev.remoteAccessPort === next.remoteAccessPort &&
     prev.remoteAccessToken === next.remoteAccessToken &&
@@ -1022,6 +1024,7 @@ export function reconcileAppSnapshot(
     tailnet === prev.tailnet &&
     usageRecords === prev.usageRecords &&
     usageBudgets === prev.usageBudgets &&
+    prev.quotaDisplayMode === next.quotaDisplayMode &&
     providerQuotas === prev.providerQuotas &&
     subagentGuardrails === prev.subagentGuardrails &&
     inboxItems === prev.inboxItems &&

@@ -7,6 +7,9 @@ import type {
   BrowserTab,
   ChatAttachment,
   ChatMessage,
+  DesktopPetControlInput,
+  DesktopPetCustomizeInput,
+  DesktopPetRoomTheme,
   ExplicitMentionTarget,
   InboxItem,
   IntegrationMode,
@@ -14,6 +17,7 @@ import type {
   PreferredLanguage,
   Project,
   ProjectFileEntry,
+  QuotaDisplayMode,
   ScheduledJob,
   SubagentGuardrailConfig,
   UsageBudgetSettings,
@@ -78,6 +82,7 @@ import {
 } from "./lib/markdown-editor-state.js";
 import { extractHash, isMarkdownPathOrUrl } from "./lib/markdown-utils.js";
 import { reconcileUnreadReplies, type QuestionItem } from "./lib/questions.js";
+import { saveQuotaDisplayMode } from "./lib/quota-display.js";
 import { clearJumpRequestByNonce } from "./lib/chat-scroll.js";
 import { stabilizeMentionTasks } from "./lib/composer-perf.js";
 import { applyAppSnapshotDelta, reconcileAppSnapshot } from "./lib/snapshot-reconcile.js";
@@ -233,7 +238,21 @@ export const App: React.FC = () => {
   const updateVoiceAutoSend = useCallback((enabled: boolean) => {
     setVoiceAutoSend(enabled);
     saveVoiceAutoSend(enabled);
+    void window.conductor.setVoiceAutoSend?.(enabled);
   }, []);
+
+  useEffect(() => {
+    if (typeof snapshot?.voiceAutoSend === "boolean") {
+      setVoiceAutoSend(snapshot.voiceAutoSend);
+      saveVoiceAutoSend(snapshot.voiceAutoSend);
+    }
+  }, [snapshot?.voiceAutoSend]);
+
+  useEffect(() => {
+    if (snapshot?.quotaDisplayMode) {
+      saveQuotaDisplayMode(snapshot.quotaDisplayMode);
+    }
+  }, [snapshot?.quotaDisplayMode]);
 
   const handleStopSpeaking = useCallback(() => {
     voiceEpochRef.current += 1;
@@ -2011,6 +2030,9 @@ export const App: React.FC = () => {
         case "open-inbox":
           setInboxModalTab((prev) => (prev === null ? "inbox" : null));
           break;
+        case "open-desktop-pet-settings":
+          setSettingsModalTab((prev) => (prev === "pet" ? null : "pet"));
+          break;
       }
     });
   }, [
@@ -2344,7 +2366,6 @@ export const App: React.FC = () => {
 
   const handleOpenUsage = useCallback(() => {
     setSettingsModalTab("usage");
-    void window.conductor.refreshProviderQuotas();
   }, []);
 
   const handleOpenInbox = useCallback(() => {
@@ -2396,6 +2417,7 @@ export const App: React.FC = () => {
     setVoiceAutoSend((prev) => {
       const next = !prev;
       saveVoiceAutoSend(next);
+      void window.conductor.setVoiceAutoSend?.(next);
       return next;
     });
   }, []);
@@ -2693,6 +2715,11 @@ export const App: React.FC = () => {
     void window.conductor.setUsageBudgets(budgets);
   }, []);
 
+  const handleUpdateQuotaDisplayMode = useCallback((mode: QuotaDisplayMode) => {
+    saveQuotaDisplayMode(mode);
+    void window.conductor.setQuotaDisplayMode?.(mode);
+  }, []);
+
   const handleUpdateSubagentGuardrails = useCallback(
     (patch: Partial<SubagentGuardrailConfig>) => {
       void window.conductor.setSubagentGuardrails(patch);
@@ -2748,6 +2775,30 @@ export const App: React.FC = () => {
 
   const handleRefreshRemoteAccessStatus = useCallback(() => {
     void window.conductor.refreshRemoteAccessStatus();
+  }, []);
+
+  const handleSetDesktopPetEnabled = useCallback((enabled: boolean) => {
+    return window.conductor.desktopPetSetEnabled(enabled);
+  }, []);
+
+  const handleSetDesktopPetStopOnQuit = useCallback((stopOnQuit: boolean) => {
+    return window.conductor.desktopPetSetStopOnQuit(stopOnQuit);
+  }, []);
+
+  const handleControlDesktopPet = useCallback((input: DesktopPetControlInput) => {
+    return window.conductor.desktopPetControl(input);
+  }, []);
+
+  const handleCustomizeDesktopPet = useCallback((input: DesktopPetCustomizeInput) => {
+    return window.conductor.desktopPetCustomize(input);
+  }, []);
+
+  const handleApplyDesktopPetRoomPreset = useCallback((theme: DesktopPetRoomTheme) => {
+    return window.conductor.desktopPetApplyRoomPreset(theme);
+  }, []);
+
+  const handleOpenDesktopPetFolder = useCallback(() => {
+    return window.conductor.desktopPetOpenFolder();
   }, []);
 
   const handleCloseInboxModal = useCallback(() => {
@@ -3149,10 +3200,12 @@ export const App: React.FC = () => {
             initialTab={settingsModalTab}
             usageRecords={snapshot.usageRecords ?? EMPTY_USAGE_RECORDS}
             usageBudgets={snapshot.usageBudgets}
+            quotaDisplayMode={snapshot.quotaDisplayMode}
             providerQuotas={snapshot.providerQuotas}
             subagentGuardrails={snapshot.subagentGuardrails}
             onClearUsage={handleClearUsage}
             onUpdateUsageBudgets={handleUpdateUsageBudgets}
+            onUpdateQuotaDisplayMode={handleUpdateQuotaDisplayMode}
             onUpdateSubagentGuardrails={handleUpdateSubagentGuardrails}
             onRefreshProviderQuotas={handleRefreshProviderQuotas}
             onClose={handleCloseSettingsModal}
@@ -3181,6 +3234,13 @@ export const App: React.FC = () => {
             onOpenUpdateReleasePage={handleOpenUpdateReleasePage}
             onInstallAndRestartUpdate={handleInstallAndRestartUpdate}
             onSetApplyUpdateOnQuit={handleSetApplyUpdateOnQuit}
+            desktopPet={snapshot.desktopPet}
+            onSetDesktopPetEnabled={handleSetDesktopPetEnabled}
+            onSetDesktopPetStopOnQuit={handleSetDesktopPetStopOnQuit}
+            onControlDesktopPet={handleControlDesktopPet}
+            onCustomizeDesktopPet={handleCustomizeDesktopPet}
+            onApplyDesktopPetRoomPreset={handleApplyDesktopPetRoomPreset}
+            onOpenDesktopPetFolder={handleOpenDesktopPetFolder}
           />
         </Suspense>
       )}

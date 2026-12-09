@@ -4,7 +4,7 @@ import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
 import type { AgentTask, AppSnapshot, ChatMessage, Project } from "../src/shared/types.js";
-import { MarkdownView } from "../src/renderer/components/MarkdownView.js";
+import { hasMarkdownMath, MarkdownView } from "../src/renderer/components/MarkdownView.js";
 import { UnifiedChat } from "../src/renderer/components/UnifiedChat.js";
 
 const SAMPLE_PROJECTS: Project[] = [
@@ -115,7 +115,157 @@ function renderChat(messages: ChatMessage[]): string {
   );
 }
 
-describe("MarkdownView LaTeX math (remark-math + rehype-katex)", () => {
+describe("MarkdownView LaTeX math (remarkConductorMath + rehype-katex)", () => {
+  const socMarkdown = fs.readFileSync(path.resolve(__dirname, "fixtures/soc-math.md"), "utf8");
+  const renderMath = (content: string) => renderToStaticMarkup(
+    <MarkdownView content={content} onOpenUrl={vi.fn()} />,
+  );
+  const countMath = (html: string) => (html.match(/class="katex"/g) ?? []).length;
+
+  it("detects backslash math before CommonMark consumes its delimiters", () => {
+    expect(hasMarkdownMath(String.raw`前\(x\)後`)).toBe(true);
+    expect(hasMarkdownMath(String.raw`\[x\]`)).toBe(true);
+  });
+
+  it("renders the reported Japanese SOC formulas, including strong text and table cells", () => {
+    for (const variant of ["chat", "user", "document"] as const) {
+      const html = renderToStaticMarkup(<MarkdownView content={socMarkdown} variant={variant} onOpenUrl={vi.fn()} />);
+      expect(countMath(html)).toBe(6);
+      expect((html.match(/class="katex-display"/g) ?? []).length).toBe(2);
+      expect(html).toMatch(/<strong><span class="katex"/);
+      expect(html).toMatch(/<td><span class="katex"/);
+      expect(html).toContain("翌朝の通常FCR予約");
+      expect(html).toContain("SOC_{24時}+不足量\\ge E_{\\mathrm{reserve}}");
+      expect(html).not.toContain("katex-error");
+    }
+  });
+
+  it.each([
+    "$100 と $200", "US$100–US$200", "$1,200.50 / $2,400", "10$ と 20$",
+    String.raw`\$100 と \$200`, "$ 100 と $ 200",
+  ])("keeps ordinary currency literal: %s", (content) => {
+    const html = renderMath(content);
+    expect(countMath(html)).toBe(0);
+    expect(html).toContain(content.replace(/\\\$/g, "$"));
+  });
+
+  it("keeps currency and Markdown structure next to valid dollar math", () => {
+    const html = renderMath("価格 $100 と **$200**。式 $x^2$、$2$ と $2x + 1$。");
+    expect(countMath(html)).toBe(3);
+    expect(html).toContain("価格 $100 と <strong>$200</strong>");
+    for (const prefix of ["$100、式", "$100の料金、式", "US$1,000（税込）、式"]) {
+      const rendered = renderMath(`${prefix}$x$です。`);
+      expect(countMath(rendered)).toBe(1);
+      expect(rendered).toContain(prefix);
+      expect(rendered).toContain('encoding="application/x-tex">x</annotation>');
+    }
+  });
+
+  it.each([
+    String.raw`\(x\)`, String.raw`\[x\]`, "$x$", "$$x$$", "$$\nx\n$$", "```math\nx\n```",
+  ])("renders each supported delimiter separately: %s", (content) => {
+    expect(countMath(renderMath(content))).toBe(1);
+  });
+
+  it("uses display mode for brackets and dollar blocks and retains upstream inline dollar behavior", () => {
+    for (const content of [String.raw`\[x\]`, "$$\nx\n$$", "```math\nx\n```"] ) {
+      expect(renderMath(content)).toContain('class="katex-display"');
+    }
+    for (const content of [String.raw`\(x\)`, "$x$", "$$x$$"] ) {
+      expect(renderMath(content)).not.toContain('class="katex-display"');
+    }
+  });
+
+  it.each([
+    String.raw`\(x\)`, String.raw`\[x\]`, "$x$", "$$x$$",
+  ])("does not parse math inside code or link destinations: %s", (formula) => {
+    for (const content of [
+      `\`${formula}\``, `\`\` ${formula} \`\``, `\`\`\`text\n${formula}\n\`\`\``,
+      `~~~text\n${formula}\n~~~`, `    ${formula}`, `\`\`\`text\n${formula}`,
+      `[link](https://example.com/${formula.replace(/ /g, "")})`,
+    ]) {
+      expect(countMath(renderMath(content))).toBe(0);
+    }
+  });
+
+  it("preserves escaped delimiters, LaTeX line breaks and nested Markdown containers", () => {
+    expect(countMath(renderMath(String.raw`\\(x\\) \\[x\\]`))).toBe(0);
+    const html = renderMath(String.raw`> **前\(a_1 + b_2\)後**
+
+- \[\begin{aligned}x&=1\\y&=2\end{aligned}\]
+
+| 値 |
+|---|
+| \(\lvert x\rvert\) |`);
+    expect(countMath(html)).toBe(3);
+    expect(html).not.toContain("katex-error");
+  });
+
+  it.each(["\n", "\r\n", "\r"])("supports multiline math inside quotes and lists (%j)", (eol) => {
+    for (const lines of [
+      ["> \\[", "> x = 1", "> \\]"],
+      ["- \\[", "  x = 1", "  \\]"],
+    ]) {
+      const html = renderMath(lines.join(eol));
+      expect(countMath(html)).toBe(1);
+      expect(html).toContain('encoding="application/x-tex">x = 1</annotation>');
+      expect(html).not.toContain("katex-error");
+    }
+  });
+
+  it("preserves HTML sanitization and math content with backslash delimiters", () => {
+    const html = renderMath(String.raw`<b>条件</b> \(a < b\) と \(\text{日本語}\)
+
+\(\href{javascript:alert(1)}{click}\)
+
+<img src="https://example.com/x.png" onerror="alert(1)">
+<script>alert(1)</script>`);
+    expect(html).toContain("a &lt; b");
+    expect(html).toContain("日本語");
+    expect(html).not.toContain('href="javascript:');
+    expect(html).not.toContain("onerror");
+    expect(html).not.toContain("<script>");
+  });
+
+  it("does not let incomplete math consume later paragraphs, code or complete expressions", () => {
+    const html = renderMath(String.raw`\(incomplete
+
+**後続** \(y\)
+
+\[
+unfinished
+
+~~~text
+\(code\)
+~~~
+
+\[z\]`);
+    expect(countMath(html)).toBe(2);
+    expect(html).toContain("<strong>後続</strong>");
+    expect(html).toContain(String.raw`\(code\)`);
+    expect(renderMath(String.raw`\(未完 \(x\)`)).toContain('class="katex"');
+    expect(countMath(renderMath(String.raw`\(unfinished ` + "`code \\)`"))).toBe(0);
+    expect(countMath(renderMath(String.raw`\(unfinished [link](https://example.com/\))`))).toBe(0);
+    expect(countMath(renderMath(String.raw`\([a,b]\)`))).toBe(1);
+  });
+
+  it("safely renders streaming prefixes, then the complete and JSON-restored chat", () => {
+    const content = String.raw`前 **\(SOC_{24時}+不足量\ge E_{\mathrm{reserve}}\)** 後`;
+    for (let length = 0; length < content.indexOf(String.raw`\)`) + 2; length++) {
+      expect(countMath(renderMath(content.slice(0, length)))).toBe(0);
+    }
+    const message: ChatMessage = {
+      id: "soc", role: "assistant", text: socMarkdown, attachments: [], toolChips: [],
+      isStreaming: true, createdAt: "2026-12-07T06:43:49.984Z",
+    };
+    for (const stored of [message, { ...message, isStreaming: false }, JSON.parse(JSON.stringify({ ...message, isStreaming: false }))]) {
+      expect(countMath(renderChat([stored]))).toBe(6);
+    }
+    expect(renderMath(String.raw`未完了 \(x_`)).toContain(String.raw`\(x_`);
+    expect(renderMath(String.raw`未完了 \[
+x_`)).toContain(String.raw`\[`);
+  });
+
   it("renders inline and display math across chat, document, and user variants including angle brackets", () => {
     const md = [
       "インライン数式 $x$ とエネルギー式 $E = mc^2$、さらに不等式 $a < b \\le c$ を確認します。",

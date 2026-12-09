@@ -108,6 +108,9 @@ export function registerChatAndVoiceIpcHandlers(
     }
     getController()?.setVoiceReadbackEnabled(next);
   });
+  ipcMain.handle("conductor:setVoiceAutoSend", (_e, enabled: boolean) => {
+    getController()?.setVoiceAutoSend(Boolean(enabled));
+  });
 
   // Voice IPC (OS-standard TTS & macOS Microphone permission)
   ipcMain.handle("voice:speak", (_e, request: VoiceSpeakRequest) =>

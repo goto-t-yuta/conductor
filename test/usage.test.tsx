@@ -25,6 +25,7 @@ import {
   type CodexNotification,
 } from "../src/main/codex-client.js";
 import { ConductorController } from "../src/main/conductor-controller.js";
+import { parseAgyUsageQuota, unavailableAgyQuota } from "../src/main/agy-usage.js";
 import { StateStore } from "../src/main/state-store.js";
 import { SettingsModal } from "../src/renderer/components/SettingsModal.js";
 import { UnifiedChat } from "../src/renderer/components/UnifiedChat.js";
@@ -1015,6 +1016,7 @@ describe("ConductorController & StateStore end-to-end usage ledger persistence",
         browser: createFakeBrowserManager(),
         onSnapshot: () => {},
         workerClient: fakeWorkerClient,
+        agyQuotaReader: async () => unavailableAgyQuota(),
       }),
     );
 
@@ -1055,6 +1057,60 @@ describe("ConductorController & StateStore end-to-end usage ledger persistence",
     });
     expect(controller.getSnapshot().providerQuotas?.codex?.windows[0]?.usedPercent).toBe(61);
     expect(controller.getSnapshot().providerQuotas?.codex?.planType).toBe("pro");
+  });
+});
+
+describe("Provider quota refresh concurrency", () => {
+  const live = () => parseAgyUsageQuota(JSON.parse(fs.readFileSync(new URL("./fixtures/agy-usage.json", import.meta.url), "utf8")));
+  function makeController(agyQuotaReader: () => Promise<ReturnType<typeof live>>, readAccountRateLimits?: () => Promise<unknown>) {
+    const client = {
+      isConnected: () => Boolean(readAccountRateLimits),
+      onNotification: () => () => {}, onDisconnect: () => () => {}, stop: () => {},
+      readAccountRateLimits,
+    } as unknown as CodexAppServerClient;
+    return trackController(new ConductorController({
+      store: new StateStore(makeTempDir("conductor-agy-quotas-")),
+      browser: createFakeBrowserManager(), onSnapshot: () => {}, workerClient: client, agyQuotaReader,
+    }));
+  }
+
+  it("coalesces concurrent refreshes, publishes Codex while AGY is pending, and permits later refresh", async () => {
+    let finish!: (value: ReturnType<typeof live>) => void;
+    const pending = new Promise<ReturnType<typeof live>>((resolve) => { finish = resolve; });
+    const reader = vi.fn().mockReturnValueOnce(pending).mockResolvedValue(live());
+    const codexQuota = { ...live(), provider: "codex" as const };
+    const codexReader = vi.fn().mockResolvedValue(codexQuota);
+    const controller = makeController(reader, codexReader);
+    const first = controller.refreshProviderQuotas();
+    const second = controller.refreshProviderQuotas();
+    expect(first).toBe(second);
+    await Promise.resolve();
+    expect(controller.getSnapshot().providerQuotas?.codex).toEqual(codexQuota);
+    expect(controller.getSnapshot().providerQuotas?.agy).toBeUndefined();
+    expect(reader).toHaveBeenCalledTimes(1);
+    expect(codexReader).toHaveBeenCalledTimes(1);
+    finish(live());
+    expect((await first).agy?.windows).toHaveLength(4);
+    await controller.refreshProviderQuotas();
+    expect(reader).toHaveBeenCalledTimes(2);
+  });
+
+  it("reads AGY without Codex and clears old data after failure before recovering", async () => {
+    const reader = vi.fn().mockResolvedValueOnce(live()).mockRejectedValueOnce(new Error("offline")).mockResolvedValueOnce(live());
+    const controller = makeController(reader);
+    expect((await controller.refreshProviderQuotas()).agy?.status).toBe("live");
+    expect((await controller.refreshProviderQuotas()).agy).toMatchObject({ status: "unavailable", windows: [] });
+    expect((await controller.refreshProviderQuotas()).agy?.windows).toHaveLength(4);
+  });
+
+  it("publishes AGY while Codex is pending and retains it if Codex fails", async () => {
+    let fail!: (error: Error) => void;
+    const codexReader = () => new Promise<never>((_resolve, reject) => { fail = reject; });
+    const controller = makeController(async () => live(), codexReader);
+    const refresh = controller.refreshProviderQuotas();
+    await vi.waitFor(() => expect(controller.getSnapshot().providerQuotas?.agy?.status).toBe("live"));
+    fail(new Error("offline"));
+    expect((await refresh).agy?.windows).toHaveLength(4);
   });
 });
 

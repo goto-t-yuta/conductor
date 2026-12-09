@@ -38,6 +38,7 @@ import type {
   UsageSummary,
   UsageTrendBucket,
   UsageTrendGranularity,
+  QuotaDisplayMode,
 } from "./usage.js";
 import type {
   VoiceMicPermissionResult,
@@ -173,12 +174,23 @@ export type {
   UsageSummary,
   UsageTrendBucket,
   UsageTrendGranularity,
+  QuotaDisplayMode,
 } from "./usage.js";
 export type {
   VoiceMicPermissionResult,
   VoiceSpeakRequest,
   VoiceSpeakResult,
 } from "./voice.js";
+
+export * from "./desktop-pet.js";
+import type {
+  DesktopPetControlInput,
+  DesktopPetControlResult,
+  DesktopPetCustomizeInput,
+  DesktopPetCustomizeResult,
+  DesktopPetRoomTheme,
+  DesktopPetState,
+} from "./desktop-pet.js";
 
 export type AgentProvider = "codex" | "agy" | "claude";
 
@@ -813,6 +825,7 @@ export interface AppSnapshot {
   autoLandOnComplete: boolean;
   preferredLanguage: PreferredLanguage;
   voiceReadbackEnabled?: boolean;
+  voiceAutoSend?: boolean;
   remoteAccessEnabled?: boolean;
   remoteAccessPort?: number;
   remoteAccessToken?: string;
@@ -820,10 +833,12 @@ export interface AppSnapshot {
   tailnet?: TailnetStateSnapshot;
   usageRecords?: UsageRecord[];
   usageBudgets?: UsageBudgetSettings;
+  quotaDisplayMode?: QuotaDisplayMode;
   providerQuotas?: ProviderQuotasMap;
   subagentGuardrails?: SubagentGuardrailConfig;
   inboxItems?: InboxItem[];
   scheduledJobs?: ScheduledJob[];
+  desktopPet?: DesktopPetState;
   lastErrorBanner: string | null;
 }
 
@@ -874,15 +889,19 @@ export interface PersistedState {
   autoLandOnComplete?: boolean;
   preferredLanguage?: PreferredLanguage;
   voiceReadbackEnabled?: boolean;
+  voiceAutoSend?: boolean;
   remoteAccessEnabled?: boolean;
   remoteAccessPort?: number;
   remoteAccessToken?: string;
   tailnetNodes?: TailnetNodeConfig[];
   usageRecords?: UsageRecord[];
   usageBudgets?: UsageBudgetSettings;
+  quotaDisplayMode?: QuotaDisplayMode;
   subagentGuardrails?: SubagentGuardrailConfig;
   inboxItems?: InboxItem[];
   scheduledJobs?: ScheduledJob[];
+  desktopPetEnabled?: boolean;
+  desktopPetStopOnQuit?: boolean;
 }
 
 export interface TaskStatusUpdateResult {
@@ -959,6 +978,7 @@ export interface ConductorAPI {
   setProjectIntegrationMode(projectId: string, mode: IntegrationMode | null): Promise<void>;
   setPreferredLanguage(language: PreferredLanguage): Promise<void>;
   setVoiceReadbackEnabled(enabled: boolean): Promise<void>;
+  setVoiceAutoSend?(enabled: boolean): Promise<void>;
   setRemoteAccessEnabled(enabled: boolean): Promise<RemoteAccessStatus>;
   setRemoteAccessPort(port: number): Promise<RemoteAccessStatus>;
   regenerateRemoteAccessToken(): Promise<RemoteAccessStatus>;
@@ -972,6 +992,7 @@ export interface ConductorAPI {
   discoverTailnetPeers(): Promise<TailnetStateSnapshot>;
   clearUsageRecords(): Promise<void>;
   setUsageBudgets(budgets: UsageBudgetSettings): Promise<void>;
+  setQuotaDisplayMode?(mode: QuotaDisplayMode): Promise<void>;
   refreshProviderQuotas(): Promise<ProviderQuotasMap>;
   setSubagentGuardrails(
     config: Partial<SubagentGuardrailConfig>,
@@ -1084,6 +1105,15 @@ export interface ConductorAPI {
   updaterInstallAndRestart(): Promise<{ ok: boolean; cancelled?: boolean; error?: string }>;
   updaterSetApplyOnQuit(enabled: boolean): Promise<AppUpdateState>;
   onUpdaterStateChanged(listener: (state: AppUpdateState) => void): () => void;
+
+  // Desktop Pet (macOS native companion)
+  desktopPetGetState(): Promise<DesktopPetState>;
+  desktopPetSetEnabled(enabled: boolean): Promise<DesktopPetState>;
+  desktopPetSetStopOnQuit(stopOnQuit: boolean): Promise<DesktopPetState>;
+  desktopPetControl(input: DesktopPetControlInput): Promise<DesktopPetControlResult>;
+  desktopPetCustomize(input: DesktopPetCustomizeInput): Promise<DesktopPetCustomizeResult>;
+  desktopPetApplyRoomPreset(theme: DesktopPetRoomTheme): Promise<DesktopPetCustomizeResult>;
+  desktopPetOpenFolder(): Promise<{ ok: boolean; path: string; error?: string }>;
 
   getPathForFile(file: File): string;
 }

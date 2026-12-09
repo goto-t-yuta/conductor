@@ -4,7 +4,7 @@ import rehypeKatex from "rehype-katex";
 import rehypeRaw from "rehype-raw";
 import rehypeSanitize, { defaultSchema } from "rehype-sanitize";
 import remarkGfm from "remark-gfm";
-import remarkMath from "remark-math";
+import { remarkConductorMath } from "../lib/remark-conductor-math.js";
 import { Check, Copy, Film, FileText, FolderOpen, Globe, Image as ImageIcon, ImageOff, RotateCw, VideoOff } from "lucide-react";
 import type { AgentTask, Project } from "../../shared/types.js";
 import {
@@ -95,18 +95,19 @@ export function hasMarkdownRawHtml(markdown: string): boolean {
 
 /**
  * Fast-path check for whether Markdown content may contain LaTeX math (`$...$`,
- * `$$...$$`, or fenced `math` blocks) requiring `remark-math` + `rehype-katex`.
+ * `$$...$$`, backslash delimiters, or fenced `math` blocks).
  */
 export function hasMarkdownMath(markdown: string): boolean {
   if (markdown.includes("$")) return true;
+  if (markdown.includes("\\(") || markdown.includes("\\[")) return true;
   if (!markdown.includes("math") && !markdown.includes("MATH")) return false;
   return MATH_CODE_FENCE_RE.test(markdown);
 }
 
 const REMARK_PLUGINS_PLAIN = [remarkGfm];
 const REMARK_PLUGINS_PLAIN_BR = [remarkGfm, remarkSingleLineBreaks];
-const REMARK_PLUGINS_MATH = [remarkGfm, remarkMath];
-const REMARK_PLUGINS_MATH_BR = [remarkGfm, remarkMath, remarkSingleLineBreaks];
+const REMARK_PLUGINS_MATH = [remarkGfm, remarkConductorMath];
+const REMARK_PLUGINS_MATH_BR = [remarkGfm, remarkConductorMath, remarkSingleLineBreaks];
 
 export const CONDUCTOR_SANITIZE_SCHEMA = {
   ...defaultSchema,
@@ -1552,7 +1553,11 @@ export const MarkdownView: React.FC<MarkdownViewProps> = React.memo(({
       plugins.push(createRehypeHighlightMentions(mentionContext.projects, mentionContext.tasks));
     }
     if (needsMath) {
-      plugins.push(rehypeKatex);
+      plugins.push([rehypeKatex, {
+        // Japanese labels in math are intentional in chat. Keep other KaTeX
+        // diagnostics and its default trust:false security policy.
+        strict: (code: string) => code === "unicodeTextInMathMode" ? "ignore" : "warn",
+      }]);
     }
     return plugins;
   }, [needsRawHtml, needsMath, mentionContext]);

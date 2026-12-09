@@ -33,14 +33,16 @@ import type {
   UsageRecord,
 } from "../shared/types.js";
 import {
+  DEFAULT_QUOTA_DISPLAY_MODE,
   DEFAULT_USAGE_BUDGETS,
+  normalizeQuotaDisplayMode,
   normalizeUsageBudgetSettings,
   normalizeUsageRecords,
   summarizeChatSessionUsage,
   toCompactChatSessionUsage,
 } from "../shared/usage.js";
 import { sanitizeProgressMessages } from "../shared/worker-output.js";
-import { DEFAULT_VOICE_READBACK_ENABLED } from "../shared/voice.js";
+import { DEFAULT_VOICE_AUTO_SEND, DEFAULT_VOICE_READBACK_ENABLED } from "../shared/voice.js";
 import { defaultIsProcessAlive } from "./instance-lock.js";
 import { normalizePathForCompare } from "./platform.js";
 import {
@@ -257,12 +259,14 @@ const DEFAULT_STATE: PersistedState = {
   autoLandOnComplete: true,
   preferredLanguage: DEFAULT_PREFERRED_LANGUAGE,
   voiceReadbackEnabled: DEFAULT_VOICE_READBACK_ENABLED,
+  voiceAutoSend: DEFAULT_VOICE_AUTO_SEND,
   remoteAccessEnabled: false,
   remoteAccessPort: DEFAULT_REMOTE_ACCESS_PORT,
   remoteAccessToken: "",
   tailnetNodes: [],
   usageRecords: [],
   usageBudgets: DEFAULT_USAGE_BUDGETS,
+  quotaDisplayMode: DEFAULT_QUOTA_DISPLAY_MODE,
   subagentGuardrails: DEFAULT_SUBAGENT_GUARDRAIL_CONFIG,
   inboxItems: [],
   scheduledJobs: [],
@@ -725,6 +729,9 @@ export function mergePersistedStates(
     usageBudgets: normalizeUsageBudgetSettings(
       scalarSource.usageBudgets ?? scalarFallback.usageBudgets,
     ),
+    quotaDisplayMode: normalizeQuotaDisplayMode(
+      scalarSource.quotaDisplayMode ?? scalarFallback.quotaDisplayMode,
+    ),
     subagentGuardrails: normalizeSubagentGuardrailConfig(
       scalarSource.subagentGuardrails ?? scalarFallback.subagentGuardrails,
     ),
@@ -1160,6 +1167,10 @@ export class StateStore {
         typeof parsed.voiceReadbackEnabled === "boolean"
           ? parsed.voiceReadbackEnabled
           : DEFAULT_VOICE_READBACK_ENABLED,
+      voiceAutoSend:
+        typeof parsed.voiceAutoSend === "boolean"
+          ? parsed.voiceAutoSend
+          : DEFAULT_VOICE_AUTO_SEND,
       remoteAccessEnabled:
         typeof parsed.remoteAccessEnabled === "boolean" ? parsed.remoteAccessEnabled : false,
       remoteAccessPort: normalizeRemoteAccessPort(parsed.remoteAccessPort),
@@ -1167,6 +1178,7 @@ export class StateStore {
       tailnetNodes: normalizePersistedTailnetNodes(parsed.tailnetNodes),
       usageRecords: normalizeUsageRecords(parsed.usageRecords),
       usageBudgets: normalizeUsageBudgetSettings(parsed.usageBudgets),
+      quotaDisplayMode: normalizeQuotaDisplayMode(parsed.quotaDisplayMode),
       subagentGuardrails: normalizeSubagentGuardrailConfig(parsed.subagentGuardrails),
       inboxItems: normalizePersistedInboxItems(parsed.inboxItems),
       scheduledJobs: normalizePersistedScheduledJobs(parsed.scheduledJobs),

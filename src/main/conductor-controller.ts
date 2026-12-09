@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { readAgyUsageQuota, unavailableAgyQuota } from "./agy-usage.js";
 import type {
   AgentProvider,
   AgentTask,
@@ -21,6 +22,7 @@ import type {
   InboxItem,
   IntegrationMode,
   LandTaskResult,
+  ModelOption,
   PersistedState,
   PreferredLanguage,
   Project,
@@ -28,6 +30,7 @@ import type {
   ProviderQuotasMap,
   ProviderQuotaWindow,
   ProviderStatus,
+  QuotaDisplayMode,
   RemoteAccessStatus,
   ScheduledJob,
   ScheduledJobMutationResult,
@@ -69,7 +72,10 @@ import {
 } from "../shared/inbox.js";
 import { PROJECT_PALETTE } from "../shared/types.js";
 import {
+  DEFAULT_QUOTA_DISPLAY_MODE,
   buildChatMessageUsage,
+  isValidQuotaDisplayMode,
+  normalizeQuotaDisplayMode,
   normalizeRawTokenUsage,
   normalizeUsageBudgetSettings,
   normalizeUsageRecords,
@@ -84,7 +90,10 @@ import {
   buildWorkerLanguageInstruction,
   isValidPreferredLanguage,
 } from "../shared/language.js";
-import { DEFAULT_VOICE_READBACK_ENABLED } from "../shared/voice.js";
+import {
+  DEFAULT_VOICE_AUTO_SEND,
+  DEFAULT_VOICE_READBACK_ENABLED,
+} from "../shared/voice.js";
 import {
   formatTaskUserActionKindLabel,
   resolveUiLocale,
@@ -129,16 +138,23 @@ import {
 } from "./agy-acp-client.js";
 import {
   defaultClaudeModels,
+  fallbackAgyModels,
   fastestAgyModel,
-  listAgyModels,
+  isAgyUnknownModelError,
+  listAgyModelsWithMeta,
+  normalizeAgyModelDefaults,
   removeWorkerClaudeMcpConfig,
+  resolveValidAgyModel,
   runAgyTurn,
   runClaudeTurn,
+  saveCachedAgyModels,
   strongestAgyModel,
   writeAgyOrchestratorMcpPlugin,
   writeClaudeMcpConfig,
   writeWorkerClaudeMcpConfig,
   type CliTurnUsage,
+  type ListAgyModelsOptions,
+  type ListAgyModelsResult,
   type RunningCliTurn,
 } from "./cli-agent-runner.js";
 import {
@@ -284,6 +300,9 @@ import {
   upsertInboxItemOp,
 } from "./controller/inbox-ops.js";
 import {
+  cancelScheduledJobMcpOp,
+  createScheduledJobMcpOp,
+  deleteScheduledJobMcpOp,
   deleteScheduledJobOp,
   findScheduledJobByRef,
   formatScheduledJobsMcpList,
@@ -293,8 +312,39 @@ import {
   resolveScheduledJobCwdOp,
   resolveScheduledJobExecutionConfig,
   toggleScheduledJobOp,
+  updateScheduledJobMcpOp,
   upsertScheduledJobOp,
+  type ScheduledJobMcpContext,
 } from "./controller/scheduled-job-ops.js";
+import {
+  DEFAULT_DESKTOP_PET_ENABLED_MACOS,
+  DEFAULT_DESKTOP_PET_STOP_ON_QUIT,
+  type DesktopPetControlInput,
+  type DesktopPetControlResult,
+  type DesktopPetCustomizeInput,
+  type DesktopPetCustomizeResult,
+  type DesktopPetPreferences,
+  type DesktopPetRoomTheme,
+  type DesktopPetState,
+} from "../shared/desktop-pet.js";
+import {
+  DesktopPetManager,
+  type DesktopPetManagerOptions,
+} from "./desktop-pet-manager.js";
+import {
+  handleControlDesktopPetMcpOp,
+  handleCustomizeDesktopPetMcpOp,
+  handleGetDesktopPetStatusMcpOp,
+  type DesktopPetOpsContext,
+} from "./controller/desktop-pet-ops.js";
+import {
+  applyUpdateSettingsOp,
+  handleGetSettingsMcpOp,
+  handleTailnetMcpToolCallOp,
+  redactSensitiveToolDetail,
+  type AppUpdaterSettingsAdapter,
+  type SettingsOpsContext,
+} from "./controller/settings-ops.js";
 import {
   ActiveChatUsageMemo,
   accumulateCodexUsageOp,
@@ -429,12 +479,14 @@ export class ConductorController {
   private autoLandOnComplete = true;
   private preferredLanguage: PreferredLanguage = DEFAULT_PREFERRED_LANGUAGE;
   private voiceReadbackEnabled: boolean = DEFAULT_VOICE_READBACK_ENABLED;
+  private voiceAutoSend: boolean = DEFAULT_VOICE_AUTO_SEND;
   private remoteAccessEnabled = false;
   private remoteAccessPort = DEFAULT_REMOTE_ACCESS_PORT;
   private remoteAccessToken = generateRemoteAccessToken();
   private tailnetNodes: TailnetNodeConfig[] = [];
   private usageRecords: UsageRecord[] = [];
   private usageBudgets: UsageBudgetSettings = normalizeUsageBudgetSettings(undefined);
+  private quotaDisplayMode: QuotaDisplayMode = DEFAULT_QUOTA_DISPLAY_MODE;
   private readonly activeChatUsageMemo = new ActiveChatUsageMemo();
   private subagentGuardrails: SubagentGuardrailConfig = { ...DEFAULT_SUBAGENT_GUARDRAIL_CONFIG };
   private inboxItems: InboxItem[] = [];
@@ -460,6 +512,8 @@ export class ConductorController {
   >();
   private readonly jobClaudeMcpConfigPaths = new Map<string, string>();
   private providerQuotas: ProviderQuotasMap = {};
+  private providerQuotaRefreshInFlight: Promise<ProviderQuotasMap> | null = null;
+  private readonly agyQuotaReader: typeof readAgyUsageQuota;
   private readonly codexThreadLastTotalUsage = new Map<string, NormalizedRawUsage>();
   private readonly codexWorkerPendingUsage = new Map<string, TokenUsage>();
   private readonly codexWorkerOutputTrackers = new Map<
@@ -488,6 +542,12 @@ export class ConductorController {
   private readonly subagentCodexClient: CodexAppServerClient;
   private readonly agyOrchestratorClient: AgyAcpClient;
   private readonly agyWorkerClient: AgyAcpClient;
+  private readonly agyModelsLoader: (
+    options?: ListAgyModelsOptions,
+  ) => Promise<ListAgyModelsResult>;
+  private agyModelsNeedsRefresh = false;
+  private agyModelsRefreshTimer: NodeJS.Timeout | null = null;
+  private agyModelsRefreshInFlight: Promise<void> | null = null;
   private readonly runClaudeOrchestratorTurn: typeof runClaudeTurn;
   private readonly cliWorkerRunner: {
     runAgyTurn: typeof runAgyTurn;
@@ -563,6 +623,12 @@ export class ConductorController {
   private focusReconcileInFlight = false;
   private projectBranchRefreshInFlight: Promise<boolean> | null = null;
   private readonly repoRootCache = new Map<string, { root: string; expiresAt: number }>();
+  private readonly getAppUpdaterAdapter: () => AppUpdaterSettingsAdapter | null;
+  private readonly onVoiceReadbackDisabled?: () => void;
+  private readonly desktopPetManager: DesktopPetManager;
+  private desktopPetEnabled: boolean =
+    process.platform === "darwin" ? DEFAULT_DESKTOP_PET_ENABLED_MACOS : false;
+  private desktopPetStopOnQuit: boolean = DEFAULT_DESKTOP_PET_STOP_ON_QUIT;
 
   constructor(options: {
     store: StateStore;
@@ -573,6 +639,8 @@ export class ConductorController {
     orchestratorClient?: CodexAppServerClient;
     agyOrchestratorClient?: AgyAcpClient;
     workerClient?: CodexAppServerClient;
+    agyQuotaReader?: typeof readAgyUsageQuota;
+    agyModelsLoader?: (options?: ListAgyModelsOptions) => Promise<ListAgyModelsResult>;
     subagentCodexClient?: CodexAppServerClient;
     agyWorkerClient?: AgyAcpClient;
     subagentExecutor?: SubagentExecutor;
@@ -590,15 +658,24 @@ export class ConductorController {
     scheduledJobExecutor?: ScheduledJobExecutor;
     scheduledJobTickIntervalMs?: number;
     scheduledJobTimeoutMs?: number;
+    appUpdater?: AppUpdaterSettingsAdapter | (() => AppUpdaterSettingsAdapter | null) | null;
+    onVoiceReadbackDisabled?: () => void;
+    desktopPetOptions?: Partial<DesktopPetManagerOptions>;
   }) {
     this.store = options.store;
     this.browser = options.browser;
     this.emitSnapshot = options.onSnapshot;
     this.emitSnapshotDelta = options.onSnapshotDelta;
     this.emitSubagentEvent = options.onSubagentEvent;
+    const updaterOpt = options.appUpdater;
+    this.getAppUpdaterAdapter =
+      typeof updaterOpt === "function" ? updaterOpt : () => updaterOpt ?? null;
+    this.onVoiceReadbackDisabled = options.onVoiceReadbackDisabled;
     this.orchestratorClient = options.orchestratorClient ?? new CodexAppServerClient("orchestrator");
     this.agyOrchestratorClient = options.agyOrchestratorClient ?? new AgyAcpClient("orchestrator");
     this.workerClient = options.workerClient ?? new CodexAppServerClient("worker");
+    this.agyQuotaReader = options.agyQuotaReader ?? readAgyUsageQuota;
+    this.agyModelsLoader = options.agyModelsLoader ?? listAgyModelsWithMeta;
     this.subagentCodexClient = options.subagentCodexClient ?? new CodexAppServerClient("subagent");
     this.agyWorkerClient = options.agyWorkerClient ?? new AgyAcpClient("worker");
     this.runClaudeOrchestratorTurn = options.claudeOrchestratorRunner ?? runClaudeTurn;
@@ -618,6 +695,18 @@ export class ConductorController {
     this.detectRemoteNetwork = options.detectRemoteNetwork;
 
     this.loadPersisted();
+
+    this.desktopPetManager = new DesktopPetManager({
+      conductorDataDir: this.store.baseDir,
+      enabled: this.desktopPetEnabled,
+      stopOnQuit: this.desktopPetStopOnQuit,
+      ...options.desktopPetOptions,
+      onStateChange: () => {
+        if (!this.isShuttingDown) {
+          this.scheduleBroadcast();
+        }
+      },
+    });
 
     this.subagentManager = new SubagentManager(
       {
@@ -840,6 +929,7 @@ export class ConductorController {
       autoLandOnComplete: this.autoLandOnComplete,
       preferredLanguage: this.preferredLanguage,
       voiceReadbackEnabled: this.voiceReadbackEnabled,
+      voiceAutoSend: this.voiceAutoSend,
       remoteAccessEnabled: this.remoteAccessEnabled,
       remoteAccessPort: this.remoteAccessPort,
       remoteAccessToken: this.remoteAccessToken,
@@ -847,10 +937,12 @@ export class ConductorController {
       tailnet: this.tailnetManager.getStateSnapshot(),
       usageRecords: this.usageRecords,
       usageBudgets: this.usageBudgets,
+      quotaDisplayMode: this.quotaDisplayMode,
       providerQuotas: this.providerQuotas,
       subagentGuardrails: this.subagentGuardrails,
       inboxItems: this.inboxItems,
       scheduledJobs: this.scheduledJobs,
+      desktopPet: this.desktopPetManager.getState(),
       lastErrorBanner: this.lastErrorBanner,
     };
   }
@@ -971,6 +1063,12 @@ export class ConductorController {
       this.persist();
       this.broadcastSnapshot();
       this.scheduledJobScheduler.start();
+      void this.desktopPetManager
+        .syncOnConductorStart({
+          enabled: this.desktopPetEnabled,
+          stopOnQuit: this.desktopPetStopOnQuit,
+        })
+        .catch(() => {});
 
       if (this.pendingAutoResumeTaskIds.length > 0 && !this.isShuttingDown) {
         void this.resumePendingInterruptedTasks();
@@ -1066,6 +1164,7 @@ export class ConductorController {
     // Eagerly start resident `agy acp` when AGY is the active Orchestrator provider;
     // otherwise stay lazy (zero background process until switched to AGY).
     if (this.chatProvider === "agy") {
+      let prewarmedSessionIdToClose: string | null = null;
       try {
         const epoch = this.chatSessionEpoch;
         await this.ensureAgyOrchestratorConnected();
@@ -1076,13 +1175,26 @@ export class ConductorController {
           this.chatEffort,
           preferredSessionId,
         );
+        prewarmedSessionIdToClose = prewarmed.sessionId;
         if (epoch === this.chatSessionEpoch) {
           this.agyResponderLanes.push(prewarmed);
+          prewarmedSessionIdToClose = null;
         } else {
           void this.agyOrchestratorClient.closeSession(prewarmed.sessionId);
+          prewarmedSessionIdToClose = null;
         }
         const acpModels = this.agyOrchestratorClient.getCachedModels();
-        const models = acpModels.length > 0 ? acpModels : await listAgyModels();
+        let models: ModelOption[];
+        if (acpModels.length > 0) {
+          models = acpModels;
+          saveCachedAgyModels(this.store.baseDir, acpModels);
+          this.agyModelsNeedsRefresh = false;
+        } else {
+          const probe = await this.agyModelsLoader({ cacheDir: this.store.baseDir });
+          models = probe.models;
+          this.agyModelsNeedsRefresh =
+            probe.source !== "live" && probe.source !== "memory-cache";
+        }
         this.providers = {
           ...this.providers,
           agy: {
@@ -1093,23 +1205,219 @@ export class ConductorController {
             models,
           },
         };
+        if (this.agyModelsNeedsRefresh) {
+          this.scheduleAgyModelsBackgroundRefresh();
+        }
         return;
       } catch {
+        if (prewarmedSessionIdToClose) {
+          void this.agyOrchestratorClient.closeSession(prewarmedSessionIdToClose);
+        }
+        const cachedFromAcp = this.agyOrchestratorClient.getCachedModels();
+        if (cachedFromAcp.length > 0) {
+          saveCachedAgyModels(this.store.baseDir, cachedFromAcp);
+          this.agyModelsNeedsRefresh = false;
+          this.providers = {
+            ...this.providers,
+            agy: {
+              id: "agy",
+              label: "AGY",
+              available: true,
+              detail: this.agyOrchestratorClient.isConnected()
+                ? `ACP 常駐接続済み (${cachedFromAcp.length} models)`
+                : `利用可能 (${cachedFromAcp.length} models · ACP待機)`,
+              models: cachedFromAcp,
+            },
+          };
+          return;
+        }
         // Fall back to CLI model probe; ACP will reconnect lazily on first message
       }
     }
 
-    const models = await listAgyModels();
+    const probe = await this.agyModelsLoader({ cacheDir: this.store.baseDir });
+    this.agyModelsNeedsRefresh = probe.source !== "live" && probe.source !== "memory-cache";
     this.providers = {
       ...this.providers,
       agy: {
         id: "agy",
         label: "AGY",
         available: true,
-        detail: `利用可能 (${models.length} models · ACP待機)`,
-        models,
+        detail: `利用可能 (${probe.models.length} models · ACP待機)`,
+        models: probe.models,
       },
     };
+    if (this.agyModelsNeedsRefresh) {
+      this.scheduleAgyModelsBackgroundRefresh();
+    }
+  }
+
+  private clearAgyModelsRefreshTimer(): void {
+    if (this.agyModelsRefreshTimer) {
+      clearTimeout(this.agyModelsRefreshTimer);
+      this.agyModelsRefreshTimer = null;
+    }
+  }
+
+  private scheduleAgyModelsBackgroundRefresh(delayMs = 3_000): void {
+    if (
+      this.isShuttingDown ||
+      this.agyModelsRefreshTimer ||
+      this.agyModelsRefreshInFlight ||
+      !this.agyOrchestratorClient.isAvailable()
+    ) {
+      return;
+    }
+    this.agyModelsRefreshTimer = setTimeout(() => {
+      this.agyModelsRefreshTimer = null;
+      void this.refreshAgyModelsInBackground();
+    }, delayMs);
+    this.agyModelsRefreshTimer.unref?.();
+  }
+
+  private refreshAgyModelsInBackground(): Promise<void> {
+    if (this.isShuttingDown || !this.agyOrchestratorClient.isAvailable()) {
+      return Promise.resolve();
+    }
+    if (this.agyModelsRefreshInFlight) {
+      return this.agyModelsRefreshInFlight;
+    }
+    const run = (async () => {
+      try {
+        const probe = await this.agyModelsLoader({
+          cacheDir: this.store.baseDir,
+          forceRefresh: true,
+        });
+        if (this.isShuttingDown) return;
+        if (
+          (probe.source === "live" || probe.source === "memory-cache") &&
+          probe.models.length > 0
+        ) {
+          this.applyDiscoveredAgyModels(probe.models);
+        }
+      } catch {
+        // Non-fatal background refresh
+      }
+    })().finally(() => {
+      if (this.agyModelsRefreshInFlight === run) {
+        this.agyModelsRefreshInFlight = null;
+      }
+    });
+    this.agyModelsRefreshInFlight = run;
+    return run;
+  }
+
+  private applyDiscoveredAgyModels(
+    rawModels: readonly ModelOption[],
+    options?: { persist?: boolean; broadcast?: boolean },
+  ): void {
+    if (rawModels.length === 0) return;
+    const models = normalizeAgyModelDefaults(rawModels);
+    saveCachedAgyModels(this.store.baseDir, models);
+    this.agyModelsNeedsRefresh = false;
+    this.clearAgyModelsRefreshTimer();
+
+    const currentModels = this.providers.agy.models;
+    const modelsChanged =
+      currentModels.length !== models.length ||
+      currentModels.some(
+        (m, idx) =>
+          m.model !== models[idx]?.model ||
+          m.displayName !== models[idx]?.displayName ||
+          m.isDefault !== models[idx]?.isDefault,
+      );
+
+    const prevChatModel = this.chatModel;
+    const prevWorkerModel = this.workerModel;
+    const detail = this.agyOrchestratorClient.isConnected()
+      ? `ACP 常駐接続済み (${models.length} models)`
+      : `利用可能 (${models.length} models · ACP待機)`;
+
+    if (modelsChanged || this.providers.agy.detail !== detail || !this.providers.agy.available) {
+      this.providers = {
+        ...this.providers,
+        agy: {
+          ...this.providers.agy,
+          available: true,
+          detail,
+          models,
+        },
+      };
+    }
+
+    this.ensureValidChatModelForProvider();
+    this.ensureValidWorkerModelForProvider();
+
+    const selectionChanged =
+      this.chatModel !== prevChatModel || this.workerModel !== prevWorkerModel;
+
+    if (selectionChanged && options?.persist !== false) {
+      this.schedulePersist();
+    }
+    if ((modelsChanged || selectionChanged) && options?.broadcast !== false) {
+      this.scheduleBroadcast();
+    }
+  }
+
+  private handleInvalidAgyModelDetected(
+    invalidModel: string,
+    fallbackSessionModel?: string | null,
+  ): void {
+    const trimmed = invalidModel.trim();
+    if (!trimmed) return;
+
+    const filtered = this.providers.agy.models.filter((m) => m.model !== trimmed);
+    const nextModels =
+      filtered.length > 0
+        ? normalizeAgyModelDefaults(filtered)
+        : fallbackAgyModels().filter((m) => m.model !== trimmed);
+
+    if (filtered.length > 0) {
+      saveCachedAgyModels(this.store.baseDir, nextModels);
+    }
+
+    const detail = this.agyOrchestratorClient.isConnected()
+      ? `ACP 常駐接続済み (${nextModels.length} models)`
+      : `利用可能 (${nextModels.length} models · ACP待機)`;
+
+    this.providers = {
+      ...this.providers,
+      agy: {
+        ...this.providers.agy,
+        detail,
+        models: nextModels,
+      },
+    };
+
+    if (this.chatProvider === "agy" && (!this.chatModel || this.chatModel === trimmed)) {
+      const preferredFallback =
+        fallbackSessionModel &&
+        fallbackSessionModel !== trimmed &&
+        (nextModels.length === 0 || nextModels.some((m) => m.model === fallbackSessionModel))
+          ? fallbackSessionModel
+          : null;
+      this.chatModel = fastestAgyModel(nextModels) ?? preferredFallback ?? null;
+      this.chatEffort = null;
+    }
+
+    if (this.workerProvider === "agy" && (!this.workerModel || this.workerModel === trimmed)) {
+      this.workerModel =
+        strongestAgyModel(nextModels) ??
+        (fallbackSessionModel && fallbackSessionModel !== trimmed ? fallbackSessionModel : null);
+      this.workerEffort = null;
+    }
+
+    this.agyModelsNeedsRefresh = true;
+    this.schedulePersist();
+    this.scheduleBroadcast();
+    this.scheduleAgyModelsBackgroundRefresh(250);
+  }
+
+  private resolveEffectiveAgyWorkerModel(requestedModel: string | null | undefined): string | null {
+    const acpModels = this.agyWorkerClient.getCachedModels();
+    const authoritative =
+      acpModels.length > 0 ? acpModels : this.providers.agy.models;
+    return resolveValidAgyModel(requestedModel, authoritative, "strong");
   }
 
   private async initClaudeProvider(): Promise<void> {
@@ -1271,6 +1579,7 @@ export class ConductorController {
       clearTimeout(this.focusReconcileTimer);
       this.focusReconcileTimer = null;
     }
+    this.clearAgyModelsRefreshTimer();
     this.focusReconcileInFlight = false;
     this.repoRootCache.clear();
     const marked = markTasksForAutoResumeOnShutdown(this.tasks, this.pendingAutoResumeTaskIds);
@@ -1351,6 +1660,7 @@ export class ConductorController {
     this.activeJobCodexTurns.clear();
     this.activeJobAgySessions.clear();
     this.tailnetManager.dispose();
+    await this.desktopPetManager.syncOnConductorShutdown();
     if (this.remoteServer) {
       await this.remoteServer.stop();
     }
@@ -1363,6 +1673,78 @@ export class ConductorController {
     await this.store.flushAsyncSaves();
     this.flushPendingPersist();
     await this.orchestratorMetricsLogger.close();
+  }
+
+  // MARK: - Desktop Pet (macOS Companion)
+
+  public getDesktopPetState(): DesktopPetState {
+    return this.desktopPetManager.getState();
+  }
+
+  public async setDesktopPetEnabled(enabled: boolean): Promise<DesktopPetState> {
+    this.desktopPetEnabled = Boolean(enabled);
+    this.schedulePersist();
+    const state = await this.desktopPetManager.setEnabled(this.desktopPetEnabled);
+    this.broadcastSnapshot();
+    return state;
+  }
+
+  public setDesktopPetStopOnQuit(stopOnQuit: boolean): DesktopPetState {
+    this.desktopPetStopOnQuit = Boolean(stopOnQuit);
+    this.schedulePersist();
+    const state = this.desktopPetManager.setStopOnQuit(this.desktopPetStopOnQuit);
+    this.broadcastSnapshot();
+    return state;
+  }
+
+  public async updateDesktopPetPreferences(
+    patch: Partial<Omit<DesktopPetPreferences, "version">>,
+  ): Promise<DesktopPetState> {
+    const state = await this.desktopPetManager.updatePreferences(patch);
+    this.broadcastSnapshot();
+    return state;
+  }
+
+  public async controlDesktopPet(
+    input: DesktopPetControlInput,
+  ): Promise<DesktopPetControlResult> {
+    if (input.action === "start" && !this.desktopPetEnabled) {
+      this.desktopPetEnabled = true;
+      this.schedulePersist();
+    }
+    const res = await this.desktopPetManager.control(input);
+    this.broadcastSnapshot();
+    return res;
+  }
+
+  public async customizeDesktopPet(
+    input: DesktopPetCustomizeInput,
+  ): Promise<DesktopPetCustomizeResult> {
+    const res = await this.desktopPetManager.customize(input);
+    this.broadcastSnapshot();
+    return res;
+  }
+
+  public async applyDesktopPetRoomPreset(
+    theme: DesktopPetRoomTheme,
+  ): Promise<DesktopPetCustomizeResult> {
+    const res = await this.desktopPetManager.applyRoomPreset(theme);
+    this.broadcastSnapshot();
+    return res;
+  }
+
+  public ensureDesktopPetFolderPath(): string {
+    return this.desktopPetManager.ensureInitializedSync().dataDir;
+  }
+
+  private buildDesktopPetOpsContext(): DesktopPetOpsContext {
+    return {
+      getDesktopPetState: () => this.getDesktopPetState(),
+      setDesktopPetEnabled: (enabled) => this.setDesktopPetEnabled(enabled),
+      setDesktopPetStopOnQuit: (stopOnQuit) => this.setDesktopPetStopOnQuit(stopOnQuit),
+      controlDesktopPet: (input) => this.controlDesktopPet(input),
+      customizeDesktopPet: (input) => this.customizeDesktopPet(input),
+    };
   }
 
   // MARK: - Settings & Layout
@@ -1384,6 +1766,9 @@ export class ConductorController {
     this.broadcastSnapshot();
 
     if (provider === "agy" && this.providers.agy.available) {
+      if (this.agyModelsNeedsRefresh) {
+        void this.refreshAgyModelsInBackground();
+      }
       void this.ensureAgyReadyAndPrewarm();
     } else if (previousProvider === "agy" && provider !== "agy") {
       void this.shutdownAgyOrchestratorIfIdle();
@@ -1397,6 +1782,9 @@ export class ConductorController {
     this.ensureValidWorkerModelForProvider();
     this.persist();
     this.broadcastSnapshot();
+    if (provider === "agy" && this.providers.agy.available && this.agyModelsNeedsRefresh) {
+      void this.refreshAgyModelsInBackground();
+    }
   }
 
   public setChatModel(model: string, effort?: string): void {
@@ -1466,8 +1854,19 @@ export class ConductorController {
 
   public setVoiceReadbackEnabled(enabled: boolean): void {
     const next = Boolean(enabled);
+    if (!next) {
+      this.onVoiceReadbackDisabled?.();
+    }
     if (this.voiceReadbackEnabled === next) return;
     this.voiceReadbackEnabled = next;
+    this.persist();
+    this.broadcastSnapshot();
+  }
+
+  public setVoiceAutoSend(enabled: boolean): void {
+    const next = Boolean(enabled);
+    if (this.voiceAutoSend === next) return;
+    this.voiceAutoSend = next;
     this.persist();
     this.broadcastSnapshot();
   }
@@ -1481,6 +1880,14 @@ export class ConductorController {
 
   public setUsageBudgets(budgets: UsageBudgetSettings): void {
     this.usageBudgets = normalizeUsageBudgetSettings(budgets);
+    this.persist();
+    this.broadcastSnapshot();
+  }
+
+  public setQuotaDisplayMode(mode: QuotaDisplayMode): void {
+    if (!isValidQuotaDisplayMode(mode)) return;
+    if (this.quotaDisplayMode === mode) return;
+    this.quotaDisplayMode = mode;
     this.persist();
     this.broadcastSnapshot();
   }
@@ -1533,14 +1940,24 @@ export class ConductorController {
     );
   }
 
-  public async refreshProviderQuotas(): Promise<ProviderQuotasMap> {
+  public refreshProviderQuotas(): Promise<ProviderQuotasMap> {
+    if (!this.providerQuotaRefreshInFlight) {
+      this.providerQuotaRefreshInFlight = this.fetchProviderQuotas().finally(() => {
+        this.providerQuotaRefreshInFlight = null;
+      });
+    }
+    return this.providerQuotaRefreshInFlight;
+  }
+
+  private async fetchProviderQuotas(): Promise<ProviderQuotasMap> {
     const codexClient = this.orchestratorClient.isConnected()
       ? this.orchestratorClient
       : this.workerClient.isConnected()
         ? this.workerClient
         : null;
 
-    if (codexClient && typeof codexClient.readAccountRateLimits === "function") {
+    const readCodex = async () => {
+      if (!codexClient || typeof codexClient.readAccountRateLimits !== "function") return;
       try {
         const snapshot = await codexClient.readAccountRateLimits();
         if (snapshot) {
@@ -1550,7 +1967,15 @@ export class ConductorController {
       } catch {
         // Non-fatal: Codex quota endpoint may be unavailable for API-key or offline sessions
       }
-    }
+    };
+
+    const readAgy = async () => {
+      const snapshot = await this.agyQuotaReader().catch(() => unavailableAgyQuota());
+      this.providerQuotas = mergeProviderQuotasOp(this.providerQuotas, snapshot);
+      this.broadcastSnapshot();
+    };
+    // Publish each provider as it finishes; a slow CLI must not delay the other.
+    await Promise.all([readCodex(), readAgy()]);
 
     return this.providerQuotas;
   }
@@ -3023,6 +3448,10 @@ export class ConductorController {
       });
     }
 
+    if (info.availableModels.length > 0) {
+      this.applyDiscoveredAgyModels(info.availableModels);
+    }
+
     const lane: AgyResponderLane = {
       laneId,
       sessionId: info.sessionId,
@@ -3036,7 +3465,12 @@ export class ConductorController {
       ...createInitialLaneState(this.now()),
     };
 
-    await this.syncAgyLaneConfig(lane, targetModel, targetEffort);
+    try {
+      await this.syncAgyLaneConfig(lane, targetModel, targetEffort, info.availableModels);
+    } catch (err) {
+      void this.agyOrchestratorClient.closeSession(info.sessionId);
+      throw err;
+    }
     return { lane, resumed, replacedStale };
   }
 
@@ -3044,12 +3478,77 @@ export class ConductorController {
     lane: AgyResponderLane,
     targetModel: string | null,
     targetEffort: string | null,
+    sessionModels?: readonly ModelOption[],
   ): Promise<void> {
-    if (targetModel && lane.currentModel !== targetModel) {
-      await this.agyOrchestratorClient.setModel(lane.sessionId, targetModel);
-      lane.currentModel = targetModel;
-      // session/set_model updates the session's thought_level to match the selected model
-      lane.currentEffort = null;
+    const acpModels =
+      sessionModels && sessionModels.length > 0
+        ? sessionModels
+        : this.agyOrchestratorClient.getCachedModels();
+
+    let effectiveModel = targetModel;
+    if (
+      effectiveModel &&
+      acpModels.length > 0 &&
+      !acpModels.some((m) => m.model === effectiveModel)
+    ) {
+      const recovered =
+        fastestAgyModel(acpModels) ?? lane.currentModel ?? acpModels[0]?.model ?? null;
+      if (this.chatProvider === "agy" && this.chatModel === effectiveModel && recovered) {
+        this.chatModel = recovered;
+        this.chatEffort = null;
+        this.schedulePersist();
+        this.scheduleBroadcast();
+      }
+      effectiveModel = recovered;
+    }
+
+    if (effectiveModel && lane.currentModel !== effectiveModel) {
+      try {
+        await this.agyOrchestratorClient.setModel(lane.sessionId, effectiveModel);
+        lane.currentModel = effectiveModel;
+        // session/set_model updates the session's thought_level to match the selected model
+        lane.currentEffort = null;
+      } catch (err) {
+        if (!isAgyUnknownModelError(err)) {
+          throw err;
+        }
+        const failedModel = effectiveModel;
+        this.handleInvalidAgyModelDetected(failedModel, lane.currentModel);
+        const remaining = (
+          acpModels.length > 0 ? acpModels : this.providers.agy.models
+        ).filter((m) => m.model !== failedModel);
+        const fallbackModel =
+          (this.chatProvider === "agy" && this.chatModel && this.chatModel !== failedModel
+            ? this.chatModel
+            : null) ??
+          fastestAgyModel(remaining) ??
+          lane.currentModel;
+
+        if (fallbackModel && fallbackModel !== lane.currentModel && fallbackModel !== failedModel) {
+          try {
+            await this.agyOrchestratorClient.setModel(lane.sessionId, fallbackModel);
+            lane.currentModel = fallbackModel;
+            lane.currentEffort = null;
+          } catch (retryErr) {
+            if (!isAgyUnknownModelError(retryErr) && !lane.currentModel) {
+              throw retryErr;
+            }
+            // Keep server-assigned `lane.currentModel` so the turn proceeds uninterrupted
+          }
+        }
+
+        if (
+          this.chatProvider === "agy" &&
+          lane.currentModel &&
+          lane.currentModel !== failedModel &&
+          (!this.chatModel || this.chatModel === failedModel)
+        ) {
+          this.chatModel = lane.currentModel;
+          this.chatEffort = null;
+          this.schedulePersist();
+          this.scheduleBroadcast();
+        }
+      }
     }
     if (targetEffort && lane.currentEffort !== targetEffort) {
       await this.agyOrchestratorClient.setEffort(lane.sessionId, targetEffort);
@@ -4149,12 +4648,16 @@ export class ConductorController {
     isError: boolean,
     toolName?: string,
   ): void {
+    const safeDetail = redactSensitiveToolDetail(detail);
     this.updateMessage(messageId, (m) => {
       const existing = m.toolChips.find((c) => c.id === chipId);
       if (existing) {
         existing.label = label;
         existing.isCompleted = isCompleted;
         existing.isError = isError;
+        if (safeDetail !== null && existing.detail === null) {
+          existing.detail = safeDetail;
+        }
         if (toolName) {
           existing.toolName = toolName;
         }
@@ -4163,7 +4666,7 @@ export class ConductorController {
           id: chipId,
           ...(toolName ? { toolName } : {}),
           label,
-          detail,
+          detail: safeDetail,
           isCompleted,
           isError,
         });
@@ -6213,13 +6716,15 @@ export class ConductorController {
       preferredLanguage: this.preferredLanguage,
     });
 
-    const effectiveModel =
+    const rawEffectiveModel =
       task.workerModel ??
       (prov === this.workerProvider
         ? this.workerModel
         : prov === "agy"
           ? strongestAgyModel(this.providers.agy.models)
           : this.providers[prov].models[0]?.model ?? null);
+    const effectiveModel =
+      prov === "agy" ? this.resolveEffectiveAgyWorkerModel(rawEffectiveModel) : rawEffectiveModel;
     const effectiveEffort =
       task.workerEffort ?? (prov === this.workerProvider ? this.workerEffort : null);
 
@@ -7098,6 +7603,60 @@ export class ConductorController {
         };
       }
 
+      case "remove_project": {
+        const projRef = (asString(args.project) ?? asString(args.project_id) ?? "").trim();
+        if (!projRef) {
+          return {
+            text: JSON.stringify({ ok: false, error: "`project` is required." }, null, 2),
+            isError: true,
+          };
+        }
+        const lower = projRef.toLowerCase();
+        const matched =
+          this.projects.find((p) => p.id === projRef) ??
+          this.projects.find(
+            (p) => p.name.toLowerCase() === lower || p.path.toLowerCase() === lower,
+          ) ??
+          this.findProject(projRef);
+        if (!matched) {
+          return {
+            text: JSON.stringify(
+              { ok: false, error: `Project not found: '${projRef}'` },
+              null,
+              2,
+            ),
+            isError: true,
+          };
+        }
+        this.removeProject(matched.id);
+        return {
+          text: JSON.stringify(
+            {
+              ok: true,
+              removed_project: { id: matched.id, name: matched.name, path: matched.path },
+              total_projects: this.projects.length,
+            },
+            null,
+            2,
+          ),
+        };
+      }
+
+      case "rescan_projects": {
+        await this.rescanAllProjects();
+        return {
+          text: JSON.stringify(
+            {
+              ok: true,
+              total_projects: this.projects.length,
+              scan_roots: this.scanRoots,
+            },
+            null,
+            2,
+          ),
+        };
+      }
+
       case "list_tasks":
         return { text: JSON.stringify(this.tasks.map((t) => this.taskSummary(t)), null, 2) };
 
@@ -7413,13 +7972,17 @@ export class ConductorController {
             ? rawProvider
             : this.workerProvider;
 
-        const effectiveModel =
+        const rawEffectiveModel =
           asString(args.model) ??
           (chosenProvider === this.workerProvider
             ? this.workerModel
             : chosenProvider === "agy"
               ? strongestAgyModel(this.providers.agy.models)
               : this.providers[chosenProvider].models[0]?.model ?? null);
+        const effectiveModel =
+          chosenProvider === "agy"
+            ? this.resolveEffectiveAgyWorkerModel(rawEffectiveModel)
+            : rawEffectiveModel;
         const effectiveEffort =
           chosenProvider === this.workerProvider ? this.workerEffort : null;
 
@@ -7778,6 +8341,27 @@ export class ConductorController {
         return { text: JSON.stringify(diag, null, 2) };
       }
 
+      case "get_settings":
+        return handleGetSettingsMcpOp(args, this.buildSettingsOpsContext());
+
+      case "update_settings":
+        return applyUpdateSettingsOp(args, this.buildSettingsOpsContext());
+
+      case "get_desktop_pet_status":
+        return handleGetDesktopPetStatusMcpOp(this.buildDesktopPetOpsContext());
+
+      case "control_desktop_pet":
+        return handleControlDesktopPetMcpOp(args, this.buildDesktopPetOpsContext());
+
+      case "customize_desktop_pet":
+        return handleCustomizeDesktopPetMcpOp(args, this.buildDesktopPetOpsContext());
+
+      case "list_tailnet_nodes":
+      case "upsert_tailnet_node":
+      case "remove_tailnet_node":
+      case "select_tailnet_node":
+        return handleTailnetMcpToolCallOp(name, args, this.buildSettingsOpsContext());
+
       case "upsert_inbox_item":
       case "list_inbox_items":
       case "update_inbox_item":
@@ -7785,7 +8369,21 @@ export class ConductorController {
         return this.handleInboxMCPToolCall(name, args, context?.jobId ?? null);
 
       case "list_scheduled_jobs":
-        return formatScheduledJobsMcpList(this.scheduledJobs);
+        return formatScheduledJobsMcpList(this.scheduledJobs, {
+          projects: this.projects,
+          includePrompts: args.include_prompts === true || args.includePrompts === true,
+          includeTemplates: args.include_templates === true || args.includeTemplates === true,
+          preferredLanguage: this.preferredLanguage,
+        });
+
+      case "create_scheduled_job":
+        return createScheduledJobMcpOp(args, this.buildScheduledJobMcpContext());
+
+      case "update_scheduled_job":
+        return updateScheduledJobMcpOp(args, this.buildScheduledJobMcpContext());
+
+      case "delete_scheduled_job":
+        return deleteScheduledJobMcpOp(args, this.buildScheduledJobMcpContext());
 
       case "run_scheduled_job": {
         const jobRef = asString(args.job_id);
@@ -7799,9 +8397,88 @@ export class ConductorController {
         };
       }
 
+      case "cancel_scheduled_job":
+        return cancelScheduledJobMcpOp(args, this.buildScheduledJobMcpContext());
+
       default:
         return { text: `Unknown tool: ${name}`, isError: true };
     }
+  }
+
+  private buildSettingsOpsContext(): SettingsOpsContext {
+    return {
+      getProviders: () => this.providers,
+      getChatProvider: () => this.chatProvider,
+      getWorkerProvider: () => this.workerProvider,
+      getChatModel: () => this.chatModel,
+      getChatEffort: () => this.chatEffort,
+      getWorkerModel: () => this.workerModel,
+      getWorkerEffort: () => this.workerEffort,
+      setChatProvider: (provider) => this.setChatProvider(provider),
+      setWorkerProvider: (provider) => this.setWorkerProvider(provider),
+      setChatModel: (model, effort) => this.setChatModel(model, effort),
+      setWorkerModel: (model, effort) => this.setWorkerModel(model, effort),
+      getPreferredLanguage: () => this.preferredLanguage,
+      setPreferredLanguage: (lang) => this.setPreferredLanguage(lang),
+      getVoiceReadbackEnabled: () => this.voiceReadbackEnabled,
+      setVoiceReadbackEnabled: (enabled) => this.setVoiceReadbackEnabled(enabled),
+      getVoiceAutoSend: () => this.voiceAutoSend,
+      setVoiceAutoSend: (enabled) => this.setVoiceAutoSend(enabled),
+      getDefaultIntegrationMode: () => this.defaultIntegrationMode,
+      setDefaultIntegrationMode: (mode) => this.setDefaultIntegrationMode(mode),
+      getAutoLandOnComplete: () => this.autoLandOnComplete,
+      setAutoLandOnComplete: (enabled) => this.setAutoLandOnComplete(enabled),
+      getProjects: () => this.projects,
+      findProject: (query) => this.findProject(query) ?? null,
+      getEffectiveIntegrationModeForProject: (projectId, projectPath) =>
+        this.getEffectiveIntegrationModeForProject(projectId, projectPath),
+      setProjectIntegrationMode: (projectId, mode) =>
+        this.setProjectIntegrationMode(projectId, mode),
+      getSubagentGuardrails: () => this.getSubagentGuardrails(),
+      setSubagentGuardrails: (patch) => this.setSubagentGuardrails(patch),
+      getUsageBudgets: () => this.usageBudgets,
+      setUsageBudgets: (budgets) => this.setUsageBudgets(budgets),
+      getQuotaDisplayMode: () => this.quotaDisplayMode,
+      setQuotaDisplayMode: (mode) => this.setQuotaDisplayMode(mode),
+      getUsageRecordCount: () => this.usageRecords.length,
+      clearUsageRecords: () => this.clearUsageRecords(),
+      refreshProviderQuotas: () => this.refreshProviderQuotas(),
+      getLayout: () => ({
+        showTaskSidebar: this.showTaskSidebar,
+        showBrowserPane: this.showBrowserPane,
+      }),
+      setLayout: (patch) => this.setLayout(patch),
+      getRemoteAccessStatus: () => this.getRemoteAccessStatus(),
+      setRemoteAccessEnabled: (enabled) => this.setRemoteAccessEnabled(enabled),
+      setRemoteAccessPort: (port) => this.setRemoteAccessPort(port),
+      regenerateRemoteAccessToken: () => this.regenerateRemoteAccessToken(),
+      refreshRemoteAccessStatusAsync: () => this.refreshRemoteAccessStatusAsync(),
+      getTailnetState: () => this.getTailnetState(),
+      upsertTailnetNode: (input) => this.upsertTailnetNode(input),
+      removeTailnetNode: (nodeId) => this.removeTailnetNode(nodeId),
+      selectTailnetNode: (nodeId) => this.selectTailnetNode(nodeId),
+      checkTailnetNodeHealth: (nodeId) => this.checkTailnetNodeHealth(nodeId),
+      checkAllTailnetNodesHealth: () => this.checkAllTailnetNodesHealth(),
+      discoverTailnetPeersAsync: () => this.discoverTailnetPeersAsync(),
+      getAppUpdater: () => this.getAppUpdaterAdapter(),
+      getDesktopPetState: () => this.getDesktopPetState(),
+      setDesktopPetEnabled: (enabled) => this.setDesktopPetEnabled(enabled),
+      setDesktopPetStopOnQuit: (stopOnQuit) => this.setDesktopPetStopOnQuit(stopOnQuit),
+      updateDesktopPetPreferences: (patch) => this.updateDesktopPetPreferences(patch),
+    };
+  }
+
+  private buildScheduledJobMcpContext(): ScheduledJobMcpContext {
+    return {
+      getJobs: () => this.scheduledJobs,
+      getProjects: () => this.projects,
+      findProject: (query) => this.findProject(query) ?? null,
+      getProviders: () => this.providers,
+      getPreferredLanguage: () => this.preferredLanguage,
+      upsertScheduledJob: (input) => this.upsertScheduledJob(input),
+      deleteScheduledJob: (jobId) => this.deleteScheduledJob(jobId),
+      cancelScheduledJob: (jobId) => this.cancelScheduledJob(jobId),
+    };
   }
 
   // MARK: - Generic Inbox & Scheduled Agent Jobs
@@ -7929,13 +8606,17 @@ export class ConductorController {
         ? options.provider
         : this.workerProvider;
 
-    const effectiveModel =
+    const rawEffectiveModel =
       options?.model ??
       (chosenProvider === this.workerProvider
         ? this.workerModel
         : chosenProvider === "agy"
           ? strongestAgyModel(this.providers.agy.models)
           : this.providers[chosenProvider].models[0]?.model ?? null);
+    const effectiveModel =
+      chosenProvider === "agy"
+        ? this.resolveEffectiveAgyWorkerModel(rawEffectiveModel)
+        : rawEffectiveModel;
     const effectiveEffort =
       chosenProvider === this.workerProvider ? this.workerEffort : null;
 
@@ -8248,9 +8929,25 @@ export class ConductorController {
             });
             createdJobSessionId = session.sessionId;
             activeSessionId = session.sessionId;
+            if (session.availableModels.length > 0) {
+              this.applyDiscoveredAgyModels(session.availableModels);
+            }
             if (cancelled) return { ok: false, cancelled: true };
-            if (effectiveModel) {
-              await this.agyOrchestratorClient.setModel(session.sessionId, effectiveModel).catch(() => {});
+            const resolvedJobModel = resolveValidAgyModel(
+              effectiveModel,
+              session.availableModels.length > 0
+                ? session.availableModels
+                : this.providers.agy.models,
+              "strong",
+            );
+            if (resolvedJobModel && resolvedJobModel !== session.currentModelId) {
+              await this.agyOrchestratorClient
+                .setModel(session.sessionId, resolvedJobModel)
+                .catch((err) => {
+                  if (isAgyUnknownModelError(err)) {
+                    this.handleInvalidAgyModelDetected(resolvedJobModel, session.currentModelId);
+                  }
+                });
             }
             if (cancelled) return { ok: false, cancelled: true };
             const tracker = { jobId: job.id, accumulated: "" };
@@ -8829,13 +9526,17 @@ export class ConductorController {
         return;
       }
 
-      const effectiveModel =
+      const rawEffectiveModel =
         task.workerModel ??
         (chosenProvider === this.workerProvider
           ? this.workerModel
           : chosenProvider === "agy"
             ? strongestAgyModel(this.providers.agy.models)
             : this.providers[chosenProvider].models[0]?.model ?? null);
+      const effectiveModel =
+        chosenProvider === "agy"
+          ? this.resolveEffectiveAgyWorkerModel(rawEffectiveModel)
+          : rawEffectiveModel;
       const effectiveEffort =
         task.workerEffort ?? (chosenProvider === this.workerProvider ? this.workerEffort : null);
 
@@ -9167,7 +9868,12 @@ export class ConductorController {
         prompt: effectivePrompt,
         workerInstructions,
         fallbackWorkerInstructions: resumeSessionId ? fullWorkerInstructions : undefined,
-        model: latestTask.workerModel ?? (prov === this.workerProvider ? this.workerModel : null),
+        model:
+          prov === "agy"
+            ? this.resolveEffectiveAgyWorkerModel(
+                latestTask.workerModel ?? (prov === this.workerProvider ? this.workerModel : null),
+              )
+            : latestTask.workerModel ?? (prov === this.workerProvider ? this.workerModel : null),
         effort: latestTask.workerEffort ?? (prov === this.workerProvider ? this.workerEffort : null),
         resumeSessionId,
         fallbackPromptOnResumeFailure,
@@ -9847,9 +10553,39 @@ export class ConductorController {
         }
 
         activeSessionId = session.sessionId;
+        if (session.availableModels.length > 0) {
+          this.applyDiscoveredAgyModels(session.availableModels);
+        }
         args.callbacks.onSessionId(session.sessionId);
-        if (args.model) {
-          await this.agyWorkerClient.setModel(session.sessionId, args.model).catch(() => {});
+        const resolvedWorkerModel = resolveValidAgyModel(
+          args.model,
+          session.availableModels.length > 0
+            ? session.availableModels
+            : this.providers.agy.models,
+          "strong",
+        );
+        if (args.model && resolvedWorkerModel && resolvedWorkerModel !== args.model) {
+          this.updateTask(args.taskId, (t) => {
+            if (t.workerModel === args.model) {
+              t.workerModel = resolvedWorkerModel;
+            }
+          });
+        }
+        if (resolvedWorkerModel && resolvedWorkerModel !== session.currentModelId) {
+          await this.agyWorkerClient
+            .setModel(session.sessionId, resolvedWorkerModel)
+            .catch((err) => {
+              if (isAgyUnknownModelError(err)) {
+                this.handleInvalidAgyModelDetected(resolvedWorkerModel, session.currentModelId);
+                if (session.currentModelId) {
+                  this.updateTask(args.taskId, (t) => {
+                    if (t.workerModel === resolvedWorkerModel || t.workerModel === args.model) {
+                      t.workerModel = session.currentModelId;
+                    }
+                  });
+                }
+              }
+            });
         }
         this.activeAgyWorkerSessions.set(session.sessionId, {
           taskId: args.taskId,
@@ -9905,13 +10641,14 @@ export class ConductorController {
           return;
         }
         // Seamless fallback to runAgyTurn if ACP connection/session fails
+        const fallbackModel = this.resolveEffectiveAgyWorkerModel(args.model);
         fallbackTurn = this.cliWorkerRunner.runAgyTurn(
           {
             cwd: args.cwd,
             prompt: args.workerInstructions
               ? `${args.workerInstructions}\n\n${args.prompt}`
               : args.prompt,
-            model: args.model,
+            model: fallbackModel,
             effort: args.effort,
             conversationId: args.resumeSessionId,
           },
@@ -10400,6 +11137,8 @@ export class ConductorController {
       typeof saved.voiceReadbackEnabled === "boolean"
         ? saved.voiceReadbackEnabled
         : DEFAULT_VOICE_READBACK_ENABLED;
+    this.voiceAutoSend =
+      typeof saved.voiceAutoSend === "boolean" ? saved.voiceAutoSend : DEFAULT_VOICE_AUTO_SEND;
     this.remoteAccessEnabled =
       typeof saved.remoteAccessEnabled === "boolean" ? saved.remoteAccessEnabled : false;
     this.remoteAccessPort = normalizeRemoteAccessPort(saved.remoteAccessPort);
@@ -10410,11 +11149,22 @@ export class ConductorController {
     this.tailnetNodes = normalizePersistedTailnetNodes(saved.tailnetNodes);
     this.usageRecords = normalizeUsageRecords(saved.usageRecords);
     this.usageBudgets = normalizeUsageBudgetSettings(saved.usageBudgets);
+    this.quotaDisplayMode = normalizeQuotaDisplayMode(saved.quotaDisplayMode);
     this.subagentGuardrails = normalizeSubagentGuardrailConfig(saved.subagentGuardrails);
     this.inboxItems = normalizePersistedInboxItems(saved.inboxItems);
     this.scheduledJobs = normalizePersistedScheduledJobs(saved.scheduledJobs, {
       resetRunningToIdle: true,
     });
+    this.desktopPetEnabled =
+      typeof saved.desktopPetEnabled === "boolean"
+        ? saved.desktopPetEnabled
+        : process.platform === "darwin"
+          ? DEFAULT_DESKTOP_PET_ENABLED_MACOS
+          : false;
+    this.desktopPetStopOnQuit =
+      typeof saved.desktopPetStopOnQuit === "boolean"
+        ? saved.desktopPetStopOnQuit
+        : DEFAULT_DESKTOP_PET_STOP_ON_QUIT;
     this.browser.restore(saved.browserTabs, saved.activeBrowserTabId);
     if (normalized.changed || normalizedChats.changed || resumePrep.changed) {
       this.persist();
@@ -10449,15 +11199,19 @@ export class ConductorController {
       autoLandOnComplete: this.autoLandOnComplete,
       preferredLanguage: this.preferredLanguage,
       voiceReadbackEnabled: this.voiceReadbackEnabled,
+      voiceAutoSend: this.voiceAutoSend,
       remoteAccessEnabled: this.remoteAccessEnabled,
       remoteAccessPort: this.remoteAccessPort,
       remoteAccessToken: this.remoteAccessToken,
       tailnetNodes: this.tailnetNodes,
       usageRecords: this.usageRecords,
       usageBudgets: this.usageBudgets,
+      quotaDisplayMode: this.quotaDisplayMode,
       subagentGuardrails: this.subagentGuardrails,
       inboxItems: this.inboxItems,
       scheduledJobs: this.scheduledJobs,
+      desktopPetEnabled: this.desktopPetEnabled,
+      desktopPetStopOnQuit: this.desktopPetStopOnQuit,
     };
   }
 

@@ -229,6 +229,12 @@ async function createWindow(): Promise<void> {
     const nextController = new ConductorController({
       store: stateStore,
       browser: nextBrowserManager,
+      appUpdater: () => getAppUpdater(),
+      desktopPetOptions: {
+        isPackaged: app.isPackaged,
+        resourcesPath: process.resourcesPath,
+      },
+      onVoiceReadbackDisabled: () => voiceTts.stop(),
       onSnapshot: (snapshot) => {
         if (controller !== nextController) return;
         sendToRenderer("conductor:snapshot", snapshot);

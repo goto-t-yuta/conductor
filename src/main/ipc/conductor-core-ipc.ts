@@ -4,6 +4,7 @@ import type {
   AgentProvider,
   IntegrationMode,
   PreferredLanguage,
+  QuotaDisplayMode,
   SubagentGuardrailConfig,
   TailnetNodeUpsertInput,
   UsageBudgetSettings,
@@ -177,6 +178,9 @@ export function registerConductorCoreIpcHandlers(
   ipcMain.handle("conductor:clearUsageRecords", () => getController()?.clearUsageRecords());
   ipcMain.handle("conductor:setUsageBudgets", (_e, budgets: UsageBudgetSettings) =>
     getController()?.setUsageBudgets(budgets),
+  );
+  ipcMain.handle("conductor:setQuotaDisplayMode", (_e, mode: QuotaDisplayMode) =>
+    getController()?.setQuotaDisplayMode(mode),
   );
   ipcMain.handle(
     "conductor:refreshProviderQuotas",

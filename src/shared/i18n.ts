@@ -158,6 +158,10 @@ export function getFriendlyToolLabel(name: string, locale: UiLocale = "ja"): str
         return "Search projects";
       case "scan_directory_projects":
         return "Scan directory projects";
+      case "remove_project":
+        return "Remove project";
+      case "rescan_projects":
+        return "Rescan projects";
       case "list_tasks":
         return "List tasks";
       case "create_task":
@@ -208,8 +212,34 @@ export function getFriendlyToolLabel(name: string, locale: UiLocale = "ja"): str
         return "Delete Inbox item";
       case "list_scheduled_jobs":
         return "List scheduled jobs";
+      case "create_scheduled_job":
+        return "Create scheduled job";
+      case "update_scheduled_job":
+        return "Update scheduled job";
+      case "delete_scheduled_job":
+        return "Delete scheduled job";
       case "run_scheduled_job":
         return "Run scheduled job";
+      case "cancel_scheduled_job":
+        return "Cancel scheduled job";
+      case "get_settings":
+        return "Get settings";
+      case "update_settings":
+        return "Update settings";
+      case "get_desktop_pet_status":
+        return "Get Desktop Pet status";
+      case "control_desktop_pet":
+        return "Control Desktop Pet";
+      case "customize_desktop_pet":
+        return "Customize Desktop Pet";
+      case "list_tailnet_nodes":
+        return "List Tailnet nodes";
+      case "upsert_tailnet_node":
+        return "Upsert Tailnet node";
+      case "remove_tailnet_node":
+        return "Remove Tailnet node";
+      case "select_tailnet_node":
+        return "Select Tailnet node";
       default:
         return name;
     }
@@ -224,6 +254,10 @@ export function getFriendlyToolLabel(name: string, locale: UiLocale = "ja"): str
       return "プロジェクトを検索";
     case "scan_directory_projects":
       return "配下のプロジェクトを一括登録";
+    case "remove_project":
+      return "プロジェクト登録を解除";
+    case "rescan_projects":
+      return "プロジェクトを再スキャン";
     case "list_tasks":
       return "タスク一覧を確認";
     case "create_task":
@@ -274,8 +308,34 @@ export function getFriendlyToolLabel(name: string, locale: UiLocale = "ja"): str
       return "Inbox 項目を削除";
     case "list_scheduled_jobs":
       return "定期ジョブ一覧を取得";
+    case "create_scheduled_job":
+      return "定期ジョブを作成";
+    case "update_scheduled_job":
+      return "定期ジョブを更新";
+    case "delete_scheduled_job":
+      return "定期ジョブを削除";
     case "run_scheduled_job":
       return "定期ジョブを実行";
+    case "cancel_scheduled_job":
+      return "定期ジョブを停止";
+    case "get_settings":
+      return "設定を確認";
+    case "update_settings":
+      return "設定を更新";
+    case "get_desktop_pet_status":
+      return "デスクトップペット状態を確認";
+    case "control_desktop_pet":
+      return "デスクトップペットを操作";
+    case "customize_desktop_pet":
+      return "デスクトップペットを模様替え・着せ替え";
+    case "list_tailnet_nodes":
+      return "Tailnet ノード一覧を取得";
+    case "upsert_tailnet_node":
+      return "Tailnet ノードを登録/更新";
+    case "remove_tailnet_node":
+      return "Tailnet ノードを削除";
+    case "select_tailnet_node":
+      return "接続先ノードを切替";
     default:
       return name;
   }

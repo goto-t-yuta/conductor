@@ -8,6 +8,8 @@ dist/
 out/
 release/
 build/*.iconset/
+native/desktop-pet/.build/
+.build/
 *.tsbuildinfo
 
 # Local runtime & Conductor state
@@ -23,6 +25,12 @@ conductor-data/
 *.jks
 *.keystore
 keystore.properties
+*.p12
+*.pfx
+*.key
+*.pem
+*.crt
+*.cer
 
 # Logs
 *.log

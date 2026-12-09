@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
   BarChart3,
@@ -13,6 +13,11 @@ import {
   RotateCcw,
   ShieldCheck,
 } from "lucide-react";
+import {
+  loadQuotaDisplayMode,
+  saveQuotaDisplayMode,
+  type QuotaDisplayMode,
+} from "../lib/quota-display.js";
 import { t, type UiLocale } from "../../shared/i18n.js";
 import type {
   AgentProvider,
@@ -49,10 +54,12 @@ import {
 export interface UsagePanelProps {
   usageRecords: UsageRecord[];
   usageBudgets?: UsageBudgetSettings;
+  quotaDisplayMode?: QuotaDisplayMode;
   providerQuotas?: ProviderQuotasMap;
   locale?: UiLocale;
   onClearUsage?: () => void;
   onUpdateBudgets?: (budgets: UsageBudgetSettings) => void;
+  onUpdateQuotaDisplayMode?: (mode: QuotaDisplayMode) => void;
   onRefreshProviderQuotas?: () => void | Promise<unknown>;
   initialPeriod?: UsagePeriod;
   initialTrendGranularity?: UsageTrendGranularity;
@@ -150,6 +157,67 @@ function formatQuotaWindowLabel(window: ProviderQuotaWindow, locale: UiLocale): 
     return t(locale, "usage.windowSecondary");
   }
   return t(locale, "usage.windowPrimary");
+}
+
+function QuotaWindows({ windows, locale, displayMode }: {
+  windows: ProviderQuotaWindow[];
+  locale: UiLocale;
+  displayMode: QuotaDisplayMode;
+}) {
+  const groups = new Map<string, ProviderQuotaWindow[]>();
+  for (const window of windows) {
+    const name = window.groupName ?? "";
+    groups.set(name, [...(groups.get(name) ?? []), window]);
+  }
+  return [...groups].map(([name, groupWindows]) => (
+    <div key={name} className="space-y-2">
+      {name && <h5 className="text-[11px] font-semibold text-zinc-800 dark:text-zinc-200">{name}</h5>}
+      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+        {groupWindows.map((win) => {
+          const known = win.usedPercent !== null && win.remainingPercent !== null;
+          // Color always reflects depletion, even when the fill shows remaining quota.
+          const severity = known ? classifyQuotaSeverity(win.usedPercent!) : "ok";
+          const showRemaining = displayMode === "remaining";
+          const percent = showRemaining ? win.remainingPercent : win.usedPercent;
+          const barPercent = known ? Math.min(100, Math.max(0, percent!)) : undefined;
+          const selectedText = known
+            ? t(locale, showRemaining ? "usage.remainingPercent" : "usage.usedPercent", {
+                pct: formatUsagePercent(percent!),
+              })
+            : t(locale, "usage.quotaNotFetched");
+          const label = formatQuotaWindowLabel(win, locale);
+          const resetText = formatResetDateTime(win.resetsAt, locale);
+          return (
+            <div key={win.id} className="min-w-0 space-y-1.5">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                <span className="font-medium text-zinc-700 dark:text-zinc-300">{label}</span>
+                <span className={`font-semibold tabular-nums ${known ? SEVERITY_TEXT_CLASSES[severity] : "text-zinc-500"}`}>
+                  {selectedText}
+                </span>
+              </div>
+              <div
+                className="h-2 w-full rounded-full bg-zinc-200 dark:bg-zinc-800 overflow-hidden"
+                role={known ? "progressbar" : undefined}
+                aria-label={known ? [name, label, t(locale, showRemaining ? "usage.quotaRemaining" : "usage.quotaUsed")].filter(Boolean).join(" / ") : undefined}
+                aria-valuenow={barPercent}
+                aria-valuetext={known ? selectedText : undefined}
+                aria-valuemin={known ? 0 : undefined}
+                aria-valuemax={known ? 100 : undefined}
+              >
+                {known && <div className={`h-full rounded-full ${SEVERITY_BAR_CLASSES[severity]}`} style={{ width: `${barPercent}%` }} />}
+              </div>
+              <div className="flex flex-wrap items-center justify-between gap-2 text-[10.5px] text-zinc-500 dark:text-zinc-400 tabular-nums">
+                <span>{known ? t(locale, showRemaining ? "usage.usedPercent" : "usage.remainingPercent", {
+                  pct: formatUsagePercent((showRemaining ? win.usedPercent : win.remainingPercent)!),
+                }) : "—"}</span>
+                {(resetText || name) && <span>{t(locale, "usage.resetsAt", { time: resetText ?? "—" })}</span>}
+              </div>
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  ));
 }
 
 function formatResetDateTime(iso: string | null, locale: UiLocale): string | null {
@@ -449,10 +517,12 @@ const BreakdownTable: React.FC<BreakdownTableProps> = ({
 export const UsagePanel: React.FC<UsagePanelProps> = ({
   usageRecords,
   usageBudgets,
+  quotaDisplayMode: controlledQuotaDisplayMode,
   providerQuotas,
   locale = "ja",
   onClearUsage,
   onUpdateBudgets,
+  onUpdateQuotaDisplayMode,
   onRefreshProviderQuotas,
   initialPeriod = "today",
   initialTrendGranularity = "daily",
@@ -465,6 +535,25 @@ export const UsagePanel: React.FC<UsagePanelProps> = ({
   const [trendMetric, setTrendMetric] = useState<"cost" | "tokens">("cost");
   const [confirmingReset, setConfirmingReset] = useState(false);
   const [refreshingQuotas, setRefreshingQuotas] = useState(false);
+  const quotaRefreshPending = useRef(false);
+  const [quotaRefreshFailed, setQuotaRefreshFailed] = useState(false);
+  const [quotaDisplayModeState, setQuotaDisplayModeState] = useState<QuotaDisplayMode>(
+    () => controlledQuotaDisplayMode ?? loadQuotaDisplayMode(),
+  );
+  const quotaDisplayMode = controlledQuotaDisplayMode ?? quotaDisplayModeState;
+
+  useEffect(() => {
+    if (controlledQuotaDisplayMode) {
+      setQuotaDisplayModeState(controlledQuotaDisplayMode);
+      saveQuotaDisplayMode(controlledQuotaDisplayMode);
+    }
+  }, [controlledQuotaDisplayMode]);
+
+  const handleQuotaDisplayMode = (mode: QuotaDisplayMode) => {
+    setQuotaDisplayModeState(mode);
+    saveQuotaDisplayMode(mode);
+    onUpdateQuotaDisplayMode?.(mode);
+  };
 
   const normalizedBudgets = useMemo(
     () => normalizeUsageBudgetSettings(usageBudgets),
@@ -536,12 +625,14 @@ export const UsagePanel: React.FC<UsagePanelProps> = ({
     return maxVal;
   }, [trendBuckets, trendMetric]);
 
-  const liveProviderQuotas = useMemo(() => {
+  const visibleProviderQuotas = useMemo(() => {
     const list: ProviderQuotaSnapshot[] = [];
     for (const p of ["codex", "claude", "agy"] as const) {
       const snap = providerQuotas?.[p];
-      if (snap && snap.status === "live" && snap.windows.length > 0) {
+      if (snap) {
         list.push(snap);
+      } else if (p === "agy") {
+        list.push({ provider: "agy", status: "unavailable", windows: [], updatedAt: "" });
       }
     }
     return list;
@@ -608,11 +699,16 @@ export const UsagePanel: React.FC<UsagePanelProps> = ({
   };
 
   const handleRefreshQuotas = async () => {
-    if (!onRefreshProviderQuotas || refreshingQuotas) return;
+    if (!onRefreshProviderQuotas || quotaRefreshPending.current) return;
+    quotaRefreshPending.current = true;
     setRefreshingQuotas(true);
+    setQuotaRefreshFailed(false);
     try {
       await onRefreshProviderQuotas();
+    } catch {
+      setQuotaRefreshFailed(true);
     } finally {
+      quotaRefreshPending.current = false;
       setRefreshingQuotas(false);
     }
   };
@@ -879,35 +975,59 @@ export const UsagePanel: React.FC<UsagePanelProps> = ({
         )}
       </section>
 
-      {/* Official Provider Quotas / Rate Limits (Codex live RPC & Claude rate_limit_event) */}
-      {(liveProviderQuotas.length > 0 || onRefreshProviderQuotas) && (
-        <section data-testid="usage-provider-quotas" className="space-y-2.5">
-          <div className="flex items-center justify-between gap-2">
+      {/* Official Provider Quotas / Rate Limits */}
+      {(visibleProviderQuotas.length > 0 || onRefreshProviderQuotas) && (
+        <section data-testid="usage-provider-quotas" data-display-mode={quotaDisplayMode} className="space-y-2.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
             <h4 className="text-[12px] font-semibold text-zinc-800 dark:text-zinc-200 flex items-center gap-1.5">
               <ShieldCheck className="w-3.5 h-3.5 text-emerald-500" />
               <span>{t(locale, "usage.providerQuotasTitle")}</span>
             </h4>
-            {onRefreshProviderQuotas && (
-              <button
-                type="button"
-                data-testid="usage-refresh-quotas-btn"
-                disabled={refreshingQuotas}
-                onClick={() => void handleRefreshQuotas()}
-                className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] font-medium bg-zinc-100 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 text-zinc-600 dark:text-zinc-300 hover:bg-zinc-200/70 dark:hover:bg-zinc-800 disabled:opacity-50 cursor-pointer"
+            <div className="flex flex-wrap items-center gap-2">
+              <div
+                role="group"
+                aria-label={t(locale, "usage.quotaDisplayMode")}
+                className="inline-flex rounded-lg bg-zinc-100 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 p-0.5"
               >
-                <RefreshCw className={`w-3 h-3 ${refreshingQuotas ? "animate-spin" : ""}`} />
-                <span>
-                  {refreshingQuotas
-                    ? t(locale, "usage.refreshingQuotas")
-                    : t(locale, "usage.refreshQuotasBtn")}
-                </span>
-              </button>
-            )}
+                {(["remaining", "used"] as const).map((mode) => (
+                  <button
+                    key={mode}
+                    type="button"
+                    data-testid={`usage-quota-mode-${mode}`}
+                    aria-pressed={quotaDisplayMode === mode}
+                    onClick={() => handleQuotaDisplayMode(mode)}
+                    className={`px-2 py-0.5 rounded-md text-[11px] font-medium cursor-pointer focus-visible:outline-2 focus-visible:outline-indigo-500 focus-visible:outline-offset-2 ${
+                      quotaDisplayMode === mode
+                        ? "bg-white dark:bg-zinc-800 text-indigo-600 dark:text-indigo-400 shadow-sm"
+                        : "text-zinc-500 dark:text-zinc-400 hover:text-zinc-800 dark:hover:text-zinc-200"
+                    }`}
+                  >
+                    {t(locale, mode === "remaining" ? "usage.quotaRemaining" : "usage.quotaUsed")}
+                  </button>
+                ))}
+              </div>
+              {onRefreshProviderQuotas && (
+                <button
+                  type="button"
+                  data-testid="usage-refresh-quotas-btn"
+                  disabled={refreshingQuotas}
+                  onClick={() => void handleRefreshQuotas()}
+                  className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[11px] font-medium bg-zinc-100 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 text-zinc-600 dark:text-zinc-300 hover:bg-zinc-200/70 dark:hover:bg-zinc-800 disabled:opacity-50 cursor-pointer"
+                >
+                  <RefreshCw className={`w-3 h-3 ${refreshingQuotas ? "animate-spin" : ""}`} />
+                  <span>
+                    {refreshingQuotas
+                      ? t(locale, "usage.refreshingQuotas")
+                      : t(locale, "usage.refreshQuotasBtn")}
+                  </span>
+                </button>
+              )}
+            </div>
           </div>
 
-          {liveProviderQuotas.length > 0 && (
+          {visibleProviderQuotas.length > 0 && (
             <div className="space-y-2.5">
-              {liveProviderQuotas.map((quota) => (
+              {visibleProviderQuotas.map((quota) => (
                 <div
                   key={quota.provider}
                   data-testid={`usage-provider-quota-${quota.provider}`}
@@ -946,54 +1066,23 @@ export const UsagePanel: React.FC<UsagePanelProps> = ({
                     )}
                   </div>
 
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                    {quota.windows.map((win) => {
-                      const severity = classifyQuotaSeverity(win.usedPercent);
-                      const resetText = formatResetDateTime(win.resetsAt, locale);
-                      return (
-                        <div key={win.id} className="space-y-1.5">
-                          <div className="flex items-center justify-between gap-2 text-[11px]">
-                            <span className="font-medium text-zinc-700 dark:text-zinc-300">
-                              {formatQuotaWindowLabel(win, locale)}
-                            </span>
-                            <span
-                              className={`font-semibold tabular-nums ${SEVERITY_TEXT_CLASSES[severity]}`}
-                            >
-                              {t(locale, "usage.usedPercent", {
-                                pct: formatUsagePercent(win.usedPercent),
-                              })}
-                            </span>
-                          </div>
-                          <div className="h-2 w-full rounded-full bg-zinc-200 dark:bg-zinc-800 overflow-hidden">
-                            <div
-                              className={`h-full rounded-full ${SEVERITY_BAR_CLASSES[severity]}`}
-                              style={{
-                                width: `${Math.min(100, Math.max(0, win.usedPercent))}%`,
-                              }}
-                            />
-                          </div>
-                          <div className="flex items-center justify-between gap-2 text-[10.5px] text-zinc-500 dark:text-zinc-400 tabular-nums">
-                            <span>
-                              {t(locale, "usage.remainingPercent", {
-                                pct: formatUsagePercent(win.remainingPercent),
-                              })}
-                            </span>
-                            {resetText && (
-                              <span>{t(locale, "usage.resetsAt", { time: resetText })}</span>
-                            )}
-                          </div>
-                        </div>
-                      );
-                    })}
-                  </div>
+                  {quota.status === "unavailable" ? (
+                    <p className="text-[11px] text-zinc-500 dark:text-zinc-400" role="status">
+                      {t(locale, quota.updatedAt ? "usage.quotaUnavailable" : "usage.quotaNotFetched")}
+                    </p>
+                  ) : (
+                    <QuotaWindows windows={quota.windows} locale={locale} displayMode={quotaDisplayMode} />
+                  )}
                 </div>
               ))}
             </div>
           )}
 
-          <p className="text-[10.5px] text-zinc-400 leading-relaxed">
-            {t(locale, "usage.providerQuotaFallbackNote")}
-          </p>
+          {quotaRefreshFailed && (
+            <p role="alert" className="text-[11px] text-rose-600 dark:text-rose-400">
+              {t(locale, "usage.quotaUnavailable")}
+            </p>
+          )}
         </section>
       )}
 
