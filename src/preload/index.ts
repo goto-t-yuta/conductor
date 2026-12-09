@@ -14,6 +14,7 @@ import type {
   IntegrationMode,
   MarkdownWatchEvent,
   PreferredLanguage,
+  QuotaDisplayMode,
   ScheduledJobUpsertInput,
   SendMessagePayload,
   SubagentGuardrailConfig,
@@ -90,6 +91,8 @@ const api: ConductorAPI = {
     ipcRenderer.invoke("conductor:setPreferredLanguage", language),
   setVoiceReadbackEnabled: (enabled: boolean) =>
     ipcRenderer.invoke("conductor:setVoiceReadbackEnabled", enabled),
+  setVoiceAutoSend: (enabled: boolean) =>
+    ipcRenderer.invoke("conductor:setVoiceAutoSend", enabled),
   setRemoteAccessEnabled: (enabled: boolean) =>
     ipcRenderer.invoke("conductor:setRemoteAccessEnabled", enabled),
   setRemoteAccessPort: (port: number) =>
@@ -115,6 +118,8 @@ const api: ConductorAPI = {
   clearUsageRecords: () => ipcRenderer.invoke("conductor:clearUsageRecords"),
   setUsageBudgets: (budgets: UsageBudgetSettings) =>
     ipcRenderer.invoke("conductor:setUsageBudgets", budgets),
+  setQuotaDisplayMode: (mode: QuotaDisplayMode) =>
+    ipcRenderer.invoke("conductor:setQuotaDisplayMode", mode),
   refreshProviderQuotas: () => ipcRenderer.invoke("conductor:refreshProviderQuotas"),
   setSubagentGuardrails: (config: Partial<SubagentGuardrailConfig>) =>
     ipcRenderer.invoke("conductor:setSubagentGuardrails", config),

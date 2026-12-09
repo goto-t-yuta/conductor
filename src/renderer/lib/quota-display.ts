@@ -1,4 +1,9 @@
-export type QuotaDisplayMode = "remaining" | "used";
+import {
+  DEFAULT_QUOTA_DISPLAY_MODE,
+  type QuotaDisplayMode,
+} from "../../shared/usage.js";
+
+export type { QuotaDisplayMode };
 
 export const QUOTA_DISPLAY_MODE_STORAGE_KEY = "conductor:quotaDisplayMode";
 
@@ -6,9 +11,9 @@ export function loadQuotaDisplayMode(): QuotaDisplayMode {
   try {
     return globalThis.localStorage?.getItem(QUOTA_DISPLAY_MODE_STORAGE_KEY) === "remaining"
       ? "remaining"
-      : "used";
+      : DEFAULT_QUOTA_DISPLAY_MODE;
   } catch {
-    return "used";
+    return DEFAULT_QUOTA_DISPLAY_MODE;
   }
 }
 

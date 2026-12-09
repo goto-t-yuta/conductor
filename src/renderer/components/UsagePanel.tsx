@@ -54,10 +54,12 @@ import {
 export interface UsagePanelProps {
   usageRecords: UsageRecord[];
   usageBudgets?: UsageBudgetSettings;
+  quotaDisplayMode?: QuotaDisplayMode;
   providerQuotas?: ProviderQuotasMap;
   locale?: UiLocale;
   onClearUsage?: () => void;
   onUpdateBudgets?: (budgets: UsageBudgetSettings) => void;
+  onUpdateQuotaDisplayMode?: (mode: QuotaDisplayMode) => void;
   onRefreshProviderQuotas?: () => void | Promise<unknown>;
   initialPeriod?: UsagePeriod;
   initialTrendGranularity?: UsageTrendGranularity;
@@ -515,10 +517,12 @@ const BreakdownTable: React.FC<BreakdownTableProps> = ({
 export const UsagePanel: React.FC<UsagePanelProps> = ({
   usageRecords,
   usageBudgets,
+  quotaDisplayMode: controlledQuotaDisplayMode,
   providerQuotas,
   locale = "ja",
   onClearUsage,
   onUpdateBudgets,
+  onUpdateQuotaDisplayMode,
   onRefreshProviderQuotas,
   initialPeriod = "today",
   initialTrendGranularity = "daily",
@@ -533,11 +537,22 @@ export const UsagePanel: React.FC<UsagePanelProps> = ({
   const [refreshingQuotas, setRefreshingQuotas] = useState(false);
   const quotaRefreshPending = useRef(false);
   const [quotaRefreshFailed, setQuotaRefreshFailed] = useState(false);
-  const [quotaDisplayMode, setQuotaDisplayMode] = useState<QuotaDisplayMode>(loadQuotaDisplayMode);
+  const [quotaDisplayModeState, setQuotaDisplayModeState] = useState<QuotaDisplayMode>(
+    () => controlledQuotaDisplayMode ?? loadQuotaDisplayMode(),
+  );
+  const quotaDisplayMode = controlledQuotaDisplayMode ?? quotaDisplayModeState;
+
+  useEffect(() => {
+    if (controlledQuotaDisplayMode) {
+      setQuotaDisplayModeState(controlledQuotaDisplayMode);
+      saveQuotaDisplayMode(controlledQuotaDisplayMode);
+    }
+  }, [controlledQuotaDisplayMode]);
 
   const handleQuotaDisplayMode = (mode: QuotaDisplayMode) => {
-    setQuotaDisplayMode(mode);
+    setQuotaDisplayModeState(mode);
     saveQuotaDisplayMode(mode);
+    onUpdateQuotaDisplayMode?.(mode);
   };
 
   const normalizedBudgets = useMemo(

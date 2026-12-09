@@ -6,6 +6,21 @@ export type UsagePeriod = "today" | "week" | "month" | "all";
 
 export type UsageBudgetUnit = "usd" | "tokens";
 
+export type QuotaDisplayMode = "remaining" | "used";
+
+export const DEFAULT_QUOTA_DISPLAY_MODE: QuotaDisplayMode = "used";
+
+export function isValidQuotaDisplayMode(value: unknown): value is QuotaDisplayMode {
+  return value === "remaining" || value === "used";
+}
+
+export function normalizeQuotaDisplayMode(
+  value: unknown,
+  fallback: QuotaDisplayMode = DEFAULT_QUOTA_DISPLAY_MODE,
+): QuotaDisplayMode {
+  return isValidQuotaDisplayMode(value) ? value : fallback;
+}
+
 export interface UsageBudgetLimit {
   unit: UsageBudgetUnit;
   /** Positive numeric limit: USD amount when unit === "usd", token count when unit === "tokens". */

@@ -30,6 +30,7 @@ import type {
   ProviderQuotasMap,
   ProviderQuotaWindow,
   ProviderStatus,
+  QuotaDisplayMode,
   RemoteAccessStatus,
   ScheduledJob,
   ScheduledJobMutationResult,
@@ -71,7 +72,10 @@ import {
 } from "../shared/inbox.js";
 import { PROJECT_PALETTE } from "../shared/types.js";
 import {
+  DEFAULT_QUOTA_DISPLAY_MODE,
   buildChatMessageUsage,
+  isValidQuotaDisplayMode,
+  normalizeQuotaDisplayMode,
   normalizeRawTokenUsage,
   normalizeUsageBudgetSettings,
   normalizeUsageRecords,
@@ -86,7 +90,10 @@ import {
   buildWorkerLanguageInstruction,
   isValidPreferredLanguage,
 } from "../shared/language.js";
-import { DEFAULT_VOICE_READBACK_ENABLED } from "../shared/voice.js";
+import {
+  DEFAULT_VOICE_AUTO_SEND,
+  DEFAULT_VOICE_READBACK_ENABLED,
+} from "../shared/voice.js";
 import {
   formatTaskUserActionKindLabel,
   resolveUiLocale,
@@ -293,6 +300,9 @@ import {
   upsertInboxItemOp,
 } from "./controller/inbox-ops.js";
 import {
+  cancelScheduledJobMcpOp,
+  createScheduledJobMcpOp,
+  deleteScheduledJobMcpOp,
   deleteScheduledJobOp,
   findScheduledJobByRef,
   formatScheduledJobsMcpList,
@@ -302,8 +312,18 @@ import {
   resolveScheduledJobCwdOp,
   resolveScheduledJobExecutionConfig,
   toggleScheduledJobOp,
+  updateScheduledJobMcpOp,
   upsertScheduledJobOp,
+  type ScheduledJobMcpContext,
 } from "./controller/scheduled-job-ops.js";
+import {
+  applyUpdateSettingsOp,
+  handleGetSettingsMcpOp,
+  handleTailnetMcpToolCallOp,
+  redactSensitiveToolDetail,
+  type AppUpdaterSettingsAdapter,
+  type SettingsOpsContext,
+} from "./controller/settings-ops.js";
 import {
   ActiveChatUsageMemo,
   accumulateCodexUsageOp,
@@ -438,12 +458,14 @@ export class ConductorController {
   private autoLandOnComplete = true;
   private preferredLanguage: PreferredLanguage = DEFAULT_PREFERRED_LANGUAGE;
   private voiceReadbackEnabled: boolean = DEFAULT_VOICE_READBACK_ENABLED;
+  private voiceAutoSend: boolean = DEFAULT_VOICE_AUTO_SEND;
   private remoteAccessEnabled = false;
   private remoteAccessPort = DEFAULT_REMOTE_ACCESS_PORT;
   private remoteAccessToken = generateRemoteAccessToken();
   private tailnetNodes: TailnetNodeConfig[] = [];
   private usageRecords: UsageRecord[] = [];
   private usageBudgets: UsageBudgetSettings = normalizeUsageBudgetSettings(undefined);
+  private quotaDisplayMode: QuotaDisplayMode = DEFAULT_QUOTA_DISPLAY_MODE;
   private readonly activeChatUsageMemo = new ActiveChatUsageMemo();
   private subagentGuardrails: SubagentGuardrailConfig = { ...DEFAULT_SUBAGENT_GUARDRAIL_CONFIG };
   private inboxItems: InboxItem[] = [];
@@ -580,6 +602,8 @@ export class ConductorController {
   private focusReconcileInFlight = false;
   private projectBranchRefreshInFlight: Promise<boolean> | null = null;
   private readonly repoRootCache = new Map<string, { root: string; expiresAt: number }>();
+  private readonly getAppUpdaterAdapter: () => AppUpdaterSettingsAdapter | null;
+  private readonly onVoiceReadbackDisabled?: () => void;
 
   constructor(options: {
     store: StateStore;
@@ -609,12 +633,18 @@ export class ConductorController {
     scheduledJobExecutor?: ScheduledJobExecutor;
     scheduledJobTickIntervalMs?: number;
     scheduledJobTimeoutMs?: number;
+    appUpdater?: AppUpdaterSettingsAdapter | (() => AppUpdaterSettingsAdapter | null) | null;
+    onVoiceReadbackDisabled?: () => void;
   }) {
     this.store = options.store;
     this.browser = options.browser;
     this.emitSnapshot = options.onSnapshot;
     this.emitSnapshotDelta = options.onSnapshotDelta;
     this.emitSubagentEvent = options.onSubagentEvent;
+    const updaterOpt = options.appUpdater;
+    this.getAppUpdaterAdapter =
+      typeof updaterOpt === "function" ? updaterOpt : () => updaterOpt ?? null;
+    this.onVoiceReadbackDisabled = options.onVoiceReadbackDisabled;
     this.orchestratorClient = options.orchestratorClient ?? new CodexAppServerClient("orchestrator");
     this.agyOrchestratorClient = options.agyOrchestratorClient ?? new AgyAcpClient("orchestrator");
     this.workerClient = options.workerClient ?? new CodexAppServerClient("worker");
@@ -861,6 +891,7 @@ export class ConductorController {
       autoLandOnComplete: this.autoLandOnComplete,
       preferredLanguage: this.preferredLanguage,
       voiceReadbackEnabled: this.voiceReadbackEnabled,
+      voiceAutoSend: this.voiceAutoSend,
       remoteAccessEnabled: this.remoteAccessEnabled,
       remoteAccessPort: this.remoteAccessPort,
       remoteAccessToken: this.remoteAccessToken,
@@ -868,6 +899,7 @@ export class ConductorController {
       tailnet: this.tailnetManager.getStateSnapshot(),
       usageRecords: this.usageRecords,
       usageBudgets: this.usageBudgets,
+      quotaDisplayMode: this.quotaDisplayMode,
       providerQuotas: this.providerQuotas,
       subagentGuardrails: this.subagentGuardrails,
       inboxItems: this.inboxItems,
@@ -1704,8 +1736,19 @@ export class ConductorController {
 
   public setVoiceReadbackEnabled(enabled: boolean): void {
     const next = Boolean(enabled);
+    if (!next) {
+      this.onVoiceReadbackDisabled?.();
+    }
     if (this.voiceReadbackEnabled === next) return;
     this.voiceReadbackEnabled = next;
+    this.persist();
+    this.broadcastSnapshot();
+  }
+
+  public setVoiceAutoSend(enabled: boolean): void {
+    const next = Boolean(enabled);
+    if (this.voiceAutoSend === next) return;
+    this.voiceAutoSend = next;
     this.persist();
     this.broadcastSnapshot();
   }
@@ -1719,6 +1762,14 @@ export class ConductorController {
 
   public setUsageBudgets(budgets: UsageBudgetSettings): void {
     this.usageBudgets = normalizeUsageBudgetSettings(budgets);
+    this.persist();
+    this.broadcastSnapshot();
+  }
+
+  public setQuotaDisplayMode(mode: QuotaDisplayMode): void {
+    if (!isValidQuotaDisplayMode(mode)) return;
+    if (this.quotaDisplayMode === mode) return;
+    this.quotaDisplayMode = mode;
     this.persist();
     this.broadcastSnapshot();
   }
@@ -4479,12 +4530,16 @@ export class ConductorController {
     isError: boolean,
     toolName?: string,
   ): void {
+    const safeDetail = redactSensitiveToolDetail(detail);
     this.updateMessage(messageId, (m) => {
       const existing = m.toolChips.find((c) => c.id === chipId);
       if (existing) {
         existing.label = label;
         existing.isCompleted = isCompleted;
         existing.isError = isError;
+        if (safeDetail !== null && existing.detail === null) {
+          existing.detail = safeDetail;
+        }
         if (toolName) {
           existing.toolName = toolName;
         }
@@ -4493,7 +4548,7 @@ export class ConductorController {
           id: chipId,
           ...(toolName ? { toolName } : {}),
           label,
-          detail,
+          detail: safeDetail,
           isCompleted,
           isError,
         });
@@ -7430,6 +7485,60 @@ export class ConductorController {
         };
       }
 
+      case "remove_project": {
+        const projRef = (asString(args.project) ?? asString(args.project_id) ?? "").trim();
+        if (!projRef) {
+          return {
+            text: JSON.stringify({ ok: false, error: "`project` is required." }, null, 2),
+            isError: true,
+          };
+        }
+        const lower = projRef.toLowerCase();
+        const matched =
+          this.projects.find((p) => p.id === projRef) ??
+          this.projects.find(
+            (p) => p.name.toLowerCase() === lower || p.path.toLowerCase() === lower,
+          ) ??
+          this.findProject(projRef);
+        if (!matched) {
+          return {
+            text: JSON.stringify(
+              { ok: false, error: `Project not found: '${projRef}'` },
+              null,
+              2,
+            ),
+            isError: true,
+          };
+        }
+        this.removeProject(matched.id);
+        return {
+          text: JSON.stringify(
+            {
+              ok: true,
+              removed_project: { id: matched.id, name: matched.name, path: matched.path },
+              total_projects: this.projects.length,
+            },
+            null,
+            2,
+          ),
+        };
+      }
+
+      case "rescan_projects": {
+        await this.rescanAllProjects();
+        return {
+          text: JSON.stringify(
+            {
+              ok: true,
+              total_projects: this.projects.length,
+              scan_roots: this.scanRoots,
+            },
+            null,
+            2,
+          ),
+        };
+      }
+
       case "list_tasks":
         return { text: JSON.stringify(this.tasks.map((t) => this.taskSummary(t)), null, 2) };
 
@@ -8114,6 +8223,18 @@ export class ConductorController {
         return { text: JSON.stringify(diag, null, 2) };
       }
 
+      case "get_settings":
+        return handleGetSettingsMcpOp(args, this.buildSettingsOpsContext());
+
+      case "update_settings":
+        return applyUpdateSettingsOp(args, this.buildSettingsOpsContext());
+
+      case "list_tailnet_nodes":
+      case "upsert_tailnet_node":
+      case "remove_tailnet_node":
+      case "select_tailnet_node":
+        return handleTailnetMcpToolCallOp(name, args, this.buildSettingsOpsContext());
+
       case "upsert_inbox_item":
       case "list_inbox_items":
       case "update_inbox_item":
@@ -8121,7 +8242,21 @@ export class ConductorController {
         return this.handleInboxMCPToolCall(name, args, context?.jobId ?? null);
 
       case "list_scheduled_jobs":
-        return formatScheduledJobsMcpList(this.scheduledJobs);
+        return formatScheduledJobsMcpList(this.scheduledJobs, {
+          projects: this.projects,
+          includePrompts: args.include_prompts === true || args.includePrompts === true,
+          includeTemplates: args.include_templates === true || args.includeTemplates === true,
+          preferredLanguage: this.preferredLanguage,
+        });
+
+      case "create_scheduled_job":
+        return createScheduledJobMcpOp(args, this.buildScheduledJobMcpContext());
+
+      case "update_scheduled_job":
+        return updateScheduledJobMcpOp(args, this.buildScheduledJobMcpContext());
+
+      case "delete_scheduled_job":
+        return deleteScheduledJobMcpOp(args, this.buildScheduledJobMcpContext());
 
       case "run_scheduled_job": {
         const jobRef = asString(args.job_id);
@@ -8135,9 +8270,84 @@ export class ConductorController {
         };
       }
 
+      case "cancel_scheduled_job":
+        return cancelScheduledJobMcpOp(args, this.buildScheduledJobMcpContext());
+
       default:
         return { text: `Unknown tool: ${name}`, isError: true };
     }
+  }
+
+  private buildSettingsOpsContext(): SettingsOpsContext {
+    return {
+      getProviders: () => this.providers,
+      getChatProvider: () => this.chatProvider,
+      getWorkerProvider: () => this.workerProvider,
+      getChatModel: () => this.chatModel,
+      getChatEffort: () => this.chatEffort,
+      getWorkerModel: () => this.workerModel,
+      getWorkerEffort: () => this.workerEffort,
+      setChatProvider: (provider) => this.setChatProvider(provider),
+      setWorkerProvider: (provider) => this.setWorkerProvider(provider),
+      setChatModel: (model, effort) => this.setChatModel(model, effort),
+      setWorkerModel: (model, effort) => this.setWorkerModel(model, effort),
+      getPreferredLanguage: () => this.preferredLanguage,
+      setPreferredLanguage: (lang) => this.setPreferredLanguage(lang),
+      getVoiceReadbackEnabled: () => this.voiceReadbackEnabled,
+      setVoiceReadbackEnabled: (enabled) => this.setVoiceReadbackEnabled(enabled),
+      getVoiceAutoSend: () => this.voiceAutoSend,
+      setVoiceAutoSend: (enabled) => this.setVoiceAutoSend(enabled),
+      getDefaultIntegrationMode: () => this.defaultIntegrationMode,
+      setDefaultIntegrationMode: (mode) => this.setDefaultIntegrationMode(mode),
+      getAutoLandOnComplete: () => this.autoLandOnComplete,
+      setAutoLandOnComplete: (enabled) => this.setAutoLandOnComplete(enabled),
+      getProjects: () => this.projects,
+      findProject: (query) => this.findProject(query) ?? null,
+      getEffectiveIntegrationModeForProject: (projectId, projectPath) =>
+        this.getEffectiveIntegrationModeForProject(projectId, projectPath),
+      setProjectIntegrationMode: (projectId, mode) =>
+        this.setProjectIntegrationMode(projectId, mode),
+      getSubagentGuardrails: () => this.getSubagentGuardrails(),
+      setSubagentGuardrails: (patch) => this.setSubagentGuardrails(patch),
+      getUsageBudgets: () => this.usageBudgets,
+      setUsageBudgets: (budgets) => this.setUsageBudgets(budgets),
+      getQuotaDisplayMode: () => this.quotaDisplayMode,
+      setQuotaDisplayMode: (mode) => this.setQuotaDisplayMode(mode),
+      getUsageRecordCount: () => this.usageRecords.length,
+      clearUsageRecords: () => this.clearUsageRecords(),
+      refreshProviderQuotas: () => this.refreshProviderQuotas(),
+      getLayout: () => ({
+        showTaskSidebar: this.showTaskSidebar,
+        showBrowserPane: this.showBrowserPane,
+      }),
+      setLayout: (patch) => this.setLayout(patch),
+      getRemoteAccessStatus: () => this.getRemoteAccessStatus(),
+      setRemoteAccessEnabled: (enabled) => this.setRemoteAccessEnabled(enabled),
+      setRemoteAccessPort: (port) => this.setRemoteAccessPort(port),
+      regenerateRemoteAccessToken: () => this.regenerateRemoteAccessToken(),
+      refreshRemoteAccessStatusAsync: () => this.refreshRemoteAccessStatusAsync(),
+      getTailnetState: () => this.getTailnetState(),
+      upsertTailnetNode: (input) => this.upsertTailnetNode(input),
+      removeTailnetNode: (nodeId) => this.removeTailnetNode(nodeId),
+      selectTailnetNode: (nodeId) => this.selectTailnetNode(nodeId),
+      checkTailnetNodeHealth: (nodeId) => this.checkTailnetNodeHealth(nodeId),
+      checkAllTailnetNodesHealth: () => this.checkAllTailnetNodesHealth(),
+      discoverTailnetPeersAsync: () => this.discoverTailnetPeersAsync(),
+      getAppUpdater: () => this.getAppUpdaterAdapter(),
+    };
+  }
+
+  private buildScheduledJobMcpContext(): ScheduledJobMcpContext {
+    return {
+      getJobs: () => this.scheduledJobs,
+      getProjects: () => this.projects,
+      findProject: (query) => this.findProject(query) ?? null,
+      getProviders: () => this.providers,
+      getPreferredLanguage: () => this.preferredLanguage,
+      upsertScheduledJob: (input) => this.upsertScheduledJob(input),
+      deleteScheduledJob: (jobId) => this.deleteScheduledJob(jobId),
+      cancelScheduledJob: (jobId) => this.cancelScheduledJob(jobId),
+    };
   }
 
   // MARK: - Generic Inbox & Scheduled Agent Jobs
@@ -10796,6 +11006,8 @@ export class ConductorController {
       typeof saved.voiceReadbackEnabled === "boolean"
         ? saved.voiceReadbackEnabled
         : DEFAULT_VOICE_READBACK_ENABLED;
+    this.voiceAutoSend =
+      typeof saved.voiceAutoSend === "boolean" ? saved.voiceAutoSend : DEFAULT_VOICE_AUTO_SEND;
     this.remoteAccessEnabled =
       typeof saved.remoteAccessEnabled === "boolean" ? saved.remoteAccessEnabled : false;
     this.remoteAccessPort = normalizeRemoteAccessPort(saved.remoteAccessPort);
@@ -10806,6 +11018,7 @@ export class ConductorController {
     this.tailnetNodes = normalizePersistedTailnetNodes(saved.tailnetNodes);
     this.usageRecords = normalizeUsageRecords(saved.usageRecords);
     this.usageBudgets = normalizeUsageBudgetSettings(saved.usageBudgets);
+    this.quotaDisplayMode = normalizeQuotaDisplayMode(saved.quotaDisplayMode);
     this.subagentGuardrails = normalizeSubagentGuardrailConfig(saved.subagentGuardrails);
     this.inboxItems = normalizePersistedInboxItems(saved.inboxItems);
     this.scheduledJobs = normalizePersistedScheduledJobs(saved.scheduledJobs, {
@@ -10845,12 +11058,14 @@ export class ConductorController {
       autoLandOnComplete: this.autoLandOnComplete,
       preferredLanguage: this.preferredLanguage,
       voiceReadbackEnabled: this.voiceReadbackEnabled,
+      voiceAutoSend: this.voiceAutoSend,
       remoteAccessEnabled: this.remoteAccessEnabled,
       remoteAccessPort: this.remoteAccessPort,
       remoteAccessToken: this.remoteAccessToken,
       tailnetNodes: this.tailnetNodes,
       usageRecords: this.usageRecords,
       usageBudgets: this.usageBudgets,
+      quotaDisplayMode: this.quotaDisplayMode,
       subagentGuardrails: this.subagentGuardrails,
       inboxItems: this.inboxItems,
       scheduledJobs: this.scheduledJobs,

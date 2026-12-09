@@ -38,6 +38,7 @@ import type {
   UsageSummary,
   UsageTrendBucket,
   UsageTrendGranularity,
+  QuotaDisplayMode,
 } from "./usage.js";
 import type {
   VoiceMicPermissionResult,
@@ -173,6 +174,7 @@ export type {
   UsageSummary,
   UsageTrendBucket,
   UsageTrendGranularity,
+  QuotaDisplayMode,
 } from "./usage.js";
 export type {
   VoiceMicPermissionResult,
@@ -813,6 +815,7 @@ export interface AppSnapshot {
   autoLandOnComplete: boolean;
   preferredLanguage: PreferredLanguage;
   voiceReadbackEnabled?: boolean;
+  voiceAutoSend?: boolean;
   remoteAccessEnabled?: boolean;
   remoteAccessPort?: number;
   remoteAccessToken?: string;
@@ -820,6 +823,7 @@ export interface AppSnapshot {
   tailnet?: TailnetStateSnapshot;
   usageRecords?: UsageRecord[];
   usageBudgets?: UsageBudgetSettings;
+  quotaDisplayMode?: QuotaDisplayMode;
   providerQuotas?: ProviderQuotasMap;
   subagentGuardrails?: SubagentGuardrailConfig;
   inboxItems?: InboxItem[];
@@ -874,12 +878,14 @@ export interface PersistedState {
   autoLandOnComplete?: boolean;
   preferredLanguage?: PreferredLanguage;
   voiceReadbackEnabled?: boolean;
+  voiceAutoSend?: boolean;
   remoteAccessEnabled?: boolean;
   remoteAccessPort?: number;
   remoteAccessToken?: string;
   tailnetNodes?: TailnetNodeConfig[];
   usageRecords?: UsageRecord[];
   usageBudgets?: UsageBudgetSettings;
+  quotaDisplayMode?: QuotaDisplayMode;
   subagentGuardrails?: SubagentGuardrailConfig;
   inboxItems?: InboxItem[];
   scheduledJobs?: ScheduledJob[];
@@ -959,6 +965,7 @@ export interface ConductorAPI {
   setProjectIntegrationMode(projectId: string, mode: IntegrationMode | null): Promise<void>;
   setPreferredLanguage(language: PreferredLanguage): Promise<void>;
   setVoiceReadbackEnabled(enabled: boolean): Promise<void>;
+  setVoiceAutoSend?(enabled: boolean): Promise<void>;
   setRemoteAccessEnabled(enabled: boolean): Promise<RemoteAccessStatus>;
   setRemoteAccessPort(port: number): Promise<RemoteAccessStatus>;
   regenerateRemoteAccessToken(): Promise<RemoteAccessStatus>;
@@ -972,6 +979,7 @@ export interface ConductorAPI {
   discoverTailnetPeers(): Promise<TailnetStateSnapshot>;
   clearUsageRecords(): Promise<void>;
   setUsageBudgets(budgets: UsageBudgetSettings): Promise<void>;
+  setQuotaDisplayMode?(mode: QuotaDisplayMode): Promise<void>;
   refreshProviderQuotas(): Promise<ProviderQuotasMap>;
   setSubagentGuardrails(
     config: Partial<SubagentGuardrailConfig>,

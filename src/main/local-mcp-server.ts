@@ -458,6 +458,21 @@ export function conductorMCPTools(): MCPToolDefinition[] {
       inputSchema: schema({ directory: s("Absolute path to the parent directory to scan") }, ["directory"]),
     },
     {
+      name: "remove_project",
+      description:
+        "Unregister a project from Conductor's managed project list by `project` (project ID, display name, or directory path) without deleting any files on disk.",
+      inputSchema: schema(
+        { project: s("Project ID, exact project name, or local directory path to unregister") },
+        ["project"],
+      ),
+    },
+    {
+      name: "rescan_projects",
+      description:
+        "Rescan local workspace roots and Codex history for newly created repositories and reconcile unlanded task worktrees.",
+      inputSchema: schema({}),
+    },
+    {
       name: "list_tasks",
       description: "List all tasks currently shown in the left Agent Tasks sidebar.",
       inputSchema: schema({}),
@@ -642,8 +657,226 @@ export function conductorMCPTools(): MCPToolDefinition[] {
       description: "Return recent console errors/warnings and failed network requests (4xx/5xx) captured via CDP on the active tab.",
       inputSchema: schema({}),
     },
+    ...settingsMCPTools(),
+    ...tailnetMCPTools(),
     ...inboxMCPTools(),
     ...scheduledJobMCPTools(),
+  ];
+}
+
+/**
+ * Orchestrator MCP tools for reading and updating all Conductor UI settings
+ * (providers/models, language, voice/notifications, worktree integration & auto-land,
+ * subagent guardrails, usage budgets & quota display, layout, remote access, and app updates)
+ * with strict validation, secret masking, and immediate UI synchronization.
+ */
+export function settingsMCPTools(): MCPToolDefinition[] {
+  const s = (description: string) => ({ type: "string", description });
+  const b = (description: string) => ({ type: "boolean", description });
+  const n = (description: string) => ({ type: "number", description });
+  const nullableString = (description: string) => ({
+    type: ["string", "null"],
+    description,
+  });
+  const nullableNumber = (description: string) => ({
+    type: ["number", "null"],
+    description,
+  });
+  const schema = (properties: Record<string, unknown>, required: string[] = []) => ({
+    type: "object",
+    properties,
+    required,
+  });
+
+  return [
+    {
+      name: "get_settings",
+      description:
+        "Read Conductor's current settings, available providers & model catalogs, language, voice/TTS notification settings, global & per-project Git worktree integration modes, auto-land toggle, parallel subagent guardrails, usage budgets & quota display mode, layout visibility, Remote Access status, Tailnet multi-node state, and App Update status. Secret tokens are always masked.",
+      inputSchema: schema({
+        section: s(
+          "Optional section filter: all (default) | models | language | voice | integration | subagents | usage | layout | remote_access | tailnet | app_update",
+        ),
+        include_model_catalog: b(
+          "Include full per-provider model lists and supported efforts when reading models (default: true)",
+        ),
+      }),
+    },
+    {
+      name: "update_settings",
+      description:
+        "Atomically validate, persist, and immediately sync partial updates to Conductor's settings (UI updates live). Supports changing chat/worker providers, models & efforts, UI/output language, voice readback & auto-send, global & per-project worktree integration modes, auto-land, subagent guardrails, usage budgets & quota display mode, sidebar/right-pane visibility, Remote Access server (enable/port/token regeneration), and App Update preferences.",
+      inputSchema: schema({
+        chat_provider: s("Front-Desk Main Chat provider: codex | agy | claude"),
+        chat_model: s("Front-Desk Main Chat model ID or display name"),
+        chat_effort: nullableString(
+          "Front-Desk reasoning effort (e.g. minimal | low | medium | high), or null to use model default",
+        ),
+        worker_provider: s("Background Project Worker provider: codex | agy | claude"),
+        worker_model: s("Background Project Worker model ID or display name"),
+        worker_effort: nullableString(
+          "Background Worker reasoning effort, or null to use model default",
+        ),
+        preferred_language: s("UI & agent output language preference: ja | en | auto"),
+        voice_readback_enabled: b(
+          "Enable/disable OS TTS automatic voice readback of completed replies and task notifications",
+        ),
+        voice_auto_send: b("Enable/disable auto-sending voice input when speech recognition ends"),
+        default_integration_mode: s(
+          "Global default Git worktree integration mode: feature-branch | per-task-pr | direct",
+        ),
+        auto_land_on_complete: b(
+          "Automatically Land completed worker worktrees (or push branch in per-task-pr mode)",
+        ),
+        project_integration_modes: {
+          type: "array",
+          description:
+            "Per-project worktree integration mode overrides (pass integration_mode: null or 'default' to clear override)",
+          items: {
+            type: "object",
+            properties: {
+              project: s("Target project ID, name, or path"),
+              integration_mode: nullableString(
+                "feature-branch | per-task-pr | direct | default (or null to inherit global default)",
+              ),
+            },
+            required: ["project", "integration_mode"],
+          },
+        },
+        subagent_guardrails: {
+          type: "object",
+          description: "Partial update for autonomous in-task parallel subagent guardrails",
+          properties: {
+            enabled: b("Enable/disable depth=1 parallel subagent spawning for workers"),
+            max_concurrent_per_task: nullableNumber(
+              "Max concurrent subagents per task (integer >= 1, or null for unlimited)",
+            ),
+            max_concurrent_global: nullableNumber(
+              "Max concurrent subagents across Conductor (integer >= 1, or null for unlimited)",
+            ),
+            max_total_spawns_per_task: nullableNumber(
+              "Max cumulative subagent spawns per task (integer >= 1, or null for unlimited)",
+            ),
+            inactivity_timeout_ms: n("Inactivity watchdog timeout in milliseconds (>= 1000)"),
+            task_budget_soft_warn_usd: nullableNumber(
+              "Soft USD budget warning threshold per task (> 0, or null for unlimited)",
+            ),
+            task_budget_hard_cap_usd: nullableNumber(
+              "Hard USD budget cap per task (> 0, or null for unlimited)",
+            ),
+            task_token_hard_cap: nullableNumber(
+              "Hard token cap per task (integer >= 1, or null for unlimited)",
+            ),
+            default_model_tier: s(
+              "Default subagent model tier: inherit | strong | balanced | fast",
+            ),
+            reset_limits_to_unlimited: b(
+              "Set true to reset all subagent concurrency, USD budget, and token caps back to unlimited (null)",
+            ),
+          },
+        },
+        usage_budgets: {
+          type: "object",
+          description: "Partial update for weekly and monthly usage consumption budget gauges",
+          properties: {
+            weekly: {
+              type: "object",
+              properties: {
+                unit: s("Budget unit: usd | tokens"),
+                limit: n("Positive numeric budget limit"),
+              },
+            },
+            monthly: {
+              type: "object",
+              properties: {
+                unit: s("Budget unit: usd | tokens"),
+                limit: n("Positive numeric budget limit"),
+              },
+            },
+            reset_to_defaults: b("Set true to reset weekly ($25) and monthly ($100) budgets to defaults"),
+          },
+        },
+        quota_display_mode: s("Provider quota bar display mode: remaining | used"),
+        clear_usage_records: b("Set true to clear local token/cost usage history records"),
+        refresh_provider_quotas: b("Set true to immediately refresh live provider rate-limit quotas"),
+        show_task_sidebar: b("Show or hide the left Agent Tasks sidebar"),
+        show_browser_pane: b("Show or hide the right Unified Browser/Markdown/Code/Terminal pane"),
+        remote_access_enabled: b("Enable or disable the Tailscale/Mobile Remote Bridge server"),
+        remote_access_port: n("Remote Bridge listening TCP port (1-65535)"),
+        regenerate_remote_access_token: b(
+          "Set true to rotate/regenerate the Remote Bridge Bearer token (invalidates existing sessions; returned token is masked)",
+        ),
+        refresh_remote_access_status: b(
+          "Set true to refresh Tailscale MagicDNS / Tailscale IP / LAN IP detection",
+        ),
+        apply_update_on_quit: b(
+          "Enable or disable automatic installation of a staged app update on quit",
+        ),
+        check_for_updates: b("Set true to trigger an immediate GitHub Releases app update check"),
+      }),
+    },
+  ];
+}
+
+/**
+ * Orchestrator MCP tools for Tailnet (Tailscale) multi-node remote Conductor management.
+ * All saved Bearer tokens are masked in responses.
+ */
+export function tailnetMCPTools(): MCPToolDefinition[] {
+  const s = (description: string) => ({ type: "string", description });
+  const b = (description: string) => ({ type: "boolean", description });
+  const n = (description: string) => ({ type: "number", description });
+  const schema = (properties: Record<string, unknown>, required: string[] = []) => ({
+    type: "object",
+    properties,
+    required,
+  });
+
+  return [
+    {
+      name: "list_tailnet_nodes",
+      description:
+        "Inspect Tailnet multi-node state: active target node ('local' or remote), registered remote Conductor nodes (with masked tokens and health status), and optionally discovered Tailscale peers.",
+      inputSchema: schema({
+        discover_peers: b("Set true to scan Tailscale CLI for peers on your tailnet before returning"),
+        check_health: b("Set true to probe live health/latency of registered remote nodes"),
+        node_id: s("Optional specific node ID, label, or host to health-check when check_health is true"),
+      }),
+    },
+    {
+      name: "upsert_tailnet_node",
+      description:
+        "Register a new remote Tailnet Conductor node or update an existing one (either via a `conductor://connect?...` pairing URI in `connect_uri` or explicit `host`/`port`/`scheme`/`token`/`label`). Enforces Tailscale/Tailnet host boundary unless `allow_non_tailnet: true`. Never echoes raw Bearer tokens.",
+      inputSchema: schema({
+        node_id: s("Optional existing node ID (or label/host) when updating an existing node"),
+        label: s("Optional human-readable device label"),
+        connect_uri: s("Optional one-paste `conductor://connect?...` or JSON pairing payload"),
+        scheme: s("Endpoint protocol: http (default) | https"),
+        host: s("Tailscale IP (100.x.y.z / fd7a:...), MagicDNS hostname (*.ts.net), or LAN host"),
+        port: n("Remote Bridge TCP port (default: 4789)"),
+        token: s("Remote Bridge Bearer token (omit while editing an existing node to keep saved token)"),
+        allow_non_tailnet: b("Explicit opt-in to allow hosts outside Tailscale/Tailnet/LAN boundaries"),
+        check_health: b("Set true to immediately run a health check after saving"),
+      }),
+    },
+    {
+      name: "remove_tailnet_node",
+      description:
+        "Remove a registered remote Tailnet Conductor node by `node_id` (ID, label, or host). Automatically switches back to 'local' if the removed node was active.",
+      inputSchema: schema(
+        { node_id: s("Registered Tailnet node ID, label, or host to remove") },
+        ["node_id"],
+      ),
+    },
+    {
+      name: "select_tailnet_node",
+      description:
+        "Switch Conductor's active target workspace between 'local' (this machine) and any registered remote Tailnet node (`node_id`, label, or host).",
+      inputSchema: schema(
+        { node_id: s("'local' to switch back to this machine, or a registered remote node ID/label/host") },
+        ["node_id"],
+      ),
+    },
   ];
 }
 
@@ -753,10 +986,16 @@ export function inboxMCPTools(options?: { includeWorkerToken?: boolean }): MCPTo
 }
 
 /**
- * Orchestrator MCP tools for inspecting and manually triggering generic Scheduled Agent Jobs.
+ * Orchestrator MCP tools for full CRUD and execution control of generic Scheduled Agent Jobs.
  */
 export function scheduledJobMCPTools(): MCPToolDefinition[] {
   const s = (description: string) => ({ type: "string", description });
+  const b = (description: string) => ({ type: "boolean", description });
+  const n = (description: string) => ({ type: "number", description });
+  const nullableString = (description: string) => ({
+    type: ["string", "null"],
+    description,
+  });
   const schema = (properties: Record<string, unknown>, required: string[] = []) => ({
     type: "object",
     properties,
@@ -767,12 +1006,68 @@ export function scheduledJobMCPTools(): MCPToolDefinition[] {
     {
       name: "list_scheduled_jobs",
       description:
-        "List configured generic Scheduled Agent Jobs, their schedule, enabled state, last run status, next run time, and last error.",
-      inputSchema: schema({}),
+        "List configured generic Scheduled Agent Jobs, their schedule, enabled state, target project/provider/model, last run status, next run time, and last error. Optionally include full execution prompts or starter templates.",
+      inputSchema: schema({
+        include_prompts: b("Set true to include each job's full execution `prompt`"),
+        include_templates: b("Set true to also return built-in starter `templates`"),
+      }),
+    },
+    {
+      name: "create_scheduled_job",
+      description:
+        "Create a new Scheduled Agent Job (from scratch, from a built-in `template_id` such as 'external-messages-triage' | 'repo-pr-ci-watch' | 'daily-priority-digest', or duplicated from `copy_from_job_id`) with interval or 5-field cron scheduling.",
+      inputSchema: schema({
+        name: s("Job display name (required unless `template_id` or `copy_from_job_id` provides a default)"),
+        prompt: s("Execution prompt for the scheduled agent run (required unless `template_id` or `copy_from_job_id` provides a default)"),
+        template_id: s(
+          "Optional starter template ID: external-messages-triage | repo-pr-ci-watch | daily-priority-digest",
+        ),
+        copy_from_job_id: s("Optional existing job ID or exact job name to duplicate from"),
+        description: nullableString("Optional short job description"),
+        enabled: b("Whether automatic scheduled execution is enabled (default: true)"),
+        schedule_kind: s("Schedule type: interval (default) | cron"),
+        interval_minutes: n("Interval in minutes (1-10080) when schedule_kind is 'interval'"),
+        cron_expression: s("5-field local-time cron expression (e.g. '*/30 9-19 * * 1-5') when schedule_kind is 'cron'"),
+        project: nullableString("Optional target project ID, name, or path (or 'General'/null for General workspace)"),
+        provider: nullableString("Optional provider override: codex | agy | claude | default (null)"),
+        model: nullableString("Optional model override (or null for provider default)"),
+      }),
+    },
+    {
+      name: "update_scheduled_job",
+      description:
+        "Partially update an existing Scheduled Agent Job by `job_id` (UUID or exact `name`) — including toggling `enabled`, editing `schedule_kind`/`interval_minutes`/`cron_expression`, changing `project`/`provider`/`model`, or updating `name`/`description`/`prompt`.",
+      inputSchema: schema(
+        {
+          job_id: s("Target scheduled job ID or exact job name"),
+          name: s("Updated job name"),
+          description: nullableString("Updated description (null or empty string clears)"),
+          enabled: b("Enable or disable scheduled runs"),
+          schedule_kind: s("Updated schedule type: interval | cron"),
+          interval_minutes: n("Updated interval in minutes (1-10080)"),
+          cron_expression: s("Updated 5-field cron expression"),
+          prompt: s("Updated execution prompt"),
+          project: nullableString("Updated target project ID, name, or path (null or 'General' clears)"),
+          provider: nullableString("Updated provider override: codex | agy | claude | default (null)"),
+          model: nullableString("Updated model override (null or 'default' clears)"),
+        },
+        ["job_id"],
+      ),
+    },
+    {
+      name: "delete_scheduled_job",
+      description:
+        "Delete a Scheduled Agent Job by `job_id` (UUID or exact `name`). Automatically cancels any in-flight run first.",
+      inputSchema: schema({ job_id: s("Scheduled job ID or exact job name to delete") }, ["job_id"]),
     },
     {
       name: "run_scheduled_job",
       description: "Trigger an immediate manual run of a configured Scheduled Agent Job by `job_id` or exact `name`.",
+      inputSchema: schema({ job_id: s("Scheduled job ID or exact job name") }, ["job_id"]),
+    },
+    {
+      name: "cancel_scheduled_job",
+      description: "Stop/cancel an in-flight execution of a currently running Scheduled Agent Job by `job_id` or exact `name`.",
       inputSchema: schema({ job_id: s("Scheduled job ID or exact job name") }, ["job_id"]),
     },
   ];

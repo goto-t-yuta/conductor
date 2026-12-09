@@ -15,6 +15,7 @@ import type {
   PreferredLanguage,
   Project,
   ProviderQuotasMap,
+  QuotaDisplayMode,
   RemoteAccessStatus,
   SubagentGuardrailConfig,
   TailnetNodeMutationResult,
@@ -80,10 +81,12 @@ export interface SettingsModalProps {
   initialTab?: SettingsModalTab;
   usageRecords?: UsageRecord[];
   usageBudgets?: UsageBudgetSettings;
+  quotaDisplayMode?: QuotaDisplayMode;
   providerQuotas?: ProviderQuotasMap;
   subagentGuardrails?: SubagentGuardrailConfig;
   onClearUsage?: () => void;
   onUpdateUsageBudgets?: (budgets: UsageBudgetSettings) => void;
+  onUpdateQuotaDisplayMode?: (mode: QuotaDisplayMode) => void;
   onUpdateSubagentGuardrails?: (patch: Partial<SubagentGuardrailConfig>) => void;
   onRefreshProviderQuotas?: () => void | Promise<unknown>;
   onClose: () => void;
@@ -131,10 +134,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = React.memo(function S
   initialTab = "general",
   usageRecords = EMPTY_USAGE_RECORDS,
   usageBudgets,
+  quotaDisplayMode,
   providerQuotas,
   subagentGuardrails,
   onClearUsage,
   onUpdateUsageBudgets,
+  onUpdateQuotaDisplayMode,
   onUpdateSubagentGuardrails,
   onRefreshProviderQuotas,
   onClose,
@@ -343,10 +348,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = React.memo(function S
             <UsagePanel
               usageRecords={usageRecords}
               usageBudgets={usageBudgets}
+              quotaDisplayMode={quotaDisplayMode}
               providerQuotas={providerQuotas}
               locale={activeLocale}
               onClearUsage={onClearUsage}
               onUpdateBudgets={onUpdateUsageBudgets}
+              onUpdateQuotaDisplayMode={onUpdateQuotaDisplayMode}
               onRefreshProviderQuotas={onRefreshProviderQuotas}
             />
           ) : activeTab === "tailnet" && tailnet ? (
