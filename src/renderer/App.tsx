@@ -782,6 +782,8 @@ export const App: React.FC = () => {
     activeUnifiedTab?.kind === "markdown" ? activeUnifiedTab.markdownTab.filePath : null;
   const activeCodePath =
     activeUnifiedTab?.kind === "code" ? activeUnifiedTab.codeTab.filePath : null;
+  const activeCodeRootPath =
+    activeUnifiedTab?.kind === "code" ? activeUnifiedTab.codeTab.rootPath : undefined;
   const isMarkdownPaneVisible =
     Boolean(snapshot?.showBrowserPane) && activeUnifiedTab?.kind === "markdown";
 
@@ -1454,7 +1456,7 @@ export const App: React.FC = () => {
         const existingIdx = prev.findIndex((t) => t.filePath === filePath);
         if (existingIdx >= 0) {
           const copy = [...prev];
-          copy[existingIdx] = { ...copy[existingIdx], isLoading: true };
+          copy[existingIdx] = { ...copy[existingIdx], rootPath: options?.rootPath, isLoading: true };
           return copy;
         }
         return [
@@ -1462,6 +1464,7 @@ export const App: React.FC = () => {
           {
             filePath,
             fileName: baseName,
+            rootPath: options?.rootPath,
             document: null,
             error: null,
             isLoading: true,
@@ -1490,7 +1493,7 @@ export const App: React.FC = () => {
             prev.map((t) =>
               t.filePath === filePath
                 ? {
-                    filePath: doc.filePath,
+                    ...t,
                     fileName: doc.fileName,
                     document: doc,
                     error: null,
@@ -1578,10 +1581,11 @@ export const App: React.FC = () => {
   const handleRefreshActiveCode = useCallback(() => {
     if (!activeCodePath) return;
     void loadCodeFileIntoTab(activeCodePath, {
+      rootPath: activeCodeRootPath,
       switchToViewer: false,
       activateTab: false,
     });
-  }, [activeCodePath, loadCodeFileIntoTab]);
+  }, [activeCodePath, activeCodeRootPath, loadCodeFileIntoTab]);
 
   const handleCloseRightPane = useCallback(() => {
     hideBrowserBounds();

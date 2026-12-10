@@ -14,6 +14,9 @@ importers:
       '@xterm/xterm':
         specifier: ^6.0.0
         version: 6.0.0
+      d3-dsv:
+        specifier: ^3.0.2
+        version: 3.0.2
       katex:
         specifier: ^0.16.47
         version: 0.16.47
@@ -63,6 +66,9 @@ importers:
       '@tailwindcss/vite':
         specifier: ^4.1.8
         version: 4.3.5(vite@6.4.6(@types/node@22.20.7)(jiti@2.7.0)(lightningcss@1.33.0))
+      '@types/d3-dsv':
+        specifier: ^3.0.7
+        version: 3.0.7
       '@types/node':
         specifier: ^22.15.29
         version: 22.20.7

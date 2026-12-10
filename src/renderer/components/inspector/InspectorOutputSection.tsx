@@ -32,6 +32,7 @@ interface ProgressLogItemProps {
   onOpenUrlNewTab: (url: string) => void;
   onLinkContextMenu?: (request: OpenLinkContextMenuRequest) => void;
   onOpenMarkdownFile?: (target: string, baseFilePath?: string) => void;
+  onOpenCodeFile?: (filePath: string) => void;
   onOpenImage?: (image: MarkdownOpenedImage) => void;
 }
 
@@ -47,6 +48,7 @@ const ProgressLogItem: React.FC<ProgressLogItemProps> = React.memo(function Prog
   onOpenUrlNewTab,
   onLinkContextMenu,
   onOpenMarkdownFile,
+  onOpenCodeFile,
   onOpenImage,
 }) {
   return (
@@ -72,6 +74,7 @@ const ProgressLogItem: React.FC<ProgressLogItemProps> = React.memo(function Prog
         onOpenUrlNewTab={onOpenUrlNewTab}
         onLinkContextMenu={onLinkContextMenu}
         onOpenMarkdownFile={onOpenMarkdownFile}
+        onOpenCodeFile={onOpenCodeFile}
         onOpenImage={onOpenImage}
       />
     </div>
@@ -95,6 +98,7 @@ export interface InspectorOutputSectionProps {
   onOpenUrlNewTab: (url: string) => void;
   onLinkContextMenu?: (request: OpenLinkContextMenuRequest) => void;
   onOpenMarkdownFile?: (target: string, baseFilePath?: string) => void;
+  onOpenCodeFile?: (filePath: string) => void;
   onOpenImage?: (image: MarkdownOpenedImage) => void;
 }
 
@@ -116,6 +120,7 @@ export const InspectorOutputSection: React.FC<InspectorOutputSectionProps> = Rea
     onOpenUrlNewTab,
     onLinkContextMenu,
     onOpenMarkdownFile,
+    onOpenCodeFile,
     onOpenImage,
   }) {
     const hasFinalReport = finalReportText.trim().length > 0;
@@ -228,6 +233,7 @@ export const InspectorOutputSection: React.FC<InspectorOutputSectionProps> = Rea
                     onOpenUrlNewTab={onOpenUrlNewTab}
                     onLinkContextMenu={onLinkContextMenu}
                     onOpenMarkdownFile={onOpenMarkdownFile}
+                    onOpenCodeFile={onOpenCodeFile}
                     onOpenImage={onOpenImage}
                   />
                 ))}
@@ -253,6 +259,7 @@ export const InspectorOutputSection: React.FC<InspectorOutputSectionProps> = Rea
                   onOpenUrlNewTab={onOpenUrlNewTab}
                   onLinkContextMenu={onLinkContextMenu}
                   onOpenMarkdownFile={onOpenMarkdownFile}
+                  onOpenCodeFile={onOpenCodeFile}
                   onOpenImage={onOpenImage}
                 />
               </div>
@@ -286,6 +293,7 @@ export const InspectorOutputSection: React.FC<InspectorOutputSectionProps> = Rea
                 onOpenUrlNewTab={onOpenUrlNewTab}
                 onLinkContextMenu={onLinkContextMenu}
                 onOpenMarkdownFile={onOpenMarkdownFile}
+                onOpenCodeFile={onOpenCodeFile}
                 onOpenImage={onOpenImage}
               />
             </div>
@@ -350,6 +358,7 @@ export const InspectorOutputSection: React.FC<InspectorOutputSectionProps> = Rea
                     onOpenUrlNewTab={onOpenUrlNewTab}
                     onLinkContextMenu={onLinkContextMenu}
                     onOpenMarkdownFile={onOpenMarkdownFile}
+                    onOpenCodeFile={onOpenCodeFile}
                     onOpenImage={onOpenImage}
                   />
                 ))}

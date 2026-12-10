@@ -38,6 +38,7 @@ export interface MarkdownViewerTab {
 export interface CodeViewerTab {
   filePath: string;
   fileName: string;
+  rootPath?: string;
   document: TextFileDocument | null;
   error: string | null;
   isBinary?: boolean;

@@ -16,6 +16,7 @@ export interface InspectorUserActionBannerProps {
   onOpenUrlNewTab: (url: string) => void;
   onLinkContextMenu?: (request: OpenLinkContextMenuRequest) => void;
   onOpenMarkdownFile?: (target: string, baseFilePath?: string) => void;
+  onOpenCodeFile?: (filePath: string) => void;
   onOpenImage?: (image: MarkdownOpenedImage) => void;
   imageCache?: MarkdownImageCache;
   videoCache?: MarkdownVideoCache;
@@ -31,6 +32,7 @@ export const InspectorUserActionBanner: React.FC<InspectorUserActionBannerProps>
     onOpenUrlNewTab,
     onLinkContextMenu,
     onOpenMarkdownFile,
+    onOpenCodeFile,
     onOpenImage,
     imageCache,
     videoCache,
@@ -82,6 +84,7 @@ export const InspectorUserActionBanner: React.FC<InspectorUserActionBannerProps>
                 onOpenUrlNewTab={onOpenUrlNewTab}
                 onLinkContextMenu={onLinkContextMenu}
                 onOpenMarkdownFile={onOpenMarkdownFile}
+                onOpenCodeFile={onOpenCodeFile}
                 onOpenImage={onOpenImage}
                 imageCache={imageCache}
                 videoCache={videoCache}

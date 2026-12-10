@@ -101,6 +101,7 @@ export interface OpenLinkContextMenuRequest {
 export interface LinkContextMenuContextValue {
   openLinkContextMenu: (request: OpenLinkContextMenuRequest) => void;
   closeLinkContextMenu: () => void;
+  openCodeFile?: (filePath: string) => void;
   isOpen?: boolean;
   anchorX?: number | null;
   registerPeerMenuCloser?: (closer: () => void) => () => void;
@@ -575,7 +576,9 @@ export function buildLinkContextMenuItems(
     } else if (target.localSubtype === "code" && options?.canOpenCodeViewer) {
       items.push({
         id: "open-in-code-viewer",
-        label: t(locale, "linkMenu.openInCodeViewer"),
+        label: t(locale, extractFileExtension(target.filePath) === ".csv"
+          ? "linkMenu.openCsvInRightPane"
+          : "linkMenu.openInCodeViewer"),
         testId: "link-context-menu-open-code",
       });
     }
@@ -1140,11 +1143,12 @@ export const LinkContextMenuProvider: React.FC<LinkContextMenuProviderProps> = (
     () => ({
       openLinkContextMenu,
       closeLinkContextMenu,
+      openCodeFile: onOpenCodeFile,
       isOpen: activeIsOpen,
       anchorX: activeAnchorX,
       registerPeerMenuCloser,
     }),
-    [openLinkContextMenu, closeLinkContextMenu, activeIsOpen, activeAnchorX, registerPeerMenuCloser],
+    [openLinkContextMenu, closeLinkContextMenu, onOpenCodeFile, activeIsOpen, activeAnchorX, registerPeerMenuCloser],
   );
 
   useEffect(() => {

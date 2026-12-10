@@ -344,6 +344,43 @@ describe("UnifiedRightPane & RightPaneProjectSwitcher UI", () => {
     expect(generalTreeHtml).toContain("プロジェクトを選択してください");
   });
 
+  it("renders a CSV tab as a table and keeps CSV values as text", () => {
+    const fileName = "trades_bronze.CSV";
+    const filePath = `${PROJ_A.path}/${fileName}`;
+    const content = '\uFEFF"Trade, ID",Name,Note\r\n001,"Bronze, spot","first line\nsecond ""line"""\r002,"<img src=x>",=1+2\n003,Sample,\n';
+    const tab: UnifiedRightPaneTab = {
+      id: makeCodeUnifiedTabId(filePath),
+      kind: "code",
+      projectScope: "proj-a",
+      title: fileName,
+      subtitle: filePath,
+      isLoading: false,
+      hasError: false,
+      codeTab: {
+        filePath,
+        fileName,
+        document: { filePath, fileName, content, mtimeMs: 1700000000000, sizeBytes: 100, language: "CSV" },
+        error: null,
+        isLoading: false,
+        lastReloadedAt: null,
+      },
+    };
+
+    const html = renderToStaticMarkup(<UnifiedRightPane {...makeProps({ tabs: [tab], activeTab: tab })} />);
+
+    expect(html).toContain('data-testid="csv-table"');
+    expect(html).toContain("Trade, ID</th>");
+    expect(html).not.toContain("\uFEFF");
+    expect(html).toContain("001</td>");
+    expect(html).toContain("Bronze, spot</td>");
+    expect(html).toContain("first line\nsecond &quot;line&quot;</td>");
+    expect(html).toContain("&lt;img src=x&gt;</td>");
+    expect(html).not.toContain("<img src=x>");
+    expect(html).toContain("=1+2</td>");
+    expect(html.match(/<tr\b/g)).toHaveLength(4);
+    expect(html.match(/<td\b/g)).toHaveLength(9);
+  });
+
   it("renders CodeViewerPane for code tabs with line numbers and toolbar actions", () => {
     const codeTab: CodeViewerTab = {
       filePath: `${PROJ_A.path}/src/app.ts`,
