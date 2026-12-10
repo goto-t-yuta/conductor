@@ -33,6 +33,7 @@ import { InspectorActivitySection } from "./inspector/InspectorActivitySection.j
 import { InspectorOutputSection } from "./inspector/InspectorOutputSection.js";
 import { InspectorUserActionBanner } from "./inspector/InspectorUserActionBanner.js";
 import { InspectorWorktreeSection } from "./inspector/InspectorWorktreeSection.js";
+import { TaskInspectorFrame } from "./inspector/TaskInspectorFrame.js";
 import {
   executeTaskInspectorStatusUpdate,
   TaskInspectorQuickStatusButton,
@@ -519,16 +520,10 @@ export const TaskInspectorModal: React.FC<TaskInspectorModalProps> = React.memo(
     }, [onMentionInChat, onClose]);
 
     return (
-      <div
-        className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-6"
-        onClick={onClose}
-      >
-        <div
-          className={`w-full ${subagents.length > 0 ? "max-w-3xl" : "max-w-2xl"} max-h-[86vh] flex flex-col rounded-2xl bg-white dark:bg-[#161a22] border border-zinc-200 dark:border-zinc-800 shadow-2xl overflow-hidden [contain:layout_paint]`}
-          onClick={(e) => e.stopPropagation()}
-        >
+      <TaskInspectorFrame title={task.title} wide={subagents.length > 0} onClose={onClose}>
+        <div className="flex min-h-0 flex-auto flex-col overflow-hidden rounded-2xl border border-zinc-200 bg-white shadow-2xl [contain:layout_paint] dark:border-zinc-800 dark:bg-[#161a22]">
           {/* Header */}
-          <div className="flex items-center gap-2.5 px-5 py-3.5 border-b border-zinc-200 dark:border-zinc-800">
+          <div className="flex shrink-0 items-center gap-2.5 px-5 py-3.5 border-b border-zinc-200 dark:border-zinc-800">
             <span
               className="px-2 py-0.5 rounded-md font-mono text-[11px] font-semibold bg-indigo-500/15 text-indigo-600 dark:text-indigo-300 border border-indigo-500/25 shrink-0"
               title={`@${formatTaskCode(task.taskNumber)} / @${task.projectName}/${formatTaskCode(task.taskNumber)}`}
@@ -536,7 +531,7 @@ export const TaskInspectorModal: React.FC<TaskInspectorModalProps> = React.memo(
               {formatTaskCode(task.taskNumber)}
             </span>
             <span
-              className="px-2 py-0.5 rounded-full text-[11px] font-semibold shrink-0"
+              className="max-w-[30%] truncate px-2 py-0.5 rounded-full text-[11px] font-semibold shrink-0"
               style={{ backgroundColor: `${projectColorHex}22`, color: projectColorHex }}
             >
               {task.projectName}
@@ -560,7 +555,8 @@ export const TaskInspectorModal: React.FC<TaskInspectorModalProps> = React.memo(
             <button
               type="button"
               onClick={onClose}
-              className="p-1.5 rounded-lg hover:bg-zinc-100 dark:hover:bg-zinc-800 text-zinc-500 cursor-pointer"
+              aria-label={t(locale, "common.close")}
+              className="shrink-0 p-1.5 rounded-lg hover:bg-zinc-100 dark:hover:bg-zinc-800 text-zinc-500 cursor-pointer"
             >
               <X className="w-4 h-4" />
             </button>
@@ -586,7 +582,7 @@ export const TaskInspectorModal: React.FC<TaskInspectorModalProps> = React.memo(
           )}
 
           {/* Body */}
-          <div className="flex-1 overflow-y-auto p-5 space-y-4 select-text">
+          <div className="min-h-0 flex-1 overflow-y-auto p-5 space-y-4 select-text">
             {task.status === "needs_input" && (
               <InspectorUserActionBanner
                 pendingUserAction={task.pendingUserAction}
@@ -721,7 +717,7 @@ export const TaskInspectorModal: React.FC<TaskInspectorModalProps> = React.memo(
           {/* Footer */}
           <div
             data-testid="inspector-footer"
-            className="flex items-center gap-2 px-5 py-3 border-t border-zinc-200 dark:border-zinc-800 bg-zinc-50/70 dark:bg-zinc-900/40"
+            className="flex shrink-0 items-center gap-2 px-5 py-3 border-t border-zinc-200 dark:border-zinc-800 bg-zinc-50/70 dark:bg-zinc-900/40"
           >
             {task.previewURL && (
               <button
@@ -756,7 +752,7 @@ export const TaskInspectorModal: React.FC<TaskInspectorModalProps> = React.memo(
             )}
           </div>
         </div>
-      </div>
+      </TaskInspectorFrame>
     );
   },
 );
