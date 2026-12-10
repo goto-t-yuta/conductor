@@ -990,11 +990,20 @@ export function removeTaskWorktree(options: {
   worktreePath: string | null | undefined;
   worktreeBranch?: string | null;
   deleteBranch?: boolean;
+  beforeRemove?: () => void;
 }): { ok: boolean; error?: string } {
-  const { parentPath, worktreePath, worktreeBranch, deleteBranch = true } = options;
+  const { parentPath, worktreePath, worktreeBranch, deleteBranch = true, beforeRemove } = options;
   const repoRoot = parentPath ? getRepoRoot(parentPath) : null;
 
   if (worktreePath) {
+    try {
+      beforeRemove?.();
+    } catch (err) {
+      return {
+        ok: false,
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
     if (repoRoot) {
       runGit(repoRoot, ["worktree", "remove", "--force", worktreePath]);
     }
@@ -1021,6 +1030,12 @@ export function removeTaskWorktree(options: {
   }
 
   return { ok: true };
+}
+
+export function isWorktreePathTracked(worktreePath: string, relativePath: string): boolean {
+  const result = runGitRaw(worktreePath, ["--literal-pathspecs", "ls-files", "-z", "--", relativePath]);
+  if (!result.ok) throw new Error(result.stderr || "Git の追跡状態を確認できませんでした。");
+  return result.stdout.length > 0;
 }
 
 function commitWorktreeChangesIfDirty(
@@ -1673,6 +1688,7 @@ export interface LandTaskWorktreeOptions {
   taskId: string;
   mode: IntegrationMode;
   createPr?: boolean;
+  preserveReportArtifacts?: () => void;
 }
 
 export function landTaskWorktree(options: LandTaskWorktreeOptions): LandTaskResult {
@@ -1701,6 +1717,24 @@ export function landTaskWorktree(options: LandTaskWorktreeOptions): LandTaskResu
   }
 
   const worktreeExists = Boolean(worktreePath && fs.existsSync(worktreePath));
+  let artifactsPreserved = false;
+  const preserveReportArtifacts = () => {
+    if (artifactsPreserved) return;
+    options.preserveReportArtifacts?.();
+    artifactsPreserved = true;
+  };
+  const cleanup = (deleteBranch: boolean): LandTaskResult | null => {
+    const removal = removeTaskWorktree({
+      parentPath: repoRoot,
+      worktreePath,
+      worktreeBranch,
+      deleteBranch,
+      beforeRemove: preserveReportArtifacts,
+    });
+    return removal.ok
+      ? null
+      : { ok: false, mode, action: "error", message: removal.error ?? "Worktree の削除に失敗しました。" };
+  };
 
   // 1. If worktree exists, ensure it's not stuck mid-operation and stage/commit any uncommitted changes
   if (worktreeExists) {
@@ -1738,12 +1772,8 @@ export function landTaskWorktree(options: LandTaskWorktreeOptions): LandTaskResu
   });
 
   if (landEval.alreadyMerged) {
-    removeTaskWorktree({
-      parentPath: repoRoot,
-      worktreePath,
-      worktreeBranch,
-      deleteBranch: landEval.branchExists,
-    });
+    const error = cleanup(landEval.branchExists);
+    if (error) return error;
     return {
       ok: true,
       mode,
@@ -1757,12 +1787,8 @@ export function landTaskWorktree(options: LandTaskWorktreeOptions): LandTaskResu
   }
 
   if (landEval.noChanges) {
-    removeTaskWorktree({
-      parentPath: repoRoot,
-      worktreePath,
-      worktreeBranch,
-      deleteBranch: landEval.branchExists,
-    });
+    const error = cleanup(landEval.branchExists);
+    if (error) return error;
     return {
       ok: true,
       mode,
@@ -1774,12 +1800,8 @@ export function landTaskWorktree(options: LandTaskWorktreeOptions): LandTaskResu
   }
 
   if (landEval.worktreeMissingAndBranchGone) {
-    removeTaskWorktree({
-      parentPath: repoRoot,
-      worktreePath,
-      worktreeBranch,
-      deleteBranch: false,
-    });
+    const error = cleanup(false);
+    if (error) return error;
     return {
       ok: true,
       mode,
@@ -1940,12 +1962,8 @@ export function landTaskWorktree(options: LandTaskWorktreeOptions): LandTaskResu
   const aheadOfBase = baseCommit ? countCommitsAhead(worktreePath, baseCommit) : 1;
   const aheadOfParent = countCommitsAhead(worktreePath, parentHead);
   if (aheadOfBase === 0 || aheadOfParent === 0) {
-    removeTaskWorktree({
-      parentPath: repoRoot,
-      worktreePath,
-      worktreeBranch,
-      deleteBranch: true,
-    });
+    const error = cleanup(true);
+    if (error) return error;
     return {
       ok: true,
       mode,
@@ -1992,6 +2010,12 @@ export function landTaskWorktree(options: LandTaskWorktreeOptions): LandTaskResu
   const { isParentAlreadyAncestor, hasBaseAncestor } = preRebaseIncoming;
 
   if (!isParentAlreadyAncestor) {
+    // 親側で同じパスの追跡が始まると、リベースが ignored ファイルを置き換えることがある。
+    try {
+      preserveReportArtifacts();
+    } catch (err) {
+      return { ok: false, mode, action: "error", targetBranch, message: String(err) };
+    }
     const rebaseArgs = hasBaseAncestor
       ? ["rebase", "--onto", parentHead, baseCommit!]
       : ["rebase", parentHead];
@@ -2074,12 +2098,8 @@ export function landTaskWorktree(options: LandTaskWorktreeOptions): LandTaskResu
   const landedCommit = getHeadCommit(repoRoot);
 
   // 7. Clean up the task's worktree and temporary task branch
-  removeTaskWorktree({
-    parentPath: repoRoot,
-    worktreePath,
-    worktreeBranch,
-    deleteBranch: true,
-  });
+  const cleanupError = cleanup(true);
+  if (cleanupError) return { ...cleanupError, targetBranch, commitHash: landedCommit };
 
   return {
     ok: true,
