@@ -329,10 +329,20 @@ export function rewriteWorktreePathsOnTask(
   targetRootPath: string | null | undefined,
 ): boolean {
   if (!worktreePath || !targetRootPath) return false;
+  return rewriteTaskReportPaths(task, (text) =>
+    rewriteWorktreePathsInText(text, worktreePath, targetRootPath),
+  );
+}
+
+export function rewriteTaskReportPaths(
+  task: AgentTask,
+  rewriteText: (text: string) => string,
+  rewritePath: (text: string) => string = rewriteText,
+): boolean {
   let changed = false;
 
   if (typeof task.latestOutput === "string" && task.latestOutput) {
-    const next = rewriteWorktreePathsInText(task.latestOutput, worktreePath, targetRootPath);
+    const next = rewriteText(task.latestOutput);
     if (next !== task.latestOutput) {
       task.latestOutput = next;
       changed = true;
@@ -340,7 +350,7 @@ export function rewriteWorktreePathsOnTask(
   }
 
   if (typeof task.finalReport === "string" && task.finalReport) {
-    const next = rewriteWorktreePathsInText(task.finalReport, worktreePath, targetRootPath);
+    const next = rewriteText(task.finalReport);
     if (next !== task.finalReport) {
       task.finalReport = next;
       changed = true;
@@ -348,7 +358,7 @@ export function rewriteWorktreePathsOnTask(
   }
 
   if (typeof task.previewURL === "string" && task.previewURL) {
-    const next = rewriteWorktreePathsInText(task.previewURL, worktreePath, targetRootPath);
+    const next = rewritePath(task.previewURL);
     if (next !== task.previewURL) {
       task.previewURL = next;
       changed = true;
@@ -359,7 +369,7 @@ export function rewriteWorktreePathsOnTask(
     let progressChanged = false;
     const nextProgress = task.progressMessages.map((entry) => {
       if (typeof entry.text !== "string" || !entry.text) return entry;
-      const nextText = rewriteWorktreePathsInText(entry.text, worktreePath, targetRootPath);
+      const nextText = rewriteText(entry.text);
       if (nextText === entry.text) return entry;
       progressChanged = true;
       return { ...entry, text: nextText };
@@ -374,22 +384,14 @@ export function rewriteWorktreePathsOnTask(
     let actionChanged = false;
     const nextAction = { ...task.pendingUserAction };
     if (typeof nextAction.details === "string" && nextAction.details) {
-      const nextDetails = rewriteWorktreePathsInText(
-        nextAction.details,
-        worktreePath,
-        targetRootPath,
-      );
+      const nextDetails = rewriteText(nextAction.details);
       if (nextDetails !== nextAction.details) {
         nextAction.details = nextDetails;
         actionChanged = true;
       }
     }
     if (typeof nextAction.resumeHint === "string" && nextAction.resumeHint) {
-      const nextHint = rewriteWorktreePathsInText(
-        nextAction.resumeHint,
-        worktreePath,
-        targetRootPath,
-      );
+      const nextHint = rewriteText(nextAction.resumeHint);
       if (nextHint !== nextAction.resumeHint) {
         nextAction.resumeHint = nextHint;
         actionChanged = true;
@@ -405,7 +407,7 @@ export function rewriteWorktreePathsOnTask(
     let subChanged = false;
     const nextSubagents = task.subagents.map((sub) => {
       if (typeof sub.outputPreview !== "string" || !sub.outputPreview) return sub;
-      const nextPreview = rewriteWorktreePathsInText(sub.outputPreview, worktreePath, targetRootPath);
+      const nextPreview = rewriteText(sub.outputPreview);
       if (nextPreview === sub.outputPreview) return sub;
       subChanged = true;
       return { ...sub, outputPreview: nextPreview };
