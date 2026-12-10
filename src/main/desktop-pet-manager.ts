@@ -33,6 +33,7 @@ import {
   type DesktopPetState,
 } from "../shared/desktop-pet.js";
 import { expandHomePath } from "./platform.js";
+import { parseDesktopPetMotionPrompt } from "../shared/desktop-pet-motion.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -408,21 +409,7 @@ export class DesktopPetManager {
       ? (rawStatus as unknown as DesktopPetRuntimeStatus)
       : null;
 
-    const preferences = normalizeDesktopPetPreferences(
-      rawPrefs ??
-        (runtimeStatus
-          ? {
-              displayMode: runtimeStatus.displayMode,
-              isPetVisible: runtimeStatus.isPetVisible,
-              showRoomBackground: runtimeStatus.showRoomBackground,
-              scale: runtimeStatus.scale,
-              walkEnabled: runtimeStatus.walkEnabled,
-              autoEvacuateToMenuBar: runtimeStatus.autoEvacuateToMenuBar,
-              joinAllSpaces: runtimeStatus.joinAllSpaces,
-              manualStayInMenuBar: runtimeStatus.manualStayInMenuBar,
-            }
-          : null),
-    );
+    const preferences = normalizeDesktopPetPreferences(rawPrefs ?? runtimeStatus);
     const roomConfig = normalizeDesktopPetRoomConfig(rawRoom);
     const characterConfig = normalizeDesktopPetCharacterConfig(rawChar);
 
@@ -698,14 +685,8 @@ export class DesktopPetManager {
     });
   }
 
-  public async updatePreferences(
-    patch: Partial<Omit<DesktopPetPreferences, "version">>,
-  ): Promise<DesktopPetState> {
-    if (!this.isSupported()) {
-      return this.getState();
-    }
-    const paths = this.ensureInitializedSync();
-    const current = normalizeDesktopPetPreferences(readJsonSyncSafe(paths.preferencesFile));
+  private patchPreferences(file: string, patch: Partial<Omit<DesktopPetPreferences, "version">>): void {
+    const current = readJsonSyncSafe(file);
     const mergedRaw: Record<string, unknown> = {
       ...current,
       ...patch,
@@ -714,8 +695,17 @@ export class DesktopPetManager {
       mergedRaw.showRoomBackground = true;
     }
     const next = normalizeDesktopPetPreferences(mergedRaw);
-    await atomicWriteJsonAsync(paths.preferencesFile, next);
+    // スタジオと MCP の同時更新で値が欠落しないよう、読み込みから置換までを同期実行する。
+    atomicWriteJsonSync(file, { ...current, ...next });
+  }
 
+  public async updatePreferences(
+    patch: Partial<Omit<DesktopPetPreferences, "version">>,
+  ): Promise<DesktopPetState> {
+    if (!this.isSupported()) {
+      return this.getState();
+    }
+    this.patchPreferences(this.ensureInitializedSync().preferencesFile, patch);
     if (this.autoManageProcess && this.resolveRunningPidFast(null) !== null) {
       await sleep(160);
     }
@@ -838,6 +828,17 @@ export class DesktopPetManager {
       };
     }
 
+    const motionInterpretation = typeof input.motionPrompt === "string"
+      ? parseDesktopPetMotionPrompt(input.motionPrompt)
+      : undefined;
+    if (input.motionPrompt !== undefined && (!motionInterpretation || motionInterpretation.unsupported.length)) {
+      return {
+        ok: false,
+        state: this.getState(),
+        motionInterpretation,
+        error: "Unsupported motion instruction. Try ‘ゆっくり歩いて’, ‘待機中にたまにジャンプ’ or ‘作業中はじっとして’.",
+      };
+    }
     const paths = this.ensureInitializedSync();
     let changedRoomItems: string[] | undefined;
     let installedSprites: string[] | undefined;
@@ -1077,6 +1078,10 @@ export class DesktopPetManager {
         await atomicWriteJsonAsync(paths.characterConfigFile, normalizedChar);
       }
 
+      if (motionInterpretation) {
+        this.patchPreferences(paths.preferencesFile, motionInterpretation.patch);
+      }
+
       if (this.autoManageProcess && this.resolveRunningPidFast(null) !== null) {
         await sleep(180);
       }
@@ -1088,6 +1093,7 @@ export class DesktopPetManager {
         ok: true,
         state: st,
         ...(changedRoomItems ? { changedRoomItems } : {}),
+        ...(motionInterpretation ? { motionInterpretation } : {}),
         ...(installedSprites ? { installedSprites } : {}),
         ...(removedSprites ? { removedSprites } : {}),
       };

@@ -13,6 +13,7 @@ import type {
   AppUpdateState,
   DesktopPetControlInput,
   DesktopPetCustomizeInput,
+  DesktopPetCustomizeResult,
   DesktopPetRoomTheme,
   DesktopPetState,
   IntegrationMode,
@@ -131,7 +132,7 @@ export interface SettingsModalProps {
   onSetDesktopPetEnabled?: (enabled: boolean) => void | Promise<unknown>;
   onSetDesktopPetStopOnQuit?: (stopOnQuit: boolean) => void | Promise<unknown>;
   onControlDesktopPet?: (input: DesktopPetControlInput) => void | Promise<unknown>;
-  onCustomizeDesktopPet?: (input: DesktopPetCustomizeInput) => void | Promise<unknown>;
+  onCustomizeDesktopPet?: (input: DesktopPetCustomizeInput) => Promise<DesktopPetCustomizeResult>;
   onApplyDesktopPetRoomPreset?: (theme: DesktopPetRoomTheme) => void | Promise<unknown>;
   onOpenDesktopPetFolder?: () => void | Promise<unknown>;
 }

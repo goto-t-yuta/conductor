@@ -39,7 +39,20 @@ export type DesktopPetAccessory =
   | "flower_clip"
   | "scarf";
 
-export interface DesktopPetPreferences {
+export interface DesktopPetMotion {
+  walkSpeed: "slow" | "normal" | "fast";
+  idleMotion: "default" | "occasional_jump";
+  workingMotion: "default" | "still";
+}
+
+export type DesktopPetMotionPatch = Partial<DesktopPetMotion & { walkEnabled: boolean }>;
+
+export interface DesktopPetMotionInterpretation {
+  patch: DesktopPetMotionPatch;
+  unsupported: string[];
+}
+
+export interface DesktopPetPreferences extends DesktopPetMotion {
   version: number;
   displayMode: DesktopPetDisplayMode;
   isPetVisible: boolean;
@@ -129,6 +142,9 @@ export interface DesktopPetRuntimeStatus {
   showRoomBackground: boolean;
   scale?: number;
   walkEnabled?: boolean;
+  walkSpeed?: DesktopPetMotion["walkSpeed"];
+  idleMotion?: DesktopPetMotion["idleMotion"];
+  workingMotion?: DesktopPetMotion["workingMotion"];
   autoEvacuateToMenuBar?: boolean;
   joinAllSpaces?: boolean;
   manualStayInMenuBar?: boolean;
@@ -212,6 +228,7 @@ export interface DesktopPetSpriteInstallSpec {
 }
 
 export interface DesktopPetCustomizeInput {
+  motionPrompt?: string;
   roomPrompt?: string;
   resetRoom?: boolean;
   room?: {
@@ -247,6 +264,7 @@ export interface DesktopPetCustomizeInput {
 
 export interface DesktopPetCustomizeResult {
   ok: boolean;
+  motionInterpretation?: DesktopPetMotionInterpretation;
   state: DesktopPetState;
   changedRoomItems?: string[];
   installedSprites?: string[];
@@ -337,6 +355,9 @@ export const DEFAULT_DESKTOP_PET_PREFERENCES: DesktopPetPreferences = {
   showRoomBackground: true,
   scale: 3,
   walkEnabled: true,
+  walkSpeed: "normal",
+  idleMotion: "default",
+  workingMotion: "default",
   autoEvacuateToMenuBar: true,
   joinAllSpaces: true,
   manualStayInMenuBar: false,
@@ -743,6 +764,9 @@ export function normalizeDesktopPetPreferences(raw: unknown): DesktopPetPreferen
         : DEFAULT_DESKTOP_PET_PREFERENCES.isPetVisible,
     showRoomBackground,
     scale,
+    walkSpeed: rec.walkSpeed === "slow" || rec.walkSpeed === "fast" ? rec.walkSpeed : "normal",
+    idleMotion: rec.idleMotion === "occasional_jump" ? rec.idleMotion : "default",
+    workingMotion: rec.workingMotion === "still" ? rec.workingMotion : "default",
     walkEnabled:
       typeof rec.walkEnabled === "boolean"
         ? rec.walkEnabled

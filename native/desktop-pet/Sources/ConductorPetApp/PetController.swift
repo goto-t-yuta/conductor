@@ -10,6 +10,9 @@ public final class PetController: NSObject, ObservableObject, NSPopoverDelegate 
     @Published public private(set) var activeSpeech: PetSpeechMessage?
     @Published public private(set) var isPetVisible: Bool
     @Published public private(set) var walkEnabled: Bool
+    private var walkSpeed: PetWalkSpeed = .normal
+    private var idleMotion: PetIdleMotion = .default
+    private var workingMotion: PetWorkingMotion = .default
     @Published public private(set) var joinAllSpaces: Bool
     @Published public private(set) var petScale: PetScale
     @Published public private(set) var displayMode: PetDisplayMode
@@ -63,6 +66,8 @@ public final class PetController: NSObject, ObservableObject, NSPopoverDelegate 
     private var desiredDirectiveAnimation: PetAnimationState = .idle
     private var frameIndex: Int = 0
     private var frameElapsed: TimeInterval = 0
+    private var idleMotionElapsed: TimeInterval = 0
+    private var jumpHeight: CGFloat = 0
     private var ambientElapsed: TimeInterval = 0
     private var lastTickTime: Date = Date()
     private var facingRight: Bool = false
@@ -148,6 +153,9 @@ public final class PetController: NSObject, ObservableObject, NSPopoverDelegate 
         if let savedPrefs = resolvedPrefsStore.loadIfExists() {
             self.isPetVisible = savedPrefs.isPetVisible
             self.walkEnabled = savedPrefs.walkEnabled
+            self.walkSpeed = savedPrefs.walkSpeed
+            self.idleMotion = savedPrefs.idleMotion
+            self.workingMotion = savedPrefs.workingMotion
             self.joinAllSpaces = savedPrefs.joinAllSpaces
             self.petScale = PetScale(rawValue: savedPrefs.scale) ?? .medium
             self.displayMode = savedPrefs.displayMode
@@ -268,7 +276,7 @@ public final class PetController: NSObject, ObservableObject, NSPopoverDelegate 
         return (full, vis)
     }
 
-    private func setupOverlayWindow() {
+    package func setupOverlayWindow() {
         let layout = computeActiveViewportLayout()
         characterRoomX = layout.loungeSpotX
         characterFootY = layout.characterFootY
@@ -662,14 +670,16 @@ public final class PetController: NSObject, ObservableObject, NSPopoverDelegate 
         if isInMenuBar {
             let walkBucket = Int(round(menuBarWalkFraction * 20.0))
             let renderBucket = currentAnimation.hashValue &* 131 &+ frameIndex &* 31 &+ walkBucket &+ (facingRight ? 1 : 0)
-            if forceImageUpdate || renderBucket != lastMenuBarRenderBucket {
-                lastMenuBarRenderBucket = renderBucket
+            let stageBucket = renderBucket &* 5 &+ Int(jumpHeight)
+            if forceImageUpdate || stageBucket != lastMenuBarRenderBucket {
+                lastMenuBarRenderBucket = stageBucket
                 let frac = currentAnimation == .walk ? menuBarWalkFraction : 0.5
                 if let stageImg = SpriteBank.shared.renderMenuBarStageImage(
                     state: currentAnimation,
                     frameIndex: frameIndex,
                     facingRight: facingRight,
-                    horizontalFraction: frac
+                    horizontalFraction: frac,
+                    jumpHeight: jumpHeight
                 ) {
                     button.image = stageImg
                 }
@@ -1267,6 +1277,9 @@ public final class PetController: NSObject, ObservableObject, NSPopoverDelegate 
             showRoomBackground: showRoomBackground,
             scale: petScale.rawValue,
             walkEnabled: walkEnabled,
+            walkSpeed: walkSpeed,
+            idleMotion: idleMotion,
+            workingMotion: workingMotion,
             autoEvacuateToMenuBar: autoEvacuateToMenuBar,
             joinAllSpaces: joinAllSpaces,
             manualStayInMenuBar: manualStayInMenuBar
@@ -1281,7 +1294,11 @@ public final class PetController: NSObject, ObservableObject, NSPopoverDelegate 
 
     @discardableResult
     private func applyExternalPreferences(_ prefs: DesktopPetPreferences) -> Bool {
-        var changed = false
+        let motionChanged = prefs.walkSpeed != walkSpeed || prefs.idleMotion != idleMotion || prefs.workingMotion != workingMotion
+        walkSpeed = prefs.walkSpeed
+        idleMotion = prefs.idleMotion
+        workingMotion = prefs.workingMotion
+        var changed = motionChanged
         if prefs.isPetVisible != isPetVisible {
             setPetVisible(prefs.isPetVisible)
             changed = true
@@ -1299,7 +1316,8 @@ public final class PetController: NSObject, ObservableObject, NSPopoverDelegate 
             changed = true
         }
         if prefs.walkEnabled != walkEnabled {
-            setWalkEnabled(prefs.walkEnabled)
+            // 保存済みの設定を再度書き戻すと、後続のスタジオ・MCP 操作を上書きする可能性がある。
+            setWalkEnabled(prefs.walkEnabled, persist: false)
             changed = true
         }
         if prefs.autoEvacuateToMenuBar != autoEvacuateToMenuBar {
@@ -1314,6 +1332,7 @@ public final class PetController: NSObject, ObservableObject, NSPopoverDelegate 
             setManualStayInMenuBar(prefs.manualStayInMenuBar)
             changed = true
         }
+        if motionChanged, canvasView != nil { tickAnimation() }
         return changed
     }
 
@@ -1330,6 +1349,9 @@ public final class PetController: NSObject, ObservableObject, NSPopoverDelegate 
             showRoomBackground: showRoomBackground,
             scale: petScale.rawValue,
             walkEnabled: walkEnabled,
+            walkSpeed: walkSpeed,
+            idleMotion: idleMotion,
+            workingMotion: workingMotion,
             autoEvacuateToMenuBar: autoEvacuateToMenuBar,
             joinAllSpaces: joinAllSpaces,
             manualStayInMenuBar: manualStayInMenuBar,
@@ -1632,7 +1654,7 @@ public final class PetController: NSObject, ObservableObject, NSPopoverDelegate 
         writeRuntimeStatusFile(running: true)
     }
 
-    public func setWalkEnabled(_ enabled: Bool) {
+    public func setWalkEnabled(_ enabled: Bool, persist: Bool = true) {
         walkEnabled = enabled
         UserDefaults.standard.set(enabled, forKey: DefaultsKey.walkEnabled)
         strollBreakActive = false
@@ -1642,7 +1664,7 @@ public final class PetController: NSObject, ObservableObject, NSPopoverDelegate 
             duration: 3.5
         )
         rebuildStatusMenu()
-        persistPreferencesAndSyncWatcher()
+        if persist { persistPreferencesAndSyncWatcher() }
         writeRuntimeStatusFile(running: true)
     }
 
@@ -1867,13 +1889,8 @@ public final class PetController: NSObject, ObservableObject, NSPopoverDelegate 
             updateWalkPhases(now: now)
             evaluateBehaviorAndBubble(now: now)
             stepMenuBarStroll(dt: dt)
-            frameElapsed += dt
-            let interval = frameDuration(for: currentAnimation, frameIndex: frameIndex)
-            if frameElapsed >= interval {
-                frameElapsed = 0
-                let total = SpriteBank.shared.frameCount(for: currentAnimation)
-                frameIndex = (frameIndex + 1) % max(1, total)
-            }
+            updateIdleJump(dt: dt)
+            advanceSpriteFrame(dt: dt)
             refreshStatusBarVisual(forceImageUpdate: false)
             return
         }
@@ -1885,6 +1902,10 @@ public final class PetController: NSObject, ObservableObject, NSPopoverDelegate 
             return
         }
 
+        advanceCanvasAnimation(dt: dt, now: now)
+    }
+
+    package func advanceCanvasAnimation(dt: TimeInterval, now: Date) {
         ambientElapsed += dt
         if ambientElapsed >= 0.36 {
             ambientElapsed = 0
@@ -1893,17 +1914,13 @@ public final class PetController: NSObject, ObservableObject, NSPopoverDelegate 
         }
 
         // 1. Advance pinch / sway / gravity fall / landing physics
-        if !isInMenuBar {
-            stepInteractionPhysics(dt: dt)
-        }
+        stepInteractionPhysics(dt: dt)
 
         // 2. Evaluate autonomous mood & movement when not in active pinch/fall/landing reaction
         updateWalkPhases(now: now)
         evaluateBehaviorAndBubble(now: now)
 
-        if isInMenuBar {
-            stepMenuBarStroll(dt: dt)
-        } else if isWindowGravityFalling {
+        if isWindowGravityFalling {
             setCurrentAnimationIfNeeded(.falling)
         } else {
             switch dragPhysics.phase {
@@ -1922,23 +1939,11 @@ public final class PetController: NSObject, ObservableObject, NSPopoverDelegate 
             }
         }
 
-        // 3. Advance sprite frame cadence
-        frameElapsed += dt
-        let interval = frameDuration(for: currentAnimation, frameIndex: frameIndex)
-        if frameElapsed >= interval {
-            frameElapsed = 0
-            let total = SpriteBank.shared.frameCount(for: currentAnimation)
-            if currentAnimation == .landing && frameIndex + 1 >= total {
-                frameIndex = max(0, total - 1)
-            } else {
-                frameIndex = (frameIndex + 1) % max(1, total)
-            }
-            canvasView.frameIndex = frameIndex
-        }
+        updateIdleJump(dt: dt)
+        canvasView.jumpHeight = jumpHeight
 
-        if isInMenuBar {
-            refreshStatusBarVisual(forceImageUpdate: false)
-        }
+        // 3. Advance sprite frame cadence
+        advanceSpriteFrame(dt: dt)
 
         // 4. Speech bubble alpha fade
         let shouldShowBubble = !isInMenuBar && !isPopoverShown && (now < bubbleVisibleUntil || now < transientReactionUntil)
@@ -1963,6 +1968,22 @@ public final class PetController: NSObject, ObservableObject, NSPopoverDelegate 
         syncCanvasFromPhysics()
         syncCharacterHitWindow()
         syncMouseClickThrough()
+    }
+
+    private func advanceSpriteFrame(dt: TimeInterval) {
+        guard currentAnimation != .working || workingMotion != .still else { return }
+        frameElapsed += dt
+        let interval = frameDuration(for: currentAnimation, frameIndex: frameIndex)
+        if frameElapsed >= interval {
+            frameElapsed = 0
+            let total = SpriteBank.shared.frameCount(for: currentAnimation)
+            if !isInMenuBar && currentAnimation == .landing && frameIndex + 1 >= total {
+                frameIndex = max(0, total - 1)
+            } else {
+                frameIndex = (frameIndex + 1) % max(1, total)
+            }
+            if !isInMenuBar { canvasView.frameIndex = frameIndex }
+        }
     }
 
     private func stepInteractionPhysics(dt: TimeInterval) {
@@ -2023,6 +2044,7 @@ public final class PetController: NSObject, ObservableObject, NSPopoverDelegate 
                 }
             }
         } else if walkEnabled
+                    && !(workingMotion == .still && !snapshot.runningTasks.isEmpty)
                     && snapshot.needsInputTasks.isEmpty
                     && snapshot.failedTasks.isEmpty
                     && now >= freshAlertUntil
@@ -2130,6 +2152,11 @@ public final class PetController: NSObject, ObservableObject, NSPopoverDelegate 
         guard forcedAnimationOverride == nil else { return }
         let layout = canvasView.viewportLayout
 
+        if workingMotion == .still && desiredDirectiveAnimation == .working {
+            setCurrentAnimationIfNeeded(.working)
+            return
+        }
+
         // Brief post-landing linger so she enjoys the spot where the user placed her before resuming autonomous patrol/work
         if dragPhysics.postLandingHoldRemaining > 0.0 {
             if desiredDirectiveAnimation == .notify {
@@ -2170,7 +2197,7 @@ public final class PetController: NSObject, ObservableObject, NSPopoverDelegate 
         let speed: CGFloat = (desiredDirectiveAnimation == .working) ? (baseSpeed * 1.25) : baseSpeed
 
         if abs(diff) > 1.2 && (walkEnabled || desiredDirectiveAnimation == .working || desiredDirectiveAnimation == .sleep) {
-            let step = min(abs(diff), speed * CGFloat(dt))
+            let step = min(abs(diff), speed * walkSpeed.multiplier * CGFloat(dt))
             characterRoomX += (diff > 0 ? step : -step)
             dragPhysics.syncAutonomousPosition(roomX: characterRoomX)
             canvasView.characterRoomX = characterRoomX
@@ -2192,9 +2219,24 @@ public final class PetController: NSObject, ObservableObject, NSPopoverDelegate 
         }
     }
 
+    private func updateIdleJump(dt: TimeInterval) {
+        guard idleMotion == .occasionalJump, currentAnimation == .idle, desiredDirectiveAnimation == .idle,
+              forcedAnimationOverride == nil, !dragPhysics.phase.isInActiveReaction, !isWindowGravityFalling,
+              dragPhysics.postLandingHoldRemaining <= 0 else {
+            idleMotionElapsed = 0
+            jumpHeight = 0
+            return
+        }
+        idleMotionElapsed += dt
+        // 待機が3秒続いたら、放物線を描いて短く跳ねる。
+        let progress = max(0, (idleMotionElapsed - 3) / 0.45)
+        jumpHeight = round(16 * progress * max(0, 1 - progress))
+        if progress >= 1 { idleMotionElapsed = 0 }
+    }
+
     private func stepMenuBarStroll(dt: TimeInterval) {
         guard currentAnimation == .walk else { return }
-        menuBarWalkFraction += menuBarWalkDirection * CGFloat(dt) * 0.42
+        menuBarWalkFraction += menuBarWalkDirection * CGFloat(dt) * 0.42 * walkSpeed.multiplier
         if menuBarWalkFraction <= 0.04 {
             menuBarWalkFraction = 0.04
             menuBarWalkDirection = 1.0
@@ -2238,7 +2280,7 @@ public final class PetController: NSObject, ObservableObject, NSPopoverDelegate 
         let minX = screen.minX + 8.0
         let maxX = max(minX, screen.maxX - frame.width - 8.0)
 
-        var nextX = frame.origin.x + walkVelocityX * CGFloat(dt)
+        var nextX = frame.origin.x + walkVelocityX * walkSpeed.multiplier * CGFloat(dt)
         if nextX <= minX {
             nextX = minX
             walkVelocityX = abs(walkVelocityX)
@@ -2256,7 +2298,7 @@ public final class PetController: NSObject, ObservableObject, NSPopoverDelegate 
         case .idle:
             return frameIndex == 2 ? 0.14 : 0.65
         case .walk:
-            return 0.15
+            return 0.15 / walkSpeed.multiplier
         case .working:
             return frameIndex == 3 ? 0.14 : 0.20
         case .notify:

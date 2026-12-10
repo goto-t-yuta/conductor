@@ -13,7 +13,7 @@ let package = Package(
         ),
         .executable(
             name: "ConductorPetApp",
-            targets: ["ConductorPetApp"]
+            targets: ["ConductorPetLauncher"]
         ),
         .executable(
             name: "ConductorPetTestRunner",
@@ -25,7 +25,8 @@ let package = Package(
             name: "ConductorPetCore",
             path: "Sources/ConductorPetCore"
         ),
-        .executableTarget(
+        .executableTarget(name: "ConductorPetLauncher", dependencies: ["ConductorPetApp"]),
+        .target(
             name: "ConductorPetApp",
             dependencies: ["ConductorPetCore"],
             path: "Sources/ConductorPetApp",
@@ -35,7 +36,7 @@ let package = Package(
         ),
         .executableTarget(
             name: "ConductorPetTestRunner",
-            dependencies: ["ConductorPetCore"],
+            dependencies: ["ConductorPetCore", "ConductorPetApp"],
             path: "Tests/ConductorPetCoreTests"
         )
     ]

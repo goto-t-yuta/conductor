@@ -2,6 +2,7 @@ import React, { useEffect, useState } from "react";
 import {
   ChevronRight,
   FolderOpen,
+  Footprints,
   Home,
   MessageCircle,
   Play,
@@ -27,6 +28,8 @@ import {
   type DesktopPetAccessory,
   type DesktopPetControlInput,
   type DesktopPetCustomizeInput,
+  type DesktopPetCustomizeResult,
+  type DesktopPetMotionPatch,
   type DesktopPetDisplayMode,
   type DesktopPetHairStyle,
   type DesktopPetLighting,
@@ -39,13 +42,14 @@ import {
   type DesktopPetTimeOfDay,
   type DesktopPetWeather,
 } from "../../../shared/desktop-pet.js";
+import { parseDesktopPetMotionPrompt } from "../../../shared/desktop-pet-motion.js";
 import { t, type UiLocale, type UiStringKey } from "../../../shared/i18n.js";
 
 export interface DesktopPetCallbacks {
   onSetEnabled?: (enabled: boolean) => void | Promise<unknown>;
   onSetStopOnQuit?: (stopOnQuit: boolean) => void | Promise<unknown>;
   onControl?: (input: DesktopPetControlInput) => void | Promise<unknown>;
-  onCustomize?: (input: DesktopPetCustomizeInput) => void | Promise<unknown>;
+  onCustomize?: (input: DesktopPetCustomizeInput) => Promise<DesktopPetCustomizeResult>;
   onApplyRoomPreset?: (theme: DesktopPetRoomTheme) => void | Promise<unknown>;
   onOpenFolder?: () => void | Promise<unknown>;
 }
@@ -216,6 +220,81 @@ const ColorField: React.FC<ColorFieldProps> = ({
     </div>
   );
 };
+
+function describeMotion(patch: DesktopPetMotionPatch, locale: UiLocale) {
+  const labels: string[] = [];
+  if (patch.walkEnabled !== undefined) {
+    labels.push(t(locale, patch.walkEnabled ? "pet.motion.walkOn" : "pet.motion.walkOff"));
+  }
+  if (patch.walkSpeed) labels.push(t(locale, `pet.motion.speed.${patch.walkSpeed}`));
+  if (patch.idleMotion) labels.push(t(locale, `pet.motion.idle.${patch.idleMotion}`));
+  if (patch.workingMotion) labels.push(t(locale, `pet.motion.working.${patch.workingMotion}`));
+  return labels.join(" · ");
+}
+
+function MotionSettings({ preferences, locale, onCustomize }: {
+  preferences: DesktopPetPreferences;
+  locale: UiLocale;
+  onCustomize: DesktopPetCallbacks["onCustomize"];
+}) {
+  const [prompt, setPrompt] = useState("");
+  const [saving, setSaving] = useState(false);
+  const [feedback, setFeedback] = useState<{ ok: boolean; detail?: string } | null>(null);
+  const interpretation = parseDesktopPetMotionPrompt(prompt.trim());
+  const preview = describeMotion(interpretation.patch, locale);
+  const unsupported = interpretation.unsupported.join(" / ");
+  const canSave = Boolean(onCustomize && prompt.trim() && preview && !unsupported && !saving);
+
+  async function save() {
+    if (!canSave || !onCustomize) return;
+    setSaving(true);
+    setFeedback(null);
+    try {
+      const result = await onCustomize({ motionPrompt: prompt.trim() });
+      setFeedback({ ok: result.ok, detail: result.motionInterpretation?.unsupported.join(" / ") || result.error });
+    } catch (error) {
+      setFeedback({ ok: false, detail: error instanceof Error ? error.message : String(error) });
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return (
+    <section className="space-y-3">
+      <h3 className="flex items-center gap-1.5 text-[12.5px] font-semibold text-zinc-900 dark:text-zinc-100">
+        <Footprints className="w-3.5 h-3.5 text-indigo-500" />
+        <label htmlFor="desktop-pet-motion-prompt">{t(locale, "pet.motion.title")}</label>
+      </h3>
+      <form onSubmit={(event) => { event.preventDefault(); void save(); }}
+        className="space-y-2 p-3.5 rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50/70 dark:bg-zinc-900/40 text-[11.5px] text-zinc-700 dark:text-zinc-300">
+        <div className="flex items-center gap-2">
+          <input id="desktop-pet-motion-prompt" data-testid="desktop-pet-motion-prompt-input"
+            value={prompt} disabled={saving} placeholder={t(locale, "pet.motion.example")}
+            onChange={(event) => { setPrompt(event.target.value); setFeedback(null); }}
+            className="min-w-0 flex-1 px-3 py-1.5 rounded-lg bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-700 focus:outline-none focus:ring-2 focus:ring-indigo-500/40" />
+          <button type="submit" data-testid="desktop-pet-motion-apply-btn" disabled={!canSave}
+            className="px-3 py-1.5 rounded-lg font-medium bg-indigo-500/12 hover:bg-indigo-500/20 disabled:opacity-40 text-indigo-700 dark:text-indigo-300 border border-indigo-500/25">
+            {t(locale, saving ? "pet.motion.saving" : "pet.motion.save")}
+          </button>
+        </div>
+        <details>
+          <summary className="cursor-pointer">{t(locale, "pet.motion.examplesTitle")}</summary>
+          <p className="mt-1">{t(locale, "pet.motion.examples")}</p>
+        </details>
+        <div aria-live="polite" className="space-y-1 break-words">
+          {prompt.trim() && preview && <p data-testid="desktop-pet-motion-preview">{t(locale, "pet.motion.preview", { value: preview })}</p>}
+          {prompt.trim() && unsupported && <p data-testid="desktop-pet-motion-unsupported" className="text-amber-700 dark:text-amber-300">{t(locale, "pet.motion.unsupported", { value: unsupported })}</p>}
+          {feedback && <p data-testid="desktop-pet-motion-result" className={feedback.ok ? "text-emerald-700 dark:text-emerald-300" : "text-rose-700 dark:text-rose-300"}>
+            {t(locale, feedback.ok ? "pet.motion.success" : "pet.motion.failure")} {feedback.detail}
+          </p>}
+        </div>
+        <p data-testid="desktop-pet-motion-saved" className="pt-2 border-t border-zinc-200 dark:border-zinc-800">
+          {t(locale, "pet.motion.saved", { value: describeMotion(preferences, locale) })}
+        </p>
+      </form>
+    </section>
+  );
+}
 
 export const DesktopPetPanel: React.FC<DesktopPetPanelProps> = React.memo(function DesktopPetPanel({
   desktopPet,
@@ -530,6 +609,8 @@ export const DesktopPetPanel: React.FC<DesktopPetPanelProps> = React.memo(functi
           </div>
         </div>
       </section>
+
+      <MotionSettings preferences={prefs} locale={locale} onCustomize={onCustomize} />
 
       {/* 3. Room Makeover (Hot Reload) */}
       <section className="space-y-3">

@@ -186,6 +186,10 @@ export async function handleCustomizeDesktopPetMcpOp(
       : typeof args.roomPrompt === "string"
         ? args.roomPrompt
         : undefined;
+  const motionPrompt = args.motion_prompt !== undefined ? args.motion_prompt : args.motionPrompt;
+  if (motionPrompt !== undefined && typeof motionPrompt !== "string") {
+    return jsonResult({ ok: false, error: "motion_prompt must be a string." }, true);
+  }
   const resetRoom = Boolean(args.reset_room ?? args.resetRoom);
   const resetCharacter = Boolean(args.reset_character ?? args.resetCharacter);
   const clearCustomSprites = Boolean(args.clear_custom_sprites ?? args.clearCustomSprites);
@@ -383,6 +387,7 @@ export async function handleCustomizeDesktopPetMcpOp(
   if (
     !resetRoom &&
     roomPrompt === undefined &&
+    motionPrompt === undefined &&
     room === undefined &&
     !resetCharacter &&
     character === undefined &&
@@ -393,13 +398,14 @@ export async function handleCustomizeDesktopPetMcpOp(
       {
         ok: false,
         error:
-          "Provide at least one customization field (`room_prompt`, `room`, `reset_room`, `character`, `reset_character`, `install_sprites`, or `clear_custom_sprites`).",
+          "Provide at least one customization field (`motion_prompt`, `room_prompt`, `room`, `reset_room`, `character`, `reset_character`, `install_sprites`, or `clear_custom_sprites`).",
       },
       true,
     );
   }
 
   const res = await ctx.customizeDesktopPet({
+    ...(motionPrompt !== undefined ? { motionPrompt } : {}),
     ...(roomPrompt !== undefined ? { roomPrompt } : {}),
     ...(resetRoom ? { resetRoom: true } : {}),
     ...(room ? { room } : {}),
@@ -414,6 +420,7 @@ export async function handleCustomizeDesktopPetMcpOp(
       {
         ok: false,
         error: res.error ?? "Desktop Pet customization failed.",
+        ...(res.motionInterpretation ? { motion_interpretation: res.motionInterpretation } : {}),
         desktop_pet: res.state,
       },
       true,
@@ -422,6 +429,7 @@ export async function handleCustomizeDesktopPetMcpOp(
 
   return jsonResult({
     ok: true,
+    ...(res.motionInterpretation ? { motion_interpretation: res.motionInterpretation } : {}),
     ...(res.changedRoomItems ? { changed_room_items: res.changedRoomItems } : {}),
     ...(res.installedSprites ? { installed_sprites: res.installedSprites } : {}),
     ...(res.removedSprites ? { removed_sprites: res.removedSprites } : {}),

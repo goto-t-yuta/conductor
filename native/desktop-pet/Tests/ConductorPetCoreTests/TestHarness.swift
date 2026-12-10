@@ -44,6 +44,7 @@ struct ConductorPetTestMain {
             ("ConductorStateReader: parse realistic state.json & sorting", ConductorStateReaderTests.parseRealisticStateJSON),
             ("ConductorStateReader: mtime cache & state.json.bak fallback", ConductorStateReaderTests.fallbackAndMissingDirectoryHandling),
             ("ConductorStateReader: read-only live Conductor state smoke check", ConductorStateReaderTests.liveStateSmokeCheckIfPresent),
+            ("Motion preferences, hot reload and sprite rendering", MotionTests.preferencesAndRendering),
             ("PetMoodResolver: working animation & message rotation", PetMoodResolverTests.workingWhenTasksRunning),
             ("PetMoodResolver: urgent needs_input priority over working", PetMoodResolverTests.urgentNeedsInputOverridesWorking),
             ("PetMoodResolver: notify on review & open Inbox items", PetMoodResolverTests.notifyWhenReviewOrInboxOpen),
