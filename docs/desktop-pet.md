@@ -1,6 +1,8 @@
 # Conductor Desktop Pet (`native/desktop-pet` × Electron Main / MCP / Settings)
 
-Conductor には macOS ネイティブ（Swift / AppKit + SwiftUI）の**デスクトップペット ＆ ドット絵ルームコンパニオン（`ConductorPet.app`）**が統合されており、`Conductor.app/Contents/Resources/ConductorPet.app`（開発時は `dist/ConductorPet.app`）として単一リポジトリ内でビルド・署名・起動連携されます。
+Conductor には macOS ネイティブ（Swift / AppKit + SwiftUI）の**ペット ＆ ドット絵ルームコンパニオン（`ConductorPet.app`）**が統合されており、`Conductor.app/Contents/Resources/ConductorPet.app`（開発時は `dist/ConductorPet.app`）として単一リポジトリ内でビルド・署名・起動連携されます。
+
+ペットの自動起動は初期状態でオフです。「設定」→「ペット」で「Conductor 起動時に常駐」をオンにすると、その場でペットが起動し、次回以降も自動で起動します。
 
 ---
 
@@ -14,7 +16,7 @@ Conductor には macOS ネイティブ（Swift / AppKit + SwiftUI）の**デス�
   - [`src/shared/desktop-pet.ts`](../src/shared/desktop-pet.ts): 共通型・バリデーション・プロンプトパーサー・プリセット定義
   - [`src/main/desktop-pet-manager.ts`](../src/main/desktop-pet-manager.ts): プロセス起動/終了ライフサイクル管理、`preferences.json` / `room_config.json` / `character_config.json` / `custom_sprites/` のアトミック更新と監視
   - [`src/main/controller/desktop-pet-ops.ts`](../src/main/controller/desktop-pet-ops.ts): Orchestrator MCP ツール（`get_desktop_pet_status`, `control_desktop_pet`, `customize_desktop_pet`）
-  - [`src/renderer/components/settings/DesktopPetSettingsPanel.tsx`](../src/renderer/components/settings/DesktopPetSettingsPanel.tsx): 設定モーダル内の「デスクトップペット」スタジオ UI（`⌘⇧D` で直接開閉）
+  - [`src/renderer/components/settings/DesktopPetSettingsPanel.tsx`](../src/renderer/components/settings/DesktopPetSettingsPanel.tsx): 設定モーダル内の「ペット」スタジオ UI（`⌘⇧D` で直接開閉）
   - [`scripts/build-pet.mjs`](../scripts/build-pet.mjs) / [`scripts/conductor-pet`](../scripts/conductor-pet): クロスプラットフォーム安全なビルドスクリプトと CLI ヘルパー
 
 ---
@@ -47,7 +49,7 @@ Conductor のメインチャット（Orchestrator）から以下の MCP ツー�
 
 ### 動きを自然文で変更する
 
-Conductor の「設定」→「デスクトップペット」→「動きの設定」で指示を入力し、解釈を確認して「保存」を押します。メインチャットでは同じ指示を `customize_desktop_pet` の `motion_prompt` に渡せます。
+Conductor の「設定」→「ペット」→「動きの設定」で指示を入力し、解釈を確認して「保存」を押します。メインチャットでは同じ指示を `customize_desktop_pet` の `motion_prompt` に渡せます。
 
 | 入力例 | 保存・反映される動作 |
 | --- | --- |

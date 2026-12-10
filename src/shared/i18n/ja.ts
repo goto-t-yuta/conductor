@@ -1093,8 +1093,8 @@ export const JA_STRINGS = {
   "jobs.presetWeekday9am": "平日 朝9時",
 
   // Desktop Pet (macOS Companion)
-  "settings.petTabTitle": "デスクトップペット",
-  "pet.title": "デスクトップペット",
+  "settings.petTabTitle": "ペット",
+  "pet.title": "ペット",
   "pet.openStudioBtn": "カスタマイズ",
   "pet.statusRunning": "稼働中",
   "pet.statusStopped": "停止中",

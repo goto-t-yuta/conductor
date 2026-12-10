@@ -281,9 +281,9 @@ describe("ConductorController MCP tools & SettingsModal UI for Desktop Pet", () 
     const mcpUrl = await server.start();
     activeServers.push(server);
 
-    expect(getFriendlyToolLabel("customize_desktop_pet", "ja")).toBe(
-      "デスクトップペットを模様替え・着せ替え",
-    );
+    expect(getFriendlyToolLabel("get_desktop_pet_status", "ja")).toBe("ペットの状態を確認");
+    expect(getFriendlyToolLabel("control_desktop_pet", "ja")).toBe("ペットを操作");
+    expect(getFriendlyToolLabel("customize_desktop_pet", "ja")).toBe("ペットを模様替え・着せ替え");
     expect(getFriendlyToolLabel("customize_desktop_pet", "en")).toBe("Customize Desktop Pet");
 
     const discovery = await fetch(mcpUrl, {
@@ -428,7 +428,8 @@ describe("ConductorController MCP tools & SettingsModal UI for Desktop Pet", () 
         onSetProjectIntegrationMode={vi.fn()}
       />,
     );
-    expect(jaHtml).toContain("デスクトップペット");
+    expect(jaHtml).toContain(">ペット</h2>");
+    expect(jaHtml).not.toContain("デスクトップペット");
     expect(jaHtml).toContain("お部屋の模様替え");
     expect(jaHtml).toContain("キャラクター着せ替え");
 

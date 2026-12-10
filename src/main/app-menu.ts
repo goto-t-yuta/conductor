@@ -108,7 +108,7 @@ export function createApplicationMenu(deps: AppMenuDeps): void {
         ...(isMac
           ? [
               {
-                label: "デスクトップペット設定を開く...",
+                label: "ペット設定を開く...",
                 accelerator: "CmdOrCtrl+Shift+D",
                 click: () => sendToRenderer("conductor:shortcut", "open-desktop-pet-settings"),
               },

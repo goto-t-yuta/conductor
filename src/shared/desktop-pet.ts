@@ -272,7 +272,7 @@ export interface DesktopPetCustomizeResult {
   error?: string;
 }
 
-export const DEFAULT_DESKTOP_PET_ENABLED_MACOS = true;
+export const DEFAULT_DESKTOP_PET_ENABLED_MACOS = false;
 export const DEFAULT_DESKTOP_PET_STOP_ON_QUIT = true;
 
 export const DESKTOP_PET_DISPLAY_MODES: readonly DesktopPetDisplayMode[] = [

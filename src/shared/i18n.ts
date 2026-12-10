@@ -323,11 +323,11 @@ export function getFriendlyToolLabel(name: string, locale: UiLocale = "ja"): str
     case "update_settings":
       return "設定を更新";
     case "get_desktop_pet_status":
-      return "デスクトップペット状態を確認";
+      return "ペットの状態を確認";
     case "control_desktop_pet":
-      return "デスクトップペットを操作";
+      return "ペットを操作";
     case "customize_desktop_pet":
-      return "デスクトップペットを模様替え・着せ替え";
+      return "ペットを模様替え・着せ替え";
     case "list_tailnet_nodes":
       return "Tailnet ノード一覧を取得";
     case "upsert_tailnet_node":
