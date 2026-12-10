@@ -2,7 +2,8 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { fileURLToPath } from "node:url";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { BrowserManager } from "../src/main/browser-manager.js";
 import type { CodexAppServerClient, CodexNotification } from "../src/main/codex-client.js";
 import { ConductorController } from "../src/main/conductor-controller.js";
@@ -14,6 +15,7 @@ import {
   rewriteWorktreePathsInText,
   rewriteWorktreePathsOnTask,
 } from "../src/main/worktree-path-rewrite.js";
+import { createWorktreeReportArtifactRewriter } from "../src/main/worktree-report-artifacts.js";
 import type { AgentTask, Project } from "../src/shared/types.js";
 
 const tempDirs: string[] = [];
@@ -55,6 +57,25 @@ function makeFakeBrowser(): BrowserManager {
     isPickingElement: () => false,
     restore: () => {},
   } as unknown as BrowserManager;
+}
+
+function ignoreReportArtifacts(repo: string): void {
+  fs.writeFileSync(path.join(repo, ".gitignore"), "artifacts/\n");
+  git(repo, ["add", ".gitignore"]);
+  git(repo, ["commit", "-m", "Ignore local report artifacts"]);
+}
+
+function writeArtifact(root: string, relative: string, contents: string): string {
+  const file = path.join(root, relative);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, contents);
+  return file;
+}
+
+function readMarkdownArtifact(text: string, label: string): string {
+  const target = new RegExp(`\\[${label}\\]\\(<?(file://[^)>]+)>?\\)`).exec(text)?.[1];
+  expect(target).toBeDefined();
+  return fileURLToPath(target!);
 }
 
 function createFakeWorkerClient() {
@@ -415,9 +436,72 @@ describe("resolveDeletedWorktreeFallback", () => {
   });
 });
 
+describe("worktree report attachments", () => {
+  it("keeps explicit local attachments by task and contents without copying unrelated or sensitive files", () => {
+    const repo = fs.realpathSync(initGitRepo("main", ["tracked.png"]));
+    ignoreReportArtifacts(repo);
+    const store = new StateStore(makeTempDir("conductor-artifacts-"));
+    const first = writeArtifact(repo, "artifacts/one/同名 image.png", "first");
+    const second = writeArtifact(repo, "artifacts/two/同名 image.png", "second");
+    const privateFile = writeArtifact(repo, "artifacts/credentials/export.png", "private");
+    const secretKey = writeArtifact(repo, "artifacts/api-key.txt", "secret");
+    const sourceNotLinked = writeArtifact(repo, "artifacts/unlinked.png", "not linked");
+    const outside = writeArtifact(store.baseDir, "outside.png", "outside");
+    const symlink = path.join(repo, "artifacts/symlink.png");
+    const hardlink = path.join(repo, "artifacts/hardlink.png");
+    fs.symlinkSync(outside, symlink);
+    fs.linkSync(outside, hardlink);
+    fs.symlinkSync(store.baseDir, path.join(repo, "artifacts/link-dir"), "dir");
+    const excluded = [
+      path.join(repo, "tracked.png"), privateFile, secretKey, outside, symlink, hardlink,
+      `${repo}/artifacts/link-dir/outside.png`,
+      `${repo}/artifacts/%2e%2e/artifacts/unlinked.png`,
+      "https://example.com/artifacts/unlinked.png",
+    ].map((file) => `[skip](<${file}>)`);
+    const input = [
+      `![a](<${first}> "title")`,
+      `![b](${localPathToFileUrl(second, "?v=1#check")})`,
+      "![relative](artifacts/one/同名%20image.png)",
+      `![spaced](${first})`,
+      `\`![code](<${sourceNotLinked}>)\``,
+      ...excluded,
+    ].join("\n");
+    const prepare = (taskId = "task-a") => createWorktreeReportArtifactRewriter({
+      worktreePath: repo,
+      projectRelativePath: "",
+      taskId,
+      attachmentsDir: store.attachmentsDir,
+    });
+    const saved = prepare().markdown(input);
+    const firstSaved = prepare().direct(first);
+    const secondSaved = readMarkdownArtifact(saved, "b");
+    expect(saved).toContain(`<${localPathToFileUrl(firstSaved)}> "title"`);
+    expect(saved).toContain(`![relative](${localPathToFileUrl(firstSaved)})`);
+    expect(readMarkdownArtifact(saved, "spaced")).toBe(firstSaved);
+    expect(saved).toContain(`${localPathToFileUrl(secondSaved)}?v=1#check`);
+    expect(firstSaved).not.toBe(secondSaved);
+    expect(firstSaved).toContain(fs.realpathSync(store.attachmentsDir) + path.sep);
+    expect(fs.readFileSync(firstSaved, "utf8")).toBe("first");
+    expect(fs.readFileSync(secondSaved, "utf8")).toBe("second");
+    for (const skip of excluded) expect(saved).toContain(skip);
+    expect(saved).toContain(sourceNotLinked);
+
+    expect(prepare().direct(first)).toBe(firstSaved);
+    expect(prepare("task-b").direct(first)).not.toBe(firstSaved);
+    fs.writeFileSync(first, "new version");
+    expect(prepare().direct(first)).not.toBe(firstSaved);
+    expect(fs.readFileSync(firstSaved, "utf8")).toBe("first");
+    fs.writeFileSync(first, "first");
+    fs.writeFileSync(firstSaved, "other original");
+    expect(() => prepare().direct(first)).toThrow("同じ保存先に異なる添付");
+    expect(fs.readFileSync(firstSaved, "utf8")).toBe("other original");
+  });
+});
+
 describe("ConductorController worktree path rewrite on auto-land, manual land, and cleanup", () => {
   it("rewrites finalReport, latestOutput, previewURL, newly created TaskEvent, and pre-existing TaskEvents (across sessions) on auto-land success while keeping brain image and other tasks untouched", async () => {
     const repo = initGitRepo("main", ["docs/report.html"]);
+    ignoreReportArtifacts(repo);
     const canonicalRepo = getGitRepoRoot(repo)!;
     // Use a data dir with spaces (mirrors macOS ~/Library/Application Support/Conductor/...)
     const dataRoot = makeTempDir("conductor-app support-");
@@ -450,6 +534,9 @@ describe("ConductorController worktree path rewrite on auto-land, manual land, a
     const newDocInWt = path.join(wtPath, "docs", "new-guide.md");
     fs.mkdirSync(path.dirname(newDocInWt), { recursive: true });
     fs.writeFileSync(newDocInWt, "# Guide\n", "utf8");
+    const screenshot = writeArtifact(wtPath, "artifacts/replayed preview.png", "new screenshot");
+    const eventOnlyScreenshot = writeArtifact(wtPath, "artifacts/inactive.png", "preview in another chat");
+    const parentScreenshot = writeArtifact(canonicalRepo, "artifacts/replayed preview.png", "older screenshot");
 
     const brainImage = "/Users/yutagoto/.gemini/antigravity-cli/brain/conv-123/ui.png";
     const otherTaskWtFile = path.join(
@@ -464,6 +551,7 @@ describe("ConductorController worktree path rewrite on auto-land, manual land, a
       `- [new-guide.md](${localPathToFileUrl(newDocInWt, "#L1-L5")})`,
       `- Raw: \`${newDocInWt}\``,
       `- ![Screenshot](${brainImage})`,
+      `- ![Replayed](<${screenshot}>)`,
       `- Other task reference: \`${otherTaskWtFile}\``,
     ].join("\n");
     const previewFileUrl = localPathToFileUrl(path.join(wtPath, "docs", "report.html"));
@@ -489,7 +577,7 @@ describe("ConductorController worktree path rewrite on auto-land, manual land, a
       id: "evt-active-1",
       role: "taskEvent" as const,
       text: `**[T1 · conductor · AGY] Rewrite worktree links** — 作業メモ\n途中確認: [new-guide.md](${localPathToFileUrl(newDocInWt)})`,
-      attachments: [],
+      attachments: [{ id: "attachment", kind: "image" as const, label: "Preview", imagePath: screenshot }],
       toolChips: [],
       relatedTaskId: task.id,
       taskEventKind: "worker_message" as const,
@@ -499,7 +587,7 @@ describe("ConductorController worktree path rewrite on auto-land, manual land, a
     const preExistingOtherSessionEvent = {
       id: "evt-bg-1",
       role: "taskEvent" as const,
-      text: `**[T1 · conductor · AGY] Rewrite worktree links** — 要確認\n確認パス: ${newDocInWt}`,
+      text: `**[T1 · conductor · AGY] Rewrite worktree links** — 要確認\n確認パス: ${newDocInWt}\n![Inactive](${localPathToFileUrl(eventOnlyScreenshot)})`,
       attachments: [],
       toolChips: [],
       relatedTaskId: task.id,
@@ -564,6 +652,27 @@ describe("ConductorController worktree path rewrite on auto-land, manual land, a
       workerClient: fakeWorker.client,
     });
 
+    const otherWriter = new StateStore(dataDir, { writerId: "other-writer" });
+    const previousState = otherWriter.load();
+    const writeState = store.save.bind(store);
+    const concurrentWrite = vi.spyOn(store, "save").mockImplementationOnce((state) => {
+      const reportFromOtherWriter = {
+        ...preExistingOtherSessionEvent, id: "other-writer-event", text: "別の更新",
+        relatedTaskId: "other-task-id",
+      };
+      const chatSessions = previousState.chatSessions!.map((session) =>
+        session.id === "sess-background"
+          ? { ...session, messages: [...session.messages, reportFromOtherWriter] }
+          : session,
+      );
+      expect(otherWriter.save({ ...previousState, chatSessions }).ok).toBe(true);
+      const result = writeState(state);
+      expect(result.mergedExternalChanges).toBe(true);
+      expect(result.state.messages.find((m) => m.id === "evt-active-1")?.attachments[0]?.imagePath)
+        .toBe(screenshot);
+      return result;
+    });
+
     // Startup reconciliation transitions persisted "running" tasks to interrupted;
     // restore running state to mirror an active worker right as its turn finishes.
     (
@@ -589,6 +698,7 @@ describe("ConductorController worktree path rewrite on auto-land, manual land, a
 
     const snap = controller.getSnapshot();
     const landedTask = snap.tasks.find((t) => t.id === task.id)!;
+    expect(concurrentWrite).toHaveBeenCalled();
     const expectedDocPath = path.join(canonicalRepo, "docs", "new-guide.md");
     const expectedDocUrl = localPathToFileUrl(expectedDocPath, "#L1-L5");
     const expectedPreviewUrl = localPathToFileUrl(path.join(canonicalRepo, "docs", "report.html"));
@@ -602,11 +712,14 @@ describe("ConductorController worktree path rewrite on auto-land, manual land, a
     expect(landedTask.finalReport).toContain(`[new-guide.md](${expectedDocUrl})`);
     expect(landedTask.finalReport).toContain(`Raw: \`${expectedDocPath}\``);
     expect(landedTask.finalReport).not.toContain(wtPath);
-    expect(landedTask.finalReport).not.toContain("Application%20Support");
+    expect(landedTask.finalReport).not.toContain(localPathToFileUrl(wtPath));
     expect(landedTask.finalReport).toContain(`![Screenshot](${brainImage})`);
     expect(landedTask.finalReport).toContain(`Other task reference: \`${otherTaskWtFile}\``);
     expect(landedTask.latestOutput).toBe(landedTask.finalReport);
     expect(landedTask.previewURL).toBe(expectedPreviewUrl);
+    const savedScreenshot = readMarkdownArtifact(landedTask.finalReport!, "Replayed");
+    expect(fs.readFileSync(savedScreenshot, "utf8")).toBe("new screenshot");
+    expect(fs.readFileSync(parentScreenshot, "utf8")).toBe("older screenshot");
 
     // 2. Newly appended completion TaskEvent rewritten
     const completionEvt = snap.messages.find(
@@ -617,11 +730,13 @@ describe("ConductorController worktree path rewrite on auto-land, manual land, a
     expect(completionEvt!.text).toContain(`Raw: \`${expectedDocPath}\``);
     expect(completionEvt!.text).not.toContain(wtPath);
     expect(completionEvt!.text).toContain(`![Screenshot](${brainImage})`);
+    expect(readMarkdownArtifact(completionEvt!.text, "Replayed")).toBe(savedScreenshot);
 
     // 3. Pre-existing TaskEvent in active chat rewritten
     const updatedActiveEvt = snap.messages.find((m) => m.id === "evt-active-1")!;
     expect(updatedActiveEvt.text).toContain(localPathToFileUrl(expectedDocPath));
     expect(updatedActiveEvt.text).not.toContain(wtPath);
+    expect(updatedActiveEvt.attachments[0]?.imagePath).toBe(savedScreenshot);
 
     // 4. Unrelated task's TaskEvent NOT rewritten
     const untouchedOtherEvt = snap.messages.find((m) => m.id === "evt-other-task")!;
@@ -630,9 +745,12 @@ describe("ConductorController worktree path rewrite on auto-land, manual land, a
     // 5. Pre-existing TaskEvent in background chat session rewritten & persisted
     const persisted = store.load();
     const bgSession = persisted.chatSessions?.find((s) => s.id === "sess-background");
+    expect(bgSession?.messages.some((m) => m.id === "other-writer-event")).toBe(true);
     const updatedBgEvt = bgSession?.messages.find((m) => m.id === "evt-bg-1");
     expect(updatedBgEvt?.text).toContain(expectedDocPath);
     expect(updatedBgEvt?.text).not.toContain(wtPath);
+    expect(fs.readFileSync(readMarkdownArtifact(updatedBgEvt!.text, "Inactive"), "utf8"))
+      .toBe("preview in another chat");
 
     // 6. Runtime deleted-worktree fallback also resolves historical unrewritten file:// URLs
     const fallbackUrl = controller.resolveDeletedWorktreePathOrUrl(
@@ -643,6 +761,7 @@ describe("ConductorController worktree path rewrite on auto-land, manual land, a
 
   it("rewrites worktree paths on auto-land no-op (no changes cleanup)", async () => {
     const repo = initGitRepo("main", ["docs/existing.md"]);
+    ignoreReportArtifacts(repo);
     const canonicalRepo = getGitRepoRoot(repo)!;
     const dataDir = path.join(makeTempDir("conductor-noop-"), "Application Support", "data");
     const store = new StateStore(dataDir);
@@ -668,6 +787,7 @@ describe("ConductorController worktree path rewrite on auto-land, manual land, a
     const wtPath = wt.worktreePath!;
     const docInWt = path.join(wtPath, "docs", "existing.md");
     const reportText = `調査結果: [existing.md](${localPathToFileUrl(docInWt)}) (${docInWt})`;
+    const excerptOnly = writeArtifact(wtPath, "artifacts/excerpt.png", "excerpt only");
 
     const task = makeTaskFixture(project, {
       id: "aa22bb33-1111",
@@ -725,7 +845,7 @@ describe("ConductorController worktree path rewrite on auto-land, manual land, a
         ) => Promise<void>;
       }
     ).runAutoLandForCompletedTask(task.id, {
-      completionExcerpt: reportText,
+      completionExcerpt: `${reportText}\n\n![Excerpt](${localPathToFileUrl(excerptOnly)})`,
       wasConflictResolveTurn: false,
     });
 
@@ -747,10 +867,12 @@ describe("ConductorController worktree path rewrite on auto-land, manual land, a
     );
     expect(completionEvt?.text).toContain(localPathToFileUrl(expectedDoc));
     expect(completionEvt?.text).not.toContain(wtPath);
+    expect(fs.readFileSync(readMarkdownArtifact(completionEvt!.text, "Excerpt"), "utf8")).toBe("excerpt only");
   });
 
   it("rewrites paths on manual landTask and cleanupTaskWorktree, and maps monorepo subdirs to repoRoot without duplicating subpath", async () => {
     const repo = initGitRepo("main", ["packages/app/src/index.ts"]);
+    ignoreReportArtifacts(repo);
     const canonicalRepo = getGitRepoRoot(repo)!;
     const monorepoSubdir = path.join(canonicalRepo, "packages", "app");
     const dataDir = path.join(makeTempDir("conductor-manual-"), "Application Support", "data");
@@ -785,6 +907,13 @@ describe("ConductorController worktree path rewrite on auto-land, manual land, a
     const editedInWt1 = path.join(wt1.worktreePath!, "packages", "app", "src", "index.ts");
     fs.writeFileSync(editedInWt1, "export const v = 2;\n", "utf8");
     const fileInWt2 = path.join(wt2.worktreePath!, "packages", "app", "src", "index.ts");
+    const screenshotRel = "packages/app/artifacts/preview.png";
+    const original = writeArtifact(wt1.worktreePath!, screenshotRel, "worker screenshot");
+    const cleanupOnly = writeArtifact(wt2.worktreePath!, "packages/app/report.html", "untracked report");
+    writeArtifact(canonicalRepo, screenshotRel, "newly tracked parent screenshot");
+    fs.writeFileSync(path.join(monorepoSubdir, "src", "index.ts"), "parent change\n");
+    git(canonicalRepo, ["add", "-f", "--", screenshotRel, "packages/app/src/index.ts"]);
+    git(canonicalRepo, ["commit", "-m", "Track screenshot and change the same code"]);
 
     const task1 = makeTaskFixture(project, {
       id: "cc33dd44-1111",
@@ -797,7 +926,7 @@ describe("ConductorController worktree path rewrite on auto-land, manual land, a
       baseCommit: wt1.baseCommit,
       landStatus: "unlanded",
       latestOutput: `Edited [index.ts](${localPathToFileUrl(editedInWt1)})`,
-      finalReport: `Edited [index.ts](${localPathToFileUrl(editedInWt1)})`,
+      finalReport: `Edited [index.ts](${localPathToFileUrl(editedInWt1)})\n\n![Manual](artifacts/preview.png)`,
       previewURL: localPathToFileUrl(editedInWt1),
     });
 
@@ -805,14 +934,14 @@ describe("ConductorController worktree path rewrite on auto-land, manual land, a
       id: "ee55ff66-2222",
       taskNumber: 2,
       title: "Manual cleanup",
-      status: "needs_review",
+      status: "done",
       worktreePath: wt2.worktreePath!,
       worktreeBranch: wt2.worktreeBranch!,
       baseBranch: wt2.baseBranch,
       baseCommit: wt2.baseCommit,
       landStatus: "unlanded",
       latestOutput: `Checked ${fileInWt2}`,
-      finalReport: `Checked ${fileInWt2}`,
+      finalReport: `${"検証結果。".repeat(150)}\n\nChecked ${fileInWt2}\n\n[Cleanup](${localPathToFileUrl(cleanupOnly)})`,
     });
 
     store.save({
@@ -865,30 +994,60 @@ describe("ConductorController worktree path rewrite on auto-land, manual land, a
 
     const expectedMonorepoFile = path.join(canonicalRepo, "packages", "app", "src", "index.ts");
 
-    // 1. Manual landTask on task1
+    const conflict = await controller.landTask(task1.id);
+    expect(conflict.action).toBe("conflict");
+    expect(fs.existsSync(wt1.worktreePath!)).toBe(true);
+    const savedAtConflict = readMarkdownArtifact(
+      store.load().tasks.find((t) => t.id === task1.id)!.finalReport!, "Manual",
+    );
+    expect(fs.readFileSync(savedAtConflict, "utf8")).toBe("worker screenshot");
+
+    // Resolve the code conflict in the fixture and retry with the ignored source gone.
+    git(wt1.worktreePath!, ["reset", "--hard", "main"]);
+    fs.writeFileSync(editedInWt1, "export const v = 3;\n", "utf8");
+    git(wt1.worktreePath!, ["commit", "-am", "Resolve code conflict"]);
+    expect(fs.readFileSync(original, "utf8")).toBe("newly tracked parent screenshot");
     const landRes = await controller.landTask(task1.id);
     expect(landRes.ok).toBe(true);
     expect(landRes.action).toBe("landed");
 
     const snapAfterLand = controller.getSnapshot();
     const t1After = snapAfterLand.tasks.find((t) => t.id === task1.id)!;
-    expect(t1After.finalReport).toBe(`Edited [index.ts](${localPathToFileUrl(expectedMonorepoFile)})`);
+    expect(t1After.finalReport).toContain(`Edited [index.ts](${localPathToFileUrl(expectedMonorepoFile)})`);
+    expect(readMarkdownArtifact(t1After.finalReport!, "Manual")).toBe(savedAtConflict);
     expect(t1After.finalReport).not.toContain("packages/app/packages/app");
     expect(t1After.previewURL).toBe(localPathToFileUrl(expectedMonorepoFile));
     expect(snapAfterLand.messages.find((m) => m.id === "evt-t1")?.text).toContain(
       localPathToFileUrl(expectedMonorepoFile),
     );
     // task2 not yet cleaned up -> untouched
-    expect(snapAfterLand.tasks.find((t) => t.id === task2.id)?.finalReport).toBe(`Checked ${fileInWt2}`);
+    expect(controller.getTaskDetail(task2.id)?.finalReport).toBe(task2.finalReport);
 
-    // 2. Manual cleanupTaskWorktree on task2
+    const blockedDestination = path.join(store.attachmentsDir, "landed-worktree");
+    fs.renameSync(blockedDestination, blockedDestination + "-backup");
+    fs.writeFileSync(blockedDestination, "occupied");
+    const failedCleanup = await controller.cleanupTaskWorktree(task2.id);
+    expect(failedCleanup.ok).toBe(false);
+    expect(fs.readFileSync(cleanupOnly, "utf8")).toBe("untracked report");
+    expect(controller.getTaskDetail(task2.id)?.finalReport).toBe(task2.finalReport);
+    fs.unlinkSync(blockedDestination);
+    fs.renameSync(blockedDestination + "-backup", blockedDestination);
+    const archiveWrite = vi.spyOn(store, "saveTaskArchiveSync").mockReturnValueOnce(false);
+    expect(await controller.cleanupTaskWorktree(task2.id)).toMatchObject({
+      ok: false, error: expect.stringContaining("アーカイブ"),
+    });
+    expect(archiveWrite).toHaveBeenCalled();
+    expect(fs.existsSync(cleanupOnly)).toBe(true);
     const cleanupRes = await controller.cleanupTaskWorktree(task2.id);
     expect(cleanupRes.ok).toBe(true);
 
     const snapAfterCleanup = controller.getSnapshot();
-    const t2After = snapAfterCleanup.tasks.find((t) => t.id === task2.id)!;
+    const archivedTask = store.load().tasks.find((t) => t.id === task2.id)!;
+    expect(archivedTask.finalReport).toBeUndefined();
+    const t2After = store.hydrateTaskWithArchive(archivedTask);
     expect(t2After.worktreePath).toBeNull();
-    expect(t2After.finalReport).toBe(`Checked ${expectedMonorepoFile}`);
+    expect(t2After.finalReport).toContain(`Checked ${expectedMonorepoFile}`);
+    expect(fs.readFileSync(readMarkdownArtifact(t2After.finalReport!, "Cleanup"), "utf8")).toBe("untracked report");
     expect(snapAfterCleanup.messages.find((m) => m.id === "evt-t2")?.text).toContain(
       expectedMonorepoFile,
     );

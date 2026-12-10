@@ -852,21 +852,27 @@ export class StateStore {
     return `${task.updatedAt}:${task.activities.length}:${task.progressMessages?.length ?? 0}:${task.latestOutput?.length ?? 0}:${typeof task.finalReport === "string" ? task.finalReport.length : 0}`;
   }
 
-  public saveTaskArchiveSync(task: AgentTask): void {
-    if (!task.id || !hasHeavyCompletedTaskDetails(task)) return;
+  public saveTaskArchiveSync(task: AgentTask): boolean {
+    if (!task.id || !hasHeavyCompletedTaskDetails(task)) return true;
     const versionKey = this.computeTaskArchiveVersionKey(task);
-    if (this.archivedTaskVersions.get(task.id) === versionKey) return;
+    if (this.archivedTaskVersions.get(task.id) === versionKey) return true;
     const archivePath = this.getTaskArchivePath(task.id);
     const existing = task.hasArchivedDetails ? this.loadTaskArchive(task.id) : null;
     const payload = this.buildTaskArchivePayload(task, existing);
+    const tmp = `${archivePath}.${process.pid}.${crypto.randomUUID().slice(0, 8)}.tmp`;
     try {
-      const tmp = `${archivePath}.${process.pid}.${crypto.randomUUID().slice(0, 8)}.tmp`;
       fs.writeFileSync(tmp, JSON.stringify(payload), { encoding: "utf8", mode: 0o600 });
       fs.renameSync(tmp, archivePath);
       this.archivedTaskVersions.set(task.id, versionKey);
       this.taskArchiveCache.delete(task.id);
+      return true;
     } catch {
-      // non-fatal best-effort archive
+      try {
+        fs.rmSync(tmp, { force: true });
+      } catch {
+        // 次回のアーカイブ保存は別の一時ファイルを使う。
+      }
+      return false;
     }
   }
 

@@ -183,9 +183,11 @@ import {
 } from "./git-worktree.js";
 import {
   resolveDeletedWorktreeFallback,
+  rewriteTaskReportPaths,
   rewriteWorktreePathsInText,
   rewriteWorktreePathsOnTask,
 } from "./worktree-path-rewrite.js";
+import { createWorktreeReportArtifactRewriter } from "./worktree-report-artifacts.js";
 import {
   LocalMCPServer,
   conductorMCPTools,
@@ -227,6 +229,7 @@ import {
 import {
   compactCompletedTaskForSnapshot,
   mergePersistedStates,
+  type SaveStateResult,
   type StateStore,
 } from "./state-store.js";
 import {
@@ -4917,12 +4920,21 @@ export class ConductorController {
     const previousWorktreePath = task.worktreePath ?? null;
     const targetRootPath = landEval.repoRoot ?? this.resolveWorktreeTargetRoot(task.projectPath);
 
-    removeTaskWorktree({
+    const removed = removeTaskWorktree({
       parentPath: landEval.repoRoot,
       worktreePath: task.worktreePath,
       worktreeBranch: task.worktreeBranch,
       deleteBranch: landEval.branchExists,
+      beforeRemove: () => this.preserveTaskReportArtifacts(task),
     });
+    if (!removed.ok) {
+      return {
+        updated: false,
+        alreadyLanded: false,
+        eval: landEval,
+        message: removed.error ?? "Worktree の削除に失敗しました。",
+      };
+    }
 
     const targetBranch = landEval.targetBranch ?? task.landedBranch ?? task.baseBranch ?? null;
     const commitHash = landEval.commitHash ?? task.landedCommit ?? null;
@@ -5034,22 +5046,22 @@ export class ConductorController {
   private rewriteSingleTaskEventMessage(
     msg: ChatMessage,
     taskId: string,
-    worktreePath: string,
-    targetRootPath: string,
+    rewriteText: (text: string) => string,
+    rewritePath: (text: string) => string,
   ): ChatMessage {
     if (msg.role !== "taskEvent" || msg.relatedTaskId !== taskId) {
       return msg;
     }
-    const nextText = rewriteWorktreePathsInText(msg.text, worktreePath, targetRootPath);
+    const nextText = rewriteText(msg.text);
     let attachmentsChanged = false;
     const nextAttachments = msg.attachments.map((att) => {
       const nextUrl =
         typeof att.url === "string"
-          ? rewriteWorktreePathsInText(att.url, worktreePath, targetRootPath)
+          ? rewritePath(att.url)
           : att.url;
       const nextImagePath =
         typeof att.imagePath === "string"
-          ? rewriteWorktreePathsInText(att.imagePath, worktreePath, targetRootPath)
+          ? rewritePath(att.imagePath)
           : att.imagePath;
       if (nextUrl === att.url && nextImagePath === att.imagePath) {
         return att;
@@ -5077,24 +5089,28 @@ export class ConductorController {
     targetRootPath: string | null | undefined,
   ): boolean {
     if (!worktreePath || !targetRootPath) return false;
+    return this.rewriteTaskEventReports(taskId, (text) =>
+      rewriteWorktreePathsInText(text, worktreePath, targetRootPath),
+    );
+  }
 
+  private rewriteTaskEventReports(
+    taskId: string,
+    rewriteText: (text: string) => string,
+    rewritePath: (text: string) => string = rewriteText,
+  ): boolean {
     let activeChanged = false;
     const nextActiveMessages = this.messages.map((msg) => {
-      const next = this.rewriteSingleTaskEventMessage(msg, taskId, worktreePath, targetRootPath);
+      const next = this.rewriteSingleTaskEventMessage(msg, taskId, rewriteText, rewritePath);
       if (next !== msg) activeChanged = true;
       return next;
     });
-    if (activeChanged) {
-      this.messages = nextActiveMessages;
-      this.syncActiveChatSession(false);
-    }
-
     let otherSessionChanged = false;
-    this.chatSessions = this.chatSessions.map((session) => {
+    const nextSessions = this.chatSessions.map((session) => {
       if (session.id === this.activeChatSessionId) return session;
       let sessionMutated = false;
       const nextMessages = session.messages.map((msg) => {
-        const next = this.rewriteSingleTaskEventMessage(msg, taskId, worktreePath, targetRootPath);
+        const next = this.rewriteSingleTaskEventMessage(msg, taskId, rewriteText, rewritePath);
         if (next !== msg) sessionMutated = true;
         return next;
       });
@@ -5108,11 +5124,72 @@ export class ConductorController {
       };
     });
 
+    if (otherSessionChanged) this.chatSessions = nextSessions;
+    if (activeChanged) {
+      this.messages = nextActiveMessages;
+      this.syncActiveChatSession(false);
+    }
     if (activeChanged || otherSessionChanged) {
       this.snapshotVersion += 1;
       return true;
     }
     return false;
+  }
+
+  private preserveTaskReportArtifacts(
+    task: AgentTask,
+    completion?: { excerpt: string },
+    retryAfterMerge = true,
+  ): void {
+    const worktreePath = task.worktreePath;
+    if (!worktreePath || !fs.existsSync(worktreePath)) return;
+    if (!fs.lstatSync(worktreePath).isDirectory()) {
+      throw new Error("Worktree が実ディレクトリではないため、添付を保存できませんでした。");
+    }
+    const repoRoot = this.resolveWorktreeTargetRoot(task.projectPath);
+    const rewriter = createWorktreeReportArtifactRewriter({
+      worktreePath,
+      projectRelativePath:
+        repoRoot && task.projectPath
+          ? path.relative(repoRoot, canonicalDirectory(task.projectPath) ?? task.projectPath)
+          : "",
+      taskId: task.id,
+      attachmentsDir: this.store.attachmentsDir,
+    });
+    const latestTask = this.tasks.find((entry) => entry.id === task.id) ?? task;
+    const taskWithAttachments = { ...this.store.hydrateTaskWithArchive(latestTask) };
+    const taskChanged = rewriteTaskReportPaths(taskWithAttachments, rewriter.markdown, rewriter.direct);
+    const excerpt = completion ? rewriter.markdown(completion.excerpt) : null;
+    if (taskChanged) {
+      taskWithAttachments.updatedAt = new Date().toISOString();
+      if (!this.store.saveTaskArchiveSync(taskWithAttachments)) {
+        throw new Error("アーカイブの添付リンクを記録できなかったため、Worktree の削除を中止しました。");
+      }
+    }
+    const previousTasks = this.tasks;
+    const previousMessages = this.messages;
+    const previousSessions = this.chatSessions;
+    const eventsChanged = this.rewriteTaskEventReports(task.id, rewriter.markdown, rewriter.direct);
+    if (taskChanged) {
+      this.tasks = this.tasks.map((entry) => entry.id === task.id ? taskWithAttachments : entry);
+    }
+    if (taskChanged || eventsChanged) {
+      const saved = this.persist();
+      if (!saved.ok) {
+        this.tasks = previousTasks;
+        this.messages = previousMessages;
+        this.chatSessions = previousSessions;
+        throw new Error("保存した添付リンクを記録できなかったため、Worktree の削除を中止しました。");
+      }
+      if (saved.mergedExternalChanges) {
+        const mergedTask = this.tasks.find((entry) => entry.id === task.id);
+        if (!retryAfterMerge || mergedTask?.worktreePath !== worktreePath) {
+          throw new Error("タスクの同時更新が続いているため、Worktree の削除を中止しました。");
+        }
+        this.preserveTaskReportArtifacts(task, completion, false);
+      }
+    }
+    if (completion && excerpt !== null) completion.excerpt = excerpt;
   }
 
   private tryRetryErroredTaskLandSync(
@@ -5182,6 +5259,7 @@ export class ConductorController {
       taskId: task.id,
       mode: effectiveMode,
       createPr: false,
+      preserveReportArtifacts: () => this.preserveTaskReportArtifacts(task),
     });
 
     const now = new Date().toISOString();
@@ -6138,6 +6216,7 @@ export class ConductorController {
       worktreePath: task.worktreePath,
       worktreeBranch: task.worktreeBranch,
       deleteBranch: task.landStatus !== "pushed" && task.landStatus !== "pr_created",
+      beforeRemove: () => this.preserveTaskReportArtifacts(task),
     });
     if (res.ok) {
       this.updateTask(taskId, (t) => {
@@ -6289,6 +6368,7 @@ export class ConductorController {
         taskId: task.id,
         mode: effectiveMode,
         createPr: options?.createPr ?? false,
+        preserveReportArtifacts: () => this.preserveTaskReportArtifacts(task),
       });
 
       const now = new Date().toISOString();
@@ -6874,6 +6954,7 @@ export class ConductorController {
     const initialTask = this.tasks.find((t) => t.id === taskId);
     if (!initialTask || !initialTask.projectPath) return;
 
+    const completion = { excerpt: options.completionExcerpt };
     const repoKey = this.resolveRepoLockKey(initialTask.projectPath);
     const lockedOutcome = await this.withRepoLandLock(repoKey, async () => {
       if (this.isShuttingDown) return null;
@@ -6914,6 +6995,7 @@ export class ConductorController {
         taskId: task.id,
         mode: effectiveMode,
         createPr: false,
+        preserveReportArtifacts: () => this.preserveTaskReportArtifacts(task, completion),
       });
 
       if (task.projectPath) {
@@ -7013,7 +7095,7 @@ export class ConductorController {
               ? t(locale, "taskEvent.autoLandResolved", { target: targetLabel })
               : t(locale, "taskEvent.autoLandSuccess", { target: targetLabel });
         const rewrittenExcerpt = rewriteWorktreePathsInText(
-          options.completionExcerpt,
+          completion.excerpt,
           previousWorktreePath,
           targetRootPath,
         );
@@ -7093,7 +7175,7 @@ export class ConductorController {
     });
 
     if (updatedTask) {
-      const body = `${t(locale, "taskEvent.autoLandFailed", { message: result.message })}\n${options.completionExcerpt || t(locale, "taskEvent.noOutput")}`;
+      const body = `${t(locale, "taskEvent.autoLandFailed", { message: result.message })}\n${completion.excerpt || t(locale, "taskEvent.noOutput")}`;
       this.appendTaskEventMessage(
         updatedTask,
         t(locale, "taskEvent.completedReviewUnlanded"),
@@ -11326,7 +11408,7 @@ export class ConductorController {
     }
   }
 
-  private persist(): void {
+  private persist(): SaveStateResult {
     if (this.persistTimer) {
       clearTimeout(this.persistTimer);
       this.persistTimer = null;
@@ -11339,6 +11421,7 @@ export class ConductorController {
       this.applyMergedExternalState(result.state);
       this.scheduleBroadcast();
     }
+    return result;
   }
 
   private scheduleDeltaBroadcast(kind: "message" | "task", id: string): void {
