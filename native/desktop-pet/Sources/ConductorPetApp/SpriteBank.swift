@@ -207,7 +207,8 @@ public final class SpriteBank {
         state: PetAnimationState,
         frameIndex: Int,
         facingRight: Bool,
-        horizontalFraction: CGFloat
+        horizontalFraction: CGFloat,
+        jumpHeight: CGFloat = 0
     ) -> NSImage? {
         guard let spriteCG = frame(for: state, index: frameIndex) else {
             return menuBarImage
@@ -243,7 +244,7 @@ public final class SpriteBank {
         let maxTravel = CGFloat(pxW - 48)
         let drawX = round(clampedFrac * maxTravel)
         // Sprite is 48x48 with feet at y=44 from top (4px from bottom); shift -2px so she stands right on y=2
-        let spriteRect = CGRect(x: drawX, y: -2, width: 48, height: 48)
+        let spriteRect = CGRect(x: drawX, y: -2 + jumpHeight, width: 48, height: 48)
 
         ctx.saveGState()
         let shouldMirror = facingRight && (

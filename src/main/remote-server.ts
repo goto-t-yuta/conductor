@@ -53,6 +53,7 @@ import { RemoteWebSocketConnection, writeHttpUpgradeError } from "./remote-webso
 import {
   buildConductorConnectUri,
   buildConductorLinkUri,
+  normalizeClientMessageId,
   parseConductorConnectUri,
 } from "../shared/remote-access.js";
 import {
@@ -127,6 +128,7 @@ export const DEFAULT_REMOTE_ACCESS_PORT = 4789;
 const MAX_JSON_BODY_BYTES = 25 * 1024 * 1024; // 25 MiB (supports multi-image base64 uploads)
 const MAX_REMOTE_IMAGE_BYTES = 10 * 1024 * 1024; // 10 MiB decoded per image
 const MAX_REMOTE_ATTACHMENTS = 10;
+const MAX_COMPLETED_CLIENT_MESSAGE_IDS = 1_000;
 const SSE_HEARTBEAT_INTERVAL_MS = 15_000;
 const DEFAULT_SSE_THROTTLE_MS = 200;
 const SSE_MAX_BACKPRESSURE_BYTES = 512 * 1024; // 512 KiB
@@ -151,6 +153,7 @@ const VALID_TASK_STATUSES: ReadonlySet<AgentTaskStatus> = new Set([
 export interface RemoteBridgeController {
   getSnapshot(): AppSnapshot;
   syncExternalState?(): boolean;
+  findMessageByClientId?(clientMessageId: string): { chatSessionId: string; userMessageId: string } | null;
   sendMessage(payload: SendMessagePayload): Promise<void>;
   stopMessage(messageId: string): Promise<void>;
   stopAllResponders(): Promise<void>;
@@ -537,6 +540,9 @@ export function buildRemoteSnapshot(snapshot: AppSnapshot): Record<string, unkno
 
   const messages = (snapshot.messages ?? []).map((m) => ({
     id: m.id,
+    ...(m.clientMessageId
+      ? { clientMessageId: m.clientMessageId, client_message_id: m.clientMessageId }
+      : {}),
     role: m.role,
     ...(m.provider ? { provider: m.provider } : {}),
     text: m.text,
@@ -667,6 +673,20 @@ interface TerminalWsClientState {
   cleanup: () => void;
 }
 
+interface CompletedRemoteChatSend {
+  userMessageId?: string;
+  chatSessionId?: string;
+  completedAt: number;
+}
+
+interface RemoteChatSendOutcome {
+  ok: boolean;
+  status: number;
+  userMessageId?: string;
+  chatSessionId?: string;
+  errorBody?: Record<string, unknown>;
+}
+
 /**
  * Tailscale-ready HTTP + SSE + WebSocket Remote Bridge server for Conductor.
  * Exposes authenticated JSON/SSE endpoints wired directly to ConductorController,
@@ -691,6 +711,8 @@ export class RemoteBridgeServer {
   private readonly sseClients = new Set<SseClientState>();
   private readonly terminalWsClients = new Set<TerminalWsClientState>();
   private readonly proxyWsCleanups = new Set<() => void>();
+  private readonly inFlightChatSends = new Map<string, Promise<RemoteChatSendOutcome>>();
+  private readonly completedChatSends = new Map<string, CompletedRemoteChatSend>();
   private heartbeatTimer: NodeJS.Timeout | null = null;
   private sseThrottleTimer: NodeJS.Timeout | null = null;
   private pendingSnapshot: AppSnapshot | null = null;
@@ -1123,6 +1145,51 @@ export class RemoteBridgeServer {
       }
       this.onClientsChanged?.(this.sseClients.size);
     }
+  }
+
+  private recordCompletedChatSend(clientMessageId: string, record: CompletedRemoteChatSend): void {
+    this.completedChatSends.delete(clientMessageId);
+    this.completedChatSends.set(clientMessageId, record);
+    while (this.completedChatSends.size > MAX_COMPLETED_CLIENT_MESSAGE_IDS) {
+      const oldestKey = this.completedChatSends.keys().next().value;
+      if (oldestKey === undefined) break;
+      this.completedChatSends.delete(oldestKey);
+    }
+  }
+
+  private findExistingRemoteClientMessage(
+    clientMessageId: string,
+  ): CompletedRemoteChatSend | null {
+    const cached = this.completedChatSends.get(clientMessageId);
+    if (cached) {
+      this.completedChatSends.delete(clientMessageId);
+      this.completedChatSends.set(clientMessageId, cached);
+      return cached;
+    }
+    const fromController = this.controller.findMessageByClientId?.(clientMessageId);
+    if (fromController) {
+      const record: CompletedRemoteChatSend = {
+        userMessageId: fromController.userMessageId,
+        chatSessionId: fromController.chatSessionId,
+        completedAt: Date.now(),
+      };
+      this.recordCompletedChatSend(clientMessageId, record);
+      return record;
+    }
+    const snap = this.controller.getSnapshot();
+    const fromSnap = (snap.messages ?? []).find(
+      (m) => m.role === "user" && m.clientMessageId === clientMessageId,
+    );
+    if (fromSnap) {
+      const record: CompletedRemoteChatSend = {
+        userMessageId: fromSnap.id,
+        chatSessionId: snap.activeChatSessionId,
+        completedAt: Date.now(),
+      };
+      this.recordCompletedChatSend(clientMessageId, record);
+      return record;
+    }
+    return null;
   }
 
   private applyCorsHeaders(res: http.ServerResponse): void {
@@ -1608,71 +1675,188 @@ export class RemoteBridgeServer {
         this.sendJson(res, parsed.status, { ok: false, error: parsed.error }, req);
         return;
       }
-      const text = typeof parsed.data.text === "string" ? parsed.data.text : "";
-      const sanitizedAttachments = sanitizeAttachments(
-        parsed.data.attachments,
-        this.controller.saveRemoteImageAttachment
-          ? (args) => this.controller.saveRemoteImageAttachment!(args)
-          : undefined,
+      const clientMessageId = normalizeClientMessageId(
+        parsed.data.client_message_id ?? parsed.data.clientMessageId,
       );
-      if (!sanitizedAttachments.ok) {
-        this.sendJson(
-          res,
-          sanitizedAttachments.status,
-          { ok: false, error: sanitizedAttachments.error },
-          req,
-        );
-        return;
-      }
-      const attachments = sanitizedAttachments.attachments;
-      const explicitMentions = sanitizeMentions(
-        parsed.data.explicitMentions ?? parsed.data.mentions,
-      );
-      if (!text.trim() && attachments.length === 0) {
-        this.sendJson(res, 400, { ok: false, error: "text or attachments is required" }, req);
-        return;
-      }
 
-      const requestedSessionId =
-        typeof parsed.data.chatSessionId === "string"
-          ? parsed.data.chatSessionId.trim()
-          : typeof parsed.data.sessionId === "string"
-            ? parsed.data.sessionId.trim()
-            : "";
-      if (requestedSessionId) {
-        const currentSnap = this.controller.getSnapshot();
-        const serverActiveId = currentSnap.activeChatSessionId?.trim() ?? "";
-        if (serverActiveId && requestedSessionId !== serverActiveId) {
-          const existsOnServer = (currentSnap.chatSessions ?? []).some(
-            (s) => s.id === requestedSessionId,
-          );
+      if (clientMessageId) {
+        const existing = this.findExistingRemoteClientMessage(clientMessageId);
+        if (existing) {
           this.sendJson(
             res,
-            409,
+            200,
             {
-              ok: false,
-              reason: existsOnServer ? "session_mismatch" : "session_not_found",
-              error: existsOnServer
-                ? "アクティブなチャットセッションが切り替わっています。最新セッションに同期してから再送信してください。"
-                : "指定されたチャットセッションは存在しません。最新のセッション一覧に同期しました。",
-              activeChatSessionId: serverActiveId,
-              snapshot: buildRemoteSnapshot(currentSnap),
+              ok: true,
+              deduplicated: true,
+              client_message_id: clientMessageId,
+              clientMessageId,
+              ...(existing.userMessageId ? { userMessageId: existing.userMessageId } : {}),
+              snapshot: buildRemoteSnapshot(this.controller.getSnapshot()),
             },
             req,
           );
           return;
         }
+        const inFlight = this.inFlightChatSends.get(clientMessageId);
+        if (inFlight) {
+          const outcome = await inFlight;
+          if (outcome.ok) {
+            this.sendJson(
+              res,
+              200,
+              {
+                ok: true,
+                deduplicated: true,
+                client_message_id: clientMessageId,
+                clientMessageId,
+                ...(outcome.userMessageId ? { userMessageId: outcome.userMessageId } : {}),
+                snapshot: buildRemoteSnapshot(this.controller.getSnapshot()),
+              },
+              req,
+            );
+          } else {
+            this.sendJson(
+              res,
+              outcome.status,
+              outcome.errorBody ?? { ok: false, error: "Failed to send message" },
+              req,
+            );
+          }
+          return;
+        }
       }
 
-      await this.controller.sendMessage({
-        text,
-        attachments,
-        ...(explicitMentions && explicitMentions.length > 0 ? { mentions: explicitMentions } : {}),
-      });
+      const executeSend = async (): Promise<RemoteChatSendOutcome> => {
+        try {
+          const text = typeof parsed.data.text === "string" ? parsed.data.text : "";
+          const rawAttachments = parsed.data.attachments;
+          const requestedSessionId =
+            typeof parsed.data.chatSessionId === "string"
+              ? parsed.data.chatSessionId.trim()
+              : typeof parsed.data.sessionId === "string"
+                ? parsed.data.sessionId.trim()
+                : "";
+
+          const sanitizedAttachments = sanitizeAttachments(
+            rawAttachments,
+            this.controller.saveRemoteImageAttachment
+              ? (args) => this.controller.saveRemoteImageAttachment!(args)
+              : undefined,
+          );
+          if (!sanitizedAttachments.ok) {
+            return {
+              ok: false,
+              status: sanitizedAttachments.status,
+              errorBody: { ok: false, error: sanitizedAttachments.error },
+            };
+          }
+          const attachments = sanitizedAttachments.attachments;
+          const explicitMentions = sanitizeMentions(
+            parsed.data.explicitMentions ?? parsed.data.mentions,
+          );
+          if (!text.trim() && attachments.length === 0) {
+            return {
+              ok: false,
+              status: 400,
+              errorBody: { ok: false, error: "text or attachments is required" },
+            };
+          }
+
+          if (requestedSessionId) {
+            const currentSnap = this.controller.getSnapshot();
+            const serverActiveId = currentSnap.activeChatSessionId?.trim() ?? "";
+            if (serverActiveId && requestedSessionId !== serverActiveId) {
+              const existsOnServer = (currentSnap.chatSessions ?? []).some(
+                (s) => s.id === requestedSessionId,
+              );
+              return {
+                ok: false,
+                status: 409,
+                errorBody: {
+                  ok: false,
+                  reason: existsOnServer ? "session_mismatch" : "session_not_found",
+                  error: existsOnServer
+                    ? "アクティブなチャットセッションが切り替わっています。最新セッションに同期してから再送信してください。"
+                    : "指定されたチャットセッションは存在しません。最新のセッション一覧に同期しました。",
+                  activeChatSessionId: serverActiveId,
+                  snapshot: buildRemoteSnapshot(currentSnap),
+                },
+              };
+            }
+          }
+
+          await this.controller.sendMessage({
+            text,
+            attachments,
+            ...(explicitMentions && explicitMentions.length > 0 ? { mentions: explicitMentions } : {}),
+            ...(clientMessageId ? { clientMessageId } : {}),
+          });
+
+          const afterSnap = this.controller.getSnapshot();
+          const userMessageId = clientMessageId
+            ? (this.controller.findMessageByClientId?.(clientMessageId)?.userMessageId ??
+              afterSnap.messages.find(
+                (m) => m.role === "user" && m.clientMessageId === clientMessageId,
+              )?.id)
+            : undefined;
+          if (clientMessageId) {
+            this.recordCompletedChatSend(clientMessageId, {
+              userMessageId,
+              chatSessionId: afterSnap.activeChatSessionId,
+              completedAt: Date.now(),
+            });
+          }
+          return {
+            ok: true,
+            status: 200,
+            userMessageId,
+            chatSessionId: afterSnap.activeChatSessionId,
+          };
+        } catch (err) {
+          const message = err instanceof Error ? err.message : String(err);
+          return {
+            ok: false,
+            status: 500,
+            errorBody: { ok: false, error: message },
+          };
+        }
+      };
+
+      let outcome: RemoteChatSendOutcome;
+      if (clientMessageId) {
+        const inFlightPromise = executeSend();
+        this.inFlightChatSends.set(clientMessageId, inFlightPromise);
+        try {
+          outcome = await inFlightPromise;
+        } finally {
+          if (this.inFlightChatSends.get(clientMessageId) === inFlightPromise) {
+            this.inFlightChatSends.delete(clientMessageId);
+          }
+        }
+      } else {
+        outcome = await executeSend();
+      }
+
+      if (!outcome.ok) {
+        this.sendJson(
+          res,
+          outcome.status,
+          outcome.errorBody ?? { ok: false, error: "Failed to send message" },
+          req,
+        );
+        return;
+      }
+
       this.sendJson(
         res,
         200,
-        { ok: true, snapshot: buildRemoteSnapshot(this.controller.getSnapshot()) },
+        {
+          ok: true,
+          deduplicated: false,
+          ...(clientMessageId ? { client_message_id: clientMessageId, clientMessageId } : {}),
+          ...(outcome.userMessageId ? { userMessageId: outcome.userMessageId } : {}),
+          snapshot: buildRemoteSnapshot(this.controller.getSnapshot()),
+        },
         req,
       );
       return;

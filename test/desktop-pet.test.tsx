@@ -281,10 +281,23 @@ describe("ConductorController MCP tools & SettingsModal UI for Desktop Pet", () 
     const mcpUrl = await server.start();
     activeServers.push(server);
 
-    expect(getFriendlyToolLabel("customize_desktop_pet", "ja")).toBe(
-      "デスクトップペットを模様替え・着せ替え",
-    );
+    expect(getFriendlyToolLabel("get_desktop_pet_status", "ja")).toBe("ペットの状態を確認");
+    expect(getFriendlyToolLabel("control_desktop_pet", "ja")).toBe("ペットを操作");
+    expect(getFriendlyToolLabel("customize_desktop_pet", "ja")).toBe("ペットを模様替え・着せ替え");
     expect(getFriendlyToolLabel("customize_desktop_pet", "en")).toBe("Customize Desktop Pet");
+
+    const discovery = await fetch(mcpUrl, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${server.bearerToken}` },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+    });
+    expect(discovery.status).toBe(200);
+    expect((await discovery.json()).result.tools).toContainEqual(expect.objectContaining({
+      name: "customize_desktop_pet",
+      inputSchema: expect.objectContaining({
+        properties: expect.objectContaining({ motion_prompt: expect.objectContaining({ type: "string" }) }),
+      }),
+    }));
 
     // 1. Read initial status
     const statusRes = await callMcpTool(mcpUrl, server.bearerToken, "get_desktop_pet_status");
@@ -292,11 +305,13 @@ describe("ConductorController MCP tools & SettingsModal UI for Desktop Pet", () 
     const initialPet = statusRes.payload.desktop_pet as Record<string, unknown>;
     expect(initialPet.supported).toBe(true);
 
-    // 2. Customize room + character + custom sprite in one atomic hot-reload call
+    // 2. 動き、部屋、外見、台詞、スプライトを同時に変更する。
     const customRes = await callMcpTool(mcpUrl, server.bearerToken, "customize_desktop_pet", {
+      motion_prompt: "ゆっくり歩いて、待機中にたまにジャンプ、作業中はじっとして",
       room_prompt: "夜のサイバーパンクな書斎、デュアルモニターと猫を追加",
       character: {
         name: "Neon-chan",
+        custom_dialogues: { greeting: "Hello!" },
         hair_style: "short_bob",
         hair_color: "#B89AF8",
         outfit_style: "maid",
@@ -305,6 +320,14 @@ describe("ConductorController MCP tools & SettingsModal UI for Desktop Pet", () 
       install_sprites: [{ target_name: "idle_0", source_path: spriteSrc }],
     });
     expect(customRes.isError).toBe(false);
+    const expectedMotion = {
+      walkSpeed: "slow", walkEnabled: true, idleMotion: "occasional_jump", workingMotion: "still",
+    };
+    expect(customRes.payload.motion_interpretation).toEqual({ patch: expectedMotion, unsupported: [] });
+    expect(customRes.payload.desktop_pet).toMatchObject({
+      preferences: expectedMotion,
+      characterConfig: { customDialogues: { greeting: "Hello!" } },
+    });
     const updatedPet = customRes.payload.desktop_pet as {
       roomConfig: { theme: string; timeOfDay: string; furniture: { hasCat: boolean } };
       characterConfig: {
@@ -342,7 +365,41 @@ describe("ConductorController MCP tools & SettingsModal UI for Desktop Pet", () 
     expect(petSettings.display_mode).toBe("floating");
     expect(petSettings.scale).toBe(4);
     expect(petSettings.walk_enabled).toBe(false);
+    expect(petSettings.walk_speed).toBe("slow");
+    expect(petSettings.idle_motion).toBe("occasional_jump");
+    expect(petSettings.working_motion).toBe("still");
     expect(petSettings.stop_on_quit).toBe(false);
+
+    const petDir = path.join(dataDir, "desktop-pet");
+    const savedConfigs = () =>
+      ["preferences.json", "room_config.json", "character_config.json"].map((file) => {
+        const configPath = path.join(petDir, file);
+        return {
+          content: fs.readFileSync(configPath, "utf8"),
+          mtime: fs.statSync(configPath, { bigint: true }).mtimeNs,
+        };
+      });
+    const before = savedConfigs();
+    for (const [motionPrompt, patch] of [
+      ["teleport", {}],
+      ["walk slowly, teleport", { walkSpeed: "slow", walkEnabled: true }],
+    ] as const) {
+      const rejected = await callMcpTool(mcpUrl, server.bearerToken, "customize_desktop_pet", {
+        motion_prompt: motionPrompt, reset_room: true, reset_character: true, clear_custom_sprites: true,
+      });
+      expect(rejected.isError).toBe(true);
+      expect(rejected.payload.motion_interpretation).toEqual({ patch, unsupported: ["teleport"] });
+      expect(savedConfigs()).toEqual(before);
+      expect(fs.existsSync(path.join(petDir, "custom_sprites", "idle_0.png"))).toBe(true);
+    }
+    const walk = await callMcpTool(mcpUrl, server.bearerToken, "customize_desktop_pet", {
+      motion_prompt: "walk slowly",
+    });
+    expect(walk.isError).toBe(false);
+    expect(walk.payload.motion_interpretation).toEqual({
+      patch: { walkSpeed: "slow", walkEnabled: true }, unsupported: [],
+    });
+    expect(walk.payload.desktop_pet).toMatchObject({ preferences: expectedMotion });
 
     // 4. Send speech bubble command via control_desktop_pet
     const sayRes = await callMcpTool(mcpUrl, server.bearerToken, "control_desktop_pet", {
@@ -371,7 +428,8 @@ describe("ConductorController MCP tools & SettingsModal UI for Desktop Pet", () 
         onSetProjectIntegrationMode={vi.fn()}
       />,
     );
-    expect(jaHtml).toContain("デスクトップペット");
+    expect(jaHtml).toContain(">ペット</h2>");
+    expect(jaHtml).not.toContain("デスクトップペット");
     expect(jaHtml).toContain("お部屋の模様替え");
     expect(jaHtml).toContain("キャラクター着せ替え");
 

@@ -20,6 +20,7 @@ import {
 } from "../src/renderer/lib/right-pane-tabs.js";
 import { reconcileAppSnapshot } from "../src/renderer/lib/snapshot-reconcile.js";
 import { ConductorController } from "../src/main/conductor-controller.js";
+import { DesktopPetManager } from "../src/main/desktop-pet-manager.js";
 import type { BrowserManager } from "../src/main/browser-manager.js";
 import { StateStore } from "../src/main/state-store.js";
 
@@ -221,6 +222,19 @@ describe("browser-bounds normalization and deduplication", () => {
 });
 
 describe("reconcileAppSnapshot structural sharing", () => {
+  it("updates the studio when only pet motion changes and reuses an unchanged pet snapshot", () => {
+    const manager = new DesktopPetManager({
+      conductorDataDir: os.tmpdir(), platform: "linux", watchWorkspace: false,
+    });
+    const prev = makeSnapshot({ desktopPet: manager.getState() });
+    const incoming = structuredClone(prev);
+    expect(reconcileAppSnapshot(prev, incoming)).toBe(prev);
+    incoming.desktopPet!.preferences.workingMotion = "still";
+    const result = reconcileAppSnapshot(prev, incoming);
+    expect(result.desktopPet?.preferences.workingMotion).toBe("still");
+    expect(result.tasks).toBe(prev.tasks);
+  });
+
   it("returns the exact previous snapshot reference when an IPC-cloned snapshot is identical", () => {
     const prev = makeSnapshot();
     const cloned = structuredClone(prev);

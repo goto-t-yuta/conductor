@@ -120,6 +120,41 @@ describe("Local file:// link classification (markdown-utils)", () => {
 });
 
 describe("MarkdownView link click handling (handleMarkdownLinkClick & rendering)", () => {
+  it.each([
+    ["/Users/dev/Downloads/trades_bronze.csv", undefined, "/Users/dev/Downloads/trades_bronze.csv"],
+    ["file:///Users/dev/Downloads/trades%20bronze.CSV#top", undefined, "/Users/dev/Downloads/trades bronze.CSV"],
+    ["~/Downloads/trades_bronze.csv", undefined, "~/Downloads/trades_bronze.csv"],
+    ["./data/trades_bronze.csv", "/Users/dev/task/report.md", "/Users/dev/task/data/trades_bronze.csv"],
+  ])("opens the local CSV at %s in the right-pane file viewer", (href, baseFilePath, filePath) => {
+    const preventDefault = vi.fn();
+    const onOpenUrl = vi.fn();
+    const onOpenCodeFile = vi.fn();
+
+    handleMarkdownLinkClick({ preventDefault }, { href, baseFilePath, onOpenUrl, onOpenCodeFile });
+
+    expect(preventDefault).toHaveBeenCalledOnce();
+    expect(onOpenCodeFile).toHaveBeenCalledExactlyOnceWith(filePath);
+    expect(onOpenUrl).not.toHaveBeenCalled();
+  });
+
+  it("keeps web CSV links and non-CSV local files on their existing routes", () => {
+    const onOpenUrl = vi.fn();
+    const onOpenCodeFile = vi.fn();
+    const handlers = { onOpenUrl, onOpenCodeFile };
+
+    handleMarkdownLinkClick({ preventDefault: vi.fn() }, { href: "https://example.com/report.csv", ...handlers });
+    handleMarkdownLinkClick({ preventDefault: vi.fn() }, { href: "file:///Users/dev/README.txt", ...handlers });
+    handleMarkdownLinkClick({ preventDefault: vi.fn() }, { href: "./data.csv", ...handlers });
+    handleMarkdownLinkClick({ preventDefault: vi.fn() }, {
+      href: "//example.com/report.csv",
+      baseFilePath: "/Users/dev/task/report.md",
+      ...handlers,
+    });
+
+    expect(onOpenUrl).toHaveBeenCalledExactlyOnceWith("https://example.com/report.csv");
+    expect(onOpenCodeFile).not.toHaveBeenCalled();
+  });
+
   it("prevents default navigation and routes file:// .html/.htm links to onOpenUrl (right-pane In-App Browser)", () => {
     const preventDefault = vi.fn();
     const onOpenUrl = vi.fn();

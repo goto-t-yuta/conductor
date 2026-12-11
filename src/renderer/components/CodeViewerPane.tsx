@@ -1,4 +1,5 @@
 import React, { useMemo, useState } from "react";
+import { csvParseRows } from "d3-dsv";
 import {
   AlertTriangle,
   Check,
@@ -9,11 +10,14 @@ import {
   Loader2,
   MessageSquarePlus,
   RotateCw,
+  Table2,
   WrapText,
 } from "lucide-react";
+import { extractFileExtension } from "../../shared/file-tree.js";
 import { formatByteSize } from "../lib/markdown-utils.js";
 import type { CodeViewerTab } from "../lib/right-pane-tabs.js";
 import { t, type UiLocale } from "../../shared/i18n.js";
+import { CsvTable } from "./CsvTable.js";
 
 export type { CodeViewerTab };
 
@@ -36,10 +40,14 @@ export const CodeViewerPane: React.FC<CodeViewerPaneProps> = React.memo(({
   const [copiedPath, setCopiedPath] = useState(false);
   const [copiedContent, setCopiedContent] = useState(false);
 
-  const lines = useMemo(() => {
-    if (!activeTab?.document) return [];
-    return activeTab.document.content.split(/\r?\n/);
-  }, [activeTab?.document]);
+  const filePath = activeTab?.document?.filePath ?? activeTab?.filePath ?? "";
+  const isCsv = extractFileExtension(filePath) === ".csv";
+  const content = activeTab?.document?.content;
+  const csvRows = useMemo(
+    () => isCsv && content !== undefined ? csvParseRows(content.replace(/^\uFEFF/, "")) : null,
+    [isCsv, content],
+  );
+  const lines = useMemo(() => !isCsv && content !== undefined ? content.split(/\r?\n/) : [], [isCsv, content]);
 
   const formattedUpdatedTime = activeTab?.document
     ? new Date(activeTab.document.mtimeMs).toLocaleTimeString([], {
@@ -50,6 +58,7 @@ export const CodeViewerPane: React.FC<CodeViewerPaneProps> = React.memo(({
     : null;
 
   const lineNumberWidth = Math.max(3, String(lines.length).length);
+  const FileIcon = isCsv ? Table2 : FileCode2;
 
   return (
     <div data-testid="code-viewer-pane" className="@container flex-1 flex flex-col min-h-0 min-w-0">
@@ -57,10 +66,10 @@ export const CodeViewerPane: React.FC<CodeViewerPaneProps> = React.memo(({
       {activeTab && (
         <div className="flex items-center justify-between gap-2 px-2.5 py-1.5 bg-zinc-100/70 dark:bg-[#171b24] border-b border-zinc-200/70 dark:border-zinc-800/80 text-[11px] text-zinc-500 dark:text-zinc-400 shrink-0 min-w-0">
           <div className="flex items-center gap-1.5 min-w-0">
-            <FileCode2 className="w-3.5 h-3.5 text-sky-500 shrink-0" />
+            <FileIcon className="w-3.5 h-3.5 text-sky-500 shrink-0" />
             <span
               className="font-semibold text-zinc-800 dark:text-zinc-100 truncate"
-              title={activeTab.filePath}
+              title={filePath}
             >
               {activeTab.fileName}
             </span>
@@ -72,11 +81,11 @@ export const CodeViewerPane: React.FC<CodeViewerPaneProps> = React.memo(({
             <button
               type="button"
               onClick={() => {
-                void navigator.clipboard?.writeText(activeTab.filePath);
+                void navigator.clipboard?.writeText(filePath);
                 setCopiedPath(true);
                 setTimeout(() => setCopiedPath(false), 1500);
               }}
-              title={t(locale, "common.copyPathWith", { path: activeTab.filePath })}
+              title={t(locale, "common.copyPathWith", { path: filePath })}
               aria-label={t(locale, "common.copyPath")}
               className="inline-flex items-center gap-0.5 px-1 py-0.5 rounded hover:bg-zinc-200/80 dark:hover:bg-zinc-800 transition-colors cursor-pointer shrink-0"
             >
@@ -88,7 +97,7 @@ export const CodeViewerPane: React.FC<CodeViewerPaneProps> = React.memo(({
             </button>
             <button
               type="button"
-              onClick={() => onRevealInFinder(activeTab.filePath)}
+              onClick={() => onRevealInFinder(filePath)}
               title={t(locale, "common.revealInFinder")}
               className="text-[10.5px] hover:text-indigo-500 hover:underline cursor-pointer shrink-0 whitespace-nowrap"
             >
@@ -99,7 +108,9 @@ export const CodeViewerPane: React.FC<CodeViewerPaneProps> = React.memo(({
           <div className="flex items-center gap-1.5 shrink-0">
             {activeTab.document && (
               <span className="hidden @[480px]:inline font-mono text-[10.5px] text-zinc-400 whitespace-nowrap">
-                {t(locale, "markdown.linesCount", { count: lines.length })} ·{" "}
+                {csvRows
+                  ? t(locale, "csv.rowsCount", { count: Math.max(0, csvRows.length - 1) })
+                  : t(locale, "markdown.linesCount", { count: lines.length })} ·{" "}
                 {formatByteSize(activeTab.document.sizeBytes)}
               </span>
             )}
@@ -128,20 +139,22 @@ export const CodeViewerPane: React.FC<CodeViewerPaneProps> = React.memo(({
                 )}
               </button>
             )}
-            <button
-              type="button"
-              onClick={() => setWrapLines((v) => !v)}
-              title={wrapLines ? t(locale, "code.wrapOn") : t(locale, "code.wrapOff")}
-              aria-label={t(locale, "code.wrapAria")}
-              aria-pressed={wrapLines}
-              className={`p-1 rounded-md transition-colors cursor-pointer ${
-                wrapLines
-                  ? "bg-indigo-500/15 text-indigo-600 dark:text-indigo-400"
-                  : "text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-100 hover:bg-zinc-200/60 dark:hover:bg-zinc-800"
-              }`}
-            >
-              <WrapText className="w-3.5 h-3.5" />
-            </button>
+            {!isCsv && (
+              <button
+                type="button"
+                onClick={() => setWrapLines((v) => !v)}
+                title={wrapLines ? t(locale, "code.wrapOn") : t(locale, "code.wrapOff")}
+                aria-label={t(locale, "code.wrapAria")}
+                aria-pressed={wrapLines}
+                className={`p-1 rounded-md transition-colors cursor-pointer ${
+                  wrapLines
+                    ? "bg-indigo-500/15 text-indigo-600 dark:text-indigo-400"
+                    : "text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-100 hover:bg-zinc-200/60 dark:hover:bg-zinc-800"
+                }`}
+              >
+                <WrapText className="w-3.5 h-3.5" />
+              </button>
+            )}
             <button
               type="button"
               onClick={onRefreshActive}
@@ -154,7 +167,7 @@ export const CodeViewerPane: React.FC<CodeViewerPaneProps> = React.memo(({
             {onAttachFileToChat && (
               <button
                 type="button"
-                onClick={() => onAttachFileToChat(activeTab.filePath, activeTab.fileName)}
+                onClick={() => onAttachFileToChat(filePath, activeTab.fileName)}
                 title={t(locale, "markdown.attachFileTitle")}
                 aria-label={t(locale, "markdown.attachFileTitle")}
                 className="p-1 rounded-md text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-100 hover:bg-zinc-200/60 dark:hover:bg-zinc-800 transition-colors cursor-pointer"
@@ -169,15 +182,15 @@ export const CodeViewerPane: React.FC<CodeViewerPaneProps> = React.memo(({
       {/* File Path Sub-bar */}
       {activeTab && (
         <div
-          title={activeTab.filePath}
+          title={filePath}
           className="px-3 py-1 text-[10.5px] font-mono text-zinc-400 bg-zinc-50/80 dark:bg-[#12151c] border-b border-zinc-200/60 dark:border-zinc-800/70 truncate shrink-0"
         >
-          {activeTab.filePath}
+          {filePath}
         </div>
       )}
 
       {/* Main Content Area */}
-      <div className="flex-1 min-h-0 overflow-auto bg-white dark:bg-[#0f1115]">
+      <div className={`flex-1 min-h-0 bg-white dark:bg-[#0f1115] ${csvRows ? "flex flex-col overflow-hidden" : "overflow-auto"}`}>
         {!activeTab ? (
           <div className="h-full flex items-center justify-center p-6 text-[12px] text-zinc-400">
             {t(locale, "code.empty")}
@@ -204,13 +217,13 @@ export const CodeViewerPane: React.FC<CodeViewerPaneProps> = React.memo(({
                 {activeTab.error}
               </div>
               <div className="text-[10.5px] font-mono text-zinc-400 break-all pt-1">
-                {activeTab.filePath}
+                {filePath}
               </div>
             </div>
             <div className="flex items-center gap-2">
               <button
                 type="button"
-                onClick={() => onRevealInFinder(activeTab.filePath)}
+                onClick={() => onRevealInFinder(filePath)}
                 className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-[12px] font-medium bg-zinc-100 dark:bg-zinc-800 hover:bg-zinc-200 dark:hover:bg-zinc-700 text-zinc-800 dark:text-zinc-200 transition-colors cursor-pointer"
               >
                 <FolderOpen className="w-3.5 h-3.5" />
@@ -227,35 +240,39 @@ export const CodeViewerPane: React.FC<CodeViewerPaneProps> = React.memo(({
             </div>
           </div>
         ) : activeTab.document ? (
-          <div className="min-w-full py-2 font-mono text-[12px] leading-[1.6] select-text">
+          <div className={csvRows ? "flex min-h-0 flex-1 flex-col select-text" : "min-w-full py-2 font-mono text-[12px] leading-[1.6] select-text"}>
             {activeTab.error && (
-              <div className="mx-3 mb-2 flex items-center gap-2 px-3 py-1.5 rounded-lg text-[11.5px] bg-rose-500/10 text-rose-600 dark:text-rose-400 border border-rose-500/20">
+              <div className={`mx-3 mb-2 flex shrink-0 items-center gap-2 px-3 py-1.5 rounded-lg text-[11.5px] bg-rose-500/10 text-rose-600 dark:text-rose-400 border border-rose-500/20 ${csvRows ? "mt-2" : ""}`}>
                 <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
                 <span className="flex-1">{activeTab.error}</span>
               </div>
             )}
-            <div className={wrapLines ? "w-full" : "w-max min-w-full"}>
-              {lines.map((line, idx) => (
-                <div
-                  key={idx}
-                  className="flex hover:bg-zinc-100/70 dark:hover:bg-zinc-800/40 px-2"
-                >
-                  <span
-                    style={{ minWidth: `${lineNumberWidth + 1}ch` }}
-                    className="pr-3 text-right text-zinc-400/70 dark:text-zinc-600 select-none shrink-0 tabular-nums"
+            {csvRows ? (
+              <CsvTable key={filePath} rows={csvRows} fileName={activeTab.fileName} locale={locale} />
+            ) : (
+              <div className={wrapLines ? "w-full" : "w-max min-w-full"}>
+                {lines.map((line, idx) => (
+                  <div
+                    key={idx}
+                    className="flex hover:bg-zinc-100/70 dark:hover:bg-zinc-800/40 px-2"
                   >
-                    {idx + 1}
-                  </span>
-                  <span
-                    className={`flex-1 text-zinc-800 dark:text-zinc-200 ${
-                      wrapLines ? "whitespace-pre-wrap break-all" : "whitespace-pre"
-                    }`}
-                  >
-                    {line.length > 0 ? line : " "}
-                  </span>
-                </div>
-              ))}
-            </div>
+                    <span
+                      style={{ minWidth: `${lineNumberWidth + 1}ch` }}
+                      className="pr-3 text-right text-zinc-400/70 dark:text-zinc-600 select-none shrink-0 tabular-nums"
+                    >
+                      {idx + 1}
+                    </span>
+                    <span
+                      className={`flex-1 text-zinc-800 dark:text-zinc-200 ${
+                        wrapLines ? "whitespace-pre-wrap break-all" : "whitespace-pre"
+                      }`}
+                    >
+                      {line.length > 0 ? line : " "}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            )}
           </div>
         ) : null}
       </div>

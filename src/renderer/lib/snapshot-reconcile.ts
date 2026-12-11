@@ -236,6 +236,7 @@ export function areChatMessagesEqual(a: ChatMessage, b: ChatMessage): boolean {
   if (a === b) return true;
   return (
     a.id === b.id &&
+    a.clientMessageId === b.clientMessageId &&
     a.role === b.role &&
     a.provider === b.provider &&
     a.text === b.text &&
@@ -956,6 +957,11 @@ export function reconcileAppSnapshot(
   const tailnet = areTailnetStateEqual(prev.tailnet, next.tailnet)
     ? prev.tailnet
     : next.tailnet;
+  // IPC はペット設定も複製する。内容が同じなら参照を保ち、ペットだけの変更も画面に反映する。
+  const desktopPet = prev.desktopPet === next.desktopPet ||
+    JSON.stringify(prev.desktopPet) === JSON.stringify(next.desktopPet)
+    ? prev.desktopPet
+    : next.desktopPet;
   const usageRecords =
     prev.usageRecords && next.usageRecords
       ? reconcileKeyedArray(prev.usageRecords, next.usageRecords, areUsageRecordsEqual)
@@ -1022,6 +1028,7 @@ export function reconcileAppSnapshot(
     prev.remoteAccessToken === next.remoteAccessToken &&
     remoteAccess === prev.remoteAccess &&
     tailnet === prev.tailnet &&
+    desktopPet === prev.desktopPet &&
     usageRecords === prev.usageRecords &&
     usageBudgets === prev.usageBudgets &&
     prev.quotaDisplayMode === next.quotaDisplayMode &&
@@ -1048,6 +1055,7 @@ export function reconcileAppSnapshot(
     models,
     remoteAccess,
     tailnet,
+    desktopPet,
     usageRecords,
     usageBudgets,
     providerQuotas,

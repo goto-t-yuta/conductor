@@ -15,6 +15,10 @@ public final class PetCanvasView: NSView {
         didSet { if oldValue != animationState { needsDisplay = true } }
     }
 
+    public var jumpHeight: CGFloat = 0 {
+        didSet { if oldValue != jumpHeight { needsDisplay = true } }
+    }
+
     public var frameIndex: Int = 0 {
         didSet { if oldValue != frameIndex { needsDisplay = true } }
     }
@@ -234,7 +238,7 @@ public final class PetCanvasView: NSView {
             let rr = roomDrawRect
             let clampedRoomX = min(viewportLayout.walkMaxX, max(viewportLayout.walkMinX, characterRoomX))
             let centerX = rr.minX + (clampedRoomX + dragSwayOffsetX) * px
-            let renderedFootY = effectiveFootY + dragBobOffsetY
+            let renderedFootY = effectiveFootY + dragBobOffsetY - jumpHeight
             let feetFromRoomBottom = CGFloat(viewportLayout.gridHeight) - renderedFootY
             let y = rr.minY + (feetFromRoomBottom - 4.0) * px
             return NSRect(
@@ -245,7 +249,7 @@ public final class PetCanvasView: NSView {
             )
         } else {
             let x = floor((bounds.width - spriteSide) * 0.5 + dragSwayOffsetX * px)
-            let y = max(0.0, floor(4.0 - dragBobOffsetY * px))
+            let y = max(0.0, floor(4.0 + (jumpHeight - dragBobOffsetY) * px))
             return NSRect(x: x, y: y, width: spriteSide, height: spriteSide)
         }
     }

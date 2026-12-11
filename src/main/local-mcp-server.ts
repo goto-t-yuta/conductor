@@ -887,8 +887,11 @@ export function desktopPetMCPTools(): MCPToolDefinition[] {
     {
       name: "customize_desktop_pet",
       description:
-        "Hot-reload Conductor's macOS Desktop Pet room and/or character appearance immediately (~50-100ms via FSEvents, zero restart). Supports natural-language `room_prompt`, structured `room` config (theme, time, weather, lighting, furniture, custom colors, custom background PNG), structured `character` config (name, hairStyle, hairColor, eyeColor, outfitStyle, outfitColor, ribbonColor, accessories, customDialogues), and installing/clearing custom 48x48 pixel-art PNGs in `custom_sprites/`.",
+        "Hot-reload Conductor's macOS Desktop Pet motion, room, and character appearance immediately (~50-100ms via FSEvents, zero restart). Supports Japanese/English `motion_prompt` for walking, idle and working behavior, natural-language `room_prompt`, structured `room` config (theme, time, weather, lighting, furniture, custom colors, custom background PNG), structured `character` config (name, hairStyle, hairColor, eyeColor, outfitStyle, outfitColor, ribbonColor, accessories, customDialogues), and installing/clearing custom 48x48 pixel-art PNGs in `custom_sprites/`.",
       inputSchema: schema({
+        motion_prompt: s(
+          "Japanese or English motion request (e.g. ゆっくり歩いて, 待機中にたまにジャンプ, 作業中はじっとして, or walk slowly). If any motion is unsupported, the whole customization is rejected. See motion_interpretation.patch and .unsupported in the response.",
+        ),
         room_prompt: s(
           "Natural-language room makeover prompt in Japanese or English (e.g. '夜のサイバーパンクな書斎、デュアルモニターと猫を追加')",
         ),

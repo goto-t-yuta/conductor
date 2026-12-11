@@ -115,6 +115,27 @@ public struct DesktopPetWorkspace: Equatable, Sendable {
     }
 }
 
+public enum PetWalkSpeed: String, Codable, Sendable {
+    case slow, normal, fast
+
+    public var multiplier: Double {
+        switch self {
+        case .slow: 0.6
+        case .normal: 1
+        case .fast: 1.6
+        }
+    }
+}
+
+public enum PetIdleMotion: String, Codable, Sendable {
+    case `default`
+    case occasionalJump = "occasional_jump"
+}
+
+public enum PetWorkingMotion: String, Codable, Sendable {
+    case `default`, still
+}
+
 /// Shared window & behavior preferences persisted in `conductor-data/desktop-pet/preferences.json`
 /// so Conductor's Electron Settings UI, MCP tools, CLI, and native menu bar stay 100% synchronized.
 public struct DesktopPetPreferences: Codable, Equatable, Sendable {
@@ -124,6 +145,9 @@ public struct DesktopPetPreferences: Codable, Equatable, Sendable {
     public var showRoomBackground: Bool
     public var scale: Int
     public var walkEnabled: Bool
+    public var walkSpeed: PetWalkSpeed
+    public var idleMotion: PetIdleMotion
+    public var workingMotion: PetWorkingMotion
     public var autoEvacuateToMenuBar: Bool
     public var joinAllSpaces: Bool
     public var manualStayInMenuBar: Bool
@@ -135,6 +159,9 @@ public struct DesktopPetPreferences: Codable, Equatable, Sendable {
         showRoomBackground: Bool = true,
         scale: Int = 3,
         walkEnabled: Bool = true,
+        walkSpeed: PetWalkSpeed = .normal,
+        idleMotion: PetIdleMotion = .default,
+        workingMotion: PetWorkingMotion = .default,
         autoEvacuateToMenuBar: Bool = true,
         joinAllSpaces: Bool = true,
         manualStayInMenuBar: Bool = false
@@ -145,6 +172,9 @@ public struct DesktopPetPreferences: Codable, Equatable, Sendable {
         self.showRoomBackground = showRoomBackground
         self.scale = min(5, max(2, scale))
         self.walkEnabled = walkEnabled
+        self.walkSpeed = walkSpeed
+        self.idleMotion = idleMotion
+        self.workingMotion = workingMotion
         self.autoEvacuateToMenuBar = autoEvacuateToMenuBar
         self.joinAllSpaces = joinAllSpaces
         self.manualStayInMenuBar = manualStayInMenuBar
@@ -157,6 +187,9 @@ public struct DesktopPetPreferences: Codable, Equatable, Sendable {
         case showRoomBackground
         case scale
         case walkEnabled
+        case walkSpeed
+        case idleMotion
+        case workingMotion
         case autoEvacuateToMenuBar
         case joinAllSpaces
         case manualStayInMenuBar
@@ -181,6 +214,9 @@ public struct DesktopPetPreferences: Codable, Equatable, Sendable {
             showRoomBackground: showRoomBackground,
             scale: rawScale,
             walkEnabled: walkEnabled,
+            walkSpeed: (try? c.decode(PetWalkSpeed.self, forKey: .walkSpeed)) ?? .normal,
+            idleMotion: (try? c.decode(PetIdleMotion.self, forKey: .idleMotion)) ?? .default,
+            workingMotion: (try? c.decode(PetWorkingMotion.self, forKey: .workingMotion)) ?? .default,
             autoEvacuateToMenuBar: autoEvacuateToMenuBar,
             joinAllSpaces: joinAllSpaces,
             manualStayInMenuBar: manualStayInMenuBar
@@ -229,6 +265,9 @@ public struct DesktopPetRuntimeStatus: Codable, Equatable, Sendable {
     public var showRoomBackground: Bool
     public var scale: Int
     public var walkEnabled: Bool
+    public var walkSpeed: PetWalkSpeed?
+    public var idleMotion: PetIdleMotion?
+    public var workingMotion: PetWorkingMotion?
     public var autoEvacuateToMenuBar: Bool
     public var joinAllSpaces: Bool
     public var manualStayInMenuBar: Bool
@@ -261,6 +300,9 @@ public struct DesktopPetRuntimeStatus: Codable, Equatable, Sendable {
         showRoomBackground: Bool,
         scale: Int = 3,
         walkEnabled: Bool = true,
+        walkSpeed: PetWalkSpeed = .normal,
+        idleMotion: PetIdleMotion = .default,
+        workingMotion: PetWorkingMotion = .default,
         autoEvacuateToMenuBar: Bool = true,
         joinAllSpaces: Bool = true,
         manualStayInMenuBar: Bool = false,
@@ -292,6 +334,9 @@ public struct DesktopPetRuntimeStatus: Codable, Equatable, Sendable {
         self.showRoomBackground = showRoomBackground
         self.scale = scale
         self.walkEnabled = walkEnabled
+        self.walkSpeed = walkSpeed
+        self.idleMotion = idleMotion
+        self.workingMotion = workingMotion
         self.autoEvacuateToMenuBar = autoEvacuateToMenuBar
         self.joinAllSpaces = joinAllSpaces
         self.manualStayInMenuBar = manualStayInMenuBar

@@ -1108,6 +1108,7 @@ class ConductorApiClient(
         mentions: List<ExplicitMentionTarget>,
         attachments: List<ChatAttachment> = emptyList(),
         chatSessionId: String? = null,
+        clientMessageId: String? = null,
     ): Result<ApiActionResponse> = postAction(
         config = config,
         path = "/api/chat/send",
@@ -1117,6 +1118,7 @@ class ConductorApiClient(
                 explicitMentions = mentions,
                 attachments = attachments,
                 chatSessionId = chatSessionId?.trim()?.takeIf { it.isNotEmpty() },
+                clientMessageId = clientMessageId?.trim()?.takeIf { it.isNotEmpty() },
             ),
         ),
         client = if (attachments.isNotEmpty()) uploadClient else restClient,

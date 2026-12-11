@@ -6,6 +6,7 @@ import rehypeSanitize, { defaultSchema } from "rehype-sanitize";
 import remarkGfm from "remark-gfm";
 import { remarkConductorMath } from "../lib/remark-conductor-math.js";
 import { Check, Copy, Film, FileText, FolderOpen, Globe, Image as ImageIcon, ImageOff, RotateCw, VideoOff } from "lucide-react";
+import { extractFileExtension } from "../../shared/file-tree.js";
 import type { AgentTask, Project } from "../../shared/types.js";
 import {
   defaultMarkdownImageCache,
@@ -38,6 +39,7 @@ import {
 } from "./ImageContextMenu.js";
 import {
   handleLinkContextMenu,
+  resolveLinkContextMenuTarget,
   shouldIgnoreLinkContextMenuForSelection,
   useLinkContextMenu,
   type OpenLinkContextMenuRequest,
@@ -65,6 +67,7 @@ interface MarkdownViewProps {
   onLinkContextMenu?: (request: OpenLinkContextMenuRequest) => void;
   onImageContextMenu?: (request: OpenImageContextMenuRequest) => void;
   onOpenMarkdownFile?: (target: string, baseFilePath?: string) => void;
+  onOpenCodeFile?: (filePath: string) => void;
   onOpenImage?: (image: MarkdownOpenedImage) => void;
   baseFilePath?: string;
   variant?: "chat" | "user" | "document";
@@ -159,6 +162,7 @@ export interface HandleMarkdownLinkClickParams {
   headingIdPrefix?: string;
   onOpenUrl: (url: string) => void;
   onOpenMarkdownFile?: (target: string, baseFilePath?: string) => void;
+  onOpenCodeFile?: (filePath: string) => void;
   onOpenImage?: (image: MarkdownOpenedImage) => void;
   onScrollToHeading?: (id: string) => void;
   imageCache?: MarkdownImageCache;
@@ -219,6 +223,12 @@ export function handleMarkdownLinkClick(
   // to navigate the main Electron window away from Conductor UI.
   if (!/^(?:mailto|tel):/i.test(classified.href)) {
     e.preventDefault();
+    if (params.onOpenCodeFile && !classified.href.startsWith("//")) {
+      const target = resolveLinkContextMenuTarget(classified.href, params.baseFilePath);
+      if (target?.kind === "local" && extractFileExtension(target.filePath) === ".csv") {
+        params.onOpenCodeFile(target.filePath);
+      }
+    }
   }
   return classified;
 }
@@ -1035,6 +1045,7 @@ interface MarkdownRenderHandlers {
   onLinkContextMenu?: (request: OpenLinkContextMenuRequest) => void;
   onImageContextMenu?: (request: OpenImageContextMenuRequest) => void;
   onOpenMarkdownFile?: (target: string, baseFilePath?: string) => void;
+  onOpenCodeFile?: (filePath: string) => void;
   onOpenImage?: (image: MarkdownOpenedImage) => void;
   onScrollToHeading?: (id: string) => void;
   loadLocalImage?: LocalMarkdownImageLoader;
@@ -1290,6 +1301,7 @@ const StableMarkdownAnchor: React.FC<{ href?: string; children?: React.ReactNode
           headingIdPrefix: ctx.headingIdPrefix,
           onOpenUrl: handlers.onOpenUrl,
           onOpenMarkdownFile: handlers.onOpenMarkdownFile,
+          onOpenCodeFile: handlers.onOpenCodeFile ?? linkMenuCtx?.openCodeFile,
           onOpenImage: handlers.onOpenImage,
           onScrollToHeading: handlers.onScrollToHeading,
           imageCache: ctx.imageCache,
@@ -1325,6 +1337,7 @@ const StableMarkdownAnchor: React.FC<{ href?: string; children?: React.ReactNode
           onOpenInAppBrowserNewTab: handlers.onOpenUrlNewTab,
           onOpenExternalUrl: handlers.onOpenExternalUrl,
           onOpenMarkdownFile: handlers.onOpenMarkdownFile,
+          onOpenCodeFile: handlers.onOpenCodeFile,
         });
       }}
     >
@@ -1433,6 +1446,7 @@ export const MarkdownView: React.FC<MarkdownViewProps> = React.memo(({
   onLinkContextMenu,
   onImageContextMenu,
   onOpenMarkdownFile,
+  onOpenCodeFile,
   onOpenImage,
   baseFilePath,
   variant = "chat",
@@ -1458,6 +1472,7 @@ export const MarkdownView: React.FC<MarkdownViewProps> = React.memo(({
     onLinkContextMenu,
     onImageContextMenu,
     onOpenMarkdownFile,
+    onOpenCodeFile,
     onOpenImage,
     onScrollToHeading,
     loadLocalImage,
@@ -1471,6 +1486,7 @@ export const MarkdownView: React.FC<MarkdownViewProps> = React.memo(({
     onLinkContextMenu,
     onImageContextMenu,
     onOpenMarkdownFile,
+    onOpenCodeFile,
     onOpenImage,
     onScrollToHeading,
     loadLocalImage,

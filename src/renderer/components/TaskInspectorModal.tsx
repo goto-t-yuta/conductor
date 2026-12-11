@@ -593,6 +593,7 @@ export const TaskInspectorModal: React.FC<TaskInspectorModalProps> = React.memo(
                 onOpenUrlNewTab={handleOpenLatestOutputUrlNewTab}
                 onLinkContextMenu={handleInspectorMarkdownLinkContextMenu}
                 onOpenMarkdownFile={handleOpenLatestOutputMarkdownFile}
+                onOpenCodeFile={handleOpenLatestOutputCodeFile}
                 onOpenImage={onOpenImage}
                 imageCache={imageCache}
                 videoCache={videoCache}
@@ -702,6 +703,7 @@ export const TaskInspectorModal: React.FC<TaskInspectorModalProps> = React.memo(
               onOpenUrlNewTab={handleOpenLatestOutputUrlNewTab}
               onLinkContextMenu={handleInspectorMarkdownLinkContextMenu}
               onOpenMarkdownFile={handleOpenLatestOutputMarkdownFile}
+              onOpenCodeFile={handleOpenLatestOutputCodeFile}
               onOpenImage={onOpenImage}
             />
 
