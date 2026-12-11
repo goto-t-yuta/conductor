@@ -28,6 +28,7 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -46,6 +47,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.selection.DisableSelection
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AccountTree
@@ -98,6 +100,7 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextRange
@@ -1020,13 +1023,16 @@ private fun UserMessageItem(
         }
 
         if (message.text.isNotBlank()) {
-            // Desktop-aligned soft indigo tinted user bubble (bg-indigo-500/12 dark:bg-indigo-500/20)
+            // Desktop-aligned soft indigo tinted user bubble (bg-indigo-500/12 dark:bg-indigo-500/20).
+            // Keep bubble contents, padding, max width, and 1dp border invariant across sending/failed/sent
+            // states so the bubble dimensions never shift when optimistic status disappears.
             Surface(
                 color = bubbleBg,
                 shape = RoundedCornerShape(16.dp),
                 border = BorderStroke(1.dp, bubbleBorder),
                 modifier = Modifier
                     .widthIn(max = 316.dp)
+                    .testTag("user_message_bubble")
                     .alpha(if (isSendingOptimistic) 0.84f else 1f),
             ) {
                 ConductorMarkdown(
@@ -1039,130 +1045,198 @@ private fun UserMessageItem(
             }
         }
 
-        if (isSendingOptimistic) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(5.dp),
-                modifier = Modifier.padding(top = 1.dp),
-            ) {
-                CircularProgressIndicator(
-                    modifier = Modifier.size(11.dp),
-                    strokeWidth = 1.6.dp,
-                    color = colors.indigo,
-                )
-                Text(
-                    text = "送信中...",
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.Medium,
-                    color = colors.indigoText,
-                )
-            }
-        } else if (isFailedOptimistic) {
-            Column(
-                horizontalAlignment = Alignment.End,
-                verticalArrangement = Arrangement.spacedBy(6.dp),
-                modifier = Modifier.widthIn(max = 316.dp),
-            ) {
+        UserMessageOutsideFooter(
+            messageText = message.text,
+            optimisticStatus = optimisticStatus,
+            optimisticError = optimisticError,
+            onRetry = onRetry,
+            onDiscard = onDiscard,
+        )
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun UserMessageOutsideFooter(
+    messageText: String,
+    optimisticStatus: OptimisticSendStatus?,
+    optimisticError: String?,
+    onRetry: (() -> Unit)?,
+    onDiscard: (() -> Unit)?,
+) {
+    val colors = ConductorTheme.colors
+    val hasCopyableText = messageText.isNotBlank()
+    when (optimisticStatus) {
+        OptimisticSendStatus.SENDING -> {
+            DisableSelection {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                    modifier = Modifier
+                        .widthIn(max = 316.dp)
+                        .defaultMinSize(minHeight = 24.dp)
+                        .testTag("user_message_outside_footer"),
                 ) {
-                    Icon(
-                        imageVector = Icons.Default.WarningAmber,
-                        contentDescription = null,
-                        tint = colors.rose,
-                        modifier = Modifier.size(13.dp),
-                    )
-                    Text(
-                        text = if (!optimisticError.isNullOrBlank()) {
-                            "送信失敗 ($optimisticError)"
-                        } else {
-                            "送信失敗"
-                        },
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = colors.roseText,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    if (onRetry != null) {
-                        Surface(
-                            color = colors.roseBg,
-                            shape = RoundedCornerShape(8.dp),
-                            border = BorderStroke(1.dp, colors.roseBorder),
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(8.dp))
-                                .clickable(onClick = onRetry),
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(4.dp),
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Default.Refresh,
-                                    contentDescription = "再試行",
-                                    tint = colors.roseText,
-                                    modifier = Modifier.size(13.dp),
-                                )
-                                Text(
-                                    text = "再試行",
-                                    fontSize = 11.5.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = colors.roseText,
-                                )
-                            }
-                        }
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        modifier = Modifier.testTag("user_message_status_sending"),
+                    ) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(11.dp),
+                            strokeWidth = 1.6.dp,
+                            color = colors.indigo,
+                        )
+                        Text(
+                            text = "送信中...",
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = colors.indigoText,
+                            maxLines = 1,
+                        )
                     }
-                    if (onDiscard != null) {
-                        Surface(
-                            color = colors.surfaceSubtle,
-                            shape = RoundedCornerShape(8.dp),
-                            border = BorderStroke(1.dp, colors.border),
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(8.dp))
-                                .clickable(onClick = onDiscard),
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(3.dp),
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Default.DeleteOutline,
-                                    contentDescription = "削除",
-                                    tint = colors.textMuted,
-                                    modifier = Modifier.size(13.dp),
-                                )
-                                Text(
-                                    text = "削除",
-                                    fontSize = 11.sp,
-                                    fontWeight = FontWeight.Medium,
-                                    color = colors.textMuted,
-                                )
-                            }
-                        }
-                    }
-                    if (message.text.isNotBlank()) {
+                    if (hasCopyableText) {
                         CopyTextButton(
-                            textToCopy = message.text,
+                            textToCopy = messageText,
                             contentDescriptionText = "送信メッセージをコピー",
                             compact = true,
                         )
                     }
                 }
             }
-        } else if (message.text.isNotBlank()) {
-            CopyTextButton(
-                textToCopy = message.text,
-                contentDescriptionText = "送信メッセージをコピー",
-                compact = true,
-            )
+        }
+
+        OptimisticSendStatus.FAILED -> {
+            DisableSelection {
+                Column(
+                    horizontalAlignment = Alignment.End,
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier
+                        .widthIn(max = 316.dp)
+                        .testTag("user_message_outside_footer"),
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        modifier = Modifier.testTag("user_message_status_failed"),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.WarningAmber,
+                            contentDescription = null,
+                            tint = colors.rose,
+                            modifier = Modifier.size(13.dp),
+                        )
+                        Text(
+                            text = if (!optimisticError.isNullOrBlank()) {
+                                "送信失敗 ($optimisticError)"
+                            } else {
+                                "送信失敗"
+                            },
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = colors.roseText,
+                            textAlign = TextAlign.End,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.End),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        if (onRetry != null) {
+                            Surface(
+                                color = colors.roseBg,
+                                shape = RoundedCornerShape(6.dp),
+                                border = BorderStroke(1.dp, colors.roseBorder),
+                                modifier = Modifier
+                                    .defaultMinSize(minHeight = 24.dp)
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .testTag("user_message_retry_btn")
+                                    .clickable(onClick = onRetry),
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Refresh,
+                                        contentDescription = "再試行",
+                                        tint = colors.roseText,
+                                        modifier = Modifier.size(12.dp),
+                                    )
+                                    Text(
+                                        text = "再試行",
+                                        fontSize = 10.5.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = colors.roseText,
+                                        maxLines = 1,
+                                    )
+                                }
+                            }
+                        }
+                        if (onDiscard != null) {
+                            Surface(
+                                color = colors.surfaceSubtle,
+                                shape = RoundedCornerShape(6.dp),
+                                border = BorderStroke(1.dp, colors.borderSubtle),
+                                modifier = Modifier
+                                    .defaultMinSize(minHeight = 24.dp)
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .testTag("user_message_discard_btn")
+                                    .clickable(onClick = onDiscard),
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(3.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.DeleteOutline,
+                                        contentDescription = "削除",
+                                        tint = colors.textMuted,
+                                        modifier = Modifier.size(12.dp),
+                                    )
+                                    Text(
+                                        text = "削除",
+                                        fontSize = 10.5.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        color = colors.textMuted,
+                                        maxLines = 1,
+                                    )
+                                }
+                            }
+                        }
+                        if (hasCopyableText) {
+                            CopyTextButton(
+                                textToCopy = messageText,
+                                contentDescriptionText = "送信メッセージをコピー",
+                                compact = true,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        null -> {
+            if (hasCopyableText) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.End,
+                    modifier = Modifier
+                        .widthIn(max = 316.dp)
+                        .defaultMinSize(minHeight = 24.dp)
+                        .testTag("user_message_outside_footer"),
+                ) {
+                    CopyTextButton(
+                        textToCopy = messageText,
+                        contentDescriptionText = "送信メッセージをコピー",
+                        compact = true,
+                    )
+                }
+            }
         }
     }
 }

@@ -2600,9 +2600,48 @@ describe("RemoteBridgeServer authenticated local video streaming (/api/media/vid
       },
       new Map(),
     );
+    expect(sendingHtml).toContain('data-testid="mobile-user-bubble"');
+    expect(sendingHtml).toContain('data-testid="mobile-user-outside"');
     expect(sendingHtml).toContain('data-testid="mobile-msg-status-sending"');
     expect(sendingHtml).toContain("送信中...");
     expect(sendingHtml).not.toContain('data-testid="mobile-msg-retry-btn"');
+
+    // Sending status and action buttons must sit OUTSIDE the bubble wrapper so bubble dimensions never shift
+    const extractBubbleAndOutside = (markup: string) => {
+      const bubbleMatch =
+        /<div class="msg-user-bubble" data-testid="mobile-user-bubble">([\s\S]*?)<\/div><div class="msg-user-outside" data-testid="mobile-user-outside">([\s\S]*)$/.exec(
+          markup,
+        );
+      expect(bubbleMatch).not.toBeNull();
+      return { bubbleInner: bubbleMatch![1]!, outsideHtml: bubbleMatch![2]! };
+    };
+
+    const sendingParts = extractBubbleAndOutside(sendingHtml);
+    expect(sendingParts.bubbleInner).toBe('<div class="msg-body user-text">テスト送信中</div>');
+    expect(sendingParts.bubbleInner).not.toContain("送信中...");
+    expect(sendingParts.bubbleInner).not.toContain('data-testid="mobile-msg-status-sending"');
+    expect(sendingParts.bubbleInner).not.toContain('data-testid="mobile-msg-copy-btn"');
+    expect(sendingParts.outsideHtml).toContain('data-testid="mobile-msg-status-sending"');
+    expect(sendingParts.outsideHtml).toContain('data-testid="mobile-msg-copy-btn"');
+
+    const sentHtml = helpers.buildChatMessageHtml(
+      {
+        id: "srv-user-1",
+        clientMessageId: cid,
+        role: "user",
+        text: "テスト送信中",
+      },
+      new Map(),
+    );
+    const sentParts = extractBubbleAndOutside(sentHtml);
+    // Bubble inner markup is identical between sending and confirmed states
+    expect(sentParts.bubbleInner).toBe(sendingParts.bubbleInner);
+    expect(sentParts.outsideHtml).not.toContain('data-testid="mobile-msg-status-sending"');
+    expect(sentParts.outsideHtml).toContain('data-testid="mobile-msg-copy-btn"');
+    // CSS keeps a constant 1px border on .msg-user-bubble so sending/sent border-color changes never shift width/height
+    expect(html).toContain(".msg-user-bubble {");
+    expect(html).toContain("border: 1px solid transparent;");
+    expect(html).toContain(".msg.user.sending .msg-user-bubble { opacity: 0.84; border-color:");
 
     const failedHtml = helpers.buildChatMessageHtml(
       {
@@ -2615,12 +2654,18 @@ describe("RemoteBridgeServer authenticated local video streaming (/api/media/vid
       },
       new Map(),
     );
-    expect(failedHtml).toContain('data-testid="mobile-msg-status-failed"');
-    expect(failedHtml).toContain("送信失敗");
-    expect(failedHtml).toContain("ネットワークエラー");
-    expect(failedHtml).toContain('data-testid="mobile-msg-retry-btn"');
-    expect(failedHtml).toContain(`retryPendingMessage('${cid}')`);
-    expect(failedHtml).toContain('data-testid="mobile-msg-discard-btn"');
+    const failedParts = extractBubbleAndOutside(failedHtml);
+    expect(failedParts.bubbleInner).toBe('<div class="msg-body user-text">テスト送信失敗</div>');
+    expect(failedParts.bubbleInner).not.toContain('data-testid="mobile-msg-status-failed"');
+    expect(failedParts.bubbleInner).not.toContain("ネットワークエラー");
+    expect(failedParts.bubbleInner).not.toContain('data-testid="mobile-msg-retry-btn"');
+    expect(failedParts.outsideHtml).toContain('data-testid="mobile-msg-status-failed"');
+    expect(failedParts.outsideHtml).toContain("送信失敗");
+    expect(failedParts.outsideHtml).toContain("ネットワークエラー");
+    expect(failedParts.outsideHtml).toContain('data-testid="mobile-msg-retry-btn"');
+    expect(failedParts.outsideHtml).toContain(`retryPendingMessage('${cid}')`);
+    expect(failedParts.outsideHtml).toContain('data-testid="mobile-msg-discard-btn"');
+    expect(failedParts.outsideHtml).toContain('data-testid="mobile-msg-copy-btn"');
 
     // Reconcile drops pending entry once server snapshot echoes matching client_message_id
     helpers.pendingChatMessages.push({

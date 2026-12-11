@@ -108,24 +108,49 @@ const MOBILE_FALLBACK_HTML = `<!DOCTYPE html>
       font-size: 13.5px; line-height: 1.55; word-break: break-word;
       user-select: text; -webkit-user-select: text; -webkit-touch-callout: default;
     }
-    .msg.user { align-self: flex-end; background: var(--accent); color: #fff; border-bottom-right-radius: 4px; }
-    .msg.user.sending { opacity: 0.86; border: 1px solid rgba(199, 210, 254, 0.45); }
-    .msg.user.send-failed { background: #3b1720; border: 1px solid var(--err-border); color: #fee2e2; }
-    .msg-send-status {
-      display: flex; align-items: center; justify-content: flex-end; gap: 5px;
-      margin-top: 6px; font-size: 11px; font-weight: 600; flex-wrap: wrap;
+    .msg.user {
+      align-self: stretch; max-width: 100%; width: 100%;
+      padding: 0; border: none; border-radius: 0; background: transparent; color: inherit;
+      display: flex; flex-direction: column; align-items: flex-end; gap: 5px;
+    }
+    .msg-user-meta {
+      justify-content: flex-end; margin-bottom: 0; max-width: 92%;
+    }
+    .msg-user-bubble {
+      max-width: 92%; padding: 10px 12px; border-radius: 14px; border-bottom-right-radius: 4px;
+      background: var(--accent); color: #fff; border: 1px solid transparent;
+      font-size: 13.5px; line-height: 1.55; word-break: break-word;
+      user-select: text; -webkit-user-select: text; -webkit-touch-callout: default;
+      transition: opacity 0.15s ease, background-color 0.15s ease, border-color 0.15s ease;
+    }
+    .msg.user.sending .msg-user-bubble { opacity: 0.84; border-color: rgba(199, 210, 254, 0.45); }
+    .msg.user.send-failed .msg-user-bubble { background: #3b1720; border-color: var(--err-border); color: #fee2e2; }
+    .msg-user-bubble .att-grid:last-child { margin-bottom: 0; }
+    .msg-user-outside {
+      display: flex; flex-direction: column; align-items: flex-end; gap: 5px;
+      max-width: 92%;
       user-select: none; -webkit-user-select: none;
     }
-    .msg-send-status.sending { color: rgba(255, 255, 255, 0.88); }
-    .msg-send-status.failed { color: #fca5a5; }
+    .msg-user-footer-row {
+      display: flex; align-items: center; justify-content: flex-end; gap: 8px;
+      min-height: 24px; flex-wrap: wrap;
+      user-select: none; -webkit-user-select: none;
+    }
+    .msg-send-status {
+      display: inline-flex; align-items: center; justify-content: flex-end; gap: 5px;
+      font-size: 11px; font-weight: 600; line-height: 1.3; flex-wrap: wrap;
+      user-select: none; -webkit-user-select: none;
+    }
+    .msg-send-status.sending { color: #a5b4fc; }
+    .msg-send-status.failed { color: #fca5a5; text-align: right; }
     .msg-send-error { font-weight: 400; color: #fecaca; opacity: 0.92; }
     .msg-retry-btn {
-      background: rgba(239, 68, 68, 0.24); border-color: rgba(248, 113, 113, 0.65); color: #fff;
-      padding: 3px 9px; font-size: 11px; border-radius: 7px;
+      background: var(--err-soft); border-color: var(--err-border); color: #fca5a5;
+      padding: 3px 9px; font-size: 11px; border-radius: 7px; min-height: 24px;
     }
     .msg-discard-btn {
-      background: rgba(255, 255, 255, 0.08); border-color: rgba(255, 255, 255, 0.22); color: rgba(254, 226, 226, 0.88);
-      padding: 3px 8px; font-size: 11px; border-radius: 7px;
+      background: var(--surface2); border-color: var(--border); color: var(--muted);
+      padding: 3px 8px; font-size: 11px; border-radius: 7px; min-height: 24px;
     }
     .msg-body.user-text { white-space: pre-wrap; word-break: break-word; user-select: text; -webkit-user-select: text; }
     .msg.assistant { align-self: flex-start; background: var(--surface2); border: 1px solid var(--border); border-bottom-left-radius: 4px; width: 100%; max-width: 96%; }
@@ -142,22 +167,16 @@ const MOBILE_FALLBACK_HTML = `<!DOCTYPE html>
       display: flex; align-items: center; justify-content: flex-start; gap: 6px; margin-top: 8px; flex-wrap: wrap;
       user-select: none; -webkit-user-select: none;
     }
-    .msg.user .msg-actions { justify-content: flex-end; margin-top: 6px; }
+    .msg.user .msg-actions { justify-content: flex-end; margin-top: 0; }
     .msg.taskEvent .msg-actions { justify-content: space-between; }
     .copy-btn {
       border: 1px solid var(--border); background: rgba(255,255,255,0.04); color: var(--muted);
-      border-radius: 7px; padding: 3px 8px; font-size: 11px; font-weight: 600;
+      border-radius: 7px; padding: 3px 8px; min-height: 24px; font-size: 11px; font-weight: 600;
       cursor: pointer; display: inline-flex; align-items: center; gap: 4px; white-space: nowrap;
       user-select: none; -webkit-user-select: none; transition: background 0.15s, border-color 0.15s, color 0.15s;
     }
     .copy-btn:active { opacity: 0.8; }
     .copy-btn.copied { background: var(--ok-soft); border-color: var(--ok-border); color: #6ee7b7; }
-    .msg.user .copy-btn {
-      background: rgba(255,255,255,0.14); border-color: rgba(255,255,255,0.28); color: rgba(255,255,255,0.92);
-    }
-    .msg.user .copy-btn.copied {
-      background: rgba(16,185,129,0.28); border-color: rgba(110,231,183,0.65); color: #ecfdf5;
-    }
     button, .btn, .tab, .filter-pill, .chip, .tool-log-toggle {
       user-select: none; -webkit-user-select: none;
     }
@@ -637,6 +656,8 @@ const MOBILE_FALLBACK_HTML = `<!DOCTYPE html>
     }
     .msg.user .md { font-size: 14px; }
     .msg.user .md a.file-link { color: #c7d2fe; }
+    .msg-user-bubble a.file-link { color: #e0e7ff !important; text-decoration-color: rgba(224,231,255,.65); }
+    .msg-user-bubble a.file-link code { color: #eef2ff; background: rgba(15,17,21,.22); }
     .fv-code-wrap {
       background: #0c0e14; border: 1px solid var(--border); border-radius: 10px;
       overflow: auto; -webkit-overflow-scrolling: touch; font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
@@ -1008,7 +1029,18 @@ const MOBILE_FALLBACK_HTML = `<!DOCTYPE html>
       let found = msgs.find((x) => x.id === msgId);
       if (!found && String(msgId || "").startsWith("pending:")) {
         const cid = String(msgId).slice("pending:".length);
-        found = pendingChatMessages.find((p) => p.clientMessageId === cid);
+        found =
+          pendingChatMessages.find((p) => p.clientMessageId === cid) ||
+          msgs.find((x) => (x.clientMessageId || x.client_message_id) === cid);
+      }
+      if (!found && btn && typeof btn.closest === "function") {
+        const msgEl = btn.closest(".msg");
+        const domCid = msgEl ? msgEl.getAttribute("data-client-message-id") : "";
+        if (domCid) {
+          found =
+            msgs.find((x) => (x.clientMessageId || x.client_message_id) === domCid) ||
+            pendingChatMessages.find((p) => p.clientMessageId === domCid);
+        }
       }
       const text = found ? (found.text || "") : "";
       const ok = await copyTextToClipboard(text);
@@ -2777,7 +2809,7 @@ const MOBILE_FALLBACK_HTML = `<!DOCTYPE html>
         : "";
       const sendStatusHtml = m._sendStatus === "sending"
         ? '<div class="msg-send-status sending" data-testid="mobile-msg-status-sending">' +
-            '<span class="spinner" style="width:11px;height:11px;border-width:1.6px;border-color:rgba(255,255,255,0.3);border-top-color:#ffffff;"></span>' +
+            '<span class="spinner" style="width:11px;height:11px;border-width:1.6px;border-color:rgba(165,180,252,0.28);border-top-color:#a5b4fc;"></span>' +
             "<span>送信中...</span>" +
           "</div>"
         : m._sendStatus === "failed"
@@ -2790,6 +2822,34 @@ const MOBILE_FALLBACK_HTML = `<!DOCTYPE html>
         ? '<button type="button" class="btn sm msg-retry-btn" data-testid="mobile-msg-retry-btn" onclick="retryPendingMessage(\\'' + escAttr(m.clientMessageId) + '\\')">↻ 再試行</button>' +
           '<button type="button" class="btn sm msg-discard-btn" data-testid="mobile-msg-discard-btn" onclick="discardPendingMessage(\\'' + escAttr(m.clientMessageId) + '\\')">削除</button>'
         : "";
+      if (m.role === "user") {
+        const userMetaHtml = mentions ? '<div class="meta msg-user-meta">' + mentions + "</div>" : "";
+        const userBubbleInner = attHtml + (rawText ? bodyHtml : "");
+        const userBubbleHtml = userBubbleInner
+          ? '<div class="msg-user-bubble" data-testid="mobile-user-bubble">' + userBubbleInner + "</div>"
+          : "";
+        let outsideHtml = "";
+        if (m._sendStatus === "sending") {
+          outsideHtml =
+            '<div class="msg-user-outside" data-testid="mobile-user-outside">' +
+              '<div class="msg-user-footer-row">' + sendStatusHtml + copyBtnHtml + "</div>" +
+            "</div>";
+        } else if (m._sendStatus === "failed") {
+          const failedActionsHtml = (retryBtnHtml || copyBtnHtml)
+            ? '<div class="msg-actions">' + retryBtnHtml + copyBtnHtml + "</div>"
+            : "";
+          outsideHtml =
+            '<div class="msg-user-outside" data-testid="mobile-user-outside">' +
+              sendStatusHtml + failedActionsHtml +
+            "</div>";
+        } else if (copyBtnHtml) {
+          outsideHtml =
+            '<div class="msg-user-outside" data-testid="mobile-user-outside">' +
+              '<div class="msg-user-footer-row">' + copyBtnHtml + "</div>" +
+            "</div>";
+        }
+        return userMetaHtml + userBubbleHtml + outsideHtml;
+      }
       const footerHtml = (openTaskBtnHtml || retryBtnHtml || copyBtnHtml)
         ? '<div class="msg-actions">' + openTaskBtnHtml + retryBtnHtml + copyBtnHtml + "</div>"
         : "";
@@ -2862,20 +2922,26 @@ const MOBILE_FALLBACK_HTML = `<!DOCTYPE html>
       if (emptyEl) emptyEl.remove();
 
       const existingNodes = new Map();
+      const existingByClientId = new Map();
       for (const child of Array.from(el.children)) {
         const id = child.getAttribute("data-msg-id");
         if (id) existingNodes.set(id, child);
+        const existingCid = child.getAttribute("data-client-message-id");
+        if (existingCid && !existingByClientId.has(existingCid)) {
+          existingByClientId.set(existingCid, child);
+        }
       }
 
-      const activeIds = new Set();
+      const usedNodes = new Set();
       msgs.forEach((m, idx) => {
-        activeIds.add(m.id);
         const linkedTask = m.relatedTaskId ? tasksById.get(m.relatedTaskId) : null;
         const basePath = resolveMessageBasePath(m, linkedTask);
         const hasTask = m.role === "taskEvent" && Boolean(m.relatedTaskId);
         const sendStatus = m._sendStatus || "";
         const sendError = m._errorMessage || "";
+        const cid = m.clientMessageId || m.client_message_id || "";
         const sig = JSON.stringify([
+          m.id,
           m.role,
           m.provider || "",
           m.isStreaming ? 1 : 0,
@@ -2890,11 +2956,17 @@ const MOBILE_FALLBACK_HTML = `<!DOCTYPE html>
           sendError,
         ]);
         let node = existingNodes.get(m.id);
+        if (!node && cid) {
+          const candidate = existingByClientId.get(cid);
+          if (candidate && !usedNodes.has(candidate)) {
+            node = candidate;
+          }
+        }
         if (!node) {
           node = document.createElement("div");
-          node.setAttribute("data-msg-id", m.id);
         }
-        const cid = m.clientMessageId || m.client_message_id || "";
+        usedNodes.add(node);
+        node.setAttribute("data-msg-id", m.id);
         if (cid) node.setAttribute("data-client-message-id", cid);
         else node.removeAttribute("data-client-message-id");
         if (sendStatus) node.setAttribute("data-send-status", sendStatus);
@@ -2914,8 +2986,8 @@ const MOBILE_FALLBACK_HTML = `<!DOCTYPE html>
         }
       });
 
-      for (const [id, node] of existingNodes.entries()) {
-        if (!activeIds.has(id)) node.remove();
+      for (const node of existingNodes.values()) {
+        if (!usedNodes.has(node)) node.remove();
       }
       if (nearBottom || forceScroll) el.scrollTop = el.scrollHeight;
     }
