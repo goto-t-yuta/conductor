@@ -14,6 +14,7 @@ import https from "node:https";
 import os from "node:os";
 import zlib from "node:zlib";
 import { readLocalImageFile } from "./image-viewer.js";
+import { normalizeClientMessageId } from "../shared/remote-access.js";
 import {
   LOCAL_TAILNET_NODE_ID,
   MAX_TAILNET_NODES,
@@ -1342,6 +1343,8 @@ export class TailnetConnectionManager {
       return att;
     });
 
+    const clientMessageId =
+      normalizeClientMessageId(payload.clientMessageId) ?? crypto.randomUUID();
     const res = await this.requestNodeJson<{
       ok?: boolean;
       error?: string;
@@ -1352,6 +1355,7 @@ export class TailnetConnectionManager {
       body: {
         text: payload.text,
         attachments,
+        client_message_id: clientMessageId,
         ...(payload.mentions && payload.mentions.length > 0
           ? { explicitMentions: payload.mentions }
           : {}),

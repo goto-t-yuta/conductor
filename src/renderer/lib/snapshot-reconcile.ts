@@ -236,6 +236,7 @@ export function areChatMessagesEqual(a: ChatMessage, b: ChatMessage): boolean {
   if (a === b) return true;
   return (
     a.id === b.id &&
+    a.clientMessageId === b.clientMessageId &&
     a.role === b.role &&
     a.provider === b.provider &&
     a.text === b.text &&

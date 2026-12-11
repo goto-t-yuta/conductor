@@ -596,6 +596,7 @@ export type ChatMessageMentionRef =
 
 export interface ChatMessage {
   id: string;
+  clientMessageId?: string;
   role: ChatMessageRole;
   provider?: AgentProvider;
   text: string;
@@ -933,6 +934,7 @@ export interface SendMessagePayload {
   text: string;
   attachments: ChatAttachment[];
   mentions?: ExplicitMentionTarget[];
+  clientMessageId?: string;
 }
 
 export interface ConductorAPI {

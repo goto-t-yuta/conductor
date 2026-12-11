@@ -17,6 +17,7 @@ import {
   detectTailscaleNetwork,
   isTailscaleIpv4,
   parseConductorConnectUri,
+  renderMobileFallbackHtml,
   type RemoteBridgeController,
 } from "../src/main/remote-server.js";
 import { StateStore } from "../src/main/state-store.js";
@@ -2206,5 +2207,436 @@ describe("RemoteBridgeServer authenticated local video streaming (/api/media/vid
     expect(taskEventHtml).toContain('data-testid="mobile-open-task-btn"');
     expect(taskEventHtml).toContain('data-testid="mobile-msg-copy-btn"');
     expect(scriptBody).not.toContain("node.onclick = isClickableTask");
+  });
+
+  it("enforces POST /api/chat/send idempotency for client_message_id across retries, concurrent requests, and failed validations", async () => {
+    const token = "idempotent-secret-token-1234567890";
+    let sendCount = 0;
+    let saveImageCount = 0;
+    let shouldFailNext = false;
+    let releaseFirstSend: (() => void) | null = null;
+    const firstSendGate = new Promise<void>((resolve) => {
+      releaseFirstSend = resolve;
+    });
+    const receivedClientIds: Array<string | undefined> = [];
+    const messages: AppSnapshot["messages"] = [];
+    let activeSessionId = "session-1";
+
+    const controller: RemoteBridgeController = {
+      getSnapshot: () => ({
+        ...makeSnapshot([]),
+        activeChatSessionId: activeSessionId,
+        chatSessions: [
+          {
+            id: "session-1",
+            title: "Session 1",
+            preview: "",
+            messageCount: messages.length,
+            createdAt: new Date().toISOString(),
+            updatedAt: new Date().toISOString(),
+          },
+          {
+            id: "session-2",
+            title: "Session 2",
+            preview: "",
+            messageCount: 0,
+            createdAt: new Date().toISOString(),
+            updatedAt: new Date().toISOString(),
+          },
+        ],
+        messages: [...messages],
+      }),
+      saveRemoteImageAttachment: ({ buffer, mimeType }) => {
+        saveImageCount += 1;
+        return {
+          imagePath: `/tmp/remote-img-${saveImageCount}.png`,
+          imageDataUrl: `data:${mimeType};base64,${buffer.toString("base64")}`,
+        };
+      },
+      sendMessage: async (payload) => {
+        sendCount += 1;
+        receivedClientIds.push(payload.clientMessageId);
+        if (shouldFailNext) {
+          shouldFailNext = false;
+          throw new Error("Transient upstream failure");
+        }
+        if (payload.clientMessageId === "cid-concurrent-1") {
+          await firstSendGate;
+        }
+        messages.push({
+          id: `user-msg-${sendCount}`,
+          clientMessageId: payload.clientMessageId,
+          role: "user",
+          text: payload.text,
+          attachments: payload.attachments,
+          toolChips: [],
+          isStreaming: false,
+          createdAt: new Date().toISOString(),
+        });
+      },
+      stopMessage: async () => {},
+      stopAllResponders: async () => {},
+      startFreshChat: async () => {},
+      updateTaskStatus: () => ({ ok: true }),
+      stopTaskWorker: async () => {},
+      landTask: async () => ({
+        ok: true,
+        mode: "feature-branch",
+        action: "landed",
+        message: "ok",
+      }),
+      getTaskGitStatus: () => null,
+      getTaskWorktreeStatus: () => null,
+    };
+
+    const srv = new RemoteBridgeServer(controller, { port: 0, token });
+    activeServers.push(srv);
+    await srv.start();
+    const baseUrl = `http://127.0.0.1:${srv.getPort()}`;
+    const authHeaders = {
+      Authorization: `Bearer ${token}`,
+      "Content-Type": "application/json",
+    };
+
+    // 1. Concurrent double-send with identical client_message_id invokes controller.sendMessage only once
+    const p1 = fetch(`${baseUrl}/api/chat/send`, {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({
+        text: "回線不安定時のメッセージ",
+        client_message_id: "cid-concurrent-1",
+        chatSessionId: "session-1",
+        attachments: [
+          {
+            id: "img-1",
+            kind: "image",
+            label: "shot.png",
+            imageDataUrl: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2dIAAAAASUVORK5CYII=",
+          },
+        ],
+      }),
+    });
+    // Allow p1 to enter controller.sendMessage before firing duplicate p2
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    const p2 = fetch(`${baseUrl}/api/chat/send`, {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({
+        text: "回線不安定時のメッセージ",
+        client_message_id: "cid-concurrent-1",
+        chatSessionId: "session-1",
+        attachments: [
+          {
+            id: "img-1",
+            kind: "image",
+            label: "shot.png",
+            imageDataUrl: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2dIAAAAASUVORK5CYII=",
+          },
+        ],
+      }),
+    });
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    releaseFirstSend!();
+
+    const [r1, r2] = await Promise.all([p1, p2]);
+    expect(r1.status).toBe(200);
+    expect(r2.status).toBe(200);
+    const b1 = (await r1.json()) as {
+      ok: boolean;
+      deduplicated: boolean;
+      client_message_id: string;
+      userMessageId: string;
+      snapshot: { messages: Array<{ id: string; client_message_id?: string; clientMessageId?: string }> };
+    };
+    const b2 = (await r2.json()) as {
+      ok: boolean;
+      deduplicated: boolean;
+      client_message_id: string;
+      userMessageId: string;
+    };
+    expect(b1.ok).toBe(true);
+    expect(b1.deduplicated).toBe(false);
+    expect(b1.client_message_id).toBe("cid-concurrent-1");
+    expect(b1.userMessageId).toBe("user-msg-1");
+    expect(b1.snapshot.messages[0]?.client_message_id).toBe("cid-concurrent-1");
+    expect(b1.snapshot.messages[0]?.clientMessageId).toBe("cid-concurrent-1");
+
+    expect(b2.ok).toBe(true);
+    expect(b2.deduplicated).toBe(true);
+    expect(b2.client_message_id).toBe("cid-concurrent-1");
+    expect(b2.userMessageId).toBe("user-msg-1");
+    expect(sendCount).toBe(1);
+    expect(saveImageCount).toBe(1);
+    expect(receivedClientIds).toEqual(["cid-concurrent-1"]);
+
+    // 2. Sequential retry after completion also deduplicates without touching controller or image store
+    const r3 = await fetch(`${baseUrl}/api/chat/send`, {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({
+        text: "回線不安定時のメッセージ",
+        client_message_id: "cid-concurrent-1",
+        chatSessionId: "session-1",
+        attachments: [],
+      }),
+    });
+    expect(r3.status).toBe(200);
+    const b3 = (await r3.json()) as { ok: boolean; deduplicated: boolean; userMessageId: string };
+    expect(b3.ok).toBe(true);
+    expect(b3.deduplicated).toBe(true);
+    expect(b3.userMessageId).toBe("user-msg-1");
+    expect(sendCount).toBe(1);
+    expect(saveImageCount).toBe(1);
+
+    // 3. Failed 409 session_mismatch does NOT lock client_message_id, so retrying on the synced session succeeds
+    const conflictRes = await fetch(`${baseUrl}/api/chat/send`, {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({
+        text: "セッション競合後の再試行",
+        client_message_id: "cid-retry-after-409",
+        chatSessionId: "session-2",
+        attachments: [],
+      }),
+    });
+    expect(conflictRes.status).toBe(409);
+    const retryAfterConflict = await fetch(`${baseUrl}/api/chat/send`, {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({
+        text: "セッション競合後の再試行",
+        client_message_id: "cid-retry-after-409",
+        chatSessionId: "session-1",
+        attachments: [],
+      }),
+    });
+    expect(retryAfterConflict.status).toBe(200);
+    const retryConflictBody = (await retryAfterConflict.json()) as {
+      ok: boolean;
+      deduplicated: boolean;
+    };
+    expect(retryConflictBody.ok).toBe(true);
+    expect(retryConflictBody.deduplicated).toBe(false);
+    expect(sendCount).toBe(2);
+
+    // 4. Transient 500 error does NOT lock client_message_id, so retrying succeeds
+    shouldFailNext = true;
+    const failRes = await fetch(`${baseUrl}/api/chat/send`, {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({
+        text: "一時エラー後の再試行",
+        client_message_id: "cid-retry-after-500",
+        chatSessionId: "session-1",
+        attachments: [],
+      }),
+    });
+    expect(failRes.status).toBe(500);
+    expect(sendCount).toBe(3);
+
+    const recoverRes = await fetch(`${baseUrl}/api/chat/send`, {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({
+        text: "一時エラー後の再試行",
+        client_message_id: "cid-retry-after-500",
+        chatSessionId: "session-1",
+        attachments: [],
+      }),
+    });
+    expect(recoverRes.status).toBe(200);
+    const recoverBody = (await recoverRes.json()) as { ok: boolean; deduplicated: boolean };
+    expect(recoverBody.ok).toBe(true);
+    expect(recoverBody.deduplicated).toBe(false);
+    expect(sendCount).toBe(4);
+  });
+
+  it("persists clientMessageId in ConductorController/StateStore and prevents duplicate messages even across restart", async () => {
+    const dataDir = makeTempDir("conductor-idempotent-restart-");
+    const token = "restart-idempotent-token-1234567890";
+
+    const createWiredController = () => {
+      const store = new StateStore(dataDir);
+      const ctrl = new ConductorController({
+        store,
+        browser: createFakeBrowserManager(),
+        onSnapshot: () => {},
+      });
+      // Stub responder dispatch so we can count how many responder turns are launched without spawning real CLIs
+      const dispatchSpy = vi
+        .spyOn(
+          ctrl as unknown as { dispatchParallelResponderTurn: (args: unknown) => Promise<void> },
+          "dispatchParallelResponderTurn",
+        )
+        .mockResolvedValue(undefined);
+      return { ctrl, dispatchSpy };
+    };
+
+    const { ctrl: ctrl1, dispatchSpy: dispatch1 } = createWiredController();
+    const srv1 = new RemoteBridgeServer(ctrl1, { port: 0, token });
+    activeServers.push(srv1);
+    await srv1.start();
+    const baseUrl1 = `http://127.0.0.1:${srv1.getPort()}`;
+    const headers = { Authorization: `Bearer ${token}`, "Content-Type": "application/json" };
+
+    // First send via HTTP
+    const first = await fetch(`${baseUrl1}/api/chat/send`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        text: "永続冪等テスト",
+        client_message_id: "cid-persist-001",
+        attachments: [],
+      }),
+    });
+    expect(first.status).toBe(200);
+    const firstBody = (await first.json()) as { ok: boolean; deduplicated: boolean; userMessageId: string };
+    expect(firstBody.ok).toBe(true);
+    expect(firstBody.deduplicated).toBe(false);
+    expect(firstBody.userMessageId).toBeTruthy();
+    expect(dispatch1).toHaveBeenCalledTimes(1);
+
+    // Direct controller duplicate call with same clientMessageId is also ignored
+    await ctrl1.sendMessage({
+      text: "永続冪等テスト",
+      attachments: [],
+      clientMessageId: "cid-persist-001",
+    });
+    expect(dispatch1).toHaveBeenCalledTimes(1);
+    expect(ctrl1.getSnapshot().messages.filter((m) => m.role === "user")).toHaveLength(1);
+    expect(ctrl1.getSnapshot().messages.filter((m) => m.role === "assistant")).toHaveLength(1);
+
+    await srv1.stop();
+    await ctrl1.shutdown();
+
+    // Simulate desktop restart: brand-new ConductorController + RemoteBridgeServer loaded from StateStore
+    const { ctrl: ctrl2, dispatchSpy: dispatch2 } = createWiredController();
+    const srv2 = new RemoteBridgeServer(ctrl2, { port: 0, token });
+    activeServers.push(srv2);
+    await srv2.start();
+    const baseUrl2 = `http://127.0.0.1:${srv2.getPort()}`;
+
+    const retryAfterRestart = await fetch(`${baseUrl2}/api/chat/send`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        text: "永続冪等テスト",
+        client_message_id: "cid-persist-001",
+        attachments: [],
+      }),
+    });
+    expect(retryAfterRestart.status).toBe(200);
+    const retryBody = (await retryAfterRestart.json()) as {
+      ok: boolean;
+      deduplicated: boolean;
+      userMessageId: string;
+    };
+    expect(retryBody.ok).toBe(true);
+    expect(retryBody.deduplicated).toBe(true);
+    expect(retryBody.userMessageId).toBe(firstBody.userMessageId);
+    expect(dispatch2).toHaveBeenCalledTimes(0);
+    expect(ctrl2.getSnapshot().messages.filter((m) => m.role === "user")).toHaveLength(1);
+    expect(ctrl2.getSnapshot().messages.filter((m) => m.role === "assistant")).toHaveLength(1);
+
+    await ctrl2.shutdown();
+  });
+
+  it("mobile Web UI immediately clears input, renders optimistic sending/failed states, and retries with the same client_message_id", async () => {
+    const html = renderMobileFallbackHtml();
+    expect(html).toContain('data-testid="mobile-composer-input"');
+    expect(html).toContain('data-testid="mobile-send-btn"');
+    expect(html).toContain("client_message_id");
+    expect(html).toContain("generateClientMessageId");
+    expect(html).toContain("retryPendingMessage");
+    expect(html).toContain("discardPendingMessage");
+
+    const scriptMatch = /<script>([\s\S]*?)<\/script>/.exec(html);
+    expect(scriptMatch).not.toBeNull();
+    const scriptBody = scriptMatch![1]!;
+    expect(() => new Function(scriptBody)).not.toThrow();
+
+    const helpersOnly = scriptBody.slice(0, scriptBody.indexOf("function renderChat("));
+    const loadHelpers = new Function(
+      "localStorage",
+      "document",
+      "crypto",
+      `${helpersOnly}\nreturn { generateClientMessageId, buildChatMessageHtml, reconcilePendingMessagesWithSnapshot, getVisiblePendingMessages, pendingChatMessages, formatChatSendError };`,
+    ) as (
+      ls: { getItem: (k: string) => string | null },
+      doc: { addEventListener: () => void },
+      cryptoObj: unknown,
+    ) => {
+      generateClientMessageId: () => string;
+      buildChatMessageHtml: (m: Record<string, unknown>, tasksById: Map<string, AgentTask>) => string;
+      reconcilePendingMessagesWithSnapshot: (snap: Record<string, unknown>) => void;
+      getVisiblePendingMessages: (serverMsgs: Array<Record<string, unknown>>) => Array<Record<string, unknown>>;
+      pendingChatMessages: Array<Record<string, unknown>>;
+      formatChatSendError: (err: unknown) => string;
+    };
+
+    // Simulate non-HTTPS Tailscale origin where crypto.randomUUID is unavailable
+    const helpers = loadHelpers(
+      { getItem: () => null },
+      { addEventListener: () => {} },
+      {
+        getRandomValues: (arr: Uint8Array) => {
+          for (let i = 0; i < arr.length; i += 1) arr[i] = (i * 37 + 13) & 0xff;
+          return arr;
+        },
+      },
+    );
+
+    const cid = helpers.generateClientMessageId();
+    expect(cid).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+
+    const sendingHtml = helpers.buildChatMessageHtml(
+      {
+        id: `pending:${cid}`,
+        clientMessageId: cid,
+        role: "user",
+        text: "テスト送信中",
+        _sendStatus: "sending",
+        _errorMessage: "",
+      },
+      new Map(),
+    );
+    expect(sendingHtml).toContain('data-testid="mobile-msg-status-sending"');
+    expect(sendingHtml).toContain("送信中...");
+    expect(sendingHtml).not.toContain('data-testid="mobile-msg-retry-btn"');
+
+    const failedHtml = helpers.buildChatMessageHtml(
+      {
+        id: `pending:${cid}`,
+        clientMessageId: cid,
+        role: "user",
+        text: "テスト送信失敗",
+        _sendStatus: "failed",
+        _errorMessage: "ネットワークエラー",
+      },
+      new Map(),
+    );
+    expect(failedHtml).toContain('data-testid="mobile-msg-status-failed"');
+    expect(failedHtml).toContain("送信失敗");
+    expect(failedHtml).toContain("ネットワークエラー");
+    expect(failedHtml).toContain('data-testid="mobile-msg-retry-btn"');
+    expect(failedHtml).toContain(`retryPendingMessage('${cid}')`);
+    expect(failedHtml).toContain('data-testid="mobile-msg-discard-btn"');
+
+    // Reconcile drops pending entry once server snapshot echoes matching client_message_id
+    helpers.pendingChatMessages.push({
+      clientMessageId: cid,
+      chatSessionId: "sess-1",
+      text: "テスト送信失敗",
+      status: "failed",
+      errorMessage: "ネットワークエラー",
+      createdAt: new Date().toISOString(),
+    });
+    expect(helpers.getVisiblePendingMessages([])).toHaveLength(1);
+    helpers.reconcilePendingMessagesWithSnapshot({
+      activeChatSessionId: "sess-1",
+      messages: [{ id: "srv-1", role: "user", text: "テスト送信失敗", client_message_id: cid }],
+    });
+    expect(helpers.pendingChatMessages).toHaveLength(0);
+    expect(helpers.formatChatSendError({ isTimeout: true })).toBe("通信がタイムアウトしました");
   });
 });

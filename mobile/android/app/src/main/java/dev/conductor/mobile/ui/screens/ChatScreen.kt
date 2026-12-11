@@ -60,10 +60,12 @@ import androidx.compose.material.icons.filled.Cancel
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.Folder
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.Notifications
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.WarningAmber
 import androidx.compose.material3.CircularProgressIndicator
@@ -87,6 +89,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
@@ -120,10 +123,13 @@ import dev.conductor.mobile.model.AgentTask
 import dev.conductor.mobile.model.AppSnapshot
 import dev.conductor.mobile.model.ChatAttachment
 import dev.conductor.mobile.model.ChatMessage
+import dev.conductor.mobile.model.ChatOutboxLogic
 import dev.conductor.mobile.model.DraftMentionChip
 import dev.conductor.mobile.model.ExplicitMentionTarget
 import dev.conductor.mobile.model.MentionAutocomplete
 import dev.conductor.mobile.model.MentionSuggestion
+import dev.conductor.mobile.model.OptimisticChatMessage
+import dev.conductor.mobile.model.OptimisticSendStatus
 import dev.conductor.mobile.model.PendingImageAttachment
 import dev.conductor.mobile.model.Project
 import dev.conductor.mobile.model.StreamTransportState
@@ -166,6 +172,7 @@ fun ChatScreen(
     composerText: String,
     selectedMentions: List<ExplicitMentionTarget>,
     pendingAttachments: List<PendingImageAttachment>,
+    pendingOutbox: List<OptimisticChatMessage> = emptyList(),
     isProcessingImages: Boolean,
     isSending: Boolean,
     onOpenNodeSwitcher: () -> Unit = {},
@@ -177,6 +184,8 @@ fun ChatScreen(
     getCachedAttachmentImage: (String) -> ByteArray?,
     loadAttachmentImage: suspend (String) -> ByteArray?,
     onSend: () -> Unit,
+    onRetryPendingMessage: (String) -> Unit = {},
+    onDiscardPendingMessage: (String) -> Unit = {},
     onStopAll: () -> Unit,
     onStopMessage: (String) -> Unit,
     onNewChat: () -> Unit,
@@ -185,7 +194,14 @@ fun ChatScreen(
     scrollSessionState: ChatScrollSessionState = rememberChatScrollSessionState(),
 ) {
     val colors = ConductorTheme.colors
-    val messages = snapshot?.messages.orEmpty()
+    val serverMessages = snapshot?.messages.orEmpty()
+    val timelineEntries = remember(serverMessages, pendingOutbox, snapshot?.activeChatSessionId) {
+        ChatOutboxLogic.buildTimelineEntries(
+            serverMessages = serverMessages,
+            outbox = pendingOutbox,
+            activeChatSessionId = snapshot?.activeChatSessionId,
+        )
+    }
     val projects = snapshot?.projects.orEmpty()
     val tasks = snapshot?.tasks.orEmpty()
     val tasksById = remember(tasks) { tasks.associateBy { it.id } }
@@ -351,7 +367,7 @@ fun ChatScreen(
     val bottomThresholdPx = remember(density) {
         with(density) { ChatScrollLogic.BOTTOM_THRESHOLD_DP.dp.roundToPx() }
     }
-    val latestMessageCount by rememberUpdatedState(messages.size)
+    val latestMessageCount by rememberUpdatedState(timelineEntries.size)
     val showScrollToBottom by remember(listState, bottomThresholdPx) {
         derivedStateOf {
             ChatScrollLogic.shouldShowScrollToBottomButton(
@@ -393,21 +409,35 @@ fun ChatScreen(
             }
     }
 
-    val lastMessage = messages.lastOrNull()
-    val lastMessageFingerprint = ChatScrollLogic.buildMessageContentFingerprint(lastMessage)
+    val lastEntry = timelineEntries.lastOrNull()
+    val lastMessage = lastEntry?.message
+    val lastMessageFingerprint = remember(
+        lastMessage,
+        lastEntry?.optimisticStatus,
+        lastEntry?.optimisticError,
+    ) {
+        val base = ChatScrollLogic.buildMessageContentFingerprint(lastMessage)
+        val statusSuffix = lastEntry?.optimisticStatus?.name.orEmpty()
+        val errorSuffix = lastEntry?.optimisticError.orEmpty()
+        if (statusSuffix.isEmpty() && errorSuffix.isEmpty()) {
+            base
+        } else {
+            "$base:$statusSuffix:${errorSuffix.length}"
+        }
+    }
     val timelineSnapshot = remember(
         snapshot?.activeChatSessionId,
-        messages.size,
-        messages.firstOrNull()?.id,
-        lastMessage?.id,
+        timelineEntries.size,
+        timelineEntries.firstOrNull()?.key,
+        lastEntry?.key,
         lastMessage?.role,
         lastMessageFingerprint,
     ) {
         ChatTimelineSnapshot(
             sessionId = snapshot?.activeChatSessionId.orEmpty(),
-            messageCount = messages.size,
-            firstMessageId = messages.firstOrNull()?.id,
-            lastMessageId = lastMessage?.id,
+            messageCount = timelineEntries.size,
+            firstMessageId = timelineEntries.firstOrNull()?.key,
+            lastMessageId = lastEntry?.key,
             lastMessageRole = lastMessage?.role,
             lastMessageContentFingerprint = lastMessageFingerprint,
         )
@@ -494,7 +524,7 @@ fun ChatScreen(
                 .weight(1f)
                 .fillMaxWidth(),
         ) {
-            if (messages.isEmpty()) {
+            if (timelineEntries.isEmpty()) {
                 EmptyChatWelcome(
                     isSyncing = snapshot == null,
                     projectCount = projects.size,
@@ -507,17 +537,31 @@ fun ChatScreen(
                     contentPadding = PaddingValues(start = 16.dp, top = 16.dp, end = 16.dp, bottom = 0.dp),
                     verticalArrangement = Arrangement.spacedBy(18.dp),
                 ) {
-                    items(messages, key = { it.id }) { msg ->
+                    items(timelineEntries, key = { it.key }) { entry ->
+                        val msg = entry.message
                         val linkedTask = msg.relatedTaskId?.let { tasksById[it] }
                         val linkedProject = linkedTask?.projectId?.let { projectsById[it] }
+                        val entryClientId = entry.clientMessageId
                         ChatMessageRow(
                             message = msg,
                             linkedTask = linkedTask,
                             linkedProjectColorHex = linkedProject?.colorHex,
+                            optimisticStatus = entry.optimisticStatus,
+                            optimisticError = entry.optimisticError,
                             getCachedAttachmentImage = getCachedAttachmentImage,
                             loadAttachmentImage = loadAttachmentImage,
                             onPreviewImage = { label, bytes ->
                                 previewImage = PreviewImageRequest(label = label, bytes = bytes)
+                            },
+                            onRetry = if (entry.optimisticStatus == OptimisticSendStatus.FAILED && entryClientId != null) {
+                                { onRetryPendingMessage(entryClientId) }
+                            } else {
+                                null
+                            },
+                            onDiscard = if (entry.optimisticStatus == OptimisticSendStatus.FAILED && entryClientId != null) {
+                                { onDiscardPendingMessage(entryClientId) }
+                            } else {
+                                null
                             },
                             onStop = { onStopMessage(msg.id) },
                             onOpenTask = onOpenTask,
@@ -533,7 +577,7 @@ fun ChatScreen(
             ScrollToBottomFloatingButton(
                 visible = showScrollToBottom && !showMentionAutocomplete,
                 onClick = {
-                    val targetIndex = messages.size
+                    val targetIndex = timelineEntries.size
                     if (targetIndex <= 0) return@ScrollToBottomFloatingButton
                     coroutineScope.launch {
                         isScrollingToBottom = true
@@ -850,9 +894,13 @@ private fun ChatMessageRow(
     message: ChatMessage,
     linkedTask: AgentTask?,
     linkedProjectColorHex: String?,
+    optimisticStatus: OptimisticSendStatus? = null,
+    optimisticError: String? = null,
     getCachedAttachmentImage: (String) -> ByteArray?,
     loadAttachmentImage: suspend (String) -> ByteArray?,
     onPreviewImage: (label: String, bytes: ByteArray) -> Unit,
+    onRetry: (() -> Unit)? = null,
+    onDiscard: (() -> Unit)? = null,
     onStop: () -> Unit,
     onOpenTask: (String) -> Unit,
 ) {
@@ -865,9 +913,13 @@ private fun ChatMessageRow(
         "user" -> UserMessageItem(
             message = message,
             basePath = messageBasePath,
+            optimisticStatus = optimisticStatus,
+            optimisticError = optimisticError,
             getCachedAttachmentImage = getCachedAttachmentImage,
             loadAttachmentImage = loadAttachmentImage,
             onPreviewImage = onPreviewImage,
+            onRetry = onRetry,
+            onDiscard = onDiscard,
         )
         "taskEvent" -> TaskEventCard(
             message = message,
@@ -890,11 +942,19 @@ private fun ChatMessageRow(
 private fun UserMessageItem(
     message: ChatMessage,
     basePath: String? = null,
+    optimisticStatus: OptimisticSendStatus? = null,
+    optimisticError: String? = null,
     getCachedAttachmentImage: (String) -> ByteArray?,
     loadAttachmentImage: suspend (String) -> ByteArray?,
     onPreviewImage: (label: String, bytes: ByteArray) -> Unit,
+    onRetry: (() -> Unit)? = null,
+    onDiscard: (() -> Unit)? = null,
 ) {
     val colors = ConductorTheme.colors
+    val isSendingOptimistic = optimisticStatus == OptimisticSendStatus.SENDING
+    val isFailedOptimistic = optimisticStatus == OptimisticSendStatus.FAILED
+    val bubbleBg = if (isFailedOptimistic) colors.roseBg else colors.userBubbleBg
+    val bubbleBorder = if (isFailedOptimistic) colors.roseBorder else colors.userBubbleBorder
     val allMentions = remember(message.mentions, message.inferredMentions) {
         (message.mentions + message.inferredMentions).distinctBy {
             "${it.kind}:${it.taskId ?: it.projectId ?: it.projectName}:${it.taskNumber}"
@@ -962,10 +1022,12 @@ private fun UserMessageItem(
         if (message.text.isNotBlank()) {
             // Desktop-aligned soft indigo tinted user bubble (bg-indigo-500/12 dark:bg-indigo-500/20)
             Surface(
-                color = colors.userBubbleBg,
+                color = bubbleBg,
                 shape = RoundedCornerShape(16.dp),
-                border = BorderStroke(1.dp, colors.userBubbleBorder),
-                modifier = Modifier.widthIn(max = 316.dp),
+                border = BorderStroke(1.dp, bubbleBorder),
+                modifier = Modifier
+                    .widthIn(max = 316.dp)
+                    .alpha(if (isSendingOptimistic) 0.84f else 1f),
             ) {
                 ConductorMarkdown(
                     markdown = message.text,
@@ -975,6 +1037,127 @@ private fun UserMessageItem(
                     modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
                 )
             }
+        }
+
+        if (isSendingOptimistic) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                modifier = Modifier.padding(top = 1.dp),
+            ) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(11.dp),
+                    strokeWidth = 1.6.dp,
+                    color = colors.indigo,
+                )
+                Text(
+                    text = "送信中...",
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = colors.indigoText,
+                )
+            }
+        } else if (isFailedOptimistic) {
+            Column(
+                horizontalAlignment = Alignment.End,
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+                modifier = Modifier.widthIn(max = 316.dp),
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.WarningAmber,
+                        contentDescription = null,
+                        tint = colors.rose,
+                        modifier = Modifier.size(13.dp),
+                    )
+                    Text(
+                        text = if (!optimisticError.isNullOrBlank()) {
+                            "送信失敗 ($optimisticError)"
+                        } else {
+                            "送信失敗"
+                        },
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = colors.roseText,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    if (onRetry != null) {
+                        Surface(
+                            color = colors.roseBg,
+                            shape = RoundedCornerShape(8.dp),
+                            border = BorderStroke(1.dp, colors.roseBorder),
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .clickable(onClick = onRetry),
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Refresh,
+                                    contentDescription = "再試行",
+                                    tint = colors.roseText,
+                                    modifier = Modifier.size(13.dp),
+                                )
+                                Text(
+                                    text = "再試行",
+                                    fontSize = 11.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = colors.roseText,
+                                )
+                            }
+                        }
+                    }
+                    if (onDiscard != null) {
+                        Surface(
+                            color = colors.surfaceSubtle,
+                            shape = RoundedCornerShape(8.dp),
+                            border = BorderStroke(1.dp, colors.border),
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .clickable(onClick = onDiscard),
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(3.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.DeleteOutline,
+                                    contentDescription = "削除",
+                                    tint = colors.textMuted,
+                                    modifier = Modifier.size(13.dp),
+                                )
+                                Text(
+                                    text = "削除",
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    color = colors.textMuted,
+                                )
+                            }
+                        }
+                    }
+                    if (message.text.isNotBlank()) {
+                        CopyTextButton(
+                            textToCopy = message.text,
+                            contentDescriptionText = "送信メッセージをコピー",
+                            compact = true,
+                        )
+                    }
+                }
+            }
+        } else if (message.text.isNotBlank()) {
             CopyTextButton(
                 textToCopy = message.text,
                 contentDescriptionText = "送信メッセージをコピー",

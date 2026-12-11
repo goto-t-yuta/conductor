@@ -178,6 +178,60 @@ class ConductorApiClientTest {
     }
 
     @Test
+    fun sendMessageIncludesClientMessageIdAndParsesDeduplicatedResponse() = runBlocking {
+        server.handler = { _, _, out, _ ->
+            val body = """
+                {
+                  "ok": true,
+                  "deduplicated": true,
+                  "client_message_id": "cid-android-999",
+                  "userMessageId": "u-999",
+                  "snapshot": {
+                    "activeChatSessionId": "sess-1",
+                    "isConnected": true,
+                    "connectionStatus": "Codex 利用可能",
+                    "activeResponderCount": 1,
+                    "messages": [
+                      {"id": "u-999", "client_message_id": "cid-android-999", "clientMessageId": "cid-android-999", "role": "user", "text": "retry me", "isStreaming": false}
+                    ]
+                  }
+                }
+            """.trimIndent().toByteArray(Charsets.UTF_8)
+            val head = "HTTP/1.1 200 OK\r\n" +
+                "Content-Type: application/json; charset=utf-8\r\n" +
+                "Content-Length: ${body.size}\r\n" +
+                "Connection: close\r\n\r\n"
+            out.write(head.toByteArray(Charsets.UTF_8))
+            out.write(body)
+            out.flush()
+        }
+
+        val client = ConductorApiClient()
+        try {
+            val result = client.sendMessage(
+                config = ConnectionConfig(serverUrl = server.baseUrl, bearerToken = token),
+                text = "retry me",
+                mentions = emptyList(),
+                chatSessionId = "sess-1",
+                clientMessageId = "cid-android-999",
+            )
+            assertTrue(result.isSuccess)
+            assertTrue(
+                "Expected client_message_id in request body, got: ${server.lastRequestBody}",
+                server.lastRequestBody.contains("\"client_message_id\":\"cid-android-999\""),
+            )
+            val body = result.getOrThrow()
+            assertTrue(body.ok)
+            assertTrue(body.deduplicated)
+            assertEquals("cid-android-999", body.clientMessageId)
+            assertEquals("u-999", body.userMessageId)
+            assertEquals("cid-android-999", body.snapshot?.messages?.first()?.resolvedClientMessageId)
+        } finally {
+            client.close()
+        }
+    }
+
+    @Test
     fun fetchSnapshotTransparentlyDecodesGzipResponses() = runBlocking {
         server.handler = { _, _, out, _ ->
             val raw = """

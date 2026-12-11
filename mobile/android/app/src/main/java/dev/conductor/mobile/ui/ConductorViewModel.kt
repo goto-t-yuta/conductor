@@ -30,12 +30,15 @@ import dev.conductor.mobile.model.AppUpdateState
 import dev.conductor.mobile.model.AppUpdateStatus
 import dev.conductor.mobile.model.BrowserPreviewLogic
 import dev.conductor.mobile.model.BrowserPreviewState
+import dev.conductor.mobile.model.ChatOutboxLogic
 import dev.conductor.mobile.model.ConnectUriParser
 import dev.conductor.mobile.model.ConnectionConfig
 import dev.conductor.mobile.model.CurrentBuildInfo
 import dev.conductor.mobile.model.ExplicitMentionTarget
 import dev.conductor.mobile.model.GITHUB_LATEST_RELEASE_PAGE_URL
 import dev.conductor.mobile.model.MentionAutocomplete
+import dev.conductor.mobile.model.OptimisticChatMessage
+import dev.conductor.mobile.model.OptimisticSendStatus
 import dev.conductor.mobile.model.PendingImageAttachment
 import dev.conductor.mobile.model.SnapshotSyncGuard
 import dev.conductor.mobile.model.StreamTransportState
@@ -104,6 +107,7 @@ data class ConductorUiState(
     val composerText: String = "",
     val selectedMentions: List<ExplicitMentionTarget> = emptyList(),
     val pendingAttachments: List<PendingImageAttachment> = emptyList(),
+    val pendingOutbox: List<OptimisticChatMessage> = emptyList(),
     val isProcessingImages: Boolean = false,
     val isSending: Boolean = false,
     val selectedTaskId: String? = null,
@@ -283,6 +287,7 @@ class ConductorViewModel(application: Application) : AndroidViewModel(applicatio
                 landingTaskIds = emptySet(),
                 selectedMentions = emptyList(),
                 pendingAttachments = emptyList(),
+                pendingOutbox = emptyList(),
                 isProcessingImages = false,
                 browserPreview = BrowserPreviewState(),
             )
@@ -860,6 +865,7 @@ class ConductorViewModel(application: Application) : AndroidViewModel(applicatio
             }
             state.copy(
                 snapshot = snap,
+                pendingOutbox = ChatOutboxLogic.reconcileWithSnapshot(state.pendingOutbox, snap),
                 nodeHealthById = updatedHealthMap,
                 transportState = if (fromSse) StreamTransportState.CONNECTED_SSE else state.transportState,
                 transportDetail = if (fromSse) "SSE リアルタイム接続中" else state.transportDetail,
@@ -1133,45 +1139,108 @@ class ConductorViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     fun sendChatMessage() {
-        val state = _uiState.value
-        val text = state.composerText.trim()
-        val pendingImages = state.pendingAttachments
-        if ((text.isBlank() && pendingImages.isEmpty()) ||
-            !state.config.isConfigured ||
-            state.isSending ||
-            state.isProcessingImages
-        ) {
-            return
-        }
-        val mentions = state.selectedMentions
-        val cfg = state.config
-        val expectedSessionId = state.snapshot?.activeChatSessionId?.trim()?.takeIf { it.isNotEmpty() }
-        val chatAttachments = pendingImages.map { att ->
-            attachmentImageCache.put(att.id, att.previewBytes)
-            att.toChatAttachment()
-        }
-        _uiState.update {
-            it.copy(
+        var createdEntry: OptimisticChatMessage? = null
+        var targetConfig: ConnectionConfig? = null
+        _uiState.update { state ->
+            val text = state.composerText.trim()
+            val pendingImages = state.pendingAttachments
+            if ((text.isBlank() && pendingImages.isEmpty()) ||
+                !state.config.isConfigured ||
+                state.isProcessingImages
+            ) {
+                return@update state
+            }
+            val mentions = state.selectedMentions
+            val snap = state.snapshot
+            val expectedSessionId = snap?.activeChatSessionId?.trim()?.takeIf { it.isNotEmpty() }
+            val clientMessageId = ChatOutboxLogic.generateClientMessageId()
+            pendingImages.forEach { att ->
+                attachmentImageCache.put(att.id, att.previewBytes)
+            }
+            val entry = OptimisticChatMessage(
+                clientMessageId = clientMessageId,
+                chatSessionId = expectedSessionId,
+                text = text,
+                explicitMentions = mentions,
+                resolvedMentions = ChatOutboxLogic.resolveDisplayMentions(
+                    explicitMentions = mentions,
+                    projects = snap?.projects.orEmpty(),
+                    tasks = snap?.tasks.orEmpty(),
+                ),
+                pendingAttachments = pendingImages,
+                status = OptimisticSendStatus.SENDING,
+            )
+            createdEntry = entry
+            targetConfig = state.config
+            state.copy(
                 composerText = "",
                 selectedMentions = emptyList(),
                 pendingAttachments = emptyList(),
-                isSending = true,
+                pendingOutbox = ChatOutboxLogic.enqueue(state.pendingOutbox, entry),
             )
+        }
+        val entry = createdEntry ?: return
+        val cfg = targetConfig ?: return
+        dispatchOutboxMessage(cfg, entry)
+    }
+
+    fun retryPendingMessage(clientMessageId: String) {
+        var retryEntry: OptimisticChatMessage? = null
+        var targetConfig: ConnectionConfig? = null
+        _uiState.update { state ->
+            if (!state.config.isConfigured) return@update state
+            val transition = ChatOutboxLogic.markRetrying(
+                outbox = state.pendingOutbox,
+                clientMessageId = clientMessageId,
+                fallbackSessionId = state.snapshot?.activeChatSessionId,
+            )
+            val target = transition.target ?: return@update state
+            retryEntry = target
+            targetConfig = state.config
+            state.copy(pendingOutbox = transition.updatedOutbox)
+        }
+        val entry = retryEntry ?: return
+        val cfg = targetConfig ?: return
+        clearBanner()
+        dispatchOutboxMessage(cfg, entry)
+    }
+
+    fun discardPendingMessage(clientMessageId: String) {
+        _uiState.update { state ->
+            state.copy(pendingOutbox = ChatOutboxLogic.remove(state.pendingOutbox, clientMessageId))
+        }
+    }
+
+    private fun dispatchOutboxMessage(cfg: ConnectionConfig, entry: OptimisticChatMessage) {
+        val chatAttachments = entry.pendingAttachments.map { att ->
+            attachmentImageCache.put(att.id, att.previewBytes)
+            att.toChatAttachment()
         }
         viewModelScope.launch {
             api.sendMessage(
                 config = cfg,
-                text = text,
-                mentions = mentions,
+                text = entry.text,
+                mentions = entry.explicitMentions,
                 attachments = chatAttachments,
-                chatSessionId = expectedSessionId,
+                chatSessionId = entry.chatSessionId,
+                clientMessageId = entry.clientMessageId,
             )
                 .onSuccess { res ->
+                    if (_uiState.value.config != cfg) return@onSuccess
+                    clearBanner()
+                    _uiState.update { state ->
+                        state.copy(
+                            pendingOutbox = ChatOutboxLogic.remove(
+                                state.pendingOutbox,
+                                entry.clientMessageId,
+                            ),
+                        )
+                    }
                     if (res.snapshot != null) {
-                        applyIncomingSnapshot(res.snapshot, fromSse = false)
+                        applyIncomingSnapshot(res.snapshot, fromSse = false, expectedConfig = cfg)
                     } else {
                         api.fetchSnapshot(cfg).onSuccess { snap ->
-                            applyIncomingSnapshot(snap, fromSse = false)
+                            applyIncomingSnapshot(snap, fromSse = false, expectedConfig = cfg)
                         }
                     }
                     ensureStreamingSync(cfg)
@@ -1180,36 +1249,71 @@ class ConductorViewModel(application: Application) : AndroidViewModel(applicatio
                     }
                 }
                 .onFailure { err ->
-                    _uiState.update {
-                        it.copy(
-                            composerText = text,
-                            selectedMentions = mentions,
-                            pendingAttachments = pendingImages,
-                        )
-                    }
+                    if (_uiState.value.config != cfg) return@onFailure
+                    var syncedSessionId: String? = null
+                    var isSessionConflict = false
                     if (err is ApiHttpException) {
                         val serverSnap = err.response?.snapshot
                         val reason = err.response?.reason
+                        isSessionConflict = reason == "session_not_found" || reason == "session_mismatch"
                         if (serverSnap != null) {
-                            applyIncomingSnapshot(serverSnap, fromSse = false)
-                        } else if (reason == "session_not_found" || reason == "session_mismatch") {
+                            applyIncomingSnapshot(serverSnap, fromSse = false, expectedConfig = cfg)
+                            syncedSessionId = serverSnap.activeChatSessionId
+                        } else if (isSessionConflict) {
                             api.fetchSnapshot(cfg).onSuccess { snap ->
-                                applyIncomingSnapshot(snap, fromSse = false)
+                                applyIncomingSnapshot(snap, fromSse = false, expectedConfig = cfg)
+                                syncedSessionId = snap.activeChatSessionId
                             }
                         }
-                        if (reason == "session_not_found" || reason == "session_mismatch") {
-                            showBanner("チャットセッションが更新されたため最新状態に同期しました。内容を確認して再送信してください。")
-                            if (_uiState.value.transportState != StreamTransportState.CONNECTED_SSE) {
-                                nudgeRealtimeSync(cfg)
-                            }
-                        } else {
-                            showBanner("送信エラー: ${err.message}")
+                    }
+                    // If SSE or the synced snapshot already confirmed delivery of this clientMessageId,
+                    // do not re-mark it as failed.
+                    val stillPending = _uiState.value.pendingOutbox.any {
+                        it.clientMessageId == entry.clientMessageId
+                    }
+                    if (!stillPending) return@onFailure
+
+                    val failureDetail = formatChatSendFailureMessage(err, isSessionConflict)
+                    _uiState.update { state ->
+                        state.copy(
+                            pendingOutbox = ChatOutboxLogic.markFailed(
+                                outbox = state.pendingOutbox,
+                                clientMessageId = entry.clientMessageId,
+                                errorMessage = failureDetail,
+                                updatedSessionId = if (isSessionConflict) {
+                                    syncedSessionId ?: state.snapshot?.activeChatSessionId
+                                } else {
+                                    null
+                                },
+                            ),
+                        )
+                    }
+                    if (isSessionConflict) {
+                        showBanner("チャットセッションが更新されました。失敗したメッセージの「再試行」から再送信できます。")
+                        if (_uiState.value.transportState != StreamTransportState.CONNECTED_SSE) {
+                            nudgeRealtimeSync(cfg)
                         }
                     } else {
-                        showBanner("送信エラー: ${err.message}")
+                        showBanner("送信失敗: $failureDetail")
                     }
                 }
-            _uiState.update { it.copy(isSending = false) }
+        }
+    }
+
+    private fun formatChatSendFailureMessage(err: Throwable, isSessionConflict: Boolean): String {
+        if (isSessionConflict) {
+            return "セッション切替のため再試行してください"
+        }
+        val raw = err.message?.trim().orEmpty()
+        return when {
+            err is java.net.SocketTimeoutException || raw.contains("timeout", ignoreCase = true) ->
+                "通信がタイムアウトしました"
+            err is java.net.UnknownHostException ||
+                err is java.net.ConnectException ||
+                err is java.net.NoRouteToHostException ->
+                "ネットワークに接続できません"
+            raw.isNotEmpty() -> raw
+            else -> "ネットワークエラー"
         }
     }
 

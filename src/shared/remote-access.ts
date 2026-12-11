@@ -4,6 +4,17 @@
 
 export const ANDROID_APK_FILENAME = "conductor-android.apk";
 
+export const MAX_CLIENT_MESSAGE_ID_LENGTH = 128;
+
+export function normalizeClientMessageId(raw: unknown): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  return trimmed.length > MAX_CLIENT_MESSAGE_ID_LENGTH
+    ? trimmed.slice(0, MAX_CLIENT_MESSAGE_ID_LENGTH)
+    : trimmed;
+}
+
 export const ANDROID_APK_DOWNLOAD_URL =
   `https://github.com/goto-t-yuta/conductor/releases/latest/download/${ANDROID_APK_FILENAME}`;
 

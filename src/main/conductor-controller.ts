@@ -65,6 +65,7 @@ import type {
   DefaultBranchSyncResult,
 } from "../shared/types.js";
 import { normalizePersistedTailnetNodes } from "../shared/tailnet.js";
+import { normalizeClientMessageId } from "../shared/remote-access.js";
 import {
   buildInboxTaskWorkerPrompt,
   normalizePersistedInboxItems,
@@ -441,6 +442,7 @@ interface PendingUnattributedMcpRef {
 }
 
 const MAX_FAILED_RESUME_IDS = 200;
+const MAX_PROCESSED_CLIENT_MESSAGE_IDS = 1_000;
 
 export class ConductorController {
   private readonly store: StateStore;
@@ -463,6 +465,10 @@ export class ConductorController {
   private codexPrewarmPromise: Promise<void> | null = null;
   private readonly rebindContextNeeded = new Set<string>();
   private readonly failedResumeIds = new Set<string>();
+  private readonly processedClientMessageIds = new Map<
+    string,
+    { chatSessionId: string; userMessageId: string }
+  >();
   private showTaskSidebar = true;
   private showBrowserPane = true;
   private isConnected = false;
@@ -2479,10 +2485,69 @@ export class ConductorController {
     }
   }
 
+  private recordProcessedClientMessageId(
+    clientMessageId: string,
+    chatSessionId: string,
+    userMessageId: string,
+  ): void {
+    this.processedClientMessageIds.delete(clientMessageId);
+    this.processedClientMessageIds.set(clientMessageId, { chatSessionId, userMessageId });
+    while (this.processedClientMessageIds.size > MAX_PROCESSED_CLIENT_MESSAGE_IDS) {
+      const oldestKey = this.processedClientMessageIds.keys().next().value;
+      if (oldestKey === undefined) break;
+      this.processedClientMessageIds.delete(oldestKey);
+    }
+  }
+
+  public findMessageByClientId(
+    rawClientMessageId: string,
+  ): { chatSessionId: string; userMessageId: string } | null {
+    const normalized = normalizeClientMessageId(rawClientMessageId);
+    if (!normalized) return null;
+    const cached = this.processedClientMessageIds.get(normalized);
+    if (cached) {
+      this.processedClientMessageIds.delete(normalized);
+      this.processedClientMessageIds.set(normalized, cached);
+      return cached;
+    }
+    const activeMatch = this.messages.find(
+      (m) => m.role === "user" && m.clientMessageId === normalized,
+    );
+    if (activeMatch) {
+      const record = {
+        chatSessionId: this.activeChatSessionId,
+        userMessageId: activeMatch.id,
+      };
+      this.recordProcessedClientMessageId(normalized, record.chatSessionId, record.userMessageId);
+      return record;
+    }
+    for (const session of this.chatSessions) {
+      const match = (session.messages ?? []).find(
+        (m) => m.role === "user" && m.clientMessageId === normalized,
+      );
+      if (match) {
+        const record = {
+          chatSessionId: session.id,
+          userMessageId: match.id,
+        };
+        this.recordProcessedClientMessageId(normalized, record.chatSessionId, record.userMessageId);
+        return record;
+      }
+    }
+    return null;
+  }
+
   public async sendMessage(payload: SendMessagePayload): Promise<void> {
     this.syncExternalState();
     const trimmed = payload.text.trim();
+    const clientMessageId = normalizeClientMessageId(payload.clientMessageId);
     const rawAttachments = payload.attachments ?? [];
+    if (!trimmed && rawAttachments.length === 0) return;
+
+    if (clientMessageId && this.findMessageByClientId(clientMessageId)) {
+      return;
+    }
+
     const attachments: ChatAttachment[] = rawAttachments.map((att) => {
       if (att.kind === "image" && !att.imagePath && att.imageDataUrl) {
         const parsed = parseImageDataUrl(att.imageDataUrl, MAX_IMAGE_FILE_BYTES);
@@ -2519,6 +2584,7 @@ export class ConductorController {
 
     const userMsg: ChatMessage = {
       id: crypto.randomUUID(),
+      ...(clientMessageId ? { clientMessageId } : {}),
       role: "user",
       text: displayUserText,
       attachments,
@@ -2527,6 +2593,10 @@ export class ConductorController {
       isStreaming: false,
       createdAt: new Date(sentAtMs).toISOString(),
     };
+
+    if (clientMessageId) {
+      this.recordProcessedClientMessageId(clientMessageId, sessionId, userMsg.id);
+    }
 
     const snippet = displayUserText.replace(/\s+/g, " ").slice(0, 44);
     const assistantMsg: ChatMessage = {

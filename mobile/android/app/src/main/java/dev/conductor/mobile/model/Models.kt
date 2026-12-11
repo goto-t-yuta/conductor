@@ -1,5 +1,6 @@
 package dev.conductor.mobile.model
 
+import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 
 @Serializable
@@ -149,6 +150,10 @@ data class RemoteFileResponse(
 data class ApiActionResponse(
     val ok: Boolean = false,
     val updated: Boolean = false,
+    val deduplicated: Boolean = false,
+    @SerialName("client_message_id")
+    val clientMessageId: String? = null,
+    val userMessageId: String? = null,
     val message: String? = null,
     val error: String? = null,
     val action: String? = null,
@@ -263,6 +268,9 @@ data class PendingImageAttachment(
 @Serializable
 data class ChatMessage(
     val id: String,
+    val clientMessageId: String? = null,
+    @SerialName("client_message_id")
+    val clientMessageIdSnake: String? = null,
     val role: String,
     val provider: String? = null,
     val text: String = "",
@@ -274,7 +282,11 @@ data class ChatMessage(
     val relatedTaskId: String? = null,
     val isStreaming: Boolean = false,
     val createdAt: String = "",
-)
+) {
+    val resolvedClientMessageId: String?
+        get() = clientMessageId?.trim()?.takeIf { it.isNotEmpty() }
+            ?: clientMessageIdSnake?.trim()?.takeIf { it.isNotEmpty() }
+}
 
 @Serializable
 data class ChatSessionSummary(
@@ -314,6 +326,8 @@ data class ChatSendRequest(
     val explicitMentions: List<ExplicitMentionTarget> = emptyList(),
     val attachments: List<ChatAttachment> = emptyList(),
     val chatSessionId: String? = null,
+    @SerialName("client_message_id")
+    val clientMessageId: String? = null,
 )
 
 @Serializable
