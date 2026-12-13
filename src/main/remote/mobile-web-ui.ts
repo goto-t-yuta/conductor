@@ -46,10 +46,45 @@ const MOBILE_FALLBACK_HTML = `<!DOCTYPE html>
     body { display: flex; flex-direction: column; overflow: hidden; }
     header {
       display: flex; align-items: center; justify-content: space-between;
-      padding: 10px 14px; background: var(--surface);
-      border-bottom: 1px solid var(--border); gap: 8px; flex-shrink: 0;
+      padding: 9px 12px; background: var(--surface);
+      border-bottom: 1px solid var(--border); gap: 8px; flex-shrink: 0; min-width: 0;
     }
-    .brand { display: flex; align-items: center; gap: 8px; font-weight: 700; font-size: 15px; min-width: 0; }
+    .brand { display: flex; align-items: center; gap: 7px; font-weight: 700; font-size: 14.5px; min-width: 0; flex-shrink: 0; }
+    .brand-name { white-space: nowrap; }
+    .header-actions {
+      display: flex; align-items: center; justify-content: flex-end; gap: 6px;
+      min-width: 0; flex: 1;
+    }
+    .header-actions .btn { flex-shrink: 0; }
+    .model-pill {
+      display: inline-flex; align-items: center; gap: 5px;
+      min-width: 0; max-width: 100%; min-height: 30px;
+      padding: 4px 9px; border-radius: 999px;
+      border: 1px solid var(--accent-border);
+      background: linear-gradient(180deg, rgba(99, 102, 241, 0.18), rgba(99, 102, 241, 0.09));
+      color: var(--text); font-size: 11.5px; font-weight: 600; line-height: 1.2;
+      cursor: pointer; overflow: hidden; transition: border-color 0.15s ease, background-color 0.15s ease;
+    }
+    .model-pill:active { opacity: 0.85; border-color: var(--accent); }
+    .model-pill-icon { display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0; color: #fbbf24; }
+    .model-pill-provider { color: #a5b4fc; font-weight: 700; flex-shrink: 0; white-space: nowrap; }
+    .model-pill-sep { color: var(--muted); opacity: 0.6; flex-shrink: 0; }
+    .model-pill-name {
+      overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0;
+      color: var(--text);
+    }
+    .model-pill-effort {
+      color: var(--text-secondary); font-size: 10px; font-weight: 700;
+      padding: 1px 5px; border-radius: 99px;
+      background: rgba(148, 163, 184, 0.16); flex-shrink: 0; white-space: nowrap;
+    }
+    .model-pill-caret { color: var(--muted); font-size: 10px; flex-shrink: 0; }
+    @media (max-width: 480px) {
+      .brand-sub { display: none; }
+    }
+    @media (max-width: 374px) {
+      .model-pill-effort { display: none !important; }
+    }
     .dot { width: 9px; height: 9px; border-radius: 99px; background: var(--muted); display: inline-block; flex-shrink: 0; }
     .dot.live { background: var(--ok); box-shadow: 0 0 8px var(--ok); }
     .dot.warn { background: var(--warn); }
@@ -678,15 +713,146 @@ const MOBILE_FALLBACK_HTML = `<!DOCTYPE html>
     .tok-num { color: #fdba74; }
     .tok-cmt { color: #64748b; font-style: italic; }
     .tok-type { color: #7dd3fc; }
+    .model-sheet { height: auto; max-height: 88dvh; }
+    .model-role-section {
+      display: flex; flex-direction: column; gap: 9px;
+      padding: 12px; border-radius: 12px;
+      background: var(--surface3); border: 1px solid var(--border);
+    }
+    .model-role-head {
+      display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
+    }
+    .model-role-title {
+      font-size: 12px; font-weight: 700; color: var(--text); letter-spacing: 0.02em;
+    }
+    .model-role-summary {
+      display: inline-flex; align-items: center; gap: 5px;
+      font-size: 11px; font-weight: 600; color: #c7d2fe;
+      background: var(--accent-soft); border: 1px solid var(--accent-border);
+      padding: 2px 8px; border-radius: 99px; max-width: 100%; overflow: hidden;
+    }
+    .model-role-summary-text {
+      overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    }
+    .provider-grid {
+      display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px;
+    }
+    .provider-btn {
+      display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 2px;
+      min-height: 40px; padding: 6px 6px; border-radius: 10px;
+      border: 1px solid var(--border); background: var(--surface2); color: var(--text-secondary);
+      font-size: 12px; font-weight: 650; cursor: pointer; text-align: center;
+      transition: border-color 0.15s ease, background-color 0.15s ease, color 0.15s ease;
+    }
+    .provider-btn-row { display: inline-flex; align-items: center; gap: 5px; max-width: 100%; }
+    .provider-btn.active {
+      background: var(--accent); border-color: var(--accent); color: #fff;
+      box-shadow: 0 2px 10px rgba(99, 102, 241, 0.28);
+    }
+    .provider-btn:disabled { opacity: 0.45; cursor: not-allowed; }
+    .provider-btn-dot {
+      width: 6px; height: 6px; border-radius: 99px; background: var(--ok); flex-shrink: 0;
+    }
+    .provider-btn.active .provider-btn-dot { background: #ffffff; }
+    .provider-btn.unavailable .provider-btn-dot { background: var(--muted); opacity: 0.7; }
+    .provider-btn-sub {
+      font-size: 9.5px; font-weight: 500; color: var(--muted); line-height: 1.1;
+    }
+    .provider-btn.active .provider-btn-sub { color: rgba(255, 255, 255, 0.82); }
+    .provider-detail-line {
+      font-size: 11px; color: var(--muted); line-height: 1.35;
+      overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    }
+    .model-field-label {
+      font-size: 10.5px; font-weight: 700; color: var(--muted);
+      letter-spacing: 0.04em; text-transform: uppercase;
+    }
+    .model-option-list {
+      display: flex; flex-direction: column; gap: 6px;
+    }
+    .model-option-list.scrollable {
+      max-height: 224px; overflow-y: auto; -webkit-overflow-scrolling: touch; padding-right: 2px;
+    }
+    .model-option-btn {
+      width: 100%; display: flex; align-items: center; justify-content: space-between; gap: 10px;
+      padding: 9px 11px; border-radius: 10px; text-align: left;
+      border: 1px solid var(--border); background: var(--surface); color: var(--text);
+      cursor: pointer; transition: border-color 0.15s ease, background-color 0.15s ease;
+    }
+    .model-option-btn.active {
+      background: var(--accent-soft); border-color: var(--accent);
+    }
+    .model-option-btn:disabled { opacity: 0.55; cursor: not-allowed; }
+    .model-option-main { display: flex; flex-direction: column; gap: 2px; min-width: 0; flex: 1; }
+    .model-option-name-row { display: flex; align-items: center; gap: 6px; min-width: 0; }
+    .model-option-name {
+      font-size: 13px; font-weight: 650; color: var(--text);
+      overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    }
+    .model-option-btn.active .model-option-name { color: #eef2ff; }
+    .model-option-desc {
+      font-size: 11px; color: var(--muted); line-height: 1.35;
+      overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    }
+    .model-option-tag {
+      font-size: 9.5px; font-weight: 700; padding: 1px 6px; border-radius: 99px;
+      background: rgba(148, 163, 184, 0.15); color: var(--text-secondary); flex-shrink: 0;
+    }
+    .model-option-check {
+      width: 18px; height: 18px; border-radius: 99px; flex-shrink: 0;
+      display: inline-flex; align-items: center; justify-content: center;
+      font-size: 11px; font-weight: 800;
+      border: 1px solid var(--border); color: transparent;
+    }
+    .model-option-btn.active .model-option-check {
+      background: var(--accent); border-color: var(--accent); color: #fff;
+    }
+    .effort-pills {
+      display: flex; flex-wrap: wrap; gap: 6px;
+    }
+    .effort-pill {
+      min-height: 32px; padding: 5px 12px; border-radius: 999px;
+      border: 1px solid var(--border); background: var(--surface); color: var(--text-secondary);
+      font-size: 12px; font-weight: 600; cursor: pointer; white-space: nowrap;
+      transition: border-color 0.15s ease, background-color 0.15s ease, color 0.15s ease;
+    }
+    .effort-pill.active {
+      background: var(--accent); border-color: var(--accent); color: #fff;
+    }
+    .effort-pill:disabled { opacity: 0.5; cursor: not-allowed; }
+    .model-empty-note {
+      font-size: 12px; color: var(--muted); padding: 8px 10px;
+      border-radius: 9px; background: var(--surface); border: 1px dashed var(--border);
+    }
+    .model-readonly-banner {
+      font-size: 11.5px; color: #fcd34d; background: var(--warn-soft);
+      border: 1px solid var(--warn-border); border-radius: 10px; padding: 8px 10px;
+    }
   </style>
 </head>
 <body>
   <header>
     <div class="brand">
       <span id="connDot" class="dot"></span>
-      <span>Conductor Remote</span>
+      <span class="brand-name">Conductor<span class="brand-sub"> Remote</span></span>
     </div>
-    <div style="display:flex;gap:6px;">
+    <div class="header-actions">
+      <button
+        id="headerModelBtn"
+        type="button"
+        class="model-pill"
+        data-testid="mobile-model-pill"
+        style="display:none;"
+        onclick="openModelSheet()"
+        aria-label="モデル設定を開く"
+      >
+        <span id="headerModelIcon" class="model-pill-icon" aria-hidden="true">⚡</span>
+        <span id="headerModelProvider" class="model-pill-provider">Codex</span>
+        <span class="model-pill-sep" aria-hidden="true">·</span>
+        <span id="headerModelName" class="model-pill-name">Default</span>
+        <span id="headerModelEffort" class="model-pill-effort" style="display:none;"></span>
+        <span class="model-pill-caret" aria-hidden="true">▾</span>
+      </button>
       <button id="stopAllBtn" class="btn sm danger" style="display:none;" onclick="stopAll()">停止</button>
       <button id="newChatBtn" class="btn sm" style="display:none;" onclick="newChat()">新規</button>
     </div>
@@ -819,6 +985,15 @@ const MOBILE_FALLBACK_HTML = `<!DOCTYPE html>
     <!-- Settings View -->
     <section id="view-settings" class="view">
       <div class="scroll">
+        <div class="card" data-testid="mobile-settings-models-card">
+          <div class="row">
+            <div style="font-size:14px;font-weight:700;">モデル設定</div>
+            <button id="settingsModelsRefreshBtn" type="button" class="btn sm" data-testid="mobile-settings-models-refresh-btn" onclick="refreshModelSettings(false)">↻ 更新</button>
+          </div>
+          <div id="settingsModelsBody" data-testid="mobile-settings-models-body" style="display:flex;flex-direction:column;gap:10px;">
+            <div class="model-empty-note">接続後にモデル設定を表示します</div>
+          </div>
+        </div>
         <div class="card">
           <div style="font-size:14px;font-weight:700;">接続ステータス</div>
           <div id="settingsStatus" style="font-size:12.5px;color:var(--muted);">未接続</div>
@@ -838,6 +1013,22 @@ const MOBILE_FALLBACK_HTML = `<!DOCTYPE html>
     <button class="tab" data-tab="terminal" onclick="switchTab('terminal')" data-testid="mobile-tab-terminal">ターミナル</button>
     <button class="tab" data-tab="settings" onclick="switchTab('settings')">設定</button>
   </nav>
+
+  <!-- Model Settings Modal -->
+  <div id="modelModal" class="modal-bg" data-testid="mobile-model-modal" onclick="closeModelSheet()">
+    <div class="sheet model-sheet" onclick="event.stopPropagation()">
+      <div class="sheet-header">
+        <div class="row">
+          <strong>モデル設定</strong>
+          <div style="display:flex;gap:6px;flex-shrink:0;">
+            <button id="modelSheetRefreshBtn" type="button" class="btn sm" data-testid="mobile-model-sheet-refresh-btn" onclick="refreshModelSettings(false)" title="モデル一覧を再取得">↻</button>
+            <button type="button" class="btn sm" data-testid="mobile-model-sheet-close-btn" onclick="closeModelSheet()">閉じる</button>
+          </div>
+        </div>
+      </div>
+      <div id="modelSheetBody" class="sheet-body" data-testid="mobile-model-sheet-body"></div>
+    </div>
+  </div>
 
   <!-- Mention Picker Modal -->
   <div id="mentionModal" class="modal-bg" onclick="closeMentionSheet()">
@@ -887,9 +1078,18 @@ const MOBILE_FALLBACK_HTML = `<!DOCTYPE html>
     const pendingChatMessages = [];
     let clientMsgSeq = 0;
     let openTaskId = null;
+    let isModelSheetOpen = false;
     let activeLightboxSourceVideo = null;
     let taskSearchQuery = "";
     let selectedProjectFilter = null;
+    const MODEL_PROVIDER_ORDER = ["codex", "agy", "claude"];
+    const modelSettingsState = {
+      canUpdate: true,
+      loadedFromApi: false,
+      isLoading: false,
+      savingRole: null,
+      providers: null,
+    };
     const taskDetailCache = new Map();
     const taskUiPrefs = new Map();
     const MEDIA_BLOB_CACHE_MAX_ENTRIES = 64;
@@ -2588,6 +2788,9 @@ const MOBILE_FALLBACK_HTML = `<!DOCTYPE html>
         applySnapshot(snap);
         enterApp();
         startStream();
+        if (!snap || !snap.providers) {
+          refreshModelSettings(true);
+        }
       } catch (err) {
         showToast("接続エラー: " + err.message);
       }
@@ -2597,6 +2800,8 @@ const MOBILE_FALLBACK_HTML = `<!DOCTYPE html>
       document.getElementById("view-auth").classList.remove("active");
       document.getElementById("bottomNav").style.display = "flex";
       document.getElementById("newChatBtn").style.display = "inline-flex";
+      document.getElementById("headerModelBtn").style.display = "inline-flex";
+      renderModelPill();
       switchTab(currentTab);
     }
 
@@ -2607,11 +2812,17 @@ const MOBILE_FALLBACK_HTML = `<!DOCTYPE html>
       closeMediaLightbox();
       closeFileViewer();
       closeTaskSheet();
+      closeModelSheet();
       fetch("/api/media/session", { method: "DELETE", credentials: "same-origin" }).catch(() => {});
       localStorage.removeItem(TOKEN_KEY);
       token = "";
       mediaSig = "";
       snapshot = null;
+      modelSettingsState.canUpdate = true;
+      modelSettingsState.loadedFromApi = false;
+      modelSettingsState.isLoading = false;
+      modelSettingsState.savingRole = null;
+      modelSettingsState.providers = null;
       pendingChatMessages.length = 0;
       taskDetailCache.clear();
       clearMediaBlobCache();
@@ -2619,6 +2830,7 @@ const MOBILE_FALLBACK_HTML = `<!DOCTYPE html>
       document.getElementById("bottomNav").style.display = "none";
       document.getElementById("newChatBtn").style.display = "none";
       document.getElementById("stopAllBtn").style.display = "none";
+      document.getElementById("headerModelBtn").style.display = "none";
       document.querySelectorAll(".view").forEach((v) => v.classList.remove("active"));
       document.getElementById("view-auth").classList.add("active");
       setDot("off");
@@ -2674,6 +2886,11 @@ const MOBILE_FALLBACK_HTML = `<!DOCTYPE html>
         ensureMobileTerminalConnected();
       } else if (tab === "browser") {
         ensureMobileBrowserLoaded();
+      } else if (tab === "settings") {
+        renderSettings();
+        if (token && !modelSettingsState.loadedFromApi) {
+          refreshModelSettings(true);
+        }
       }
     }
 
@@ -2702,6 +2919,9 @@ const MOBILE_FALLBACK_HTML = `<!DOCTYPE html>
       }
       const prevTasksById = new Map(((snapshot && snapshot.tasks) || []).map((t) => [t.id, t]));
       snapshot = next;
+      if (snapshot && snapshot.providers) {
+        modelSettingsState.providers = snapshot.providers;
+      }
       reconcilePendingMessagesWithSnapshot(snapshot);
       const streaming = (snapshot.activeResponderCount || 0) > 0;
       document.getElementById("stopAllBtn").style.display = streaming ? "inline-flex" : "none";
@@ -2717,11 +2937,15 @@ const MOBILE_FALLBACK_HTML = `<!DOCTYPE html>
         browserBadge.style.display = browserTabsCount > 0 ? "inline-block" : "none";
         browserBadge.textContent = String(browserTabsCount);
       }
+      renderModelPill();
       renderChat();
       renderTasks();
       renderMobileBrowserTabs();
       renderTerminalProjects();
       renderSettings();
+      if (isModelSheetOpen) {
+        renderModelSheet();
+      }
       if (openTaskId) {
         const prevTask = prevTasksById.get(openTaskId);
         const nextTask = ((snapshot && snapshot.tasks) || []).find((t) => t.id === openTaskId);
@@ -3661,12 +3885,398 @@ const MOBILE_FALLBACK_HTML = `<!DOCTYPE html>
       }
     }
 
+    function formatProviderDisplayLabel(providerId, providersMap) {
+      const info = providersMap && providersMap[providerId];
+      if (info && typeof info.label === "string" && info.label.trim()) return info.label.trim();
+      if (providerId === "agy") return "AGY";
+      if (providerId === "claude") return "Claude";
+      if (providerId === "codex") return "Codex";
+      return providerId ? String(providerId) : "Codex";
+    }
+
+    function getEffectiveModelSettings() {
+      const snap = snapshot || {};
+      const providers = snap.providers || modelSettingsState.providers || {};
+      const chatProvider = snap.chatProvider || "codex";
+      const workerProvider = snap.workerProvider || "codex";
+      return {
+        providers,
+        chatProvider,
+        chatModel: snap.chatModel || null,
+        chatEffort: snap.chatEffort || null,
+        workerProvider,
+        workerModel: snap.workerModel || null,
+        workerEffort: snap.workerEffort || null,
+      };
+    }
+
+    function findModelOptionInProvider(providerInfo, modelId) {
+      if (!providerInfo || !Array.isArray(providerInfo.models) || !modelId) return null;
+      return providerInfo.models.find((m) => m && (m.model === modelId || m.id === modelId)) || null;
+    }
+
+    function formatRoleModelSummary(providerId, modelId, effort, providersMap) {
+      const providerInfo = providersMap && providersMap[providerId];
+      const providerLabel = formatProviderDisplayLabel(providerId, providersMap);
+      const foundModel = findModelOptionInProvider(providerInfo, modelId);
+      const modelLabel = (foundModel && foundModel.displayName) || modelId || "Default";
+      return [providerLabel, modelLabel, effort].filter(Boolean).join(" · ");
+    }
+
+    function renderModelPill() {
+      const btn = document.getElementById("headerModelBtn");
+      const iconEl = document.getElementById("headerModelIcon");
+      const providerEl = document.getElementById("headerModelProvider");
+      const nameEl = document.getElementById("headerModelName");
+      const effortEl = document.getElementById("headerModelEffort");
+      if (!btn || !providerEl || !nameEl || !effortEl) return;
+      if (!snapshot) {
+        btn.style.display = "none";
+        return;
+      }
+      const cfg = getEffectiveModelSettings();
+      const chatProviderInfo = cfg.providers[cfg.chatProvider];
+      const activeChatModel = findModelOptionInProvider(chatProviderInfo, cfg.chatModel);
+      const providerLabel = formatProviderDisplayLabel(cfg.chatProvider, cfg.providers);
+      const modelLabel = (activeChatModel && activeChatModel.displayName) || cfg.chatModel || "Default";
+      const chatSummary = formatRoleModelSummary(cfg.chatProvider, cfg.chatModel, cfg.chatEffort, cfg.providers);
+      const workerSummary = formatRoleModelSummary(cfg.workerProvider, cfg.workerModel, cfg.workerEffort, cfg.providers);
+
+      if (iconEl) {
+        iconEl.innerHTML = modelSettingsState.savingRole
+          ? '<span class="spinner" style="width:11px;height:11px;border-width:1.8px;"></span>'
+          : "⚡";
+      }
+      providerEl.textContent = providerLabel;
+      nameEl.textContent = modelLabel;
+      if (cfg.chatEffort) {
+        effortEl.textContent = cfg.chatEffort;
+        effortEl.style.display = "inline-block";
+      } else {
+        effortEl.textContent = "";
+        effortEl.style.display = "none";
+      }
+      btn.title = "チャット: " + chatSummary + " / ワーカー: " + workerSummary;
+    }
+
+    function buildModelRoleSectionHtml(role, surface) {
+      const cfg = getEffectiveModelSettings();
+      const isChat = role === "chat";
+      const roleLabel = isChat ? "チャット用" : "ワーカー用";
+      const currentProvider = isChat ? cfg.chatProvider : cfg.workerProvider;
+      const currentModel = isChat ? cfg.chatModel : cfg.workerModel;
+      const currentEffort = isChat ? cfg.chatEffort : cfg.workerEffort;
+      const providers = cfg.providers || {};
+      const providerInfo = providers[currentProvider] || null;
+      const catalogModels = providerInfo && Array.isArray(providerInfo.models) ? providerInfo.models : [];
+      const activeModelOpt = findModelOptionInProvider(providerInfo, currentModel);
+      const isSavingThis = modelSettingsState.savingRole === role;
+      const controlsDisabled = Boolean(modelSettingsState.savingRole) || !modelSettingsState.canUpdate;
+      const summaryText = formatRoleModelSummary(currentProvider, currentModel, currentEffort, providers);
+
+      const providerButtonsHtml = MODEL_PROVIDER_ORDER.map((pid) => {
+        const info = providers[pid] || null;
+        const label = formatProviderDisplayLabel(pid, providers);
+        const isActive = currentProvider === pid;
+        const hasCatalogInfo = Boolean(info && typeof info.available === "boolean");
+        const isAvailable = hasCatalogInfo ? Boolean(info.available) : true;
+        const disabledAttr = (controlsDisabled || (!isAvailable && !isActive)) ? " disabled" : "";
+        return '<button type="button" class="provider-btn' +
+          (isActive ? " active" : "") +
+          (!isAvailable ? " unavailable" : "") +
+          '" data-testid="mobile-provider-btn-' + surface + "-" + role + "-" + pid +
+          '" data-role="' + role + '" data-provider="' + pid +
+          '" aria-pressed="' + (isActive ? "true" : "false") +
+          '" onclick="onModelProviderBtnClick(this)"' + disabledAttr + ">" +
+            '<span class="provider-btn-row">' +
+              '<span class="provider-btn-dot"></span>' +
+              '<span>' + esc(label) + "</span>" +
+            "</span>" +
+            (!isAvailable ? '<span class="provider-btn-sub">未検出</span>' : "") +
+          "</button>";
+      }).join("");
+
+      const detailLineHtml = providerInfo && providerInfo.detail
+        ? '<div class="provider-detail-line">' + esc(providerInfo.detail) + "</div>"
+        : "";
+
+      const modelsToRender = catalogModels.slice();
+      if (currentModel && !activeModelOpt) {
+        modelsToRender.unshift({
+          id: currentModel,
+          model: currentModel,
+          displayName: currentModel,
+          description: "",
+          supportedEfforts: [],
+          defaultEffort: "",
+          isDefault: false,
+        });
+      }
+
+      const modelListHtml = modelsToRender.length > 0
+        ? '<div class="model-option-list' + (modelsToRender.length > 5 ? " scrollable" : "") + '">' +
+            modelsToRender.map((m) => {
+              const isSelected = currentModel === m.model;
+              const disabledAttr = controlsDisabled ? " disabled" : "";
+              return '<button type="button" class="model-option-btn' + (isSelected ? " active" : "") +
+                '" data-testid="mobile-model-opt-' + surface + "-" + role + "-" + escAttr(m.model) +
+                '" data-role="' + role + '" data-model="' + escAttr(m.model) +
+                '" aria-pressed="' + (isSelected ? "true" : "false") +
+                '" onclick="onModelOptionBtnClick(this)"' + disabledAttr + ">" +
+                  '<span class="model-option-main">' +
+                    '<span class="model-option-name-row">' +
+                      '<span class="model-option-name">' + esc(m.displayName || m.model) + "</span>" +
+                      (m.isDefault ? '<span class="model-option-tag">既定</span>' : "") +
+                    "</span>" +
+                    (m.description ? '<span class="model-option-desc">' + esc(m.description) + "</span>" : "") +
+                  "</span>" +
+                  '<span class="model-option-check" aria-hidden="true">' + (isSelected ? "✓" : "") + "</span>" +
+                "</button>";
+            }).join("") +
+          "</div>"
+        : '<div class="model-empty-note">' +
+            (modelSettingsState.isLoading ? "モデル一覧を取得中..." : "利用可能なモデルがありません") +
+          "</div>";
+
+      const supportedEfforts = activeModelOpt && Array.isArray(activeModelOpt.supportedEfforts)
+        ? activeModelOpt.supportedEfforts
+        : [];
+      const effortSectionHtml = supportedEfforts.length > 0
+        ? '<div style="display:flex;flex-direction:column;gap:5px;">' +
+            '<div class="model-field-label">Effort</div>' +
+            '<div class="effort-pills">' +
+              supportedEfforts.map((eff) => {
+                const isSelected = currentEffort === eff;
+                const disabledAttr = controlsDisabled ? " disabled" : "";
+                return '<button type="button" class="effort-pill' + (isSelected ? " active" : "") +
+                  '" data-testid="mobile-effort-btn-' + surface + "-" + role + "-" + escAttr(eff) +
+                  '" data-role="' + role + '" data-effort="' + escAttr(eff) +
+                  '" aria-pressed="' + (isSelected ? "true" : "false") +
+                  '" onclick="onModelEffortBtnClick(this)"' + disabledAttr + ">" +
+                  esc(eff) +
+                "</button>";
+              }).join("") +
+            "</div>" +
+          "</div>"
+        : "";
+
+      return '<div class="model-role-section" data-testid="mobile-model-section-' + surface + "-" + role + '">' +
+        '<div class="model-role-head">' +
+          '<span class="model-role-title">' + esc(roleLabel) + "</span>" +
+          '<span class="model-role-summary">' +
+            (isSavingThis ? '<span class="spinner" style="width:10px;height:10px;border-width:1.6px;"></span>' : "") +
+            '<span class="model-role-summary-text">' + esc(isSavingThis ? "変更中..." : summaryText) + "</span>" +
+          "</span>" +
+        "</div>" +
+        '<div class="provider-grid">' + providerButtonsHtml + "</div>" +
+        detailLineHtml +
+        '<div class="model-field-label">モデル</div>' +
+        modelListHtml +
+        effortSectionHtml +
+      "</div>";
+    }
+
+    function buildModelSettingsPanelHtml(surface) {
+      if (!snapshot) {
+        return '<div class="model-empty-note">接続後にモデル設定を表示します</div>';
+      }
+      const readonlyHtml = !modelSettingsState.canUpdate
+        ? '<div class="model-readonly-banner">このサーバーではリモートからのモデル変更に対応していません</div>'
+        : "";
+      return readonlyHtml +
+        buildModelRoleSectionHtml("chat", surface) +
+        buildModelRoleSectionHtml("worker", surface);
+    }
+
+    function renderModelSheet() {
+      const body = document.getElementById("modelSheetBody");
+      const refreshBtn = document.getElementById("modelSheetRefreshBtn");
+      if (refreshBtn) {
+        refreshBtn.disabled = modelSettingsState.isLoading || Boolean(modelSettingsState.savingRole);
+        refreshBtn.innerHTML = modelSettingsState.isLoading
+          ? '<span class="spinner" style="width:11px;height:11px;border-width:1.8px;"></span>'
+          : "↻";
+      }
+      if (!body) return;
+      const html = buildModelSettingsPanelHtml("sheet");
+      if (body._lastHtml !== html) {
+        const prevScrollTop = body.scrollTop || 0;
+        body._lastHtml = html;
+        body.innerHTML = html;
+        if (prevScrollTop > 0) body.scrollTop = prevScrollTop;
+      }
+    }
+
+    function renderModelSettingsViews() {
+      renderModelPill();
+      const settingsBody = document.getElementById("settingsModelsBody");
+      const settingsRefreshBtn = document.getElementById("settingsModelsRefreshBtn");
+      if (settingsRefreshBtn) {
+        settingsRefreshBtn.disabled = modelSettingsState.isLoading || Boolean(modelSettingsState.savingRole);
+        settingsRefreshBtn.textContent = modelSettingsState.isLoading ? "更新中..." : "↻ 更新";
+      }
+      if (settingsBody) {
+        const html = buildModelSettingsPanelHtml("settings");
+        if (settingsBody._lastHtml !== html) {
+          const scrollParent = typeof settingsBody.closest === "function" ? settingsBody.closest(".scroll") : null;
+          const prevScrollTop = scrollParent ? (scrollParent.scrollTop || 0) : 0;
+          settingsBody._lastHtml = html;
+          settingsBody.innerHTML = html;
+          if (scrollParent && prevScrollTop > 0) scrollParent.scrollTop = prevScrollTop;
+        }
+      }
+      if (isModelSheetOpen) {
+        renderModelSheet();
+      }
+    }
+
+    function openModelSheet() {
+      if (!snapshot) return;
+      isModelSheetOpen = true;
+      const modal = document.getElementById("modelModal");
+      if (modal) modal.classList.add("open");
+      renderModelSheet();
+      refreshModelSettings(true);
+    }
+
+    function closeModelSheet() {
+      isModelSheetOpen = false;
+      const modal = document.getElementById("modelModal");
+      if (modal) modal.classList.remove("open");
+    }
+
+    async function refreshModelSettings(silent) {
+      if (!token || modelSettingsState.isLoading) return;
+      modelSettingsState.isLoading = true;
+      renderModelSettingsViews();
+      try {
+        const data = await apiFetch("/api/settings/models");
+        modelSettingsState.loadedFromApi = true;
+        if (data && typeof data.canUpdate === "boolean") {
+          modelSettingsState.canUpdate = data.canUpdate;
+        }
+        if (data && data.providers) {
+          modelSettingsState.providers = data.providers;
+        }
+        if (snapshot && data) {
+          snapshot = Object.assign({}, snapshot, {
+            ...(data.chatProvider ? { chatProvider: data.chatProvider } : {}),
+            ...(data.chatModel !== undefined ? { chatModel: data.chatModel } : {}),
+            ...(data.chatEffort !== undefined ? { chatEffort: data.chatEffort } : {}),
+            ...(data.workerProvider ? { workerProvider: data.workerProvider } : {}),
+            ...(data.workerModel !== undefined ? { workerModel: data.workerModel } : {}),
+            ...(data.workerEffort !== undefined ? { workerEffort: data.workerEffort } : {}),
+            ...(data.providers ? { providers: data.providers } : {}),
+          });
+        }
+        if (!silent) showToast("モデル設定を最新化しました");
+      } catch (err) {
+        if (err && err.status === 404) {
+          modelSettingsState.canUpdate = false;
+        } else if (!silent) {
+          showToast("モデル設定の取得に失敗: " + ((err && err.message) || "エラー"));
+        }
+      } finally {
+        modelSettingsState.isLoading = false;
+        renderModelSettingsViews();
+      }
+    }
+
+    async function updateRemoteModelSettings(role, payload) {
+      if (!token || !modelSettingsState.canUpdate || modelSettingsState.savingRole) return;
+      modelSettingsState.savingRole = role;
+      renderModelSettingsViews();
+      try {
+        const res = await apiFetch("/api/settings/models", {
+          method: "POST",
+          body: JSON.stringify(payload),
+        });
+        modelSettingsState.loadedFromApi = true;
+        if (res && typeof res.canUpdate === "boolean") {
+          modelSettingsState.canUpdate = res.canUpdate;
+        }
+        if (res && res.providers) {
+          modelSettingsState.providers = res.providers;
+        }
+        if (res && res.snapshot) {
+          applySnapshot(res.snapshot);
+        } else if (snapshot && res) {
+          applySnapshot(Object.assign({}, snapshot, {
+            ...(res.chatProvider ? { chatProvider: res.chatProvider } : {}),
+            ...(res.chatModel !== undefined ? { chatModel: res.chatModel } : {}),
+            ...(res.chatEffort !== undefined ? { chatEffort: res.chatEffort } : {}),
+            ...(res.workerProvider ? { workerProvider: res.workerProvider } : {}),
+            ...(res.workerModel !== undefined ? { workerModel: res.workerModel } : {}),
+            ...(res.workerEffort !== undefined ? { workerEffort: res.workerEffort } : {}),
+            ...(res.providers ? { providers: res.providers } : {}),
+          }));
+        }
+        const cfg = getEffectiveModelSettings();
+        const roleLabel = role === "chat" ? "チャット用" : "ワーカー用";
+        const summary = role === "chat"
+          ? formatRoleModelSummary(cfg.chatProvider, cfg.chatModel, cfg.chatEffort, cfg.providers)
+          : formatRoleModelSummary(cfg.workerProvider, cfg.workerModel, cfg.workerEffort, cfg.providers);
+        showToast(roleLabel + "モデルを変更しました: " + summary);
+      } catch (err) {
+        showToast("モデル変更に失敗: " + ((err && err.message) || "エラー"));
+      } finally {
+        modelSettingsState.savingRole = null;
+        renderModelSettingsViews();
+      }
+    }
+
+    function onModelProviderBtnClick(btn) {
+      if (!btn || btn.disabled) return;
+      const role = btn.getAttribute("data-role");
+      const providerId = btn.getAttribute("data-provider");
+      if ((role !== "chat" && role !== "worker") || !providerId) return;
+      const cfg = getEffectiveModelSettings();
+      const currentProvider = role === "chat" ? cfg.chatProvider : cfg.workerProvider;
+      if (currentProvider === providerId) return;
+      const payload = role === "chat"
+        ? { chatProvider: providerId }
+        : { workerProvider: providerId };
+      updateRemoteModelSettings(role, payload);
+    }
+
+    function onModelOptionBtnClick(btn) {
+      if (!btn || btn.disabled) return;
+      const role = btn.getAttribute("data-role");
+      const modelId = btn.getAttribute("data-model");
+      if ((role !== "chat" && role !== "worker") || !modelId) return;
+      const cfg = getEffectiveModelSettings();
+      const currentModel = role === "chat" ? cfg.chatModel : cfg.workerModel;
+      if (currentModel === modelId) return;
+      const payload = role === "chat"
+        ? { chatModel: modelId }
+        : { workerModel: modelId };
+      updateRemoteModelSettings(role, payload);
+    }
+
+    function onModelEffortBtnClick(btn) {
+      if (!btn || btn.disabled) return;
+      const role = btn.getAttribute("data-role");
+      const effort = btn.getAttribute("data-effort");
+      if ((role !== "chat" && role !== "worker") || !effort) return;
+      const cfg = getEffectiveModelSettings();
+      const currentModel = role === "chat" ? cfg.chatModel : cfg.workerModel;
+      const currentEffort = role === "chat" ? cfg.chatEffort : cfg.workerEffort;
+      if (currentEffort === effort) return;
+      const payload = role === "chat"
+        ? Object.assign({ chatEffort: effort }, currentModel ? { chatModel: currentModel } : {})
+        : Object.assign({ workerEffort: effort }, currentModel ? { workerModel: currentModel } : {});
+      updateRemoteModelSettings(role, payload);
+    }
+
     function renderSettings() {
       const el = document.getElementById("settingsStatus");
       if (!snapshot) return;
-      el.textContent = "接続済み · " + (snapshot.connectionStatus || "") +
-        " · Projects: " + (snapshot.projects || []).length +
-        " · Tasks: " + (snapshot.tasks || []).length;
+      if (el) {
+        el.textContent = "接続済み · " + (snapshot.connectionStatus || "") +
+          " · Projects: " + (snapshot.projects || []).length +
+          " · Tasks: " + (snapshot.tasks || []).length;
+      }
+      renderModelSettingsViews();
     }
 
     // --- Mobile Web UI Browser / Local Proxy Preview ---
@@ -4702,6 +5312,11 @@ const MOBILE_FALLBACK_HTML = `<!DOCTYPE html>
           if (!termState.ws || termState.ws.readyState !== WebSocket.OPEN) {
             reconnectMobileTerminal();
           }
+        }
+      });
+      document.addEventListener("keydown", (ev) => {
+        if (ev.key === "Escape" && isModelSheetOpen) {
+          closeModelSheet();
         }
       });
     })();

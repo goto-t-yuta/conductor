@@ -2685,3 +2685,606 @@ describe("RemoteBridgeServer authenticated local video streaming (/api/media/vid
     expect(helpers.formatChatSendError({ isTimeout: true })).toBe("通信がタイムアウトしました");
   });
 });
+
+describe("RemoteBridgeServer model settings API, SSE sync & mobile UI", () => {
+  function seedControllerProviders(
+    controller: ConductorController,
+    options?: { agyAvailable?: boolean },
+  ): void {
+    const internal = controller as unknown as {
+      providers: Record<"codex" | "agy" | "claude", AppSnapshot["providers"]["codex"]>;
+      chatProvider: "codex" | "agy" | "claude";
+      workerProvider: "codex" | "agy" | "claude";
+      chatModel: string | null;
+      chatEffort: string | null;
+      workerModel: string | null;
+      workerEffort: string | null;
+    };
+    internal.providers = {
+      codex: {
+        id: "codex",
+        label: "Codex",
+        available: true,
+        detail: "接続済み (2 models)",
+        models: [
+          {
+            id: "gpt-5.4",
+            model: "gpt-5.4",
+            displayName: "GPT-5.4",
+            description: "Flagship Codex model",
+            supportedEfforts: ["low", "medium", "high"],
+            defaultEffort: "medium",
+            isDefault: true,
+          },
+          {
+            id: "gpt-5.4-mini",
+            model: "gpt-5.4-mini",
+            displayName: "GPT-5.4 Mini",
+            description: "Fast Codex model " + "X".repeat(220),
+            supportedEfforts: ["minimal", "low", "medium"],
+            defaultEffort: "low",
+            isDefault: false,
+          },
+        ],
+      },
+      claude: {
+        id: "claude",
+        label: "Claude",
+        available: true,
+        detail: "利用可能 (Claude Code)",
+        models: [
+          {
+            id: "claude-sonnet-4-6",
+            model: "claude-sonnet-4-6",
+            displayName: "Claude Sonnet 4.6",
+            description: "Balanced Claude model",
+            supportedEfforts: ["low", "medium", "high"],
+            defaultEffort: "medium",
+            isDefault: true,
+          },
+          {
+            id: "claude-opus-4-6",
+            model: "claude-opus-4-6",
+            displayName: "Claude Opus 4.6",
+            description: "Strongest Claude model",
+            supportedEfforts: ["medium", "high"],
+            defaultEffort: "high",
+            isDefault: false,
+          },
+        ],
+      },
+      agy: options?.agyAvailable
+        ? {
+            id: "agy",
+            label: "AGY",
+            available: true,
+            detail: "利用可能 (2 models)",
+            models: [
+              {
+                id: "gemini-2.5-flash",
+                model: "gemini-2.5-flash",
+                displayName: "Gemini 2.5 Flash",
+                description: "Fast AGY model",
+                supportedEfforts: [],
+                defaultEffort: "",
+                isDefault: true,
+              },
+              {
+                id: "gemini-2.5-pro",
+                model: "gemini-2.5-pro",
+                displayName: "Gemini 2.5 Pro",
+                description: "Strong AGY model",
+                supportedEfforts: [],
+                defaultEffort: "",
+                isDefault: false,
+              },
+            ],
+          }
+        : {
+            id: "agy",
+            label: "AGY",
+            available: false,
+            detail: "agy CLI 未検出",
+            models: [],
+          },
+    };
+    internal.chatProvider = "codex";
+    internal.chatModel = "gpt-5.4";
+    internal.chatEffort = "low";
+    internal.workerProvider = "codex";
+    internal.workerModel = "gpt-5.4";
+    internal.workerEffort = "medium";
+  }
+
+  it("exposes provider catalog in /api/snapshot and GET/POST/PATCH /api/settings/models with validation, persistence, and SSE push", async () => {
+    const tmpDir = makeTempDir("conductor-remote-models-");
+    const store = new StateStore(tmpDir);
+    const controller = new ConductorController({
+      store,
+      browser: createFakeBrowserManager(),
+      onSnapshot: () => {},
+      detectRemoteNetwork: () => ({ tailscaleIp: null, magicDnsName: null, lanIp: "127.0.0.1" }),
+    });
+    seedControllerProviders(controller, { agyAvailable: false });
+
+    const token = "models-secret-token-123456";
+    const server = new RemoteBridgeServer(controller, {
+      port: 0,
+      host: "127.0.0.1",
+      token,
+      sseThrottleMs: 0,
+    });
+    activeServers.push(server);
+    const status = await server.start();
+    const baseUrl = `http://127.0.0.1:${status.port}`;
+    const authHeaders = {
+      Authorization: `Bearer ${token}`,
+      "Content-Type": "application/json",
+    };
+
+    try {
+      // /api/health reports modelSettings capability
+      const healthRes = await fetch(`${baseUrl}/api/health`);
+      expect(healthRes.status).toBe(200);
+      const healthBody = (await healthRes.json()) as {
+        capabilities?: { modelSettings?: boolean };
+      };
+      expect(healthBody.capabilities?.modelSettings).toBe(true);
+
+      // Auth is required for GET and POST /api/settings/models
+      expect((await fetch(`${baseUrl}/api/settings/models`)).status).toBe(401);
+      expect(
+        (
+          await fetch(`${baseUrl}/api/settings/models`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ chatModel: "gpt-5.4-mini" }),
+          })
+        ).status,
+      ).toBe(401);
+
+      // Unsupported HTTP method -> 405
+      const delRes = await fetch(`${baseUrl}/api/settings/models`, {
+        method: "DELETE",
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      expect(delRes.status).toBe(405);
+
+      // GET /api/snapshot includes compact providers catalog (with trimmed description)
+      const snapRes = await fetch(`${baseUrl}/api/snapshot`, {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      expect(snapRes.status).toBe(200);
+      const snapBody = (await snapRes.json()) as {
+        chatProvider: string;
+        chatModel: string;
+        chatEffort: string | null;
+        providers: Record<string, { available: boolean; models: Array<{ model: string; description: string }> }>;
+      };
+      expect(snapBody.chatProvider).toBe("codex");
+      expect(snapBody.chatModel).toBe("gpt-5.4");
+      expect(snapBody.providers.codex.available).toBe(true);
+      expect(snapBody.providers.codex.models).toHaveLength(2);
+      expect(snapBody.providers.codex.models[1]!.description.length).toBeLessThanOrEqual(161);
+      expect(snapBody.providers.agy.available).toBe(false);
+
+      // GET /api/settings/models returns full model settings & choices
+      const getRes = await fetch(`${baseUrl}/api/settings/models`, {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      expect(getRes.status).toBe(200);
+      const getBody = (await getRes.json()) as {
+        ok: boolean;
+        canUpdate: boolean;
+        chatProvider: string;
+        chatModel: string;
+        chatEffort: string;
+        workerProvider: string;
+        workerModel: string;
+        workerEffort: string;
+        providers: Record<string, { available: boolean; models: Array<{ model: string; supportedEfforts: string[] }> }>;
+      };
+      expect(getBody.ok).toBe(true);
+      expect(getBody.canUpdate).toBe(true);
+      expect(getBody.chatProvider).toBe("codex");
+      expect(getBody.chatModel).toBe("gpt-5.4");
+      expect(getBody.chatEffort).toBe("low");
+      expect(getBody.workerProvider).toBe("codex");
+      expect(getBody.workerModel).toBe("gpt-5.4");
+      expect(getBody.workerEffort).toBe("medium");
+      expect(getBody.providers.claude.models.map((m) => m.model)).toEqual([
+        "claude-sonnet-4-6",
+        "claude-opus-4-6",
+      ]);
+
+      // Connect SSE client to verify real-time snapshot delivery on model updates
+      const sseSnapshots: Array<Record<string, unknown>> = [];
+      const sseReq = http.get(
+        `${baseUrl}/api/events?token=${encodeURIComponent(token)}`,
+        (res) => {
+          let buf = "";
+          res.on("data", (chunk: Buffer) => {
+            buf += chunk.toString("utf8");
+            const frames = buf.split("\n\n");
+            buf = frames.pop() ?? "";
+            for (const frame of frames) {
+              const dataLine = frame
+                .split("\n")
+                .find((l) => l.startsWith("data: "));
+              if (dataLine) {
+                try {
+                  sseSnapshots.push(JSON.parse(dataLine.slice(6)) as Record<string, unknown>);
+                } catch {
+                  // ignore
+                }
+              }
+            }
+          });
+        },
+      );
+
+      await vi.waitFor(() => {
+        expect(sseSnapshots.length).toBeGreaterThanOrEqual(1);
+      });
+
+      // Validation errors are atomic and do not mutate state
+      const emptyRes = await fetch(`${baseUrl}/api/settings/models`, {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({}),
+      });
+      expect(emptyRes.status).toBe(400);
+
+      const unknownFieldRes = await fetch(`${baseUrl}/api/settings/models`, {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({ chatModel: "gpt-5.4-mini", bogusField: 123 }),
+      });
+      expect(unknownFieldRes.status).toBe(400);
+      const unknownFieldBody = (await unknownFieldRes.json()) as { unknownFields?: string[] };
+      expect(unknownFieldBody.unknownFields).toEqual(["bogusField"]);
+
+      const unavailableRes = await fetch(`${baseUrl}/api/settings/models`, {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({ chatProvider: "agy" }),
+      });
+      expect(unavailableRes.status).toBe(400);
+
+      const badEffortRes = await fetch(`${baseUrl}/api/settings/models`, {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({ chatModel: "gpt-5.4-mini", chatEffort: "high" }),
+      });
+      expect(badEffortRes.status).toBe(400);
+      // Confirm atomic rejection: chatModel is still gpt-5.4
+      expect(controller.getSnapshot().chatModel).toBe("gpt-5.4");
+
+      // POST /api/settings/models updates chat model + effort
+      const postRes = await fetch(`${baseUrl}/api/settings/models`, {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({ chatModel: "gpt-5.4-mini", chatEffort: "minimal" }),
+      });
+      expect(postRes.status).toBe(200);
+      const postBody = (await postRes.json()) as {
+        ok: boolean;
+        updatedFields: string[];
+        chatModel: string;
+        chatEffort: string;
+        snapshot: { chatModel: string; chatEffort: string };
+      };
+      expect(postBody.ok).toBe(true);
+      expect(postBody.updatedFields).toEqual(["chatModel", "chatEffort"]);
+      expect(postBody.chatModel).toBe("gpt-5.4-mini");
+      expect(postBody.chatEffort).toBe("minimal");
+      expect(postBody.snapshot.chatModel).toBe("gpt-5.4-mini");
+      expect(postBody.snapshot.chatEffort).toBe("minimal");
+
+      // Verify SSE client received the updated chatModel & chatEffort
+      await vi.waitFor(() => {
+        expect(
+          sseSnapshots.some(
+            (s) => s.chatModel === "gpt-5.4-mini" && s.chatEffort === "minimal",
+          ),
+        ).toBe(true);
+      });
+
+      // PATCH /api/settings/models accepts snake_case aliases and switches worker provider+model+effort atomically
+      const patchRes = await fetch(`${baseUrl}/api/settings/models`, {
+        method: "PATCH",
+        headers: authHeaders,
+        body: JSON.stringify({
+          worker_provider: "claude",
+          worker_model: "claude-opus-4-6",
+          worker_effort: "high",
+        }),
+      });
+      expect(patchRes.status).toBe(200);
+      const patchBody = (await patchRes.json()) as {
+        ok: boolean;
+        updatedFields: string[];
+        chatProvider: string;
+        chatModel: string;
+        workerProvider: string;
+        workerModel: string;
+        workerEffort: string;
+      };
+      expect(patchBody.ok).toBe(true);
+      expect(patchBody.updatedFields).toEqual(["workerProvider", "workerModel", "workerEffort"]);
+      expect(patchBody.chatProvider).toBe("codex");
+      expect(patchBody.chatModel).toBe("gpt-5.4-mini");
+      expect(patchBody.workerProvider).toBe("claude");
+      expect(patchBody.workerModel).toBe("claude-opus-4-6");
+      expect(patchBody.workerEffort).toBe("high");
+
+      // Provider-only switch automatically picks provider default model & fastest effort for chat
+      const switchChatProviderRes = await fetch(`${baseUrl}/api/settings/models`, {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({ chatProvider: "claude" }),
+      });
+      expect(switchChatProviderRes.status).toBe(200);
+      const switchChatBody = (await switchChatProviderRes.json()) as {
+        chatProvider: string;
+        chatModel: string;
+        chatEffort: string;
+      };
+      expect(switchChatBody.chatProvider).toBe("claude");
+      expect(switchChatBody.chatModel).toBe("claude-sonnet-4-6");
+      expect(switchChatBody.chatEffort).toBe("low");
+
+      // Verify SSE received the provider switch and state persisted to disk
+      await vi.waitFor(() => {
+        expect(
+          sseSnapshots.some(
+            (s) =>
+              s.chatProvider === "claude" &&
+              s.chatModel === "claude-sonnet-4-6" &&
+              s.workerProvider === "claude" &&
+              s.workerModel === "claude-opus-4-6",
+          ),
+        ).toBe(true);
+      });
+
+      const persisted = store.load();
+      expect(persisted.chatProvider).toBe("claude");
+      expect(persisted.chatModel).toBe("claude-sonnet-4-6");
+      expect(persisted.chatEffort).toBe("low");
+      expect(persisted.workerProvider).toBe("claude");
+      expect(persisted.workerModel).toBe("claude-opus-4-6");
+      expect(persisted.workerEffort).toBe("high");
+
+      sseReq.destroy();
+    } finally {
+      await controller.shutdown();
+    }
+  });
+
+  it("handles AGY effort constraints and returns 501 when controller lacks model setters", async () => {
+    const tmpDir = makeTempDir("conductor-remote-models-agy-");
+    const store = new StateStore(tmpDir);
+    const controller = new ConductorController({
+      store,
+      browser: createFakeBrowserManager(),
+      onSnapshot: () => {},
+      detectRemoteNetwork: () => ({ tailscaleIp: null, magicDnsName: null, lanIp: "127.0.0.1" }),
+    });
+    seedControllerProviders(controller, { agyAvailable: true });
+
+    const token = "agy-models-token-123456";
+    const server = new RemoteBridgeServer(controller, {
+      port: 0,
+      host: "127.0.0.1",
+      token,
+    });
+    activeServers.push(server);
+    const status = await server.start();
+    const baseUrl = `http://127.0.0.1:${status.port}`;
+    const headers = { Authorization: `Bearer ${token}`, "Content-Type": "application/json" };
+
+    try {
+      // AGY rejects non-empty effort
+      const badAgyEffort = await fetch(`${baseUrl}/api/settings/models`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ chatProvider: "agy", chatEffort: "high" }),
+      });
+      expect(badAgyEffort.status).toBe(400);
+
+      // Switching to AGY clears chatEffort to null and selects fastest AGY model
+      const okAgy = await fetch(`${baseUrl}/api/settings/models`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ chatProvider: "agy", chatModel: "gemini-2.5-pro" }),
+      });
+      expect(okAgy.status).toBe(200);
+      const okAgyBody = (await okAgy.json()) as {
+        chatProvider: string;
+        chatModel: string;
+        chatEffort: string | null;
+      };
+      expect(okAgyBody.chatProvider).toBe("agy");
+      expect(okAgyBody.chatModel).toBe("gemini-2.5-pro");
+      expect(okAgyBody.chatEffort).toBeNull();
+    } finally {
+      await controller.shutdown();
+    }
+
+    // Read-only mock controller without model setters returns canUpdate: false and 501 on POST
+    const readOnlyMock = createMockBridgeController();
+    const roServer = new RemoteBridgeServer(readOnlyMock.controller, {
+      port: 0,
+      host: "127.0.0.1",
+      token,
+    });
+    activeServers.push(roServer);
+    const roStatus = await roServer.start();
+    const roUrl = `http://127.0.0.1:${roStatus.port}`;
+
+    const roHealth = (await (await fetch(`${roUrl}/api/health`)).json()) as {
+      capabilities?: { modelSettings?: boolean };
+    };
+    expect(roHealth.capabilities?.modelSettings).toBe(false);
+
+    const roGet = (await (
+      await fetch(`${roUrl}/api/settings/models`, {
+        headers: { Authorization: `Bearer ${token}` },
+      })
+    ).json()) as { ok: boolean; canUpdate: boolean };
+    expect(roGet.ok).toBe(true);
+    expect(roGet.canUpdate).toBe(false);
+
+    const roPost = await fetch(`${roUrl}/api/settings/models`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ chatProvider: "codex" }),
+    });
+    expect(roPost.status).toBe(501);
+  });
+
+  it("renders mobile Web UI model pill, sheet, and settings panel accurately for available/unavailable providers and efforts", () => {
+    const html = renderMobileFallbackHtml();
+    expect(html).toContain('data-testid="mobile-model-pill"');
+    expect(html).toContain('data-testid="mobile-model-modal"');
+    expect(html).toContain('data-testid="mobile-settings-models-card"');
+    expect(html).toContain("/api/settings/models");
+
+    const scriptMatch = /<script>([\s\S]*?)<\/script>/.exec(html);
+    expect(scriptMatch).not.toBeNull();
+    const scriptBody = scriptMatch![1]!;
+    expect(() => new Function(scriptBody)).not.toThrow();
+
+    // Evaluate script helpers cleanly without triggering boot()
+    const beforeBoot = scriptBody.slice(0, scriptBody.indexOf("// Auto-extract token"));
+    const loader = new Function(
+      "localStorage",
+      "document",
+      "window",
+      "location",
+      "history",
+      `${beforeBoot}
+      return {
+        setSnapshot: (s) => { snapshot = s; },
+        setCanUpdate: (v) => { modelSettingsState.canUpdate = v; },
+        buildModelSettingsPanelHtml,
+        formatRoleModelSummary,
+      };`,
+    ) as (
+      ls: { getItem: () => null },
+      doc: { getElementById: () => null; addEventListener: () => void },
+      win: { addEventListener: () => void },
+      loc: { search: string; protocol: string; host: string },
+      hist: { replaceState: () => void },
+    ) => {
+      setSnapshot: (s: Record<string, unknown>) => void;
+      setCanUpdate: (v: boolean) => void;
+      buildModelSettingsPanelHtml: (surface: string) => string;
+      formatRoleModelSummary: (
+        providerId: string,
+        modelId: string | null,
+        effort: string | null,
+        providers: Record<string, unknown>,
+      ) => string;
+    };
+
+    const ui = loader(
+      { getItem: () => null },
+      { getElementById: () => null, addEventListener: () => {} },
+      { addEventListener: () => {} },
+      { search: "", protocol: "http:", host: "127.0.0.1:4789" },
+      { replaceState: () => {} },
+    );
+
+    const mockProviders = {
+      codex: {
+        id: "codex",
+        label: "Codex",
+        available: true,
+        detail: "接続済み (2 models)",
+        models: [
+          {
+            id: "gpt-5.4",
+            model: "gpt-5.4",
+            displayName: "GPT-5.4",
+            description: "Flagship",
+            supportedEfforts: ["low", "medium", "high"],
+            defaultEffort: "medium",
+            isDefault: true,
+          },
+          {
+            id: "gpt-5.4-mini",
+            model: "gpt-5.4-mini",
+            displayName: "GPT-5.4 Mini",
+            description: "Fast",
+            supportedEfforts: ["minimal", "low"],
+            defaultEffort: "low",
+            isDefault: false,
+          },
+        ],
+      },
+      agy: {
+        id: "agy",
+        label: "AGY",
+        available: true,
+        detail: "利用可能 (1 models)",
+        models: [
+          {
+            id: "gemini-2.5-pro",
+            model: "gemini-2.5-pro",
+            displayName: "Gemini 2.5 Pro",
+            description: "No effort model",
+            supportedEfforts: [],
+            defaultEffort: "",
+            isDefault: true,
+          },
+        ],
+      },
+      claude: {
+        id: "claude",
+        label: "Claude",
+        available: false,
+        detail: "claude CLI 未検出",
+        models: [],
+      },
+    };
+
+    ui.setSnapshot({
+      chatProvider: "codex",
+      chatModel: "gpt-5.4",
+      chatEffort: "low",
+      workerProvider: "agy",
+      workerModel: "gemini-2.5-pro",
+      workerEffort: null,
+      providers: mockProviders,
+    });
+
+    expect(ui.formatRoleModelSummary("codex", "gpt-5.4", "low", mockProviders)).toBe(
+      "Codex · GPT-5.4 · low",
+    );
+    expect(ui.formatRoleModelSummary("agy", "gemini-2.5-pro", null, mockProviders)).toBe(
+      "AGY · Gemini 2.5 Pro",
+    );
+
+    const sheetHtml = ui.buildModelSettingsPanelHtml("sheet");
+    expect(sheetHtml).toContain('data-testid="mobile-model-section-sheet-chat"');
+    expect(sheetHtml).toContain('data-testid="mobile-model-section-sheet-worker"');
+    expect(sheetHtml).toContain('data-testid="mobile-provider-btn-sheet-chat-codex"');
+    expect(sheetHtml).toContain('data-testid="mobile-model-opt-sheet-chat-gpt-5.4"');
+    expect(sheetHtml).toContain('data-testid="mobile-effort-btn-sheet-chat-low"');
+    expect(sheetHtml).toContain('data-testid="mobile-effort-btn-sheet-chat-high"');
+    // Unavailable Claude provider is marked unavailable & disabled
+    expect(sheetHtml).toMatch(
+      /data-testid="mobile-provider-btn-sheet-chat-claude"[^>]*disabled/,
+    );
+    expect(sheetHtml).toContain("未検出");
+    // Worker section uses AGY which has no supportedEfforts -> no worker effort buttons
+    expect(sheetHtml).not.toContain("mobile-effort-btn-sheet-worker-");
+
+    // Read-only mode shows warning banner and disables controls
+    ui.setCanUpdate(false);
+    const readonlyHtml = ui.buildModelSettingsPanelHtml("settings");
+    expect(readonlyHtml).toContain("このサーバーではリモートからのモデル変更に対応していません");
+    expect(readonlyHtml).toMatch(/data-testid="mobile-model-opt-settings-chat-gpt-5\.4"[^>]*disabled/);
+  });
+});
