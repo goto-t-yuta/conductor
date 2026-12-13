@@ -468,7 +468,7 @@ export function handleGetSettingsMcpOp(
   };
 }
 
-const KEY_ALIASES: Record<string, string> = {
+const MODEL_SETTING_KEY_ALIASES: Record<string, string> = {
   chat_provider: "chat_provider",
   chatProvider: "chat_provider",
   chat_model: "chat_model",
@@ -483,6 +483,12 @@ const KEY_ALIASES: Record<string, string> = {
   workerEffort: "worker_effort",
   allow_unavailable_provider: "allow_unavailable_provider",
   allowUnavailableProvider: "allow_unavailable_provider",
+};
+
+const CANONICAL_MODEL_SETTING_KEYS = [...new Set(Object.values(MODEL_SETTING_KEY_ALIASES))];
+
+const KEY_ALIASES: Record<string, string> = {
+  ...MODEL_SETTING_KEY_ALIASES,
   preferred_language: "preferred_language",
   preferredLanguage: "preferred_language",
   voice_readback_enabled: "voice_readback_enabled",
@@ -541,7 +547,30 @@ const KEY_ALIASES: Record<string, string> = {
 
 const CANONICAL_SETTING_KEYS = [...new Set(Object.values(KEY_ALIASES))];
 
-function resolveModelOption(
+export interface ModelSettingsStateView {
+  providers: Partial<Record<AgentProvider, ProviderStatus>>;
+  chatProvider: AgentProvider;
+  chatModel: string | null;
+  chatEffort: string | null;
+  workerProvider: AgentProvider;
+  workerModel: string | null;
+  workerEffort: string | null;
+}
+
+export interface ValidatedModelSettingsPatch {
+  nextChatProvider?: AgentProvider;
+  nextChatModel?: string;
+  resolvedChatModelOption: ModelOption | null;
+  nextChatEffort?: string;
+  hasChatEffortUpdate: boolean;
+  nextWorkerProvider?: AgentProvider;
+  nextWorkerModel?: string;
+  resolvedWorkerModelOption: ModelOption | null;
+  nextWorkerEffort?: string;
+  hasWorkerEffortUpdate: boolean;
+}
+
+export function resolveModelOption(
   models: readonly ModelOption[],
   requested: string,
 ): ModelOption | null {
@@ -558,6 +587,241 @@ function resolveModelOption(
         m.displayName.toLowerCase() === lower,
     ) ?? null
   );
+}
+
+export function validateModelSettingsFields(
+  normalized: Record<string, unknown>,
+  current: ModelSettingsStateView,
+): { patch: ValidatedModelSettingsPatch; errors: string[] } {
+  const errors: string[] = [];
+  const providers = current.providers ?? {};
+  const anyProviderAvailable = (["codex", "agy", "claude"] as const).some((p) =>
+    Boolean(providers[p]?.available),
+  );
+  const allowUnavailableProvider = normalized.allow_unavailable_provider === true;
+
+  let nextChatProvider: AgentProvider | undefined;
+  if ("chat_provider" in normalized) {
+    const val = normalized.chat_provider;
+    if (typeof val !== "string" || !VALID_PROVIDERS.has(val as AgentProvider)) {
+      errors.push("`chat_provider` must be one of: codex, agy, claude.");
+    } else {
+      const p = val as AgentProvider;
+      if (anyProviderAvailable && !providers[p]?.available && !allowUnavailableProvider) {
+        errors.push(
+          `Provider '${p}' is not available (${providers[p]?.detail || "CLI not detected"}).`,
+        );
+      } else {
+        nextChatProvider = p;
+      }
+    }
+  }
+
+  const targetChatProvider = nextChatProvider ?? current.chatProvider;
+  const targetChatCatalog = providers[targetChatProvider]?.models ?? [];
+  let nextChatModel: string | undefined;
+  let resolvedChatModelOption: ModelOption | null = null;
+
+  if ("chat_model" in normalized) {
+    const val = normalized.chat_model;
+    if (typeof val !== "string" || !val.trim()) {
+      errors.push("`chat_model` must be a non-empty model string.");
+    } else if (targetChatCatalog.length > 0) {
+      const matched = resolveModelOption(targetChatCatalog, val);
+      if (!matched) {
+        const validIds = targetChatCatalog.map((m) => m.model).join(", ");
+        errors.push(
+          `Unknown chat_model '${val}' for provider '${targetChatProvider}'. Available models: ${validIds}.`,
+        );
+      } else {
+        nextChatModel = matched.model;
+        resolvedChatModelOption = matched;
+      }
+    } else {
+      nextChatModel = val.trim();
+    }
+  } else {
+    const fallbackModelId =
+      nextChatProvider !== undefined
+        ? (targetChatCatalog.find((m) => m.isDefault) ?? targetChatCatalog[0])?.model ?? null
+        : current.chatModel ??
+          (targetChatCatalog.find((m) => m.isDefault) ?? targetChatCatalog[0])?.model ??
+          null;
+    if (fallbackModelId && targetChatCatalog.length > 0) {
+      resolvedChatModelOption = resolveModelOption(targetChatCatalog, fallbackModelId);
+    }
+  }
+
+  let nextChatEffort: string | undefined;
+  let hasChatEffortUpdate = false;
+  if ("chat_effort" in normalized) {
+    const val = normalized.chat_effort;
+    if (val === null || val === "") {
+      hasChatEffortUpdate = true;
+      nextChatEffort = "";
+    } else if (typeof val !== "string") {
+      errors.push("`chat_effort` must be a string or null.");
+    } else {
+      const trimmed = val.trim();
+      if (targetChatProvider === "agy") {
+        errors.push("Provider 'agy' does not support `chat_effort` (pass null to clear).");
+      } else if (
+        resolvedChatModelOption &&
+        resolvedChatModelOption.supportedEfforts.length > 0 &&
+        !resolvedChatModelOption.supportedEfforts.includes(trimmed)
+      ) {
+        errors.push(
+          `Unsupported chat_effort '${trimmed}' for model '${resolvedChatModelOption.model}'. Supported efforts: ${resolvedChatModelOption.supportedEfforts.join(", ")}.`,
+        );
+      } else {
+        hasChatEffortUpdate = true;
+        nextChatEffort = trimmed;
+      }
+    }
+  }
+
+  let nextWorkerProvider: AgentProvider | undefined;
+  if ("worker_provider" in normalized) {
+    const val = normalized.worker_provider;
+    if (typeof val !== "string" || !VALID_PROVIDERS.has(val as AgentProvider)) {
+      errors.push("`worker_provider` must be one of: codex, agy, claude.");
+    } else {
+      const p = val as AgentProvider;
+      if (anyProviderAvailable && !providers[p]?.available && !allowUnavailableProvider) {
+        errors.push(
+          `Provider '${p}' is not available (${providers[p]?.detail || "CLI not detected"}).`,
+        );
+      } else {
+        nextWorkerProvider = p;
+      }
+    }
+  }
+
+  const targetWorkerProvider = nextWorkerProvider ?? current.workerProvider;
+  const targetWorkerCatalog = providers[targetWorkerProvider]?.models ?? [];
+  let nextWorkerModel: string | undefined;
+  let resolvedWorkerModelOption: ModelOption | null = null;
+
+  if ("worker_model" in normalized) {
+    const val = normalized.worker_model;
+    if (typeof val !== "string" || !val.trim()) {
+      errors.push("`worker_model` must be a non-empty model string.");
+    } else if (targetWorkerCatalog.length > 0) {
+      const matched = resolveModelOption(targetWorkerCatalog, val);
+      if (!matched) {
+        const validIds = targetWorkerCatalog.map((m) => m.model).join(", ");
+        errors.push(
+          `Unknown worker_model '${val}' for provider '${targetWorkerProvider}'. Available models: ${validIds}.`,
+        );
+      } else {
+        nextWorkerModel = matched.model;
+        resolvedWorkerModelOption = matched;
+      }
+    } else {
+      nextWorkerModel = val.trim();
+    }
+  } else {
+    const fallbackModelId =
+      nextWorkerProvider !== undefined
+        ? (targetWorkerCatalog.find((m) => m.isDefault) ?? targetWorkerCatalog[0])?.model ?? null
+        : current.workerModel ??
+          (targetWorkerCatalog.find((m) => m.isDefault) ?? targetWorkerCatalog[0])?.model ??
+          null;
+    if (fallbackModelId && targetWorkerCatalog.length > 0) {
+      resolvedWorkerModelOption = resolveModelOption(targetWorkerCatalog, fallbackModelId);
+    }
+  }
+
+  let nextWorkerEffort: string | undefined;
+  let hasWorkerEffortUpdate = false;
+  if ("worker_effort" in normalized) {
+    const val = normalized.worker_effort;
+    if (val === null || val === "") {
+      hasWorkerEffortUpdate = true;
+      nextWorkerEffort = "";
+    } else if (typeof val !== "string") {
+      errors.push("`worker_effort` must be a string or null.");
+    } else {
+      const trimmed = val.trim();
+      if (targetWorkerProvider === "agy") {
+        errors.push("Provider 'agy' does not support `worker_effort` (pass null to clear).");
+      } else if (
+        resolvedWorkerModelOption &&
+        resolvedWorkerModelOption.supportedEfforts.length > 0 &&
+        !resolvedWorkerModelOption.supportedEfforts.includes(trimmed)
+      ) {
+        errors.push(
+          `Unsupported worker_effort '${trimmed}' for model '${resolvedWorkerModelOption.model}'. Supported efforts: ${resolvedWorkerModelOption.supportedEfforts.join(", ")}.`,
+        );
+      } else {
+        hasWorkerEffortUpdate = true;
+        nextWorkerEffort = trimmed;
+      }
+    }
+  }
+
+  return {
+    patch: {
+      nextChatProvider,
+      nextChatModel,
+      resolvedChatModelOption,
+      nextChatEffort,
+      hasChatEffortUpdate,
+      nextWorkerProvider,
+      nextWorkerModel,
+      resolvedWorkerModelOption,
+      nextWorkerEffort,
+      hasWorkerEffortUpdate,
+    },
+    errors,
+  };
+}
+
+export function parseAndValidateModelSettingsUpdate(
+  rawArgs: Record<string, unknown>,
+  current: ModelSettingsStateView,
+):
+  | { ok: true; patch: ValidatedModelSettingsPatch }
+  | { ok: false; error: string; errors?: string[]; unknownFields?: string[] } {
+  const normalized: Record<string, unknown> = {};
+  const unknownFields: string[] = [];
+
+  for (const [k, v] of Object.entries(rawArgs)) {
+    if (v === undefined) continue;
+    const mapped = MODEL_SETTING_KEY_ALIASES[k];
+    if (!mapped) {
+      unknownFields.push(k);
+      continue;
+    }
+    normalized[mapped] = v;
+  }
+
+  if (unknownFields.length > 0) {
+    return {
+      ok: false,
+      error: `Unknown model setting field(s): ${unknownFields.join(", ")}. Supported fields: ${CANONICAL_MODEL_SETTING_KEYS.join(", ")}.`,
+      unknownFields,
+    };
+  }
+
+  const providedKeys = Object.keys(normalized).filter((k) => k !== "allow_unavailable_provider");
+  if (providedKeys.length === 0) {
+    return {
+      ok: false,
+      error: "At least one model setting field must be provided.",
+    };
+  }
+
+  const { patch, errors } = validateModelSettingsFields(normalized, current);
+  if (errors.length > 0) {
+    return {
+      ok: false,
+      error: errors.join(" "),
+      errors,
+    };
+  }
+
+  return { ok: true, patch };
 }
 
 function resolveProjectByRef(
@@ -624,173 +888,29 @@ export async function applyUpdateSettingsOp(
     };
   }
 
-  const errors: string[] = [];
-  const providers = ctx.getProviders();
-  const anyProviderAvailable = (["codex", "agy", "claude"] as const).some(
-    (p) => providers[p].available,
-  );
-  const allowUnavailableProvider = normalized.allow_unavailable_provider === true;
-
   // --- 1. Validate Provider / Model / Effort (Chat & Worker) ---
-  let nextChatProvider: AgentProvider | undefined;
-  if ("chat_provider" in normalized) {
-    const val = normalized.chat_provider;
-    if (typeof val !== "string" || !VALID_PROVIDERS.has(val as AgentProvider)) {
-      errors.push("`chat_provider` must be one of: codex, agy, claude.");
-    } else {
-      const p = val as AgentProvider;
-      if (anyProviderAvailable && !providers[p].available && !allowUnavailableProvider) {
-        errors.push(
-          `Provider '${p}' is not available (${providers[p].detail || "CLI not detected"}).`,
-        );
-      } else {
-        nextChatProvider = p;
-      }
-    }
-  }
-
-  const targetChatProvider = nextChatProvider ?? ctx.getChatProvider();
-  const targetChatCatalog = providers[targetChatProvider]?.models ?? [];
-  let nextChatModel: string | undefined;
-  let resolvedChatModelOption: ModelOption | null = null;
-
-  if ("chat_model" in normalized) {
-    const val = normalized.chat_model;
-    if (typeof val !== "string" || !val.trim()) {
-      errors.push("`chat_model` must be a non-empty model string.");
-    } else if (targetChatCatalog.length > 0) {
-      const matched = resolveModelOption(targetChatCatalog, val);
-      if (!matched) {
-        const validIds = targetChatCatalog.map((m) => m.model).join(", ");
-        errors.push(
-          `Unknown chat_model '${val}' for provider '${targetChatProvider}'. Available models: ${validIds}.`,
-        );
-      } else {
-        nextChatModel = matched.model;
-        resolvedChatModelOption = matched;
-      }
-    } else {
-      nextChatModel = val.trim();
-    }
-  } else {
-    const fallbackModelId =
-      nextChatProvider !== undefined
-        ? (targetChatCatalog.find((m) => m.isDefault) ?? targetChatCatalog[0])?.model ?? null
-        : ctx.getChatModel() ??
-          (targetChatCatalog.find((m) => m.isDefault) ?? targetChatCatalog[0])?.model ??
-          null;
-    if (fallbackModelId && targetChatCatalog.length > 0) {
-      resolvedChatModelOption = resolveModelOption(targetChatCatalog, fallbackModelId);
-    }
-  }
-
-  let nextChatEffort: string | undefined;
-  let hasChatEffortUpdate = false;
-  if ("chat_effort" in normalized) {
-    const val = normalized.chat_effort;
-    if (val === null || val === "") {
-      hasChatEffortUpdate = true;
-      nextChatEffort = "";
-    } else if (typeof val !== "string") {
-      errors.push("`chat_effort` must be a string or null.");
-    } else {
-      const trimmed = val.trim();
-      if (targetChatProvider === "agy") {
-        errors.push("Provider 'agy' does not support `chat_effort` (pass null to clear).");
-      } else if (
-        resolvedChatModelOption &&
-        resolvedChatModelOption.supportedEfforts.length > 0 &&
-        !resolvedChatModelOption.supportedEfforts.includes(trimmed)
-      ) {
-        errors.push(
-          `Unsupported chat_effort '${trimmed}' for model '${resolvedChatModelOption.model}'. Supported efforts: ${resolvedChatModelOption.supportedEfforts.join(", ")}.`,
-        );
-      } else {
-        hasChatEffortUpdate = true;
-        nextChatEffort = trimmed;
-      }
-    }
-  }
-
-  let nextWorkerProvider: AgentProvider | undefined;
-  if ("worker_provider" in normalized) {
-    const val = normalized.worker_provider;
-    if (typeof val !== "string" || !VALID_PROVIDERS.has(val as AgentProvider)) {
-      errors.push("`worker_provider` must be one of: codex, agy, claude.");
-    } else {
-      const p = val as AgentProvider;
-      if (anyProviderAvailable && !providers[p].available && !allowUnavailableProvider) {
-        errors.push(
-          `Provider '${p}' is not available (${providers[p].detail || "CLI not detected"}).`,
-        );
-      } else {
-        nextWorkerProvider = p;
-      }
-    }
-  }
-
-  const targetWorkerProvider = nextWorkerProvider ?? ctx.getWorkerProvider();
-  const targetWorkerCatalog = providers[targetWorkerProvider]?.models ?? [];
-  let nextWorkerModel: string | undefined;
-  let resolvedWorkerModelOption: ModelOption | null = null;
-
-  if ("worker_model" in normalized) {
-    const val = normalized.worker_model;
-    if (typeof val !== "string" || !val.trim()) {
-      errors.push("`worker_model` must be a non-empty model string.");
-    } else if (targetWorkerCatalog.length > 0) {
-      const matched = resolveModelOption(targetWorkerCatalog, val);
-      if (!matched) {
-        const validIds = targetWorkerCatalog.map((m) => m.model).join(", ");
-        errors.push(
-          `Unknown worker_model '${val}' for provider '${targetWorkerProvider}'. Available models: ${validIds}.`,
-        );
-      } else {
-        nextWorkerModel = matched.model;
-        resolvedWorkerModelOption = matched;
-      }
-    } else {
-      nextWorkerModel = val.trim();
-    }
-  } else {
-    const fallbackModelId =
-      nextWorkerProvider !== undefined
-        ? (targetWorkerCatalog.find((m) => m.isDefault) ?? targetWorkerCatalog[0])?.model ?? null
-        : ctx.getWorkerModel() ??
-          (targetWorkerCatalog.find((m) => m.isDefault) ?? targetWorkerCatalog[0])?.model ??
-          null;
-    if (fallbackModelId && targetWorkerCatalog.length > 0) {
-      resolvedWorkerModelOption = resolveModelOption(targetWorkerCatalog, fallbackModelId);
-    }
-  }
-
-  let nextWorkerEffort: string | undefined;
-  let hasWorkerEffortUpdate = false;
-  if ("worker_effort" in normalized) {
-    const val = normalized.worker_effort;
-    if (val === null || val === "") {
-      hasWorkerEffortUpdate = true;
-      nextWorkerEffort = "";
-    } else if (typeof val !== "string") {
-      errors.push("`worker_effort` must be a string or null.");
-    } else {
-      const trimmed = val.trim();
-      if (targetWorkerProvider === "agy") {
-        errors.push("Provider 'agy' does not support `worker_effort` (pass null to clear).");
-      } else if (
-        resolvedWorkerModelOption &&
-        resolvedWorkerModelOption.supportedEfforts.length > 0 &&
-        !resolvedWorkerModelOption.supportedEfforts.includes(trimmed)
-      ) {
-        errors.push(
-          `Unsupported worker_effort '${trimmed}' for model '${resolvedWorkerModelOption.model}'. Supported efforts: ${resolvedWorkerModelOption.supportedEfforts.join(", ")}.`,
-        );
-      } else {
-        hasWorkerEffortUpdate = true;
-        nextWorkerEffort = trimmed;
-      }
-    }
-  }
+  const modelValidation = validateModelSettingsFields(normalized, {
+    providers: ctx.getProviders(),
+    chatProvider: ctx.getChatProvider(),
+    chatModel: ctx.getChatModel(),
+    chatEffort: ctx.getChatEffort(),
+    workerProvider: ctx.getWorkerProvider(),
+    workerModel: ctx.getWorkerModel(),
+    workerEffort: ctx.getWorkerEffort(),
+  });
+  const errors: string[] = [...modelValidation.errors];
+  const {
+    nextChatProvider,
+    nextChatModel,
+    resolvedChatModelOption,
+    nextChatEffort,
+    hasChatEffortUpdate,
+    nextWorkerProvider,
+    nextWorkerModel,
+    resolvedWorkerModelOption,
+    nextWorkerEffort,
+    hasWorkerEffortUpdate,
+  } = modelValidation.patch;
 
   // --- 2. Language ---
   let nextPreferredLanguage: PreferredLanguage | undefined;

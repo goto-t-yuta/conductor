@@ -56,6 +56,8 @@ import {
   normalizeClientMessageId,
   parseConductorConnectUri,
 } from "../shared/remote-access.js";
+import { formatAgentProviderLabel } from "../shared/provider-labels.js";
+import { parseAndValidateModelSettingsUpdate } from "./controller/settings-ops.js";
 import {
   getMobileFallbackHtmlBuffer,
   renderMobileFallbackHtml,
@@ -74,6 +76,7 @@ import {
   type TailscaleNetworkInfo,
 } from "./remote/network-discovery.js";
 import type {
+  AgentProvider,
   AgentTask,
   AgentTaskStatus,
   AppSnapshot,
@@ -84,6 +87,8 @@ import type {
   InboxFilterCriteria,
   InboxItem,
   LandTaskResult,
+  ModelOption,
+  ProviderStatus,
   RemoteAccessStatus,
   ScheduledJob,
   ScheduledJobMutationResult,
@@ -137,9 +142,12 @@ const REMOTE_TASK_ACTIVITY_TITLE_MAX_CHARS = 140;
 const REMOTE_TASK_ACTIVITY_DETAIL_MAX_CHARS = 200;
 const REMOTE_TOOL_DETAIL_MAX_CHARS = 300;
 const REMOTE_REASONING_MAX_CHARS = 4_000;
+const REMOTE_MODEL_DESCRIPTION_MAX_CHARS = 160;
 const GZIP_MIN_BYTES = 1_024;
 const SERVER_KEEP_ALIVE_TIMEOUT_MS = 65_000;
 const SERVER_HEADERS_TIMEOUT_MS = 70_000;
+
+const REMOTE_PROVIDER_IDS: readonly AgentProvider[] = ["codex", "agy", "claude"];
 
 const VALID_TASK_STATUSES: ReadonlySet<AgentTaskStatus> = new Set([
   "queued",
@@ -160,6 +168,10 @@ export interface RemoteBridgeController {
   startFreshChat(): Promise<void>;
   selectChatSession?(sessionId: string): Promise<boolean | void>;
   deleteChatSession?(sessionId: string): void;
+  setChatProvider?(provider: AgentProvider): void;
+  setWorkerProvider?(provider: AgentProvider): void;
+  setChatModel?(model: string, effort?: string): void;
+  setWorkerModel?(model: string, effort?: string): void;
   saveRemoteImageAttachment?(args: {
     buffer: Buffer;
     mimeType: string;
@@ -440,11 +452,72 @@ function sanitizeAttachments(
   return { ok: true, attachments: out };
 }
 
+export function buildRemoteProviders(
+  providers?: Partial<Record<AgentProvider, ProviderStatus>> | null,
+): Record<AgentProvider, ProviderStatus> {
+  const out = {} as Record<AgentProvider, ProviderStatus>;
+  for (const pid of REMOTE_PROVIDER_IDS) {
+    const raw = providers?.[pid];
+    const rawModels = Array.isArray(raw?.models) ? raw.models : [];
+    const models: ModelOption[] = rawModels.map((m) => {
+      const desc = typeof m.description === "string" ? m.description.trim() : "";
+      const safeDesc =
+        desc.length > REMOTE_MODEL_DESCRIPTION_MAX_CHARS
+          ? `${desc.slice(0, REMOTE_MODEL_DESCRIPTION_MAX_CHARS)}…`
+          : desc;
+      const efforts = Array.isArray(m.supportedEfforts)
+        ? m.supportedEfforts.filter((e): e is string => typeof e === "string" && e.trim().length > 0)
+        : [];
+      return {
+        id: typeof m.id === "string" && m.id ? m.id : m.model,
+        model: m.model,
+        displayName:
+          typeof m.displayName === "string" && m.displayName.trim() ? m.displayName : m.model,
+        description: safeDesc,
+        supportedEfforts: efforts,
+        defaultEffort: typeof m.defaultEffort === "string" ? m.defaultEffort : "",
+        isDefault: Boolean(m.isDefault),
+      };
+    });
+    out[pid] = {
+      id: pid,
+      label:
+        typeof raw?.label === "string" && raw.label.trim()
+          ? raw.label
+          : formatAgentProviderLabel(pid),
+      available: Boolean(raw?.available),
+      detail: typeof raw?.detail === "string" ? raw.detail : "",
+      models,
+    };
+  }
+  return out;
+}
+
+export function buildRemoteModelSettings(snapshot: AppSnapshot): {
+  chatProvider: AgentProvider;
+  chatModel: string | null;
+  chatEffort: string | null;
+  workerProvider: AgentProvider;
+  workerModel: string | null;
+  workerEffort: string | null;
+  providers: Record<AgentProvider, ProviderStatus>;
+} {
+  return {
+    chatProvider: snapshot.chatProvider,
+    chatModel: snapshot.chatModel ?? null,
+    chatEffort: snapshot.chatEffort ?? null,
+    workerProvider: snapshot.workerProvider,
+    workerModel: snapshot.workerModel ?? null,
+    workerEffort: snapshot.workerEffort ?? null,
+    providers: buildRemoteProviders(snapshot.providers),
+  };
+}
+
 /**
  * Projects a desktop AppSnapshot into a compact, mobile-safe payload.
- * Strips multi-MB base64 screenshot data URLs, desktop-only usage/model catalogs,
+ * Strips multi-MB base64 screenshot data URLs, desktop-only usage/tailnet/secret data,
  * and verbose worker histories (full task details remain available via GET /api/tasks/:id),
- * while preserving compact right-pane browser tab metadata for mobile WebView preview sync.
+ * while preserving compact provider/model catalogs and right-pane browser tab metadata.
  */
 export function buildRemoteSnapshot(snapshot: AppSnapshot): Record<string, unknown> {
   const tasks = (snapshot.tasks ?? []).map((t) => {
@@ -608,6 +681,7 @@ export function buildRemoteSnapshot(snapshot: AppSnapshot): Record<string, unkno
     isConnected: snapshot.isConnected,
     connectionStatus: snapshot.connectionStatus,
     activeResponderCount: snapshot.activeResponderCount,
+    providers: buildRemoteProviders(snapshot.providers),
     chatProvider: snapshot.chatProvider,
     workerProvider: snapshot.workerProvider,
     chatModel: snapshot.chatModel,
@@ -641,6 +715,11 @@ function computeSnapshotPriorityKey(snapshot: AppSnapshot): string {
   const activeUsageSig = snapshot.activeChatUsage
     ? `${snapshot.activeChatUsage.measuredTurnCount}:${snapshot.activeChatUsage.totalTokens}:${snapshot.activeChatUsage.cachedInputTokens}:${snapshot.activeChatUsage.hasLiveUsage ? "1" : "0"}`
     : "";
+  const providersSig = REMOTE_PROVIDER_IDS.map((pid) => {
+    const p = snapshot.providers?.[pid];
+    const modelIds = Array.isArray(p?.models) ? p.models.map((m) => m.model).join(",") : "";
+    return `${pid}:${p?.available ? "1" : "0"}:${modelIds}`;
+  }).join("|");
   return [
     snapshot.activeChatSessionId ?? "",
     activeUsageSig,
@@ -648,6 +727,13 @@ function computeSnapshotPriorityKey(snapshot: AppSnapshot): string {
     lastMsg ? `${lastMsg.id}:${lastMsg.isStreaming ? "1" : "0"}` : "",
     String(snapshot.activeResponderCount ?? 0),
     snapshot.isConnected ? "1" : "0",
+    snapshot.chatProvider ?? "",
+    snapshot.chatModel ?? "",
+    snapshot.chatEffort ?? "",
+    snapshot.workerProvider ?? "",
+    snapshot.workerModel ?? "",
+    snapshot.workerEffort ?? "",
+    providersSig,
     snapshot.lastErrorBanner ?? "",
     taskSig,
     sessionSig,
@@ -1194,11 +1280,20 @@ export class RemoteBridgeServer {
 
   private applyCorsHeaders(res: http.ServerResponse): void {
     res.setHeader("Access-Control-Allow-Origin", "*");
-    res.setHeader("Access-Control-Allow-Methods", "GET, HEAD, POST, DELETE, OPTIONS");
+    res.setHeader("Access-Control-Allow-Methods", "GET, HEAD, POST, PATCH, DELETE, OPTIONS");
     res.setHeader("Access-Control-Allow-Headers", "Authorization, Content-Type, Range, If-None-Match, If-Range");
     res.setHeader(
       "Access-Control-Expose-Headers",
       "Content-Range, Accept-Ranges, Content-Length, Content-Type, ETag",
+    );
+  }
+
+  private canUpdateModelSettings(): boolean {
+    return Boolean(
+      this.controller.setChatProvider ||
+        this.controller.setWorkerProvider ||
+        this.controller.setChatModel ||
+        this.controller.setWorkerModel,
     );
   }
 
@@ -1488,6 +1583,7 @@ export class RemoteBridgeServer {
         capabilities: {
           terminalWs: true,
           browserProxy: true,
+          modelSettings: this.canUpdateModelSettings(),
         },
         timestamp: new Date().toISOString(),
       });
@@ -1565,6 +1661,177 @@ export class RemoteBridgeServer {
 
     if (method === "GET" && pathname === "/api/events") {
       this.handleSseStream(req, res);
+      return;
+    }
+
+    if (pathname === "/api/settings/models") {
+      if (method === "GET") {
+        this.controller.syncExternalState?.();
+        const snap = this.controller.getSnapshot();
+        this.sendJson(
+          res,
+          200,
+          {
+            ok: true,
+            canUpdate: this.canUpdateModelSettings(),
+            ...buildRemoteModelSettings(snap),
+          },
+          req,
+        );
+        return;
+      }
+
+      if (method === "POST" || method === "PATCH") {
+        this.controller.syncExternalState?.();
+        const parsed = await this.readJsonBody(req);
+        if (!parsed.ok) {
+          this.sendJson(res, parsed.status, { ok: false, error: parsed.error }, req);
+          return;
+        }
+        const beforeSnap = this.controller.getSnapshot();
+        const validation = parseAndValidateModelSettingsUpdate(parsed.data, {
+          providers: buildRemoteProviders(beforeSnap.providers),
+          chatProvider: beforeSnap.chatProvider,
+          chatModel: beforeSnap.chatModel ?? null,
+          chatEffort: beforeSnap.chatEffort ?? null,
+          workerProvider: beforeSnap.workerProvider,
+          workerModel: beforeSnap.workerModel ?? null,
+          workerEffort: beforeSnap.workerEffort ?? null,
+        });
+        if (!validation.ok) {
+          this.sendJson(
+            res,
+            400,
+            {
+              ok: false,
+              error: validation.error,
+              ...(validation.errors ? { errors: validation.errors } : {}),
+              ...(validation.unknownFields ? { unknownFields: validation.unknownFields } : {}),
+            },
+            req,
+          );
+          return;
+        }
+
+        const patch = validation.patch;
+        const needsChatProvider = patch.nextChatProvider !== undefined;
+        const needsChatModel = patch.nextChatModel !== undefined || patch.hasChatEffortUpdate;
+        const needsWorkerProvider = patch.nextWorkerProvider !== undefined;
+        const needsWorkerModel =
+          patch.nextWorkerModel !== undefined || patch.hasWorkerEffortUpdate;
+
+        if (
+          (needsChatProvider && !this.controller.setChatProvider) ||
+          (needsChatModel && !this.controller.setChatModel) ||
+          (needsWorkerProvider && !this.controller.setWorkerProvider) ||
+          (needsWorkerModel && !this.controller.setWorkerModel)
+        ) {
+          this.sendJson(
+            res,
+            501,
+            { ok: false, error: "Model settings update is not supported" },
+            req,
+          );
+          return;
+        }
+
+        const resolvedChatModelForEffort =
+          patch.nextChatModel ??
+          (needsChatProvider
+            ? patch.resolvedChatModelOption?.model ?? ""
+            : beforeSnap.chatModel ?? patch.resolvedChatModelOption?.model ?? "");
+        if (patch.hasChatEffortUpdate && !resolvedChatModelForEffort) {
+          this.sendJson(
+            res,
+            400,
+            {
+              ok: false,
+              error: "Cannot update chatEffort because no chat model is selected or available.",
+            },
+            req,
+          );
+          return;
+        }
+
+        const resolvedWorkerModelForEffort =
+          patch.nextWorkerModel ??
+          (needsWorkerProvider
+            ? patch.resolvedWorkerModelOption?.model ?? ""
+            : beforeSnap.workerModel ?? patch.resolvedWorkerModelOption?.model ?? "");
+        if (patch.hasWorkerEffortUpdate && !resolvedWorkerModelForEffort) {
+          this.sendJson(
+            res,
+            400,
+            {
+              ok: false,
+              error: "Cannot update workerEffort because no worker model is selected or available.",
+            },
+            req,
+          );
+          return;
+        }
+
+        const updatedFields: string[] = [];
+        if (needsChatProvider) {
+          this.controller.setChatProvider!(patch.nextChatProvider!);
+          updatedFields.push("chatProvider");
+        }
+        if (needsChatModel) {
+          const midSnap = needsChatProvider ? this.controller.getSnapshot() : beforeSnap;
+          const modelToApply =
+            patch.nextChatModel ??
+            midSnap.chatModel ??
+            patch.resolvedChatModelOption?.model ??
+            "";
+          if (modelToApply) {
+            this.controller.setChatModel!(
+              modelToApply,
+              patch.hasChatEffortUpdate ? patch.nextChatEffort : undefined,
+            );
+            if (patch.nextChatModel !== undefined) updatedFields.push("chatModel");
+            if (patch.hasChatEffortUpdate) updatedFields.push("chatEffort");
+          }
+        }
+
+        if (needsWorkerProvider) {
+          this.controller.setWorkerProvider!(patch.nextWorkerProvider!);
+          updatedFields.push("workerProvider");
+        }
+        if (needsWorkerModel) {
+          const midSnap = needsWorkerProvider ? this.controller.getSnapshot() : beforeSnap;
+          const modelToApply =
+            patch.nextWorkerModel ??
+            midSnap.workerModel ??
+            patch.resolvedWorkerModelOption?.model ??
+            "";
+          if (modelToApply) {
+            this.controller.setWorkerModel!(
+              modelToApply,
+              patch.hasWorkerEffortUpdate ? patch.nextWorkerEffort : undefined,
+            );
+            if (patch.nextWorkerModel !== undefined) updatedFields.push("workerModel");
+            if (patch.hasWorkerEffortUpdate) updatedFields.push("workerEffort");
+          }
+        }
+
+        const afterSnap = this.controller.getSnapshot();
+        this.publishSnapshot(afterSnap);
+        this.sendJson(
+          res,
+          200,
+          {
+            ok: true,
+            canUpdate: true,
+            updatedFields,
+            ...buildRemoteModelSettings(afterSnap),
+            snapshot: buildRemoteSnapshot(afterSnap),
+          },
+          req,
+        );
+        return;
+      }
+
+      this.sendJson(res, 405, { ok: false, error: "Method Not Allowed" }, req);
       return;
     }
 
