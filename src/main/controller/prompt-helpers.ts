@@ -241,10 +241,11 @@ export function buildWorkerUserActionProtocolInstruction(options?: {
     "  - `resume_hint`: short guidance on how to resume after completing the action (e.g. 「ログイン完了後、チャットで「再開して」と送ってください」).",
     "  Then STOP your current turn promptly and wait for the user to resume you via `send_to_worker`.",
     "- Whenever you want to proactively share an important milestone, early warning, question, or preview URL with the Main Chat while continuing execution (without pausing or blocking), call `send_message_to_chat`.",
+    "- You also have access to Conductor's full MCP toolset on this Worker MCP server (Scheduled Jobs such as `list_scheduled_jobs` / `create_scheduled_job` / `update_scheduled_job` / `delete_scheduled_job` / `run_scheduled_job` / `cancel_scheduled_job`, Inbox, Settings, Chromium Browser, Credentials, Projects, Tasks, Tailnet, and Desktop Pet). Never target your own running task with `send_to_worker`, `stop_worker`, `land_task`, or `start_worker`.",
   ];
   if (options?.workerToken) {
     lines.push(
-      `- Worker MCP session token (pass as \`worker_token\` if required by your MCP client, e.g. Codex): ${options.workerToken}`,
+      `- Worker MCP session token (pass as \`worker_token\` on any Conductor Worker MCP tool call if required by your MCP client, e.g. Codex): ${options.workerToken}`,
     );
   }
   return lines.join("\n");

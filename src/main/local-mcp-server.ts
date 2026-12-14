@@ -19,6 +19,7 @@ export interface MCPToolCallContext {
   assistantMessageId?: string;
   userMessageId?: string;
   jobId?: string;
+  workerTaskId?: string;
 }
 
 export type MCPToolHandler = (
@@ -44,8 +45,8 @@ export interface WorkerMCPEndpointConfig {
 
 /**
  * Embedded loopback-only Streamable HTTP MCP server.
- * - `/mcp`: Orchestrator tools (projects, tasks, workers, Chromium CDP browser)
- * - `/mcp/worker`: Parent Worker (depth=0) scoped subagent orchestration tools
+ * - `/mcp`: Orchestrator tools (projects, tasks, workers, Chromium CDP browser, settings, Desktop Pet, Tailnet, Inbox, Scheduled Jobs)
+ * - `/mcp/worker`: Parent Worker (depth=0) scoped endpoint exposing worker-specific tools (chat/user-action + subagents) AND all Conductor tools
  */
 export class LocalMCPServer {
   public readonly bearerToken: string;
@@ -1317,16 +1318,52 @@ export function workerChatMCPTools(): MCPToolDefinition[] {
   ];
 }
 
+const WORKER_TOKEN_SCHEMA_PROPERTY = {
+  type: "string",
+  description:
+    "Per-task worker session token provided in your instructions (required for Codex workers; auto-attached via URL/header for AGY and Claude)",
+} as const;
+
+function withWorkerTokenProperty(tool: MCPToolDefinition): MCPToolDefinition {
+  const rawSchema = tool.inputSchema ?? { type: "object", properties: {}, required: [] };
+  const rawProps =
+    typeof rawSchema.properties === "object" &&
+    rawSchema.properties !== null &&
+    !Array.isArray(rawSchema.properties)
+      ? (rawSchema.properties as Record<string, unknown>)
+      : {};
+  if ("worker_token" in rawProps) {
+    return tool;
+  }
+  return {
+    ...tool,
+    inputSchema: {
+      ...rawSchema,
+      properties: {
+        ...rawProps,
+        worker_token: { ...WORKER_TOKEN_SCHEMA_PROPERTY },
+      },
+    },
+  };
+}
+
 /**
  * Full set of Worker MCP tools exposed on `/mcp/worker` to depth=0 parent workers:
- * Main Chat communication / user-action escalation + generic Inbox tools + autonomous in-task subagent orchestration.
+ * - Worker-specific tools: Main Chat communication / user-action escalation + autonomous in-task subagent orchestration
+ * - All Conductor Orchestrator tools (projects, tasks/workers, chat history, Chromium browser,
+ *   credentials, settings, Desktop Pet, Tailnet, Inbox, and Scheduled Agent Jobs),
+ *   each augmented with optional `worker_token` for Codex worker session authentication.
  */
 export function workerMCPTools(): MCPToolDefinition[] {
-  return [
+  const workerSpecific: MCPToolDefinition[] = [
     ...workerChatMCPTools(),
-    ...inboxMCPTools({ includeWorkerToken: true }),
     ...workerSubagentMCPTools(),
   ];
+  const seen = new Set(workerSpecific.map((tool) => tool.name));
+  const conductorTools = conductorMCPTools()
+    .filter((tool) => !seen.has(tool.name))
+    .map((tool) => withWorkerTokenProperty(tool));
+  return [...workerSpecific, ...conductorTools];
 }
 
 /**

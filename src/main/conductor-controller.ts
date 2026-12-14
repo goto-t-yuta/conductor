@@ -454,6 +454,11 @@ interface PendingUnattributedMcpRef {
 
 const MAX_FAILED_RESUME_IDS = 200;
 const MAX_PROCESSED_CLIENT_MESSAGE_IDS = 1_000;
+const MAX_WORKER_TASK_SPAWN_DEPTH = 1;
+const MAX_WORKER_TASK_SPAWNS_PER_TASK = 5;
+const CONDUCTOR_MCP_TOOL_NAMES: ReadonlySet<string> = new Set(
+  conductorMCPTools().map((tool) => tool.name),
+);
 
 export class ConductorController {
   private readonly store: StateStore;
@@ -550,6 +555,8 @@ export class ConductorController {
   private lastProjectBranchRefreshAtMs = 0;
   private readonly activeConflictResolveTaskIds = new Set<string>();
   private readonly pendingUserActionTaskIds = new Set<string>();
+  private readonly workerTaskParentMap = new Map<string, string>();
+  private readonly workerTaskSpawnCounts = new Map<string, number>();
 
   private mcpServer: LocalMCPServer | null = null;
   private remoteServer: RemoteBridgeServer | null = null;
@@ -1661,6 +1668,8 @@ export class ConductorController {
     this.activeProjectReconcileRepos.clear();
     this.jobRunUpsertCounts.clear();
     this.activeChatUsageMemo.clear();
+    this.workerTaskParentMap.clear();
+    this.workerTaskSpawnCounts.clear();
     for (const lane of this.agyResponderLanes) {
       if (lane.activeAssistantMessageId) {
         lane.cancelled = true;
@@ -6133,6 +6142,8 @@ export class ConductorController {
       workerThreadId: task?.workerThreadId ?? null,
     });
     this.subagentManager.clearTask(taskId);
+    this.workerTaskParentMap.delete(taskId);
+    this.workerTaskSpawnCounts.delete(taskId);
     if (task && (task.worktreePath || task.worktreeBranch)) {
       removeTaskWorktree({
         parentPath: task.projectPath,
@@ -9380,6 +9391,9 @@ export class ConductorController {
     toolName: string,
     context?: MCPToolCallContext,
   ): string | null {
+    if (context?.workerTaskId || context?.jobId) {
+      return null;
+    }
     if (context?.assistantMessageId) {
       return context.assistantMessageId;
     }
@@ -9409,6 +9423,9 @@ export class ConductorController {
     args: Record<string, unknown>,
     context?: MCPToolCallContext,
   ): string | null {
+    if (context?.workerTaskId || context?.jobId) {
+      return null;
+    }
     if (context?.userMessageId) {
       return context.userMessageId;
     }
@@ -9464,6 +9481,9 @@ export class ConductorController {
     ref: ChatMessageMentionRef,
     context?: MCPToolCallContext,
   ): void {
+    if (context?.workerTaskId || context?.jobId) {
+      return;
+    }
     const userMessageId = this.resolveUserMessageIdForMcpCall(toolName, args, context);
     if (userMessageId) {
       this.attachInferredMentionToUserMessage(userMessageId, ref);
@@ -10226,7 +10246,7 @@ export class ConductorController {
         }).token
       : null;
     const codexFollowUpText = codexFollowUpToken
-      ? `${codexFollowUpBaseText}\n\n[Worker MCP Session Token]: ${codexFollowUpToken} (pass as \`worker_token\` when calling Conductor Worker MCP tools such as \`request_user_action\`, \`send_message_to_chat\`, or subagent tools)`
+      ? `${codexFollowUpBaseText}\n\n[Worker MCP Session Token]: ${codexFollowUpToken} (pass as \`worker_token\` when calling any Conductor Worker MCP tool such as \`request_user_action\`, \`send_message_to_chat\`, scheduled jobs, Inbox, Settings, Browser, Projects/Tasks, or subagent tools)`
       : codexFollowUpBaseText;
 
     const turnId = await this.workerClient.startTurn({
@@ -10986,6 +11006,32 @@ export class ConductorController {
     }
   }
 
+  private getWorkerTaskAncestors(taskId: string): Set<string> {
+    const ancestors = new Set<string>([taskId]);
+    let current: string | undefined = taskId;
+    while (current) {
+      const parent = this.workerTaskParentMap.get(current);
+      if (!parent || ancestors.has(parent)) break;
+      ancestors.add(parent);
+      current = parent;
+    }
+    return ancestors;
+  }
+
+  private getWorkerTaskSpawnDepth(taskId: string): number {
+    const visited = new Set<string>([taskId]);
+    let depth = 0;
+    let current: string | undefined = taskId;
+    while (current) {
+      const parent = this.workerTaskParentMap.get(current);
+      if (!parent || visited.has(parent)) break;
+      visited.add(parent);
+      depth += 1;
+      current = parent;
+    }
+    return depth;
+  }
+
   private async handleWorkerMCPToolCall(
     name: string,
     args: Record<string, unknown>,
@@ -11156,17 +11202,136 @@ export class ConductorController {
         };
       }
 
-      case "upsert_inbox_item":
-      case "list_inbox_items":
-      case "update_inbox_item":
-      case "delete_inbox_item":
-        return this.handleInboxMCPToolCall(name, args, null);
+      default: {
+        if (!CONDUCTOR_MCP_TOOL_NAMES.has(name)) {
+          return {
+            text: JSON.stringify({ ok: false, error: `Unknown worker MCP tool: ${name}` }),
+            isError: true,
+          };
+        }
 
-      default:
-        return {
-          text: JSON.stringify({ ok: false, error: `Unknown worker MCP tool: ${name}` }),
-          isError: true,
-        };
+        // Strip worker-auth transport metadata before forwarding so strict validators
+        // (e.g. `update_settings`) never reject `worker_token` / `depth`.
+        const sanitizedArgs: Record<string, unknown> = {};
+        for (const [key, value] of Object.entries(args)) {
+          if (key === "worker_token" || key === "depth") continue;
+          sanitizedArgs[key] = value;
+        }
+
+        const selfAndAncestors = this.getWorkerTaskAncestors(auth.taskId);
+
+        if (
+          name === "send_to_worker" ||
+          name === "stop_worker" ||
+          name === "land_task" ||
+          name === "sync_task_land_status"
+        ) {
+          const targetRef = asString(sanitizedArgs.task_id);
+          const targetTask = targetRef ? this.resolveTaskByIdOrCode(targetRef) : null;
+          if (targetTask && selfAndAncestors.has(targetTask.id)) {
+            const targetCode = formatTaskCode(targetTask.taskNumber);
+            return {
+              text: JSON.stringify({
+                ok: false,
+                code: "self_recursion_blocked",
+                error: `Cannot call \`${name}\` on your own or an ancestor task (${targetCode}). Continue directly in this turn, call \`request_user_action\` if blocked, or use \`spawn_subagents\` for parallel subtasks.`,
+              }),
+              isError: true,
+            };
+          }
+        }
+
+        if (name === "update_task") {
+          const targetRef = asString(sanitizedArgs.task_id);
+          const targetTask = targetRef ? this.resolveTaskByIdOrCode(targetRef) : null;
+          if (
+            targetTask &&
+            targetTask.id === auth.taskId &&
+            typeof sanitizedArgs.status === "string" &&
+            sanitizedArgs.status !== "running"
+          ) {
+            const targetCode = formatTaskCode(targetTask.taskNumber);
+            return {
+              text: JSON.stringify({
+                ok: false,
+                code: "self_lifecycle_blocked",
+                error: `Cannot change your own running task (${targetCode}) status to '${sanitizedArgs.status}' via \`update_task\`. Finish your turn normally or call \`request_user_action\` to pause in \`needs_input\`.`,
+              }),
+              isError: true,
+            };
+          }
+        }
+
+        let reservedWorkerSpawnSlot = false;
+        if (name === "start_worker") {
+          const targetRef = asString(sanitizedArgs.task_id);
+          const targetTask = targetRef ? this.resolveTaskByIdOrCode(targetRef) : null;
+          if (targetTask && selfAndAncestors.has(targetTask.id)) {
+            const targetCode = formatTaskCode(targetTask.taskNumber);
+            return {
+              text: JSON.stringify({
+                ok: false,
+                code: "self_recursion_blocked",
+                error: `Cannot call \`start_worker\` targeting your own or an ancestor task (${targetCode}).`,
+              }),
+              isError: true,
+            };
+          }
+          const currentDepth = this.getWorkerTaskSpawnDepth(auth.taskId);
+          if (currentDepth >= MAX_WORKER_TASK_SPAWN_DEPTH) {
+            return {
+              text: JSON.stringify({
+                ok: false,
+                code: "recursion_depth_exceeded",
+                error: `Recursive \`start_worker\` call blocked (worker spawn depth ${currentDepth} reached max ${MAX_WORKER_TASK_SPAWN_DEPTH}). Complete this task directly or use \`spawn_subagents\` for in-task parallelism.`,
+              }),
+              isError: true,
+            };
+          }
+          const currentSpawnCount = this.workerTaskSpawnCounts.get(auth.taskId) ?? 0;
+          if (currentSpawnCount >= MAX_WORKER_TASK_SPAWNS_PER_TASK) {
+            return {
+              text: JSON.stringify({
+                ok: false,
+                code: "worker_spawn_limit_exceeded",
+                error: `Per-worker \`start_worker\` limit reached (${currentSpawnCount}/${MAX_WORKER_TASK_SPAWNS_PER_TASK}) to prevent runaway task loops.`,
+              }),
+              isError: true,
+            };
+          }
+          this.workerTaskSpawnCounts.set(auth.taskId, currentSpawnCount + 1);
+          reservedWorkerSpawnSlot = true;
+        }
+
+        try {
+          const result = await this.handleMCPToolCall(name, sanitizedArgs, {
+            workerTaskId: auth.taskId,
+          });
+          if (reservedWorkerSpawnSlot) {
+            if (result.isError) {
+              const cur = this.workerTaskSpawnCounts.get(auth.taskId) ?? 1;
+              this.workerTaskSpawnCounts.set(auth.taskId, Math.max(0, cur - 1));
+            } else {
+              try {
+                const parsed = JSON.parse(result.text) as { task?: { id?: string } };
+                const spawnedTaskId = typeof parsed?.task?.id === "string" ? parsed.task.id : null;
+                if (spawnedTaskId && spawnedTaskId !== auth.taskId) {
+                  this.workerTaskParentMap.set(spawnedTaskId, auth.taskId);
+                }
+              } catch {
+                // ignore non-JSON responses
+              }
+            }
+          }
+          return result;
+        } catch (err) {
+          if (reservedWorkerSpawnSlot) {
+            const cur = this.workerTaskSpawnCounts.get(auth.taskId) ?? 1;
+            this.workerTaskSpawnCounts.set(auth.taskId, Math.max(0, cur - 1));
+          }
+          throw err;
+        }
+      }
     }
   }
 
