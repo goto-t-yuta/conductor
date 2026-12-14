@@ -485,6 +485,7 @@ export class ConductorController {
     string,
     { chatSessionId: string; userMessageId: string }
   >();
+  private readonly messageCompletionWaiters = new Map<string, Set<() => void>>();
   private showTaskSidebar = true;
   private showBrowserPane = true;
   private isConnected = false;
@@ -1055,8 +1056,15 @@ export class ConductorController {
         bearerToken: this.mcpServer.bearerToken,
       };
 
-      // Prepare isolated MCP configs for AGY and Claude inside Conductor's userData directory
-      writeAgyOrchestratorMcpPlugin(this.store.baseDir, mcpUrl, this.mcpServer.bearerToken);
+      // Prepare isolated MCP configs for AGY and Claude inside Conductor's userData directory.
+      // Internal AGY orchestrator gets `caller=orchestrator` so it never sees or recursively invokes `send_to_main_chat`,
+      // while `claude-mcp.json` keeps the bare `/mcp` URL for external MCP clients (e.g. yui-room Voice Gateway).
+      const orchestratorMcpUrl = appendUrlQueryParam(mcpUrl, "caller", "orchestrator");
+      writeAgyOrchestratorMcpPlugin(
+        this.store.baseDir,
+        orchestratorMcpUrl,
+        this.mcpServer.bearerToken,
+      );
       this.claudeMcpConfigPath = writeClaudeMcpConfig(
         this.store.baseDir,
         mcpUrl,
@@ -1151,7 +1159,7 @@ export class ConductorController {
       await Promise.all([
         this.orchestratorClient.connect({
           serverName: "conductor",
-          url: mcpUrl,
+          url: appendUrlQueryParam(mcpUrl, "caller", "orchestrator"),
           bearerTokenEnvVar: "CONDUCTOR_MCP_TOKEN",
           bearerToken,
         }),
@@ -1652,6 +1660,7 @@ export class ConductorController {
     }
     this.inFlightMcpToolCalls.clear();
     this.pendingUnattributedMcpRefs = [];
+    this.clearAllMessageCompletionWaiters();
     for (const [taskId, w] of this.activeCliWorkers.entries()) {
       this.bumpCliWorkerGeneration(taskId);
       w.cancel();
@@ -2614,15 +2623,158 @@ export class ConductorController {
     return null;
   }
 
-  public async sendMessage(payload: SendMessagePayload): Promise<void> {
+  private findPairedAssistantMessage(
+    userMessageId: string,
+    chatSessionId?: string | null,
+  ): ChatMessage | undefined {
+    const inActive = this.messages.find(
+      (m) => m.role === "assistant" && m.replyToMessageId === userMessageId,
+    );
+    if (inActive) return inActive;
+    if (chatSessionId) {
+      const targetSession = this.chatSessions.find((s) => s.id === chatSessionId);
+      const found = targetSession?.messages.find(
+        (m) => m.role === "assistant" && m.replyToMessageId === userMessageId,
+      );
+      if (found) return found;
+    }
+    for (const session of this.chatSessions) {
+      const found = session.messages.find(
+        (m) => m.role === "assistant" && m.replyToMessageId === userMessageId,
+      );
+      if (found) return found;
+    }
+    return undefined;
+  }
+
+  private notifyMessageCompletionWaiters(messageId: string): void {
+    const waiters = this.messageCompletionWaiters.get(messageId);
+    if (!waiters || waiters.size === 0) return;
+    this.messageCompletionWaiters.delete(messageId);
+    for (const notify of waiters) {
+      try {
+        notify();
+      } catch {
+        // ignore listener errors
+      }
+    }
+  }
+
+  private clearAllMessageCompletionWaiters(): void {
+    for (const [, waiters] of [...this.messageCompletionWaiters.entries()]) {
+      for (const notify of waiters) {
+        try {
+          notify();
+        } catch {
+          // ignore listener errors
+        }
+      }
+    }
+    this.messageCompletionWaiters.clear();
+  }
+
+  private waitForAssistantMessageCompletion(
+    assistantMessageId: string,
+    timeoutMs: number,
+  ): Promise<{ completed: boolean; timedOut: boolean; message: ChatMessage | null }> {
+    const initial = this.findMessageById(assistantMessageId) ?? null;
+    if (!initial || !initial.isStreaming) {
+      return Promise.resolve({
+        completed: Boolean(initial && !initial.isStreaming),
+        timedOut: false,
+        message: initial,
+      });
+    }
+
+    return new Promise((resolve) => {
+      let settled = false;
+      let timer: NodeJS.Timeout | null = null;
+
+      const finish = (timedOut: boolean) => {
+        if (settled) return;
+        settled = true;
+        if (timer) {
+          clearTimeout(timer);
+          timer = null;
+        }
+        const set = this.messageCompletionWaiters.get(assistantMessageId);
+        if (set) {
+          set.delete(onDone);
+          if (set.size === 0) {
+            this.messageCompletionWaiters.delete(assistantMessageId);
+          }
+        }
+        const latest = this.findMessageById(assistantMessageId) ?? null;
+        resolve({
+          completed: Boolean(latest && !latest.isStreaming),
+          timedOut: timedOut && Boolean(latest?.isStreaming),
+          message: latest,
+        });
+      };
+
+      const onDone = () => finish(false);
+
+      let set = this.messageCompletionWaiters.get(assistantMessageId);
+      if (!set) {
+        set = new Set();
+        this.messageCompletionWaiters.set(assistantMessageId, set);
+      }
+      set.add(onDone);
+
+      timer = setTimeout(() => finish(true), Math.max(100, timeoutMs));
+      timer.unref?.();
+
+      // Re-check synchronously in case state settled before registration
+      const recheck = this.findMessageById(assistantMessageId);
+      if (!recheck || !recheck.isStreaming) {
+        finish(false);
+      }
+    });
+  }
+
+  public async sendMessageWithResult(payload: SendMessagePayload): Promise<{
+    ok: boolean;
+    deduplicated: boolean;
+    chatSessionId: string;
+    userMessageId: string | null;
+    assistantMessageId: string | null;
+    provider: AgentProvider;
+    error?: string;
+  }> {
     this.syncExternalState();
     const trimmed = payload.text.trim();
     const clientMessageId = normalizeClientMessageId(payload.clientMessageId);
     const rawAttachments = payload.attachments ?? [];
-    if (!trimmed && rawAttachments.length === 0) return;
+    const activeSession = this.getActiveChatSession();
+    const selectedProvider = this.chatProvider;
+    if (!trimmed && rawAttachments.length === 0) {
+      return {
+        ok: false,
+        deduplicated: false,
+        chatSessionId: activeSession.id,
+        userMessageId: null,
+        assistantMessageId: null,
+        provider: selectedProvider,
+        error: "Message text or attachments is required.",
+      };
+    }
 
-    if (clientMessageId && this.findMessageByClientId(clientMessageId)) {
-      return;
+    if (clientMessageId) {
+      const existing = this.findMessageByClientId(clientMessageId);
+      if (existing) {
+        const pairedAssistant = this.findPairedAssistantMessage(
+          existing.userMessageId,
+          existing.chatSessionId,
+        );
+        return {
+          ok: true,
+          deduplicated: true,
+          chatSessionId: existing.chatSessionId,
+          userMessageId: existing.userMessageId,
+          assistantMessageId: pairedAssistant?.id ?? null,
+          provider: pairedAssistant?.provider ?? selectedProvider,
+        };
+      }
     }
 
     const attachments: ChatAttachment[] = rawAttachments.map((att) => {
@@ -2639,7 +2791,17 @@ export class ConductorController {
       return stripInlineImageDataUrlFromAttachment(att);
     });
     const explicitMentions = Array.isArray(payload.mentions) ? payload.mentions : [];
-    if (!trimmed && attachments.length === 0) return;
+    if (!trimmed && attachments.length === 0) {
+      return {
+        ok: false,
+        deduplicated: false,
+        chatSessionId: activeSession.id,
+        userMessageId: null,
+        assistantMessageId: null,
+        provider: selectedProvider,
+        error: "Message text or valid attachments is required.",
+      };
+    }
 
     this.lastErrorBanner = null;
     const displayUserText = trimmed || "(添付を参照してください)";
@@ -2647,9 +2809,7 @@ export class ConductorController {
       this.responderLanes.some((l) => l.activeAssistantMessageId !== null) ||
       this.agyResponderLanes.some((l) => l.activeAssistantMessageId !== null) ||
       this.activeCliResponders.size > 0;
-    const activeSession = this.getActiveChatSession();
     const sessionId = activeSession.id;
-    const selectedProvider = this.chatProvider;
     const sentAtMs = this.now();
 
     const mentionRefs = extractMentionRefsForMessage(
@@ -2704,6 +2864,19 @@ export class ConductorController {
       hadOtherActive,
       sentAtMs,
     });
+
+    return {
+      ok: true,
+      deduplicated: false,
+      chatSessionId: sessionId,
+      userMessageId: userMsg.id,
+      assistantMessageId: assistantMsg.id,
+      provider: selectedProvider,
+    };
+  }
+
+  public async sendMessage(payload: SendMessagePayload): Promise<void> {
+    await this.sendMessageWithResult(payload);
   }
 
   public async stopMessage(messageId: string): Promise<void> {
@@ -3488,7 +3661,11 @@ export class ConductorController {
         const safeId = args.assistantMessageId.replace(/[^A-Za-z0-9_-]/g, "_");
         const createdPath = writeClaudeMcpConfig(
           this.store.baseDir,
-          appendUrlQueryParam(mcpUrl, "assistantMessageId", args.assistantMessageId),
+          appendUrlQueryParam(
+            appendUrlQueryParam(mcpUrl, "assistantMessageId", args.assistantMessageId),
+            "caller",
+            "orchestrator",
+          ),
           this.mcpServer.bearerToken,
           `claude-mcp-${safeId}.json`,
         );
@@ -3564,7 +3741,11 @@ export class ConductorController {
       ? [
           {
             ...this.agyMcpConfig,
-            url: appendUrlQueryParam(this.agyMcpConfig.url, "lane", laneId),
+            url: appendUrlQueryParam(
+              appendUrlQueryParam(this.agyMcpConfig.url, "lane", laneId),
+              "caller",
+              "orchestrator",
+            ),
           },
         ]
       : [];
@@ -7891,13 +8072,27 @@ export class ConductorController {
       case "list_tasks":
         return { text: JSON.stringify(this.tasks.map((t) => this.taskSummary(t)), null, 2) };
 
+      case "send_to_main_chat":
+        return this.handleSendToMainChatTool(args, context);
+
       case "search_chat_history": {
         const callerAssistantId = this.resolveAssistantMessageIdForMcpCall(
           "search_chat_history",
           context,
         );
         this.markTurnUsedSearchChatHistory(callerAssistantId);
-        const result = searchChatHistoryMessages(this.messages, {
+        const requestedMessageId = (asString(args.message_id) ?? "").trim();
+        let targetMessages: readonly ChatMessage[] = this.messages;
+        if (requestedMessageId && !this.messages.some((m) => m.id === requestedMessageId)) {
+          const owningSession = this.chatSessions.find((s) =>
+            s.messages.some((m) => m.id === requestedMessageId),
+          );
+          if (owningSession) {
+            targetMessages = owningSession.messages;
+          }
+        }
+        const result = searchChatHistoryMessages(targetMessages, {
+          messageId: requestedMessageId || undefined,
           query: asString(args.query) ?? undefined,
           role: asString(args.role) ?? undefined,
           since: asString(args.since) ?? undefined,
@@ -9653,6 +9848,248 @@ export class ConductorController {
     };
   }
 
+  private async handleSendToMainChatTool(
+    args: Record<string, unknown>,
+    context?: MCPToolCallContext,
+  ): Promise<MCPToolResult> {
+    if (context?.workerTaskId) {
+      return {
+        text: JSON.stringify(
+          {
+            ok: false,
+            code: "worker_main_chat_dispatch_blocked",
+            error:
+              "Background workers cannot trigger a new Main Chat user turn via `send_to_main_chat` (prevents recursive worker loops). Use `send_message_to_chat` to post progress/updates to Main Chat, or `request_user_action` if blocked on user input.",
+          },
+          null,
+          2,
+        ),
+        isError: true,
+      };
+    }
+
+    const activeAssistantIds = new Set(this.getActiveResponderAssistantMessageIds());
+    const hasInFlightOrchestratorSelfCall = [...this.inFlightMcpToolCalls.values()].some(
+      (entry) =>
+        activeAssistantIds.has(entry.assistantMessageId) &&
+        entry.toolName === "send_to_main_chat",
+    );
+    if (
+      context?.caller === "orchestrator" ||
+      context?.laneId ||
+      context?.assistantMessageId ||
+      hasInFlightOrchestratorSelfCall
+    ) {
+      return {
+        text: JSON.stringify(
+          {
+            ok: false,
+            code: "orchestrator_self_recursion_blocked",
+            error:
+              "You are already running inside Conductor Main Chat. Reply directly or call `start_worker`, `send_to_worker`, or `get_task_detail` instead of calling `send_to_main_chat` recursively.",
+          },
+          null,
+          2,
+        ),
+        isError: true,
+      };
+    }
+
+    const rawMessage = (asString(args.message) ?? asString(args.text) ?? "").trim();
+    if (!rawMessage) {
+      return {
+        text: JSON.stringify(
+          {
+            ok: false,
+            code: "missing_message",
+            error: "`message` is required for send_to_main_chat.",
+          },
+          null,
+          2,
+        ),
+        isError: true,
+      };
+    }
+
+    const rawSource = (asString(args.source) ?? "").replace(/[\r\n\t]+/g, " ").trim().slice(0, 60);
+    const extraContext = (asString(args.context) ?? "").trim();
+    const projectHint = (asString(args.project_name) ?? asString(args.project_path) ?? "").trim();
+    const taskHint = (asString(args.task_id) ?? "").trim();
+    const clientMessageId = normalizeClientMessageId(
+      args.client_message_id ?? args.clientMessageId,
+    );
+    const waitForReply = args.wait_for_reply === true;
+    const rawTimeoutSec =
+      typeof args.timeout_sec === "number" && Number.isFinite(args.timeout_sec)
+        ? args.timeout_sec
+        : 30;
+    const timeoutSec = Math.max(1, Math.min(120, Math.round(rawTimeoutSec)));
+
+    const explicitMentions: ExplicitMentionTarget[] = [];
+    const unresolvedHints: string[] = [];
+
+    if (projectHint) {
+      const matchedProject = this.findProject(projectHint);
+      if (matchedProject) {
+        explicitMentions.push(createProjectMentionRef(matchedProject));
+      } else {
+        unresolvedHints.push(`project hint: ${projectHint}`);
+      }
+    }
+
+    if (taskHint) {
+      const matchedTask = this.resolveTaskByIdOrCode(taskHint);
+      if (matchedTask) {
+        explicitMentions.push(createTaskMentionRef(matchedTask, this.projects));
+      } else {
+        unresolvedHints.push(`task hint: ${taskHint}`);
+      }
+    }
+
+    let composedText = rawMessage;
+    if (rawSource && !composedText.startsWith(`[${rawSource}]`)) {
+      composedText = `[${rawSource}] ${composedText}`;
+    }
+    const supplementalLines: string[] = [];
+    if (extraContext) {
+      supplementalLines.push(
+        this.preferredLanguage === "en"
+          ? `> Context: ${extraContext}`
+          : `> 補足コンテキスト: ${extraContext}`,
+      );
+    }
+    if (unresolvedHints.length > 0) {
+      supplementalLines.push(`> Hint: ${unresolvedHints.join(", ")}`);
+    }
+    if (supplementalLines.length > 0) {
+      composedText = `${composedText}\n\n${supplementalLines.join("\n")}`;
+    }
+
+    const dispatchResult = await this.sendMessageWithResult({
+      text: composedText,
+      attachments: [],
+      ...(explicitMentions.length > 0 ? { mentions: explicitMentions } : {}),
+      ...(clientMessageId ? { clientMessageId } : {}),
+    });
+
+    if (!dispatchResult.ok || !dispatchResult.userMessageId) {
+      return {
+        text: JSON.stringify(
+          {
+            ok: false,
+            error: dispatchResult.error ?? "Failed to dispatch message to Main Chat.",
+          },
+          null,
+          2,
+        ),
+        isError: true,
+      };
+    }
+
+    const formatMentionStrings = (msg: ChatMessage | undefined): string[] => {
+      if (!msg) return [];
+      const refs = [
+        ...(Array.isArray(msg.mentions) ? msg.mentions : []),
+        ...(Array.isArray(msg.inferredMentions) ? msg.inferredMentions : []),
+      ];
+      const labels = new Set<string>();
+      for (const ref of refs) {
+        if (ref.kind === "task") {
+          labels.add(
+            `@${formatTaskCode(ref.taskNumber)}${ref.projectName ? `(${ref.projectName})` : ""}`,
+          );
+        } else if (ref.projectName) {
+          labels.add(`@${ref.projectName}`);
+        }
+      }
+      return [...labels];
+    };
+
+    if (!waitForReply || !dispatchResult.assistantMessageId) {
+      const postedUserMsg = this.findMessageById(dispatchResult.userMessageId);
+      const resolvedMentions = formatMentionStrings(postedUserMsg);
+      return {
+        text: JSON.stringify(
+          {
+            ok: true,
+            status: "dispatched",
+            deduplicated: dispatchResult.deduplicated,
+            chat_session_id: dispatchResult.chatSessionId,
+            user_message_id: dispatchResult.userMessageId,
+            assistant_message_id: dispatchResult.assistantMessageId,
+            provider: dispatchResult.provider,
+            ...(rawSource ? { source: rawSource } : {}),
+            ...(resolvedMentions.length > 0 ? { resolved_mentions: resolvedMentions } : {}),
+            note: "Posted to Conductor Main Chat and dispatched to the orchestrator. Conductor will route to the appropriate project/worker using full chat & task context. Use search_chat_history(message_id=assistant_message_id) or list_tasks() to check progress.",
+          },
+          null,
+          2,
+        ),
+      };
+    }
+
+    const waitOutcome = await this.waitForAssistantMessageCompletion(
+      dispatchResult.assistantMessageId,
+      timeoutSec * 1000,
+    );
+    const assistantMsg = waitOutcome.message;
+    const latestUserMsg = this.findMessageById(dispatchResult.userMessageId);
+    const mentions = formatMentionStrings(latestUserMsg);
+    const toolCalls = Array.isArray(assistantMsg?.toolChips)
+      ? assistantMsg.toolChips.map((chip) => ({
+          ...(chip.toolName ? { tool_name: chip.toolName } : {}),
+          label: chip.label,
+          completed: Boolean(chip.isCompleted),
+          is_error: Boolean(chip.isError),
+        }))
+      : [];
+
+    if (waitOutcome.completed) {
+      return {
+        text: JSON.stringify(
+          {
+            ok: true,
+            status: "completed",
+            deduplicated: dispatchResult.deduplicated,
+            timed_out: false,
+            chat_session_id: dispatchResult.chatSessionId,
+            user_message_id: dispatchResult.userMessageId,
+            assistant_message_id: dispatchResult.assistantMessageId,
+            provider: assistantMsg?.provider ?? dispatchResult.provider,
+            ...(rawSource ? { source: rawSource } : {}),
+            reply: assistantMsg?.text ?? "",
+            tool_calls: toolCalls,
+            ...(mentions.length > 0 ? { mentions } : {}),
+          },
+          null,
+          2,
+        ),
+      };
+    }
+
+    return {
+      text: JSON.stringify(
+        {
+          ok: true,
+          status: "in_progress",
+          deduplicated: dispatchResult.deduplicated,
+          timed_out: waitOutcome.timedOut,
+          chat_session_id: dispatchResult.chatSessionId,
+          user_message_id: dispatchResult.userMessageId,
+          assistant_message_id: dispatchResult.assistantMessageId,
+          provider: assistantMsg?.provider ?? dispatchResult.provider,
+          ...(rawSource ? { source: rawSource } : {}),
+          partial_reply: assistantMsg?.text ?? "",
+          tool_calls: toolCalls,
+          ...(mentions.length > 0 ? { mentions } : {}),
+          note: "Conductor Main Chat is still processing this request in the background. Call search_chat_history(message_id=assistant_message_id) or list_tasks() shortly to inspect the final result.",
+        },
+        null,
+        2,
+      ),
+    };
+  }
+
   private updateMessage(id: string, mutate: (m: ChatMessage) => void): void {
     const activeIdx = this.messages.findIndex((m) => m.id === id);
     if (activeIdx !== -1) {
@@ -9666,16 +10103,23 @@ export class ConductorController {
       // Defer expensive syncActiveChatSession (title/preview/usage/sorting across 50 sessions)
       // until persist / session switch / full snapshot instead of running on every streaming delta.
       this.activeChatSessionDirty = true;
+      if (!copy.isStreaming) {
+        this.notifyMessageCompletionWaiters(id);
+      }
       return;
     }
 
     // Message may belong to a background/previous session (e.g., stopped while switching)
+    let settledInBackground = false;
     this.chatSessions = this.chatSessions.map((session) => {
       if (!session.messages.some((m) => m.id === id)) return session;
       const nextMessages = session.messages.map((m) => {
         if (m.id !== id) return m;
         const copy: ChatMessage = { ...m, toolChips: m.toolChips.map((c) => ({ ...c })) };
         mutate(copy);
+        if (!copy.isStreaming) {
+          settledInBackground = true;
+        }
         return copy;
       });
       const compactUsage = toCompactChatSessionUsage(
@@ -9689,6 +10133,9 @@ export class ConductorController {
         usageSummary: compactUsage.measuredTurnCount > 0 ? compactUsage : undefined,
       };
     });
+    if (settledInBackground) {
+      this.notifyMessageCompletionWaiters(id);
+    }
   }
 
   private updateTask(id: string, mutate: (t: AgentTask) => void): void {
@@ -11216,6 +11663,18 @@ export class ConductorController {
         for (const [key, value] of Object.entries(args)) {
           if (key === "worker_token" || key === "depth") continue;
           sanitizedArgs[key] = value;
+        }
+
+        if (name === "send_to_main_chat") {
+          return {
+            text: JSON.stringify({
+              ok: false,
+              code: "worker_main_chat_dispatch_blocked",
+              error:
+                "Background workers cannot trigger a new Main Chat user turn via `send_to_main_chat` (prevents recursive worker loops). Use `send_message_to_chat` to post progress/updates to Main Chat, or `request_user_action` if blocked on user input.",
+            }),
+            isError: true,
+          };
         }
 
         const selfAndAncestors = this.getWorkerTaskAncestors(auth.taskId);

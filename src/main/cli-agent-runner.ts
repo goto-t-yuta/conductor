@@ -798,7 +798,9 @@ export function writeAgyOrchestratorMcpPlugin(
     ),
     "utf8",
   );
-  const urlWithToken = `${mcpUrl}?token=${encodeURIComponent(bearerToken)}`;
+  const parsedUrl = new URL(mcpUrl);
+  parsedUrl.searchParams.set("token", bearerToken);
+  const urlWithToken = parsedUrl.toString();
   fs.writeFileSync(
     path.join(pluginDir, "mcp_config.json"),
     JSON.stringify(

@@ -180,6 +180,8 @@ export function getFriendlyToolLabel(name: string, locale: UiLocale = "ja"): str
         return "Stop worker";
       case "get_task_detail":
         return "Get task detail";
+      case "send_to_main_chat":
+        return "Send to Main Chat";
       case "search_chat_history":
         return "Search chat history";
       case "browser_open":
@@ -278,6 +280,8 @@ export function getFriendlyToolLabel(name: string, locale: UiLocale = "ja"): str
       return "ワーカーを停止";
     case "get_task_detail":
       return "タスク詳細を取得";
+    case "send_to_main_chat":
+      return "メインチャットへ送信";
     case "search_chat_history":
       return "チャット履歴を検索";
     case "browser_open":
