@@ -7,6 +7,8 @@ import type {
   BrowserTab,
   ChatAttachment,
   ChatMessage,
+  ChromeCsvCommitInput,
+  ChromeCsvPreviewInput,
   CredentialUpsertInput,
   DesktopPetControlInput,
   DesktopPetCustomizeInput,
@@ -2742,6 +2744,26 @@ export const App: React.FC = () => {
     [],
   );
 
+  const handlePickAndPreviewChromeCsv = useCallback(
+    () => window.conductor.pickAndPreviewChromeCsv(),
+    [],
+  );
+
+  const handlePreviewChromeCsv = useCallback(
+    (input: ChromeCsvPreviewInput) => window.conductor.previewChromeCsv(input),
+    [],
+  );
+
+  const handleCommitChromeCsvImport = useCallback(
+    (input: ChromeCsvCommitInput) => window.conductor.commitChromeCsvImport(input),
+    [],
+  );
+
+  const handleCancelChromeCsvImport = useCallback(
+    (sessionId: string) => window.conductor.cancelChromeCsvImport(sessionId),
+    [],
+  );
+
   const handleRefreshProviderQuotas = useCallback(
     () => window.conductor.refreshProviderQuotas(),
     [],
@@ -3259,6 +3281,10 @@ export const App: React.FC = () => {
             credentials={snapshot.credentials}
             onUpsertCredential={handleUpsertCredential}
             onDeleteCredential={handleDeleteCredential}
+            onPickAndPreviewChromeCsv={handlePickAndPreviewChromeCsv}
+            onPreviewChromeCsv={handlePreviewChromeCsv}
+            onCommitChromeCsvImport={handleCommitChromeCsvImport}
+            onCancelChromeCsvImport={handleCancelChromeCsvImport}
           />
         </Suspense>
       )}

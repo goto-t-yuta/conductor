@@ -185,6 +185,10 @@ export type {
 export * from "./desktop-pet.js";
 export * from "./credentials.js";
 import type {
+  ChromeCsvCommitInput,
+  ChromeCsvCommitResult,
+  ChromeCsvPreviewInput,
+  ChromeCsvPreviewResult,
   CredentialDeleteResult,
   CredentialMutationResult,
   CredentialUpsertInput,
@@ -1012,6 +1016,10 @@ export interface ConductorAPI {
   getCredentials(): Promise<CredentialVaultSnapshot>;
   upsertCredential(input: CredentialUpsertInput): Promise<CredentialMutationResult>;
   deleteCredential(credentialId: string): Promise<CredentialDeleteResult>;
+  pickAndPreviewChromeCsv(): Promise<ChromeCsvPreviewResult>;
+  previewChromeCsv(input: ChromeCsvPreviewInput): Promise<ChromeCsvPreviewResult>;
+  commitChromeCsvImport(input: ChromeCsvCommitInput): Promise<ChromeCsvCommitResult>;
+  cancelChromeCsvImport(sessionId: string): Promise<{ ok: boolean }>;
 
   // Voice (TTS & macOS Microphone Permission)
   voiceSpeak(request: VoiceSpeakRequest): Promise<VoiceSpeakResult>;

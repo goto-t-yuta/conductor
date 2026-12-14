@@ -12,8 +12,12 @@ import {
   scrubRawSecretsFromText,
   validateCredentialKey,
   type CredentialAuditEntry,
+  type CredentialBulkImportItem,
+  type CredentialBulkImportItemError,
+  type CredentialBulkImportResult,
   type CredentialDeleteResult,
   type CredentialErrorCode,
+  type CredentialImportConflictStrategy,
   type CredentialMetadata,
   type CredentialMutationResult,
   type CredentialStorageBackend,
@@ -348,6 +352,242 @@ export class CredentialStore {
     if (!key) return null;
     const found = this.metadataItems.find((item) => item.key === key);
     return found ? { ...found, allowedDomains: [...found.allowedDomains] } : null;
+  }
+
+  public getExistingKeySet(): Set<string> {
+    return new Set(this.metadataItems.map((item) => item.key));
+  }
+
+  /**
+   * Bulk-imports credentials with atomic vault+metadata persistence and fail-closed
+   * encryption. Never writes or returns plaintext secrets.
+   */
+  public bulkImport(
+    items: readonly CredentialBulkImportItem[],
+    options?: {
+      conflictStrategy?: CredentialImportConflictStrategy;
+      source?: string;
+    },
+  ): CredentialBulkImportResult {
+    const conflictStrategy: CredentialImportConflictStrategy =
+      options?.conflictStrategy === "overwrite" ? "overwrite" : "skip";
+
+    if (!Array.isArray(items) || items.length === 0) {
+      return {
+        ok: true,
+        createdCount: 0,
+        updatedCount: 0,
+        skippedCount: 0,
+        failedCount: 0,
+        importedKeys: [],
+        updatedKeys: [],
+        skippedKeys: [],
+        errors: [],
+      };
+    }
+
+    if (!this.isEncryptionAvailable()) {
+      return {
+        ok: false,
+        code: "encryption_unavailable",
+        error:
+          "OS Keychain / Electron safeStorage encryption is unavailable. Refusing to store credentials in plaintext.",
+        createdCount: 0,
+        updatedCount: 0,
+        skippedCount: 0,
+        failedCount: items.length,
+        importedKeys: [],
+        updatedKeys: [],
+        skippedKeys: [],
+        errors: [],
+      };
+    }
+
+    const nowIso = this.now().toISOString();
+    const nextItems = [...this.metadataItems];
+    const nextVault = { ...this.vaultEntries };
+    const keyToIndex = new Map<string, number>();
+    for (let i = 0; i < nextItems.length; i += 1) {
+      keyToIndex.set(nextItems[i]!.key, i);
+    }
+
+    const createdItems: CredentialMetadata[] = [];
+    const importedKeys: string[] = [];
+    const updatedKeys: string[] = [];
+    const skippedKeys: string[] = [];
+    const errors: CredentialBulkImportItemError[] = [];
+    const rawSecretsForScrub: string[] = [];
+
+    for (const input of items) {
+      const rawSecret = typeof input.secret === "string" ? input.secret : "";
+      if (rawSecret.length > 0) {
+        rawSecretsForScrub.push(rawSecret);
+      }
+
+      const validatedKey = validateCredentialKey(input.key ?? "");
+      if (!validatedKey.ok) {
+        errors.push({
+          key: typeof input.key === "string" ? input.key.slice(0, 64) : "",
+          code: "invalid_key",
+          error: validatedKey.error,
+        });
+        continue;
+      }
+      const key = validatedKey.key;
+
+      const label = normalizeCredentialLabel(input.label ?? "");
+      if (!label) {
+        errors.push({
+          key,
+          code: "missing_label",
+          error: "Display name is required.",
+        });
+        continue;
+      }
+
+      if (rawSecret.length === 0) {
+        errors.push({
+          key,
+          code: "missing_secret",
+          error: "Secret value is required.",
+        });
+        continue;
+      }
+
+      const parsedDomains = parseAllowedDomainsInput(input.allowedDomains);
+      if (parsedDomains.invalid.length > 0) {
+        errors.push({
+          key,
+          code: "invalid_domain",
+          error: `Invalid allowed domain pattern(s): ${parsedDomains.invalid.join(", ")}`,
+        });
+        continue;
+      }
+
+      const memo = normalizeCredentialMemo(input.memo);
+      const existingIdx = keyToIndex.get(key);
+
+      if (existingIdx !== undefined && conflictStrategy === "skip") {
+        skippedKeys.push(key);
+        continue;
+      }
+
+      let encryptedEntry: PersistedVaultEntry;
+      try {
+        const encryptedBuf = this.safeStorage.encryptString(rawSecret);
+        if (!Buffer.isBuffer(encryptedBuf) || encryptedBuf.length === 0) {
+          errors.push({
+            key,
+            code: "storage_error",
+            error: "safeStorage returned an empty encrypted buffer.",
+          });
+          continue;
+        }
+        encryptedEntry = {
+          encoding: "safeStorage-base64",
+          ciphertext: encryptedBuf.toString("base64"),
+          updatedAt: nowIso,
+        };
+      } catch (err) {
+        const msg = scrubRawSecretsFromText(
+          err instanceof Error ? err.message : String(err),
+          [rawSecret],
+        );
+        errors.push({
+          key,
+          code: "storage_error",
+          error: `Failed to encrypt credential via safeStorage: ${msg}`,
+        });
+        continue;
+      }
+
+      if (existingIdx !== undefined) {
+        const existing = nextItems[existingIdx]!;
+        nextItems[existingIdx] = {
+          id: existing.id,
+          key,
+          label,
+          allowedDomains: parsedDomains.domains,
+          memo,
+          createdAt: existing.createdAt,
+          updatedAt: nowIso,
+        };
+        nextVault[existing.id] = encryptedEntry;
+        updatedKeys.push(key);
+      } else {
+        const id = crypto.randomUUID();
+        const meta: CredentialMetadata = {
+          id,
+          key,
+          label,
+          allowedDomains: parsedDomains.domains,
+          memo,
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        };
+        createdItems.push(meta);
+        nextItems.push(meta);
+        keyToIndex.set(key, nextItems.length - 1);
+        nextVault[id] = encryptedEntry;
+        importedKeys.push(key);
+      }
+    }
+
+    // Place newly imported items at the top (preserving their import order)
+    const finalItems =
+      createdItems.length > 0
+        ? [
+            ...createdItems,
+            ...nextItems.slice(0, nextItems.length - createdItems.length),
+          ]
+        : nextItems;
+
+    if (importedKeys.length > 0 || updatedKeys.length > 0) {
+      try {
+        // Persist vault before metadata so a crash never leaves metadata without ciphertext
+        this.persistVault(nextVault, nowIso);
+        this.persistMetadata(finalItems, nowIso);
+        this.metadataItems = finalItems;
+        this.vaultEntries = nextVault;
+      } catch (err) {
+        const msg = scrubRawSecretsFromText(
+          err instanceof Error ? err.message : String(err),
+          rawSecretsForScrub,
+        );
+        return {
+          ok: false,
+          code: "storage_error",
+          error: `Failed to persist credential store: ${msg}`,
+          createdCount: 0,
+          updatedCount: 0,
+          skippedCount: skippedKeys.length,
+          failedCount: items.length - skippedKeys.length,
+          importedKeys: [],
+          updatedKeys: [],
+          skippedKeys,
+          errors,
+        };
+      }
+    }
+
+    this.recordAudit({
+      action: "import",
+      allowed: true,
+      secretChanged: importedKeys.length > 0 || updatedKeys.length > 0,
+      reason: `source=${options?.source ?? "bulk"},strategy=${conflictStrategy},created=${importedKeys.length},updated=${updatedKeys.length},skipped=${skippedKeys.length},failed=${errors.length}`,
+    });
+
+    return {
+      ok: true,
+      createdCount: importedKeys.length,
+      updatedCount: updatedKeys.length,
+      skippedCount: skippedKeys.length,
+      failedCount: errors.length,
+      importedKeys,
+      updatedKeys,
+      skippedKeys,
+      errors,
+    };
   }
 
   public upsert(input: CredentialUpsertInput): CredentialMutationResult {

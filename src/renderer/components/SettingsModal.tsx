@@ -11,6 +11,10 @@ import {
 } from "../../shared/usage.js";
 import type {
   AppUpdateState,
+  ChromeCsvCommitInput,
+  ChromeCsvCommitResult,
+  ChromeCsvPreviewInput,
+  ChromeCsvPreviewResult,
   CredentialDeleteResult,
   CredentialMutationResult,
   CredentialUpsertInput,
@@ -152,6 +156,19 @@ export interface SettingsModalProps {
   onDeleteCredential?: (
     credentialId: string,
   ) => Promise<CredentialDeleteResult | void> | CredentialDeleteResult | void;
+  onPickAndPreviewChromeCsv?: () =>
+    | Promise<ChromeCsvPreviewResult | void>
+    | ChromeCsvPreviewResult
+    | void;
+  onPreviewChromeCsv?: (
+    input: ChromeCsvPreviewInput,
+  ) => Promise<ChromeCsvPreviewResult | void> | ChromeCsvPreviewResult | void;
+  onCommitChromeCsvImport?: (
+    input: ChromeCsvCommitInput,
+  ) => Promise<ChromeCsvCommitResult | void> | ChromeCsvCommitResult | void;
+  onCancelChromeCsvImport?: (
+    sessionId: string,
+  ) => Promise<{ ok: boolean } | void> | { ok: boolean } | void;
 }
 
 const EMPTY_USAGE_RECORDS: UsageRecord[] = [];
@@ -213,6 +230,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = React.memo(function S
   credentials,
   onUpsertCredential,
   onDeleteCredential,
+  onPickAndPreviewChromeCsv,
+  onPreviewChromeCsv,
+  onCommitChromeCsvImport,
+  onCancelChromeCsvImport,
 }) {
   const [activeTab, setActiveTab] = useState<SettingsModalTab>(initialTab);
   const activeLocale = locale ?? resolveUiLocale(preferredLanguage);
@@ -588,6 +609,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = React.memo(function S
                   locale={activeLocale}
                   onUpsertCredential={onUpsertCredential}
                   onDeleteCredential={onDeleteCredential}
+                  onPickAndPreviewChromeCsv={onPickAndPreviewChromeCsv}
+                  onPreviewChromeCsv={onPreviewChromeCsv}
+                  onCommitChromeCsvImport={onCommitChromeCsvImport}
+                  onCancelChromeCsvImport={onCancelChromeCsvImport}
                 />
               )}
 

@@ -83,6 +83,7 @@ export type CredentialAuditAction =
   | "create"
   | "update"
   | "delete"
+  | "import"
   | "list"
   | "inject_allowed"
   | "inject_denied";
@@ -110,6 +111,106 @@ export interface DomainMatchResult {
   currentHost: string | null;
   matchedPattern: string | null;
   reason: string | null;
+}
+
+export type CredentialImportConflictStrategy = "skip" | "overwrite";
+
+export interface ChromeCsvPreviewEntry {
+  rowId: string;
+  rowNumber: number;
+  name: string;
+  /** Sanitized URL with any embedded userinfo stripped */
+  url: string;
+  /** Extracted primary hostname or host:port (empty string if unavailable) */
+  hostname: string;
+  /** Normalized allowedDomains extracted from URL hostname */
+  allowedDomains: string[];
+  /** Username from CSV (empty string if omitted) */
+  username: string;
+  /** True when the CSV row contains a non-empty password */
+  hasPassword: boolean;
+  /** Fixed-length mask (`••••••••`) when hasPassword is true, otherwise "" */
+  maskedPassword: string;
+  /** Truncated note text (never contains password) */
+  note: string;
+  /** Auto-generated credential key for username (null when username is empty) */
+  usernameKey: string | null;
+  /** Auto-generated credential key for password (null when password is empty) */
+  passwordKey: string | null;
+  /** True when usernameKey already exists in CredentialStore */
+  usernameConflict: boolean;
+  /** True when passwordKey already exists in CredentialStore */
+  passwordConflict: boolean;
+  /** True when either usernameKey or passwordKey conflicts with an existing key */
+  hasConflict: boolean;
+}
+
+export interface ChromeCsvPreviewInput {
+  /** Preferred local file path (Electron reads & parses directly in Main without sending plaintext to renderer) */
+  filePath?: string;
+  /** Optional raw CSV text fallback (parsed in Main and never echoed back) */
+  csvText?: string;
+  /** Optional display file name */
+  fileName?: string;
+}
+
+export interface ChromeCsvPreviewResult {
+  ok: boolean;
+  canceled?: boolean;
+  sessionId?: string;
+  sourceFileName?: string;
+  totalRows?: number;
+  skippedRowCount?: number;
+  malformedRowCount?: number;
+  warnings?: string[];
+  entries?: ChromeCsvPreviewEntry[];
+  error?: string;
+}
+
+export interface ChromeCsvCommitInput {
+  sessionId: string;
+  selectedRowIds: string[];
+  conflictStrategy: CredentialImportConflictStrategy;
+}
+
+export interface CredentialBulkImportItem {
+  key: string;
+  label: string;
+  secret: string;
+  allowedDomains?: string[] | string;
+  memo?: string;
+}
+
+export interface CredentialBulkImportItemError {
+  key: string;
+  code: CredentialErrorCode;
+  error: string;
+}
+
+export interface CredentialBulkImportResult {
+  ok: boolean;
+  code?: CredentialErrorCode;
+  error?: string;
+  createdCount: number;
+  updatedCount: number;
+  skippedCount: number;
+  failedCount: number;
+  importedKeys: string[];
+  updatedKeys: string[];
+  skippedKeys: string[];
+  errors: CredentialBulkImportItemError[];
+}
+
+export interface ChromeCsvCommitResult extends CredentialBulkImportResult {
+  selectedSiteCount: number;
+  vault?: CredentialVaultSnapshot;
+}
+
+export interface ChromeCsvSelectionSummary {
+  selectedSites: number;
+  credentialCount: number;
+  conflictKeyCount: number;
+  conflictSiteCount: number;
 }
 
 /**
@@ -508,5 +609,70 @@ export function evaluateCredentialDomainAccess(
     currentHost: displayHost,
     matchedPattern: null,
     reason: `Host "${displayHost}" is not in allowedDomains (${allowedDomains.join(", ")}).`,
+  };
+}
+
+/**
+ * Filters Chrome CSV preview rows by keyword across site name, hostname/URL,
+ * username, note, and generated credential keys.
+ */
+export function filterChromeCsvPreviewEntries(
+  entries: readonly ChromeCsvPreviewEntry[],
+  rawQuery: string,
+): ChromeCsvPreviewEntry[] {
+  const query = rawQuery.trim().toLowerCase();
+  if (!query) return [...entries];
+  const terms = query.split(/\s+/).filter(Boolean);
+  return entries.filter((entry) => {
+    const haystack = [
+      entry.name,
+      entry.hostname,
+      entry.url,
+      entry.username,
+      entry.note,
+      entry.usernameKey ?? "",
+      entry.passwordKey ?? "",
+      ...entry.allowedDomains,
+    ]
+      .join(" ")
+      .toLowerCase();
+    return terms.every((term) => haystack.includes(term));
+  });
+}
+
+/**
+ * Summarizes how many sites, credential keys, and existing-key conflicts are
+ * covered by the current checkbox selection.
+ */
+export function summarizeChromeCsvSelection(
+  entries: readonly ChromeCsvPreviewEntry[],
+  selectedIds: ReadonlySet<string>,
+): ChromeCsvSelectionSummary {
+  let selectedSites = 0;
+  let credentialCount = 0;
+  let conflictKeyCount = 0;
+  let conflictSiteCount = 0;
+
+  for (const entry of entries) {
+    if (!selectedIds.has(entry.rowId)) continue;
+    selectedSites += 1;
+    if (entry.usernameKey) {
+      credentialCount += 1;
+      if (entry.usernameConflict) conflictKeyCount += 1;
+    }
+    if (entry.passwordKey) {
+      credentialCount += 1;
+      if (entry.passwordConflict) conflictKeyCount += 1;
+    }
+    if (entry.hasConflict) {
+      conflictSiteCount += 1;
+    }
+  }
+
+  return {
+    selectedSites,
+    credentialCount,
+    conflictKeyCount,
+    conflictSiteCount,
   };
 }

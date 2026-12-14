@@ -1,6 +1,8 @@
 import React, { useMemo, useState } from "react";
 import {
+  AlertTriangle,
   Check,
+  CheckCircle2,
   Copy,
   Eye,
   EyeOff,
@@ -13,6 +15,7 @@ import {
   ShieldAlert,
   ShieldCheck,
   Trash2,
+  Upload,
   X,
 } from "lucide-react";
 import {
@@ -25,6 +28,10 @@ import {
 } from "../../../shared/credentials.js";
 import { t, type UiLocale } from "../../../shared/i18n.js";
 import type {
+  ChromeCsvCommitInput,
+  ChromeCsvCommitResult,
+  ChromeCsvPreviewInput,
+  ChromeCsvPreviewResult,
   CredentialDeleteResult,
   CredentialMutationResult,
   CredentialStorageBackend,
@@ -32,17 +39,35 @@ import type {
   CredentialVaultSnapshot,
   CredentialView,
 } from "../../../shared/types.js";
+import { ChromeCsvImportPanel } from "./ChromeCsvImportPanel.js";
 
 export interface CredentialsSettingsSectionProps {
   vault: CredentialVaultSnapshot;
   locale?: UiLocale;
   initialFormMode?: "create" | null;
+  initialImportOpen?: boolean;
+  initialCsvPreview?: ChromeCsvPreviewResult | null;
+  initialCsvSelectedRowIds?: string[];
+  initialImportResult?: ChromeCsvCommitResult | null;
   onUpsertCredential?: (
     input: CredentialUpsertInput,
   ) => Promise<CredentialMutationResult | void> | CredentialMutationResult | void;
   onDeleteCredential?: (
     credentialId: string,
   ) => Promise<CredentialDeleteResult | void> | CredentialDeleteResult | void;
+  onPickAndPreviewChromeCsv?: () =>
+    | Promise<ChromeCsvPreviewResult | void>
+    | ChromeCsvPreviewResult
+    | void;
+  onPreviewChromeCsv?: (
+    input: ChromeCsvPreviewInput,
+  ) => Promise<ChromeCsvPreviewResult | void> | ChromeCsvPreviewResult | void;
+  onCommitChromeCsvImport?: (
+    input: ChromeCsvCommitInput,
+  ) => Promise<ChromeCsvCommitResult | void> | ChromeCsvCommitResult | void;
+  onCancelChromeCsvImport?: (
+    sessionId: string,
+  ) => Promise<{ ok: boolean } | void> | { ok: boolean } | void;
 }
 
 function getBackendBadgeLabel(locale: UiLocale, backend: CredentialStorageBackend): string {
@@ -62,10 +87,24 @@ export const CredentialsSettingsSection: React.FC<CredentialsSettingsSectionProp
   vault,
   locale = "ja",
   initialFormMode = null,
+  initialImportOpen = false,
+  initialCsvPreview = null,
+  initialCsvSelectedRowIds,
+  initialImportResult = null,
   onUpsertCredential,
   onDeleteCredential,
+  onPickAndPreviewChromeCsv,
+  onPreviewChromeCsv,
+  onCommitChromeCsvImport,
+  onCancelChromeCsvImport,
 }) => {
   const [formOpen, setFormOpen] = useState(initialFormMode === "create");
+  const [importOpen, setImportOpen] = useState(
+    initialImportOpen || Boolean(initialCsvPreview),
+  );
+  const [importResult, setImportResult] = useState<ChromeCsvCommitResult | null>(
+    initialImportResult,
+  );
   const [editingId, setEditingId] = useState<string | null>(null);
   const [labelDraft, setLabelDraft] = useState("");
   const [keyDraft, setKeyDraft] = useState("");
@@ -110,6 +149,7 @@ export const CredentialsSettingsSection: React.FC<CredentialsSettingsSectionProp
     setMemoDraft("");
     setFormError(null);
     setConfirmDeleteId(null);
+    setImportOpen(false);
     setFormOpen(true);
   };
 
@@ -124,7 +164,19 @@ export const CredentialsSettingsSection: React.FC<CredentialsSettingsSectionProp
     setMemoDraft(cred.memo);
     setFormError(null);
     setConfirmDeleteId(null);
+    setImportOpen(false);
     setFormOpen(true);
+  };
+
+  const toggleImportPanel = () => {
+    setImportOpen((prev) => {
+      const next = !prev;
+      if (next) {
+        resetForm();
+        setImportResult(null);
+      }
+      return next;
+    });
   };
 
   const handleLabelChange = (nextLabel: string) => {
@@ -283,16 +335,33 @@ export const CredentialsSettingsSection: React.FC<CredentialsSettingsSectionProp
           </button>
         </div>
 
-        <button
-          type="button"
-          data-testid="credentials-add-btn"
-          disabled={!isEncryptionAvailable && !formOpen}
-          onClick={() => (formOpen && !editingId ? resetForm() : openCreateForm())}
-          className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-[11.5px] font-medium bg-indigo-500 text-white hover:bg-indigo-600 disabled:opacity-45 disabled:cursor-not-allowed transition-colors cursor-pointer shrink-0"
-        >
-          <Plus className="w-3.5 h-3.5" />
-          <span>{t(locale, "credentials.addBtn")}</span>
-        </button>
+        <div className="flex items-center gap-1.5 shrink-0 flex-wrap">
+          <button
+            type="button"
+            data-testid="credentials-import-csv-btn"
+            disabled={!isEncryptionAvailable && !importOpen}
+            onClick={toggleImportPanel}
+            className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-[11.5px] font-medium border transition-colors cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed ${
+              importOpen
+                ? "bg-indigo-500/12 text-indigo-700 dark:text-indigo-300 border-indigo-500/40"
+                : "bg-white dark:bg-zinc-800 text-zinc-700 dark:text-zinc-200 border-zinc-200 dark:border-zinc-700 hover:border-indigo-500/60"
+            }`}
+          >
+            <Upload className="w-3.5 h-3.5" />
+            <span>{t(locale, "credentials.importCsvBtn")}</span>
+          </button>
+
+          <button
+            type="button"
+            data-testid="credentials-add-btn"
+            disabled={!isEncryptionAvailable && !formOpen}
+            onClick={() => (formOpen && !editingId ? resetForm() : openCreateForm())}
+            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-[11.5px] font-medium bg-indigo-500 text-white hover:bg-indigo-600 disabled:opacity-45 disabled:cursor-not-allowed transition-colors cursor-pointer shrink-0"
+          >
+            <Plus className="w-3.5 h-3.5" />
+            <span>{t(locale, "credentials.addBtn")}</span>
+          </button>
+        </div>
       </div>
 
       {/* On-demand info disclosure */}
@@ -313,6 +382,76 @@ export const CredentialsSettingsSection: React.FC<CredentialsSettingsSectionProp
         >
           <ShieldAlert className="w-4 h-4 shrink-0 mt-0.5 text-amber-500" />
           <span>{t(locale, "credentials.unavailableWarning")}</span>
+        </div>
+      )}
+
+      {/* Chrome Password CSV Selective Import Panel */}
+      {importOpen && (
+        <ChromeCsvImportPanel
+          locale={locale}
+          isEncryptionAvailable={isEncryptionAvailable}
+          initialPreview={initialCsvPreview}
+          initialSelectedRowIds={initialCsvSelectedRowIds}
+          onClose={() => setImportOpen(false)}
+          onImportComplete={(res) => {
+            setImportOpen(false);
+            setImportResult(res);
+          }}
+          onPickAndPreviewChromeCsv={onPickAndPreviewChromeCsv}
+          onPreviewChromeCsv={onPreviewChromeCsv}
+          onCommitChromeCsvImport={onCommitChromeCsvImport}
+          onCancelChromeCsvImport={onCancelChromeCsvImport}
+        />
+      )}
+
+      {/* Post-Import Result Summary & Plaintext CSV Deletion Reminder */}
+      {importResult && (
+        <div
+          data-testid="credentials-csv-result-banner"
+          className="p-3 rounded-xl bg-emerald-500/8 border border-emerald-500/25 space-y-2"
+        >
+          <div className="flex items-start justify-between gap-2">
+            <div className="flex items-start gap-2 min-w-0">
+              <CheckCircle2 className="w-4 h-4 text-emerald-500 shrink-0 mt-0.5" />
+              <div className="space-y-0.5 min-w-0">
+                <div className="text-[12px] font-semibold text-zinc-900 dark:text-zinc-100">
+                  {t(locale, "credentials.csvResultTitle")}
+                </div>
+                <div
+                  data-testid="credentials-csv-result-summary"
+                  className="text-[11.5px] text-zinc-600 dark:text-zinc-300 tabular-nums"
+                >
+                  {t(locale, "credentials.csvResultSummary", {
+                    created: importResult.createdCount,
+                    updated: importResult.updatedCount,
+                    skipped: importResult.skippedCount,
+                  })}
+                  {importResult.failedCount > 0 && (
+                    <span className="ml-1.5 text-rose-600 dark:text-rose-400 font-medium">
+                      ({t(locale, "credentials.csvResultFailed", { failed: importResult.failedCount })})
+                    </span>
+                  )}
+                </div>
+              </div>
+            </div>
+            <button
+              type="button"
+              data-testid="credentials-csv-result-dismiss"
+              onClick={() => setImportResult(null)}
+              aria-label={t(locale, "credentials.cancelBtn")}
+              className="p-1 rounded-md text-zinc-400 hover:text-zinc-600 dark:hover:text-zinc-200 cursor-pointer shrink-0"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+
+          <div
+            data-testid="credentials-csv-delete-warning"
+            className="flex items-start gap-2 p-2 rounded-lg bg-amber-500/12 border border-amber-500/30 text-[11.5px] text-amber-800 dark:text-amber-200 leading-relaxed"
+          >
+            <AlertTriangle className="w-4 h-4 text-amber-500 shrink-0 mt-0.5" />
+            <span>{t(locale, "credentials.csvDeleteFileWarning")}</span>
+          </div>
         </div>
       )}
 
@@ -522,7 +661,7 @@ export const CredentialsSettingsSection: React.FC<CredentialsSettingsSectionProp
 
       {/* Registered Credentials List */}
       {vault.credentials.length === 0 ? (
-        !formOpen && (
+        !formOpen && !importOpen && (
           <div
             data-testid="credentials-empty-state"
             className="p-4 rounded-xl border border-dashed border-zinc-200 dark:border-zinc-800 bg-zinc-50/50 dark:bg-zinc-900/30 flex items-center justify-between gap-3"

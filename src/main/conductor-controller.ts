@@ -15,6 +15,10 @@ import type {
   ChatSession,
   ChatSessionSummary,
   ChatTaskEventKind,
+  ChromeCsvCommitInput,
+  ChromeCsvCommitResult,
+  ChromeCsvPreviewInput,
+  ChromeCsvPreviewResult,
   ConvertInboxItemToTaskOptions,
   ConvertInboxItemToTaskResult,
   CredentialDeleteResult,
@@ -170,6 +174,7 @@ import {
   type CodexExtractedTokenUsage,
   type CodexNotification,
 } from "./codex-client.js";
+import { ChromeCsvImportManager } from "./chrome-csv-import.js";
 import { CredentialStore, type SafeStorageAdapter } from "./credential-store.js";
 import {
   captureParentRepoLandContextAsync,
@@ -642,6 +647,7 @@ export class ConductorController {
   private readonly onVoiceReadbackDisabled?: () => void;
   private readonly desktopPetManager: DesktopPetManager;
   private readonly credentialStore: CredentialStore;
+  private readonly chromeCsvImportManager = new ChromeCsvImportManager();
   private desktopPetEnabled: boolean =
     process.platform === "darwin" ? DEFAULT_DESKTOP_PET_ENABLED_MACOS : false;
   private desktopPetStopOnQuit: boolean = DEFAULT_DESKTOP_PET_STOP_ON_QUIT;
@@ -1616,6 +1622,7 @@ export class ConductorController {
     this.pendingAutoResumeTaskIds = [];
     this.activeConflictResolveTaskIds.clear();
     this.pendingUserActionTaskIds.clear();
+    this.chromeCsvImportManager.clearAll();
     // Wait for any in-flight async save to finish releasing its lock before running the final synchronous persist
     if (this.persistAsyncPromise) {
       await this.persistAsyncPromise;
@@ -2160,6 +2167,25 @@ export class ConductorController {
       this.broadcastSnapshot();
     }
     return result;
+  }
+
+  public previewChromeCsvImport(input: ChromeCsvPreviewInput): ChromeCsvPreviewResult {
+    return this.chromeCsvImportManager.preview(
+      input,
+      this.credentialStore.getExistingKeySet(),
+    );
+  }
+
+  public commitChromeCsvImport(input: ChromeCsvCommitInput): ChromeCsvCommitResult {
+    const result = this.chromeCsvImportManager.commit(input, this.credentialStore);
+    if (result.createdCount > 0 || result.updatedCount > 0) {
+      this.broadcastSnapshot();
+    }
+    return result;
+  }
+
+  public cancelChromeCsvImport(sessionId: string): { ok: boolean } {
+    return this.chromeCsvImportManager.cancel(sessionId);
   }
 
   public saveRemoteImageAttachment(args: {
