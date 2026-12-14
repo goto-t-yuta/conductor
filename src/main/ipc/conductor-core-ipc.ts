@@ -2,6 +2,7 @@ import fs from "node:fs";
 import { dialog, shell, type BrowserWindow } from "electron";
 import type {
   AgentProvider,
+  CredentialUpsertInput,
   IntegrationMode,
   PreferredLanguage,
   QuotaDisplayMode,
@@ -190,5 +191,12 @@ export function registerConductorCoreIpcHandlers(
     "conductor:setSubagentGuardrails",
     (_e, config: Partial<SubagentGuardrailConfig>) =>
       getController()?.setSubagentGuardrails(config),
+  );
+  ipcMain.handle("conductor:getCredentials", () => getController()?.getCredentials());
+  ipcMain.handle("conductor:upsertCredential", (_e, input: CredentialUpsertInput) =>
+    getController()?.upsertCredential(input),
+  );
+  ipcMain.handle("conductor:deleteCredential", (_e, credentialId: string) =>
+    getController()?.deleteCredential(credentialId),
   );
 }

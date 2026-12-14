@@ -626,16 +626,29 @@ export function conductorMCPTools(): MCPToolDefinition[] {
     {
       name: "browser_type",
       description:
-        "Focus an input/textarea in the active In-App Chromium Browser and type text via real CDP input events.",
+        "Focus an input/textarea in the active In-App Chromium Browser and type text via real CDP input events. Supports masked credential references (`secret://<key>`): Conductor validates the active page's hostname against the credential's `allowedDomains` and decrypts from macOS Keychain / Electron safeStorage immediately before typing, never exposing raw secrets to the agent, logs, or chat history. Call `list_credentials` to discover available `secret://<key>` references.",
       inputSchema: schema(
         {
           target: s("Ref ID (e.g. 'e1') or CSS selector"),
-          text: s("Text to type"),
+          text: s("Text to type, or a masked credential reference (`secret://<key>`)"),
           clear: b("Clear existing value before typing (default true)"),
           submit: b("Press Enter after typing (default false)"),
         },
         ["target", "text"],
       ),
+    },
+    {
+      name: "list_credentials",
+      description:
+        "Strictly read-only lookup of Conductor's stored masked credentials. Returns ONLY metadata (`key`, `ref` as `secret://<key>`, `label`, `allowed_domains`, `memo`, `has_secret`, timestamps) and encryption backend status — NEVER returns raw secret values. Pass `secret://<key>` to `browser_type` to inject into matching allowed domains.",
+      inputSchema: schema({
+        query: s(
+          "Optional case-insensitive filter matching credential key, label, allowed domain, or memo",
+        ),
+        domain: s(
+          "Optional hostname or full URL to return only credentials permitted on that domain",
+        ),
+      }),
     },
     {
       name: "browser_press_key",

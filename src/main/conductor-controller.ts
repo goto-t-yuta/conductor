@@ -17,6 +17,10 @@ import type {
   ChatTaskEventKind,
   ConvertInboxItemToTaskOptions,
   ConvertInboxItemToTaskResult,
+  CredentialDeleteResult,
+  CredentialMutationResult,
+  CredentialUpsertInput,
+  CredentialVaultSnapshot,
   ExplicitMentionTarget,
   InboxFilterCriteria,
   InboxItem,
@@ -64,6 +68,7 @@ import type {
   WorkerActivityEntry,
   DefaultBranchSyncResult,
 } from "../shared/types.js";
+import { evaluateCredentialDomainAccess } from "../shared/credentials.js";
 import { normalizePersistedTailnetNodes } from "../shared/tailnet.js";
 import { normalizeClientMessageId } from "../shared/remote-access.js";
 import {
@@ -165,6 +170,7 @@ import {
   type CodexExtractedTokenUsage,
   type CodexNotification,
 } from "./codex-client.js";
+import { CredentialStore, type SafeStorageAdapter } from "./credential-store.js";
 import {
   captureParentRepoLandContextAsync,
   createTaskWorktree,
@@ -635,6 +641,7 @@ export class ConductorController {
   private readonly getAppUpdaterAdapter: () => AppUpdaterSettingsAdapter | null;
   private readonly onVoiceReadbackDisabled?: () => void;
   private readonly desktopPetManager: DesktopPetManager;
+  private readonly credentialStore: CredentialStore;
   private desktopPetEnabled: boolean =
     process.platform === "darwin" ? DEFAULT_DESKTOP_PET_ENABLED_MACOS : false;
   private desktopPetStopOnQuit: boolean = DEFAULT_DESKTOP_PET_STOP_ON_QUIT;
@@ -670,6 +677,8 @@ export class ConductorController {
     appUpdater?: AppUpdaterSettingsAdapter | (() => AppUpdaterSettingsAdapter | null) | null;
     onVoiceReadbackDisabled?: () => void;
     desktopPetOptions?: Partial<DesktopPetManagerOptions>;
+    safeStorage?: SafeStorageAdapter | null;
+    credentialStore?: CredentialStore;
   }) {
     this.store = options.store;
     this.browser = options.browser;
@@ -704,6 +713,14 @@ export class ConductorController {
     this.detectRemoteNetwork = options.detectRemoteNetwork;
 
     this.loadPersisted();
+
+    this.credentialStore =
+      options.credentialStore ??
+      new CredentialStore({
+        baseDir: this.store.baseDir,
+        safeStorage: options.safeStorage,
+      });
+    this.browser.setCredentialStore?.(this.credentialStore);
 
     this.desktopPetManager = new DesktopPetManager({
       conductorDataDir: this.store.baseDir,
@@ -952,6 +969,7 @@ export class ConductorController {
       inboxItems: this.inboxItems,
       scheduledJobs: this.scheduledJobs,
       desktopPet: this.desktopPetManager.getState(),
+      credentials: this.credentialStore.getVaultSnapshot(),
       lastErrorBanner: this.lastErrorBanner,
     };
   }
@@ -2118,6 +2136,30 @@ export class ConductorController {
 
   public async discoverTailnetPeersAsync(): Promise<TailnetStateSnapshot> {
     return this.tailnetManager.discoverPeersAsync();
+  }
+
+  public getCredentialStore(): CredentialStore {
+    return this.credentialStore;
+  }
+
+  public getCredentials(): CredentialVaultSnapshot {
+    return this.credentialStore.getVaultSnapshot();
+  }
+
+  public upsertCredential(input: CredentialUpsertInput): CredentialMutationResult {
+    const result = this.credentialStore.upsert(input);
+    if (result.ok) {
+      this.broadcastSnapshot();
+    }
+    return result;
+  }
+
+  public deleteCredential(credentialId: string): CredentialDeleteResult {
+    const result = this.credentialStore.delete(credentialId);
+    if (result.ok) {
+      this.broadcastSnapshot();
+    }
+    return result;
   }
 
   public saveRemoteImageAttachment(args: {
@@ -8454,13 +8496,60 @@ export class ConductorController {
         const target = asString(args.target);
         const text = asString(args.text);
         if (!target || text === null) return { text: "Missing target or text", isError: true };
-        const res = await this.browser.agentType(
-          target,
-          text,
-          args.clear !== false,
-          args.submit === true,
-        );
-        return { text: JSON.stringify(res) };
+        try {
+          const res = await this.browser.agentType(
+            target,
+            text,
+            args.clear !== false,
+            args.submit === true,
+          );
+          return { text: JSON.stringify(res) };
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          return { text: JSON.stringify({ ok: false, error: msg }), isError: true };
+        }
+      }
+
+      case "list_credentials": {
+        const listed = this.credentialStore.listForAgent();
+        const rawQuery = (asString(args.query) ?? "").trim().toLowerCase();
+        const rawDomain = (asString(args.domain) ?? "").trim();
+        const probeUrl = rawDomain
+          ? /^https?:\/\//i.test(rawDomain)
+            ? rawDomain
+            : `https://${rawDomain}`
+          : null;
+
+        let filtered = listed.credentials;
+        if (rawQuery) {
+          filtered = filtered.filter(
+            (c) =>
+              c.key.toLowerCase().includes(rawQuery) ||
+              c.ref.toLowerCase().includes(rawQuery) ||
+              c.label.toLowerCase().includes(rawQuery) ||
+              c.memo.toLowerCase().includes(rawQuery) ||
+              c.allowed_domains.some((d) => d.toLowerCase().includes(rawQuery)),
+          );
+        }
+        if (probeUrl) {
+          filtered = filtered.filter(
+            (c) => evaluateCredentialDomainAccess(c.allowed_domains, probeUrl).allowed,
+          );
+        }
+
+        return {
+          text: JSON.stringify(
+            {
+              encryption_available: listed.status.encryptionAvailable,
+              backend: listed.status.backend,
+              count: filtered.length,
+              total_count: listed.credentials.length,
+              credentials: filtered,
+            },
+            null,
+            2,
+          ),
+        };
       }
 
       case "browser_press_key": {

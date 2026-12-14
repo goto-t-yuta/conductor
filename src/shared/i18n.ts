@@ -190,6 +190,8 @@ export function getFriendlyToolLabel(name: string, locale: UiLocale = "ja"): str
         return "Click browser element";
       case "browser_type":
         return "Type in browser";
+      case "list_credentials":
+        return "List credentials";
       case "browser_press_key":
         return "Press browser key";
       case "browser_scroll":
@@ -286,6 +288,8 @@ export function getFriendlyToolLabel(name: string, locale: UiLocale = "ja"): str
       return "ブラウザ要素をクリック";
     case "browser_type":
       return "ブラウザへ文字入力";
+    case "list_credentials":
+      return "クレデンシャル一覧を確認";
     case "browser_press_key":
       return "キー操作を送信";
     case "browser_scroll":

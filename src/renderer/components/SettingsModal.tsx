@@ -11,6 +11,10 @@ import {
 } from "../../shared/usage.js";
 import type {
   AppUpdateState,
+  CredentialDeleteResult,
+  CredentialMutationResult,
+  CredentialUpsertInput,
+  CredentialVaultSnapshot,
   DesktopPetControlInput,
   DesktopPetCustomizeInput,
   DesktopPetCustomizeResult,
@@ -44,6 +48,10 @@ import {
   AppUpdateSettingsSection,
   type AppUpdateSettingsSectionProps,
 } from "./settings/AppUpdateSettingsSection.js";
+import {
+  CredentialsSettingsSection,
+  type CredentialsSettingsSectionProps,
+} from "./settings/CredentialsSettingsSection.js";
 import { IntegrationModeSettingsSection } from "./settings/IntegrationModeSettingsSection.js";
 import {
   LanguageSettingsSection,
@@ -67,6 +75,8 @@ import {
 export {
   AppUpdateSettingsSection,
   type AppUpdateSettingsSectionProps,
+  CredentialsSettingsSection,
+  type CredentialsSettingsSectionProps,
   DesktopPetPanel,
   DesktopPetSummaryCard,
   LanguageSettingsSection,
@@ -135,6 +145,13 @@ export interface SettingsModalProps {
   onCustomizeDesktopPet?: (input: DesktopPetCustomizeInput) => Promise<DesktopPetCustomizeResult>;
   onApplyDesktopPetRoomPreset?: (theme: DesktopPetRoomTheme) => void | Promise<unknown>;
   onOpenDesktopPetFolder?: () => void | Promise<unknown>;
+  credentials?: CredentialVaultSnapshot | null;
+  onUpsertCredential?: (
+    input: CredentialUpsertInput,
+  ) => Promise<CredentialMutationResult | void> | CredentialMutationResult | void;
+  onDeleteCredential?: (
+    credentialId: string,
+  ) => Promise<CredentialDeleteResult | void> | CredentialDeleteResult | void;
 }
 
 const EMPTY_USAGE_RECORDS: UsageRecord[] = [];
@@ -193,6 +210,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = React.memo(function S
   onCustomizeDesktopPet,
   onApplyDesktopPetRoomPreset,
   onOpenDesktopPetFolder,
+  credentials,
+  onUpsertCredential,
+  onDeleteCredential,
 }) {
   const [activeTab, setActiveTab] = useState<SettingsModalTab>(initialTab);
   const activeLocale = locale ?? resolveUiLocale(preferredLanguage);
@@ -560,6 +580,16 @@ export const SettingsModal: React.FC<SettingsModalProps> = React.memo(function S
                   </button>
                 </div>
               </section>
+
+              {/* Masked Credentials (macOS Keychain / Electron safeStorage) */}
+              {credentials && (
+                <CredentialsSettingsSection
+                  vault={credentials}
+                  locale={activeLocale}
+                  onUpsertCredential={onUpsertCredential}
+                  onDeleteCredential={onDeleteCredential}
+                />
+              )}
 
               {/* Remote Access / Tailscale Mobile Bridge */}
               {remoteAccess && (

@@ -9,6 +9,7 @@ import type {
   ChatAttachment,
   ConductorAPI,
   ConvertInboxItemToTaskOptions,
+  CredentialUpsertInput,
   DesktopPetControlInput,
   DesktopPetCustomizeInput,
   DesktopPetRoomTheme,
@@ -126,6 +127,11 @@ const api: ConductorAPI = {
   refreshProviderQuotas: () => ipcRenderer.invoke("conductor:refreshProviderQuotas"),
   setSubagentGuardrails: (config: Partial<SubagentGuardrailConfig>) =>
     ipcRenderer.invoke("conductor:setSubagentGuardrails", config),
+  getCredentials: () => ipcRenderer.invoke("conductor:getCredentials"),
+  upsertCredential: (input: CredentialUpsertInput) =>
+    ipcRenderer.invoke("conductor:upsertCredential", input),
+  deleteCredential: (credentialId: string) =>
+    ipcRenderer.invoke("conductor:deleteCredential", credentialId),
 
   voiceSpeak: (request: VoiceSpeakRequest) => ipcRenderer.invoke("voice:speak", request),
   voiceStop: () => ipcRenderer.invoke("voice:stop"),

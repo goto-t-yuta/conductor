@@ -7,6 +7,7 @@ import type {
   BrowserTab,
   ChatAttachment,
   ChatMessage,
+  CredentialUpsertInput,
   DesktopPetControlInput,
   DesktopPetCustomizeInput,
   DesktopPetRoomTheme,
@@ -2731,6 +2732,16 @@ export const App: React.FC = () => {
     [],
   );
 
+  const handleUpsertCredential = useCallback(
+    (input: CredentialUpsertInput) => window.conductor.upsertCredential(input),
+    [],
+  );
+
+  const handleDeleteCredential = useCallback(
+    (credentialId: string) => window.conductor.deleteCredential(credentialId),
+    [],
+  );
+
   const handleRefreshProviderQuotas = useCallback(
     () => window.conductor.refreshProviderQuotas(),
     [],
@@ -3245,6 +3256,9 @@ export const App: React.FC = () => {
             onCustomizeDesktopPet={handleCustomizeDesktopPet}
             onApplyDesktopPetRoomPreset={handleApplyDesktopPetRoomPreset}
             onOpenDesktopPetFolder={handleOpenDesktopPetFolder}
+            credentials={snapshot.credentials}
+            onUpsertCredential={handleUpsertCredential}
+            onDeleteCredential={handleDeleteCredential}
           />
         </Suspense>
       )}
