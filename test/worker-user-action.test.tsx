@@ -686,10 +686,11 @@ describe("Shared helpers, voice, mentions, and reconciler for needs_input", () =
       expect(suggestions[0].task.id).toBe("t-blocked");
     }
 
-    // Sidebar project grouping prioritizes needs_input above running & needs_review
+    // Sidebar project grouping keeps creation order (taskNumber desc on equal createdAt) while preserving needsInputCount
     const groups = groupTasksByProject([review, running, blocked], [], "ja");
-    expect(groups[0]?.projectName).toBe("infra");
-    expect(groups[0]?.needsInputCount).toBe(1);
+    expect(groups.map((g) => g.projectName)).toEqual(["api", "web", "infra"]);
+    const infraGroup = groups.find((g) => g.projectName === "infra");
+    expect(infraGroup?.needsInputCount).toBe(1);
     expect(getTaskCardSubtitle(blocked)).toBe("AWS SSO ログインが必要です");
 
     // Voice readback announces user action needed (never "完了しました") and ignores worker_message

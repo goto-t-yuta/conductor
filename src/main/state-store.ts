@@ -21,6 +21,7 @@ import {
 } from "../shared/inbox.js";
 import { DEFAULT_PREFERRED_LANGUAGE, isValidPreferredLanguage } from "../shared/language.js";
 import { normalizeTaskNumbers } from "../shared/mentions.js";
+import { sortTasksByCreationOrder } from "../shared/task-order.js";
 import { normalizePersistedTailnetNodes } from "../shared/tailnet.js";
 import type {
   AgentTask,
@@ -381,14 +382,8 @@ function mergeTasks(
     }
   }
 
-  // Keep tasks ordered newest-first by createdAt (matching controller prepend order)
-  const mergedList = orderedIds
-    .map((id) => mergedById.get(id)!)
-    .sort((a, b) => {
-      const timeDiff = parseIsoMs(b.createdAt) - parseIsoMs(a.createdAt);
-      if (timeDiff !== 0) return timeDiff;
-      return (b.taskNumber ?? 0) - (a.taskNumber ?? 0);
-    });
+  // Keep tasks ordered newest-first strictly by creation order (matching controller prepend order)
+  const mergedList = sortTasksByCreationOrder(orderedIds.map((id) => mergedById.get(id)!));
 
   const maxCounter = Math.max(
     typeof diskNextTaskNumber === "number" ? diskNextTaskNumber : 1,
@@ -1131,6 +1126,7 @@ export class StateStore {
       ? parsed.tasks.map((t) => restoreHydratedTaskDefaults(t))
       : [];
     const normalized = normalizeTaskNumbers(rawTasks, parsed.nextTaskNumber);
+    const orderedTasks = sortTasksByCreationOrder(normalized.tasks);
     const normalizedChats = normalizeChatSessions({
       chatSessions: parsed.chatSessions,
       activeChatSessionId: parsed.activeChatSessionId,
@@ -1158,7 +1154,7 @@ export class StateStore {
       ...(typeof parsed.stateWriterId === "string" ? { stateWriterId: parsed.stateWriterId } : {}),
       projects: Array.isArray(parsed.projects) ? parsed.projects : [],
       scanRoots: Array.isArray(parsed.scanRoots) ? parsed.scanRoots : [],
-      tasks: normalized.tasks,
+      tasks: orderedTasks,
       nextTaskNumber: normalized.nextTaskNumber,
       messages: activeChat ? activeChat.messages : [],
       chatSessions: normalizedChats.chatSessions,

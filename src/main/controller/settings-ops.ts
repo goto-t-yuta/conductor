@@ -117,10 +117,13 @@ export function redactSensitiveToolDetail(detail: string | null | undefined): st
   if (typeof detail !== "string") return null;
   if (!detail) return detail;
   let redacted = detail;
-  // Redact JSON key-value pairs for sensitive credential keys
+  // Redact JSON key-value pairs for sensitive credential keys (preserving safe `secret://<key>` refs)
   redacted = redacted.replace(
-    /("(?:token|worker_token|workerToken|bearer_token|bearerToken|api_key|apiKey|secret|password|access_token|accessToken)"\s*:\s*")([^"]+)(")/gi,
-    (_m, prefix: string, _val: string, suffix: string) => `${prefix}••••••••${suffix}`,
+    /("(?:token|worker_token|workerToken|bearer_token|bearerToken|api_key|apiKey|secret|password|passphrase|private_key|privateKey|client_secret|clientSecret|refresh_token|refreshToken|access_token|accessToken)"\s*:\s*")([^"]+)(")/gi,
+    (_m, prefix: string, val: string, suffix: string) =>
+      /^secret:\/\/[a-z0-9][a-z0-9._-]{0,63}$/i.test(val.trim())
+        ? `${prefix}${val}${suffix}`
+        : `${prefix}••••••••${suffix}`,
   );
   // Redact token=... inside connect URIs or URLs
   redacted = redacted.replace(/([?&]token=)[^&#"\s]+/gi, "$1••••••••");

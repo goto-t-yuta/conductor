@@ -63,6 +63,7 @@ export interface OrchestratorTurnMetric {
 }
 
 export interface SearchChatHistoryParams {
+  messageId?: string;
   query?: string;
   role?: string;
   since?: string;
@@ -73,6 +74,13 @@ export interface SearchChatHistoryParams {
   maxCharsPerMessage?: number;
 }
 
+export interface SearchChatHistoryToolChip {
+  tool_name?: string;
+  label: string;
+  completed: boolean;
+  is_error: boolean;
+}
+
 export interface SearchChatHistoryItem {
   index: number;
   id: string;
@@ -81,6 +89,9 @@ export interface SearchChatHistoryItem {
   created_at: string;
   text: string;
   truncated: boolean;
+  is_streaming?: boolean;
+  reply_to_message_id?: string;
+  tool_chips?: SearchChatHistoryToolChip[];
   related_task_id?: string;
   mentions?: string[];
 }
@@ -400,6 +411,7 @@ export function searchChatHistoryMessages(
   messages: readonly ChatMessage[],
   params: SearchChatHistoryParams = {},
 ): SearchChatHistoryResult {
+  const targetMessageId = (params.messageId ?? "").trim();
   const query = (params.query ?? "").trim().toLowerCase();
   const rawRole = (params.role ?? "all").trim();
   const validRoles = new Set<string>(["all", "user", "assistant", "taskEvent", "system"]);
@@ -427,6 +439,11 @@ export function searchChatHistoryMessages(
   const indexed: Array<{ index: number; message: ChatMessage; mentionLabels: string[] }> = [];
   for (let i = 0; i < messages.length; i += 1) {
     const m = messages[i]!;
+    if (targetMessageId) {
+      if (m.id !== targetMessageId) continue;
+      indexed.push({ index: i, message: m, mentionLabels: formatMentionLabels(m) });
+      break;
+    }
     // Skip empty in-flight placeholder assistant messages
     if (m.isStreaming && !m.text.trim()) continue;
     if (roleFilter !== "all" && m.role !== roleFilter) continue;
@@ -461,6 +478,14 @@ export function searchChatHistoryMessages(
     const rawText = message.text.trim();
     const truncated = rawText.length > maxChars;
     const text = truncated ? `${rawText.slice(0, maxChars)}…` : rawText;
+    const toolChips: SearchChatHistoryToolChip[] = Array.isArray(message.toolChips)
+      ? message.toolChips.map((chip) => ({
+          ...(chip.toolName ? { tool_name: chip.toolName } : {}),
+          label: chip.label,
+          completed: Boolean(chip.isCompleted),
+          is_error: Boolean(chip.isError),
+        }))
+      : [];
     return {
       index,
       id: message.id,
@@ -469,6 +494,11 @@ export function searchChatHistoryMessages(
       created_at: message.createdAt,
       text,
       truncated,
+      ...(targetMessageId || message.isStreaming ? { is_streaming: Boolean(message.isStreaming) } : {}),
+      ...(targetMessageId && message.replyToMessageId
+        ? { reply_to_message_id: message.replyToMessageId }
+        : {}),
+      ...(targetMessageId && toolChips.length > 0 ? { tool_chips: toolChips } : {}),
       ...(message.relatedTaskId ? { related_task_id: message.relatedTaskId } : {}),
       ...(mentionLabels.length > 0 ? { mentions: mentionLabels } : {}),
     };

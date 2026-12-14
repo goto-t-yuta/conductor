@@ -1,10 +1,20 @@
 import path from "node:path";
-import { app, BrowserWindow, dialog, ipcMain, protocol, shell, systemPreferences } from "electron";
+import {
+  app,
+  BrowserWindow,
+  dialog,
+  ipcMain,
+  protocol,
+  safeStorage,
+  shell,
+  systemPreferences,
+} from "electron";
 import { loadAppIcon } from "./app-icon.js";
 import { createApplicationMenu } from "./app-menu.js";
 import { AppUpdater } from "./app-updater.js";
 import { BrowserManager } from "./browser-manager.js";
 import { ConductorController } from "./conductor-controller.js";
+import { createElectronSafeStorageAdapter } from "./credential-store.js";
 import {
   DataDirectoryLock,
   formatDataDirectoryLockConflictMessage,
@@ -229,6 +239,7 @@ async function createWindow(): Promise<void> {
     const nextController = new ConductorController({
       store: stateStore,
       browser: nextBrowserManager,
+      safeStorage: createElectronSafeStorageAdapter(safeStorage, process.platform),
       appUpdater: () => getAppUpdater(),
       desktopPetOptions: {
         isPackaged: app.isPackaged,

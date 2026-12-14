@@ -18,7 +18,9 @@ import {
   buildBrowserViewContextMenuTemplate,
   extractNormalizedLocalPathFromBrowserUrl,
 } from "./browser-context-menu.js";
+import { executeBrowserTypeWithCredentials } from "./browser-credential-injector.js";
 import { getCdpSelectAllModifier } from "./browser-detector.js";
+import type { CredentialStore } from "./credential-store.js";
 import { normalizeUrl, shortTitleFromUrl } from "./shell-env.js";
 import type { StateStore } from "./state-store.js";
 
@@ -146,6 +148,7 @@ export class BrowserManager {
   private readonly onElementPicked: (attachment: ChatAttachment) => void;
   private readonly resolvePathFallback?: (pathOrUrl: string) => string;
   private readonly getPreferredLanguage?: () => PreferredLanguage | null | undefined;
+  private credentialStore: CredentialStore | null = null;
 
   private tabs = new Map<string, ManagedTab>();
   private tabOrder: string[] = [];
@@ -163,6 +166,7 @@ export class BrowserManager {
     onElementPicked: (attachment: ChatAttachment) => void;
     resolvePathFallback?: (pathOrUrl: string) => string;
     getPreferredLanguage?: () => PreferredLanguage | null | undefined;
+    credentialStore?: CredentialStore | null;
   }) {
     this.win = options.window;
     this.store = options.store;
@@ -170,6 +174,11 @@ export class BrowserManager {
     this.onElementPicked = options.onElementPicked;
     this.resolvePathFallback = options.resolvePathFallback;
     this.getPreferredLanguage = options.getPreferredLanguage;
+    this.credentialStore = options.credentialStore ?? null;
+  }
+
+  public setCredentialStore(credentialStore: CredentialStore | null): void {
+    this.credentialStore = credentialStore;
   }
 
   public restore(
@@ -573,8 +582,12 @@ export class BrowserManager {
           el.setAttribute('data-conductor-ref', ref);
           const tag = el.tagName.toLowerCase();
           const type = el.getAttribute('type') || undefined;
+          const isSensitive =
+            (typeof type === 'string' && type.toLowerCase() === 'password') ||
+            el.getAttribute('data-conductor-secret-filled') === '1';
           const name = (el.innerText || el.getAttribute('aria-label') || el.getAttribute('placeholder') || el.getAttribute('title') || '').replace(/\\s+/g, ' ').trim().slice(0, 80);
-          const val = (tag === 'input' || tag === 'textarea' || tag === 'select') ? String(el.value ?? '').slice(0, 80) : undefined;
+          const rawVal = (tag === 'input' || tag === 'textarea' || tag === 'select') ? String(el.value ?? '') : undefined;
+          const val = rawVal === undefined ? undefined : isSensitive ? (rawVal ? '••••••••' : '') : rawVal.slice(0, 80);
           const href = tag === 'a' ? (el.getAttribute('href') || '').slice(0, 120) : undefined;
           interactive.push({ ref, tag, type, name, value: val, href });
           if (interactive.length >= 80) break;
@@ -645,46 +658,60 @@ export class BrowserManager {
       throw new Error("No active page in In-App Browser");
     }
     this.ensureDebugger(managed);
-    await this.agentClick(target);
-
     const dbg = managed.view.webContents.debugger;
-    if (clear) {
-      // Select all + Backspace via CDP so React/Vue controlled inputs update cleanly
-      const selectAllModifiers = getCdpSelectAllModifier();
-      await dbg.sendCommand("Input.dispatchKeyEvent", {
-        type: "keyDown",
-        key: "a",
-        code: "KeyA",
-        modifiers: selectAllModifiers,
-        windowsVirtualKeyCode: 65,
-      });
-      await dbg.sendCommand("Input.dispatchKeyEvent", {
-        type: "keyUp",
-        key: "a",
-        code: "KeyA",
-        modifiers: selectAllModifiers,
-        windowsVirtualKeyCode: 65,
-      });
-      await dbg.sendCommand("Input.dispatchKeyEvent", {
-        type: "keyDown",
-        key: "Backspace",
-        code: "Backspace",
-        windowsVirtualKeyCode: 8,
-      });
-      await dbg.sendCommand("Input.dispatchKeyEvent", {
-        type: "keyUp",
-        key: "Backspace",
-        code: "Backspace",
-        windowsVirtualKeyCode: 8,
-      });
-    }
 
-    await dbg.sendCommand("Input.insertText", { text });
-
-    if (submit) {
-      await this.agentPressKey("Enter");
-    }
-    return { typed: text.length, target, submitted: submit };
+    return executeBrowserTypeWithCredentials({
+      target,
+      text,
+      clear,
+      submit,
+      credentialStore: this.credentialStore,
+      driver: {
+        getCurrentUrl: () => managed.view.webContents.getURL() || managed.meta.url,
+        focusTarget: async (t) => {
+          await this.agentClick(t);
+        },
+        markTargetSecretFilled: async (t) => {
+          await this.markTargetAsSecretFilled(managed, t);
+        },
+        clearFocusedInput: async () => {
+          // Select all + Backspace via CDP so React/Vue controlled inputs update cleanly
+          const selectAllModifiers = getCdpSelectAllModifier();
+          await dbg.sendCommand("Input.dispatchKeyEvent", {
+            type: "keyDown",
+            key: "a",
+            code: "KeyA",
+            modifiers: selectAllModifiers,
+            windowsVirtualKeyCode: 65,
+          });
+          await dbg.sendCommand("Input.dispatchKeyEvent", {
+            type: "keyUp",
+            key: "a",
+            code: "KeyA",
+            modifiers: selectAllModifiers,
+            windowsVirtualKeyCode: 65,
+          });
+          await dbg.sendCommand("Input.dispatchKeyEvent", {
+            type: "keyDown",
+            key: "Backspace",
+            code: "Backspace",
+            windowsVirtualKeyCode: 8,
+          });
+          await dbg.sendCommand("Input.dispatchKeyEvent", {
+            type: "keyUp",
+            key: "Backspace",
+            code: "Backspace",
+            windowsVirtualKeyCode: 8,
+          });
+        },
+        insertText: async (value) => {
+          await dbg.sendCommand("Input.insertText", { text: value });
+        },
+        pressEnter: async () => {
+          await this.agentPressKey("Enter");
+        },
+      },
+    });
   }
 
   public async agentPressKey(key: string): Promise<Record<string, unknown>> {
@@ -1206,11 +1233,14 @@ export class BrowserManager {
         if (!el) return null;
         el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
         const r = el.getBoundingClientRect();
+        const isSensitive =
+          (typeof el.type === 'string' && el.type.toLowerCase() === 'password') ||
+          el.getAttribute('data-conductor-secret-filled') === '1';
         return {
           x: Math.round(r.left + r.width / 2),
           y: Math.round(r.top + r.height / 2),
           tag: el.tagName.toLowerCase(),
-          text: (el.innerText || el.value || '').trim().slice(0, 80)
+          text: isSensitive ? '' : (el.innerText || el.value || '').trim().slice(0, 80)
         };
       })()
     `;
@@ -1224,5 +1254,22 @@ export class BrowserManager {
       throw new Error(`Element not found for target: ${target}. Run browser_snapshot first to inspect refs.`);
     }
     return pt;
+  }
+
+  private async markTargetAsSecretFilled(managed: ManagedTab, target: string): Promise<void> {
+    const isRef = /^e\d+$/.test(target.trim());
+    const escapedTarget = JSON.stringify(target.trim());
+    const script = `
+      (() => {
+        const target = ${escapedTarget};
+        const el = ${isRef}
+          ? document.querySelector('[data-conductor-ref="' + target + '"]')
+          : document.querySelector(target);
+        if (el) {
+          el.setAttribute('data-conductor-secret-filled', '1');
+        }
+      })()
+    `;
+    await managed.view.webContents.executeJavaScript(script, true);
   }
 }

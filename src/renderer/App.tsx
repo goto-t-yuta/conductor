@@ -7,6 +7,9 @@ import type {
   BrowserTab,
   ChatAttachment,
   ChatMessage,
+  ChromeCsvCommitInput,
+  ChromeCsvPreviewInput,
+  CredentialUpsertInput,
   DesktopPetControlInput,
   DesktopPetCustomizeInput,
   DesktopPetRoomTheme,
@@ -2731,6 +2734,36 @@ export const App: React.FC = () => {
     [],
   );
 
+  const handleUpsertCredential = useCallback(
+    (input: CredentialUpsertInput) => window.conductor.upsertCredential(input),
+    [],
+  );
+
+  const handleDeleteCredential = useCallback(
+    (credentialId: string) => window.conductor.deleteCredential(credentialId),
+    [],
+  );
+
+  const handlePickAndPreviewChromeCsv = useCallback(
+    () => window.conductor.pickAndPreviewChromeCsv(),
+    [],
+  );
+
+  const handlePreviewChromeCsv = useCallback(
+    (input: ChromeCsvPreviewInput) => window.conductor.previewChromeCsv(input),
+    [],
+  );
+
+  const handleCommitChromeCsvImport = useCallback(
+    (input: ChromeCsvCommitInput) => window.conductor.commitChromeCsvImport(input),
+    [],
+  );
+
+  const handleCancelChromeCsvImport = useCallback(
+    (sessionId: string) => window.conductor.cancelChromeCsvImport(sessionId),
+    [],
+  );
+
   const handleRefreshProviderQuotas = useCallback(
     () => window.conductor.refreshProviderQuotas(),
     [],
@@ -3245,6 +3278,13 @@ export const App: React.FC = () => {
             onCustomizeDesktopPet={handleCustomizeDesktopPet}
             onApplyDesktopPetRoomPreset={handleApplyDesktopPetRoomPreset}
             onOpenDesktopPetFolder={handleOpenDesktopPetFolder}
+            credentials={snapshot.credentials}
+            onUpsertCredential={handleUpsertCredential}
+            onDeleteCredential={handleDeleteCredential}
+            onPickAndPreviewChromeCsv={handlePickAndPreviewChromeCsv}
+            onPreviewChromeCsv={handlePreviewChromeCsv}
+            onCommitChromeCsvImport={handleCommitChromeCsvImport}
+            onCancelChromeCsvImport={handleCancelChromeCsvImport}
           />
         </Suspense>
       )}

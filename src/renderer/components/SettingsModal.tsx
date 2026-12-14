@@ -11,6 +11,14 @@ import {
 } from "../../shared/usage.js";
 import type {
   AppUpdateState,
+  ChromeCsvCommitInput,
+  ChromeCsvCommitResult,
+  ChromeCsvPreviewInput,
+  ChromeCsvPreviewResult,
+  CredentialDeleteResult,
+  CredentialMutationResult,
+  CredentialUpsertInput,
+  CredentialVaultSnapshot,
   DesktopPetControlInput,
   DesktopPetCustomizeInput,
   DesktopPetCustomizeResult,
@@ -44,6 +52,10 @@ import {
   AppUpdateSettingsSection,
   type AppUpdateSettingsSectionProps,
 } from "./settings/AppUpdateSettingsSection.js";
+import {
+  CredentialsSettingsSection,
+  type CredentialsSettingsSectionProps,
+} from "./settings/CredentialsSettingsSection.js";
 import { IntegrationModeSettingsSection } from "./settings/IntegrationModeSettingsSection.js";
 import {
   LanguageSettingsSection,
@@ -67,6 +79,8 @@ import {
 export {
   AppUpdateSettingsSection,
   type AppUpdateSettingsSectionProps,
+  CredentialsSettingsSection,
+  type CredentialsSettingsSectionProps,
   DesktopPetPanel,
   DesktopPetSummaryCard,
   LanguageSettingsSection,
@@ -135,6 +149,26 @@ export interface SettingsModalProps {
   onCustomizeDesktopPet?: (input: DesktopPetCustomizeInput) => Promise<DesktopPetCustomizeResult>;
   onApplyDesktopPetRoomPreset?: (theme: DesktopPetRoomTheme) => void | Promise<unknown>;
   onOpenDesktopPetFolder?: () => void | Promise<unknown>;
+  credentials?: CredentialVaultSnapshot | null;
+  onUpsertCredential?: (
+    input: CredentialUpsertInput,
+  ) => Promise<CredentialMutationResult | void> | CredentialMutationResult | void;
+  onDeleteCredential?: (
+    credentialId: string,
+  ) => Promise<CredentialDeleteResult | void> | CredentialDeleteResult | void;
+  onPickAndPreviewChromeCsv?: () =>
+    | Promise<ChromeCsvPreviewResult | void>
+    | ChromeCsvPreviewResult
+    | void;
+  onPreviewChromeCsv?: (
+    input: ChromeCsvPreviewInput,
+  ) => Promise<ChromeCsvPreviewResult | void> | ChromeCsvPreviewResult | void;
+  onCommitChromeCsvImport?: (
+    input: ChromeCsvCommitInput,
+  ) => Promise<ChromeCsvCommitResult | void> | ChromeCsvCommitResult | void;
+  onCancelChromeCsvImport?: (
+    sessionId: string,
+  ) => Promise<{ ok: boolean } | void> | { ok: boolean } | void;
 }
 
 const EMPTY_USAGE_RECORDS: UsageRecord[] = [];
@@ -193,6 +227,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = React.memo(function S
   onCustomizeDesktopPet,
   onApplyDesktopPetRoomPreset,
   onOpenDesktopPetFolder,
+  credentials,
+  onUpsertCredential,
+  onDeleteCredential,
+  onPickAndPreviewChromeCsv,
+  onPreviewChromeCsv,
+  onCommitChromeCsvImport,
+  onCancelChromeCsvImport,
 }) {
   const [activeTab, setActiveTab] = useState<SettingsModalTab>(initialTab);
   const activeLocale = locale ?? resolveUiLocale(preferredLanguage);
@@ -560,6 +601,20 @@ export const SettingsModal: React.FC<SettingsModalProps> = React.memo(function S
                   </button>
                 </div>
               </section>
+
+              {/* Masked Credentials (macOS Keychain / Electron safeStorage) */}
+              {credentials && (
+                <CredentialsSettingsSection
+                  vault={credentials}
+                  locale={activeLocale}
+                  onUpsertCredential={onUpsertCredential}
+                  onDeleteCredential={onDeleteCredential}
+                  onPickAndPreviewChromeCsv={onPickAndPreviewChromeCsv}
+                  onPreviewChromeCsv={onPreviewChromeCsv}
+                  onCommitChromeCsvImport={onCommitChromeCsvImport}
+                  onCancelChromeCsvImport={onCancelChromeCsvImport}
+                />
+              )}
 
               {/* Remote Access / Tailscale Mobile Bridge */}
               {remoteAccess && (

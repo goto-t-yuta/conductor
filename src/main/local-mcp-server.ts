@@ -15,10 +15,12 @@ export interface MCPToolResult {
 }
 
 export interface MCPToolCallContext {
+  caller?: "orchestrator" | "external";
   laneId?: string;
   assistantMessageId?: string;
   userMessageId?: string;
   jobId?: string;
+  workerTaskId?: string;
 }
 
 export type MCPToolHandler = (
@@ -42,10 +44,42 @@ export interface WorkerMCPEndpointConfig {
   ) => WorkerSessionTokenInfo | null;
 }
 
+const EXTERNAL_MCP_CLIENT_INSTRUCTIONS =
+  "For external assistants (such as Yui / Voice Gateway): ALWAYS route general user work requests, task delegations, follow-ups, and context-dependent instructions through `send_to_main_chat` instead of calling `start_worker` or `send_to_worker` directly. `send_to_main_chat` preserves Main Chat history and lets Conductor's orchestrator use full project/task/chat context to pick the right repository and worker. Use read-only tools (`list_tasks`, `get_task_detail`, `list_projects`, `search_chat_history`, `list_inbox_items`) freely for quick status checks; only call `start_worker`, `send_to_worker`, or `stop_worker` directly when you explicitly have a verified target project or `task_id` and intentionally want to bypass Main Chat routing.";
+
+function formatToolsForExternalMcpClient(tools: readonly MCPToolDefinition[]): MCPToolDefinition[] {
+  const mainChatTools: MCPToolDefinition[] = [];
+  const otherTools: MCPToolDefinition[] = [];
+
+  for (const tool of tools) {
+    if (tool.name === "send_to_main_chat") {
+      mainChatTools.push(tool);
+      continue;
+    }
+    if (tool.name === "start_worker") {
+      otherTools.push({
+        ...tool,
+        description: `[External assistants: prefer \`send_to_main_chat\` so Conductor Main Chat routes with full context unless you explicitly target a verified project] ${tool.description}`,
+      });
+      continue;
+    }
+    if (tool.name === "send_to_worker") {
+      otherTools.push({
+        ...tool,
+        description: `[External assistants: prefer \`send_to_main_chat\` unless you explicitly target a verified \`task_id\`] ${tool.description}`,
+      });
+      continue;
+    }
+    otherTools.push(tool);
+  }
+
+  return [...mainChatTools, ...otherTools];
+}
+
 /**
  * Embedded loopback-only Streamable HTTP MCP server.
- * - `/mcp`: Orchestrator tools (projects, tasks, workers, Chromium CDP browser)
- * - `/mcp/worker`: Parent Worker (depth=0) scoped subagent orchestration tools
+ * - `/mcp`: Orchestrator tools (projects, tasks, workers, Chromium CDP browser, settings, Desktop Pet, Tailnet, Inbox, Scheduled Jobs)
+ * - `/mcp/worker`: Parent Worker (depth=0) scoped endpoint exposing worker-specific tools (chat/user-action + subagents) AND all Conductor tools
  */
 export class LocalMCPServer {
   public readonly bearerToken: string;
@@ -245,6 +279,34 @@ export class LocalMCPServer {
       return;
     }
 
+    const readHeader = (headerName: string): string | undefined => {
+      const val = req.headers[headerName];
+      if (typeof val === "string" && val.trim()) return val.trim();
+      if (Array.isArray(val) && val[0]?.trim()) return val[0].trim();
+      return undefined;
+    };
+    const callerParam = (
+      parsedUrl.searchParams.get("caller") ??
+      readHeader("x-conductor-caller") ??
+      ""
+    )
+      .trim()
+      .toLowerCase();
+    const laneId = parsedUrl.searchParams.get("lane") ?? readHeader("x-conductor-lane");
+    const assistantMessageId =
+      parsedUrl.searchParams.get("assistantMessageId") ??
+      readHeader("x-conductor-assistant-message-id");
+    const userMessageId =
+      parsedUrl.searchParams.get("userMessageId") ??
+      readHeader("x-conductor-user-message-id");
+    const jobId =
+      parsedUrl.searchParams.get("jobId") ??
+      readHeader("x-conductor-job-id");
+    const isInternalOrchestrator =
+      !isWorkerPath &&
+      (callerParam === "orchestrator" || Boolean(laneId) || Boolean(assistantMessageId));
+    const isExternalClient = !isWorkerPath && !isInternalOrchestrator && !jobId;
+
     switch (rpcMethod) {
       case "initialize":
         this.sendJsonRpc(res, {
@@ -257,6 +319,7 @@ export class LocalMCPServer {
               name: isWorkerPath ? "conductor_worker" : "conductor",
               version: "0.1.0",
             },
+            ...(isExternalClient ? { instructions: EXTERNAL_MCP_CLIENT_INSTRUCTIONS } : {}),
           },
         });
         return;
@@ -265,15 +328,24 @@ export class LocalMCPServer {
         this.sendJsonRpc(res, { jsonrpc: "2.0", id, result: {} });
         return;
 
-      case "tools/list":
+      case "tools/list": {
+        const listedTools =
+          isWorkerPath && this.workerEndpoint
+            ? this.workerEndpoint.tools
+            : isInternalOrchestrator
+              ? this.tools.filter((tool) => tool.name !== "send_to_main_chat")
+              : isExternalClient
+                ? formatToolsForExternalMcpClient(this.tools)
+                : this.tools;
         this.sendJsonRpc(res, {
           jsonrpc: "2.0",
           id,
           result: {
-            tools: isWorkerPath && this.workerEndpoint ? this.workerEndpoint.tools : this.tools,
+            tools: listedTools,
           },
         });
         return;
+      }
 
       case "tools/call": {
         const params = (rpc.params ?? {}) as Record<string, unknown>;
@@ -354,25 +426,15 @@ export class LocalMCPServer {
           return;
         }
 
-        const readHeader = (headerName: string): string | undefined => {
-          const val = req.headers[headerName];
-          if (typeof val === "string" && val.trim()) return val.trim();
-          if (Array.isArray(val) && val[0]?.trim()) return val[0].trim();
-          return undefined;
-        };
-        const laneId = parsedUrl.searchParams.get("lane") ?? readHeader("x-conductor-lane");
-        const assistantMessageId =
-          parsedUrl.searchParams.get("assistantMessageId") ??
-          readHeader("x-conductor-assistant-message-id");
-        const userMessageId =
-          parsedUrl.searchParams.get("userMessageId") ??
-          readHeader("x-conductor-user-message-id");
-        const jobId =
-          parsedUrl.searchParams.get("jobId") ??
-          readHeader("x-conductor-job-id");
+        const resolvedCaller: MCPToolCallContext["caller"] = isInternalOrchestrator
+          ? "orchestrator"
+          : callerParam === "external"
+            ? "external"
+            : undefined;
         const callContext: MCPToolCallContext | undefined =
-          laneId || assistantMessageId || userMessageId || jobId
+          resolvedCaller || laneId || assistantMessageId || userMessageId || jobId
             ? {
+                ...(resolvedCaller ? { caller: resolvedCaller } : {}),
                 ...(laneId ? { laneId } : {}),
                 ...(assistantMessageId ? { assistantMessageId } : {}),
                 ...(userMessageId ? { userMessageId } : {}),
@@ -584,10 +646,47 @@ export function conductorMCPTools(): MCPToolDefinition[] {
       inputSchema: schema({ task_id: s("Task ID (UUID or T# code)") }, ["task_id"]),
     },
     {
+      name: "send_to_main_chat",
+      description:
+        "PRIMARY RECOMMENDED entry point for external assistants (e.g. Yui / Voice Gateway) to send user requests, work delegations, follow-ups, or questions into Conductor's Main Chat. Records the message in Main Chat history and triggers Conductor's orchestrator to use full project/task/chat context to delegate asynchronous background work to the right project or worker. Prefer this over calling `start_worker` or `send_to_worker` directly.",
+      inputSchema: schema(
+        {
+          message: s(
+            "The user's request, instruction, follow-up, or question to post into Conductor's Main Chat (preserve the user's intent and details)",
+          ),
+          source: s(
+            "Optional caller/assistant label displayed in Main Chat history (e.g. 'ユイ', 'yui', 'voice-gateway')",
+          ),
+          context: s(
+            "Optional brief background context from the external conversation to help Conductor route accurately",
+          ),
+          project_name: s(
+            "Optional project name or path hint if already known (attaches an explicit @project mention when matched, without failing if unrecognized)",
+          ),
+          task_id: s(
+            "Optional existing task ID (UUID or T# code) hint if referring to a specific task (attaches an explicit @T# mention when matched, without failing if unrecognized)",
+          ),
+          client_message_id: s(
+            "Optional idempotency key (e.g. voice turn ID) so retries never post duplicate messages to Main Chat",
+          ),
+          wait_for_reply: b(
+            "Set true to wait for Conductor Main Chat's reply before returning (default: false — returns immediately after dispatching so voice assistants stay fast and non-blocking)",
+          ),
+          timeout_sec: n(
+            "Max seconds to wait when `wait_for_reply` is true (default: 30, range: 1-120)",
+          ),
+        },
+        ["message"],
+      ),
+    },
+    {
       name: "search_chat_history",
       description:
-        "Strictly read-only search over the active Unified Chat history. Use this whenever you need earlier conversation details, prior decisions, file paths, or task events beyond the recent context window. Supports keyword filtering, role filtering, ISO timestamp range (`since`/`until`), and pagination (`limit`/`offset`).",
+        "Strictly read-only search over the active Unified Chat history. Use this whenever you need earlier conversation details, prior decisions, file paths, or task events beyond the recent context window, or pass `message_id` (e.g. `assistant_message_id` returned by `send_to_main_chat`) to inspect a specific message's current text, streaming state, and tool chips. Supports keyword filtering, role filtering, ISO timestamp range (`since`/`until`), and pagination (`limit`/`offset`).",
       inputSchema: schema({
+        message_id: s(
+          "Optional exact chat message ID (e.g. `assistant_message_id` returned by `send_to_main_chat`) to inspect its current text, streaming status, and tool chips directly",
+        ),
         query: s("Optional case-insensitive keyword/substring to match against message text, mentions, or attachments"),
         role: s("Optional role filter: all (default) | user | assistant | taskEvent | system"),
         since: s("Optional inclusive ISO-8601 lower bound on message timestamp (e.g. 2026-11-27T00:00:00Z)"),
@@ -626,16 +725,29 @@ export function conductorMCPTools(): MCPToolDefinition[] {
     {
       name: "browser_type",
       description:
-        "Focus an input/textarea in the active In-App Chromium Browser and type text via real CDP input events.",
+        "Focus an input/textarea in the active In-App Chromium Browser and type text via real CDP input events. Supports masked credential references (`secret://<key>`): Conductor validates the active page's hostname against the credential's `allowedDomains` and decrypts from macOS Keychain / Electron safeStorage immediately before typing, never exposing raw secrets to the agent, logs, or chat history. Call `list_credentials` to discover available `secret://<key>` references.",
       inputSchema: schema(
         {
           target: s("Ref ID (e.g. 'e1') or CSS selector"),
-          text: s("Text to type"),
+          text: s("Text to type, or a masked credential reference (`secret://<key>`)"),
           clear: b("Clear existing value before typing (default true)"),
           submit: b("Press Enter after typing (default false)"),
         },
         ["target", "text"],
       ),
+    },
+    {
+      name: "list_credentials",
+      description:
+        "Strictly read-only lookup of Conductor's stored masked credentials. Returns ONLY metadata (`key`, `ref` as `secret://<key>`, `label`, `allowed_domains`, `memo`, `has_secret`, timestamps) and encryption backend status — NEVER returns raw secret values. Pass `secret://<key>` to `browser_type` to inject into matching allowed domains.",
+      inputSchema: schema({
+        query: s(
+          "Optional case-insensitive filter matching credential key, label, allowed domain, or memo",
+        ),
+        domain: s(
+          "Optional hostname or full URL to return only credentials permitted on that domain",
+        ),
+      }),
     },
     {
       name: "browser_press_key",
@@ -1304,16 +1416,52 @@ export function workerChatMCPTools(): MCPToolDefinition[] {
   ];
 }
 
+const WORKER_TOKEN_SCHEMA_PROPERTY = {
+  type: "string",
+  description:
+    "Per-task worker session token provided in your instructions (required for Codex workers; auto-attached via URL/header for AGY and Claude)",
+} as const;
+
+function withWorkerTokenProperty(tool: MCPToolDefinition): MCPToolDefinition {
+  const rawSchema = tool.inputSchema ?? { type: "object", properties: {}, required: [] };
+  const rawProps =
+    typeof rawSchema.properties === "object" &&
+    rawSchema.properties !== null &&
+    !Array.isArray(rawSchema.properties)
+      ? (rawSchema.properties as Record<string, unknown>)
+      : {};
+  if ("worker_token" in rawProps) {
+    return tool;
+  }
+  return {
+    ...tool,
+    inputSchema: {
+      ...rawSchema,
+      properties: {
+        ...rawProps,
+        worker_token: { ...WORKER_TOKEN_SCHEMA_PROPERTY },
+      },
+    },
+  };
+}
+
 /**
  * Full set of Worker MCP tools exposed on `/mcp/worker` to depth=0 parent workers:
- * Main Chat communication / user-action escalation + generic Inbox tools + autonomous in-task subagent orchestration.
+ * - Worker-specific tools: Main Chat communication / user-action escalation + autonomous in-task subagent orchestration
+ * - All Conductor Orchestrator tools (projects, tasks/workers, chat history, Chromium browser,
+ *   credentials, settings, Desktop Pet, Tailnet, Inbox, and Scheduled Agent Jobs),
+ *   each augmented with optional `worker_token` for Codex worker session authentication.
  */
 export function workerMCPTools(): MCPToolDefinition[] {
-  return [
+  const workerSpecific: MCPToolDefinition[] = [
     ...workerChatMCPTools(),
-    ...inboxMCPTools({ includeWorkerToken: true }),
     ...workerSubagentMCPTools(),
   ];
+  const seen = new Set(workerSpecific.map((tool) => tool.name));
+  const conductorTools = conductorMCPTools()
+    .filter((tool) => !seen.has(tool.name))
+    .map((tool) => withWorkerTokenProperty(tool));
+  return [...workerSpecific, ...conductorTools];
 }
 
 /**

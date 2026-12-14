@@ -744,10 +744,10 @@ describe("ConductorController shutdown persistence & startup auto-resume", () =>
 
       const snap = ctrl.getSnapshot();
 
-      // 1. Codex resumable task used resumeThread + continuation prompt
+      // 1. Codex resumable tasks used resumeThread in creation order (newest taskNumber first)
       expect(fakeWorker.calls.resumeThread.map((c) => c.threadId)).toEqual([
-        "codex-thr-ok",
         "codex-thr-expired",
+        "codex-thr-ok",
       ]);
       const codexResumedTask = snap.tasks.find((t) => t.id === "codex-resume")!;
       expect(codexResumedTask.status).toBe("running");

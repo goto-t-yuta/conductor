@@ -962,6 +962,12 @@ export function reconcileAppSnapshot(
     JSON.stringify(prev.desktopPet) === JSON.stringify(next.desktopPet)
     ? prev.desktopPet
     : next.desktopPet;
+  // クレデンシャル変更（追加・更新・削除・CSVインポート）を即座に反映し、未変更時は参照を保つ。
+  const credentials =
+    prev.credentials === next.credentials ||
+    JSON.stringify(prev.credentials) === JSON.stringify(next.credentials)
+      ? prev.credentials
+      : next.credentials;
   const usageRecords =
     prev.usageRecords && next.usageRecords
       ? reconcileKeyedArray(prev.usageRecords, next.usageRecords, areUsageRecordsEqual)
@@ -1029,6 +1035,7 @@ export function reconcileAppSnapshot(
     remoteAccess === prev.remoteAccess &&
     tailnet === prev.tailnet &&
     desktopPet === prev.desktopPet &&
+    credentials === prev.credentials &&
     usageRecords === prev.usageRecords &&
     usageBudgets === prev.usageBudgets &&
     prev.quotaDisplayMode === next.quotaDisplayMode &&
@@ -1056,6 +1063,7 @@ export function reconcileAppSnapshot(
     remoteAccess,
     tailnet,
     desktopPet,
+    credentials,
     usageRecords,
     usageBudgets,
     providerQuotas,

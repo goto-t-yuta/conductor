@@ -7,8 +7,11 @@ import type {
   AppUpdateState,
   BrowserBounds,
   ChatAttachment,
+  ChromeCsvCommitInput,
+  ChromeCsvPreviewInput,
   ConductorAPI,
   ConvertInboxItemToTaskOptions,
+  CredentialUpsertInput,
   DesktopPetControlInput,
   DesktopPetCustomizeInput,
   DesktopPetRoomTheme,
@@ -126,6 +129,18 @@ const api: ConductorAPI = {
   refreshProviderQuotas: () => ipcRenderer.invoke("conductor:refreshProviderQuotas"),
   setSubagentGuardrails: (config: Partial<SubagentGuardrailConfig>) =>
     ipcRenderer.invoke("conductor:setSubagentGuardrails", config),
+  getCredentials: () => ipcRenderer.invoke("conductor:getCredentials"),
+  upsertCredential: (input: CredentialUpsertInput) =>
+    ipcRenderer.invoke("conductor:upsertCredential", input),
+  deleteCredential: (credentialId: string) =>
+    ipcRenderer.invoke("conductor:deleteCredential", credentialId),
+  pickAndPreviewChromeCsv: () => ipcRenderer.invoke("conductor:pickAndPreviewChromeCsv"),
+  previewChromeCsv: (input: ChromeCsvPreviewInput) =>
+    ipcRenderer.invoke("conductor:previewChromeCsv", input),
+  commitChromeCsvImport: (input: ChromeCsvCommitInput) =>
+    ipcRenderer.invoke("conductor:commitChromeCsvImport", input),
+  cancelChromeCsvImport: (sessionId: string) =>
+    ipcRenderer.invoke("conductor:cancelChromeCsvImport", sessionId),
 
   voiceSpeak: (request: VoiceSpeakRequest) => ipcRenderer.invoke("voice:speak", request),
   voiceStop: () => ipcRenderer.invoke("voice:stop"),

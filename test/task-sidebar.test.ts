@@ -19,6 +19,7 @@ import {
   buildProjectFilterEntries,
   clampQuestionsSectionHeight,
   compareTaskProjectGroups,
+  compareTasksByCreationOrder,
   countTasksByProjectGroup,
   filterCompletedTasks,
   filterProjectFilterEntries,
@@ -41,6 +42,7 @@ import {
   saveCollapsedProjectGroups,
   saveQuestionsSectionHeight,
   saveTaskGroupByProject,
+  sortTasksByCreationOrder,
   toggleCollapsedProjectGroup,
   type QuestionsHeightStorageLike,
   type SidebarStorageLike,
@@ -68,24 +70,103 @@ function makeTask(
 }
 
 describe("task-sidebar helpers", () => {
-  it("partitions non-done tasks (including failed) into activeTasks and done tasks into completedTasks", () => {
+  it("partitions non-done tasks (including failed) into activeTasks and done tasks into completedTasks in creation order", () => {
     const tasks: AgentTask[] = [
-      makeTask({ id: "t1", taskNumber: 1, title: "Running task", status: "running", projectId: "p1" }),
-      makeTask({ id: "t2", taskNumber: 2, title: "Queued task", status: "queued", projectId: "p1" }),
-      makeTask({ id: "t3", taskNumber: 3, title: "Review task", status: "needs_review", projectId: "p2" }),
-      makeTask({ id: "t4", taskNumber: 4, title: "Failed task", status: "failed", projectId: "p1" }),
-      makeTask({ id: "t5", taskNumber: 5, title: "Done task A", status: "done", projectId: "p1" }),
-      makeTask({ id: "t6", taskNumber: 6, title: "Done task B", status: "done", projectId: "p2" }),
+      makeTask({
+        id: "t1",
+        taskNumber: 1,
+        title: "Running task",
+        status: "running",
+        projectId: "p1",
+        createdAt: "2026-11-26T01:00:00.000Z",
+        updatedAt: "2026-11-26T10:00:00.000Z",
+      }),
+      makeTask({
+        id: "t2",
+        taskNumber: 2,
+        title: "Queued task",
+        status: "queued",
+        projectId: "p1",
+        createdAt: "2026-11-26T02:00:00.000Z",
+        updatedAt: "2026-11-26T02:00:00.000Z",
+      }),
+      makeTask({
+        id: "t3",
+        taskNumber: 3,
+        title: "Review task",
+        status: "needs_review",
+        projectId: "p2",
+        createdAt: "2026-11-26T03:00:00.000Z",
+        updatedAt: "2026-11-26T03:00:00.000Z",
+      }),
+      makeTask({
+        id: "t4",
+        taskNumber: 4,
+        title: "Failed task",
+        status: "failed",
+        projectId: "p1",
+        createdAt: "2026-11-26T04:00:00.000Z",
+        updatedAt: "2026-11-26T04:00:00.000Z",
+      }),
+      makeTask({
+        id: "t5",
+        taskNumber: 5,
+        title: "Done task A",
+        status: "done",
+        projectId: "p1",
+        createdAt: "2026-11-26T05:00:00.000Z",
+        updatedAt: "2026-11-26T12:00:00.000Z",
+      }),
+      makeTask({
+        id: "t6",
+        taskNumber: 6,
+        title: "Done task B",
+        status: "done",
+        projectId: "p2",
+        createdAt: "2026-11-26T06:00:00.000Z",
+        updatedAt: "2026-11-26T06:00:00.000Z",
+      }),
     ];
 
+    // Newest created tasks always appear first regardless of input order, status, or updatedAt
     const all = partitionSidebarTasks(tasks, null);
-    expect(all.activeTasks.map((t) => t.id)).toEqual(["t1", "t2", "t3", "t4"]);
-    expect(all.completedTasks.map((t) => t.id)).toEqual(["t5", "t6"]);
+    expect(all.activeTasks.map((t) => t.id)).toEqual(["t4", "t3", "t2", "t1"]);
+    expect(all.completedTasks.map((t) => t.id)).toEqual(["t6", "t5"]);
 
     const projectOne = partitionSidebarTasks(tasks, "p1");
-    expect(projectOne.filteredTasks.map((t) => t.id)).toEqual(["t1", "t2", "t4", "t5"]);
-    expect(projectOne.activeTasks.map((t) => t.id)).toEqual(["t1", "t2", "t4"]);
+    expect(projectOne.filteredTasks.map((t) => t.id)).toEqual(["t5", "t4", "t2", "t1"]);
+    expect(projectOne.activeTasks.map((t) => t.id)).toEqual(["t4", "t2", "t1"]);
     expect(projectOne.completedTasks.map((t) => t.id)).toEqual(["t5"]);
+
+    // Marking an older active task done with a newer updatedAt places it by creation order in completedTasks
+    // without disturbing the relative order of existing active or completed tasks
+    const afterDone = partitionSidebarTasks(
+      tasks.map((t) =>
+        t.id === "t2" ? { ...t, status: "done", updatedAt: "2026-11-26T23:59:59.000Z" } : t,
+      ),
+      null,
+    );
+    expect(afterDone.activeTasks.map((t) => t.id)).toEqual(["t4", "t3", "t1"]);
+    expect(afterDone.completedTasks.map((t) => t.id)).toEqual(["t6", "t5", "t2"]);
+
+    // Reopening a done task restores its original creation-order position
+    const afterReopen = partitionSidebarTasks(
+      afterDone.filteredTasks.map((t) =>
+        t.id === "t2" ? { ...t, status: "needs_review", updatedAt: "2026-11-27T00:00:00.000Z" } : t,
+      ),
+      null,
+    );
+    expect(afterReopen.activeTasks.map((t) => t.id)).toEqual(["t4", "t3", "t2", "t1"]);
+    expect(afterReopen.completedTasks.map((t) => t.id)).toEqual(["t6", "t5"]);
+
+    // Helper comparator & sorter match creation order (createdAt desc, then taskNumber desc)
+    const sameTimeTasks = [
+      makeTask({ id: "a", taskNumber: 10, title: "A", status: "running", updatedAt: "2026-11-26T20:00:00.000Z" }),
+      makeTask({ id: "b", taskNumber: 12, title: "B", status: "done", updatedAt: "2026-11-26T00:00:00.000Z" }),
+      makeTask({ id: "c", taskNumber: 11, title: "C", status: "needs_input", updatedAt: "2026-11-26T15:00:00.000Z" }),
+    ];
+    expect(sortTasksByCreationOrder(sameTimeTasks).map((t) => t.id)).toEqual(["b", "c", "a"]);
+    expect(compareTasksByCreationOrder(sameTimeTasks[1]!, sameTimeTasks[0]!)).toBeLessThan(0);
   });
 
   it("omits quick Done transition for running tasks while returning Done for other non-done statuses and Reopen for done", () => {
@@ -308,7 +389,7 @@ describe("task-sidebar helpers", () => {
     expect(loadQuestionsSectionHeight(throwingStorage)).toBeNull();
   });
 
-  it("groups tasks by projectName (case-insensitive), counts statuses, and sorts by priority tier then latest createdAt", () => {
+  it("groups tasks by projectName (case-insensitive), counts statuses, and sorts strictly by latest createdAt", () => {
     const projects: Project[] = [
       {
         id: "p-alpha",
@@ -345,7 +426,7 @@ describe("task-sidebar helpers", () => {
     ];
 
     const tasks: AgentTask[] = [
-      // Delta: queued only, very recently created
+      // Delta: queued only, newest createdAt -> must appear first regardless of status
       makeTask({
         id: "t-delta",
         taskNumber: 1,
@@ -367,7 +448,7 @@ describe("task-sidebar helpers", () => {
         createdAt: "2026-11-26T09:00:00.000Z",
         updatedAt: "2026-11-26T11:30:00.000Z",
       }),
-      // Alpha second task with different casing/spacing -> merges into same group
+      // Alpha second task with different casing/spacing -> merges into same group, newer createdAt comes first inside group
       makeTask({
         id: "t-alpha-2",
         taskNumber: 3,
@@ -389,7 +470,7 @@ describe("task-sidebar helpers", () => {
         createdAt: "2026-11-26T10:00:00.000Z",
         updatedAt: "2026-11-26T10:00:00.000Z",
       }),
-      // Gamma: needs_review only
+      // Gamma: needs_review only, created at 11:00
       makeTask({
         id: "t-gamma-1",
         taskNumber: 5,
@@ -400,7 +481,7 @@ describe("task-sidebar helpers", () => {
         createdAt: "2026-11-26T11:00:00.000Z",
         updatedAt: "2026-11-26T11:00:00.000Z",
       }),
-      // Unassigned: blank projectName and no projectId
+      // Unassigned: blank projectName and no projectId, oldest createdAt
       makeTask({
         id: "t-unassigned",
         taskNumber: 6,
@@ -415,20 +496,21 @@ describe("task-sidebar helpers", () => {
 
     const groups = groupTasksByProject(tasks, projects, "ja");
     expect(groups.map((g) => g.groupKey)).toEqual([
+      "delta",
+      "gamma",
       "beta",
       "alpha",
-      "gamma",
-      "delta",
       UNASSIGNED_PROJECT_GROUP_KEY,
     ]);
 
     const alphaGroup = groups.find((g) => g.groupKey === "alpha")!;
     expect(alphaGroup.projectName).toBe("Alpha");
     expect(alphaGroup.colorHex).toBe("#3B82F6");
-    expect(alphaGroup.tasks.map((t) => t.id)).toEqual(["t-alpha-1", "t-alpha-2"]);
+    expect(alphaGroup.tasks.map((t) => t.id)).toEqual(["t-alpha-2", "t-alpha-1"]);
     expect(alphaGroup.runningCount).toBe(1);
     expect(alphaGroup.needsReviewCount).toBe(1);
     expect(alphaGroup.latestCreatedAtMs).toBe(Date.parse("2026-11-26T09:30:00.000Z"));
+    expect(alphaGroup.latestTaskNumber).toBe(3);
     expect(alphaGroup.latestUpdatedAtMs).toBe(Date.parse("2026-11-26T11:30:00.000Z"));
 
     const unassignedJa = groups.find((g) => g.groupKey === UNASSIGNED_PROJECT_GROUP_KEY)!;
@@ -446,9 +528,8 @@ describe("task-sidebar helpers", () => {
     expect(normalizeProjectGroupKey("")).toBe(UNASSIGNED_PROJECT_GROUP_KEY);
   });
 
-  it("sorts project groups by status tier, then latest createdAt descending, and keeps order stable when updatedAt changes", () => {
+  it("keeps project group order strictly by creation order across status changes, updatedAt updates, and Done/Reopen actions, only changing when a new task is added", () => {
     const initialTasks: AgentTask[] = [
-      // Tier 4: needs_input (oldest createdAt, must still stay first)
       makeTask({
         id: "t-input",
         taskNumber: 1,
@@ -459,7 +540,6 @@ describe("task-sidebar helpers", () => {
         createdAt: "2026-11-26T08:00:00.000Z",
         updatedAt: "2026-11-26T08:00:00.000Z",
       }),
-      // Tier 3: running (older createdAt)
       makeTask({
         id: "t-run-old",
         taskNumber: 2,
@@ -470,7 +550,6 @@ describe("task-sidebar helpers", () => {
         createdAt: "2026-11-26T09:00:00.000Z",
         updatedAt: "2026-11-26T09:05:00.000Z",
       }),
-      // Tier 3: running (newer createdAt)
       makeTask({
         id: "t-run-new",
         taskNumber: 3,
@@ -481,21 +560,29 @@ describe("task-sidebar helpers", () => {
         createdAt: "2026-11-26T10:00:00.000Z",
         updatedAt: "2026-11-26T10:00:00.000Z",
       }),
-      // Tier 2: needs_review (even newer createdAt, but lower tier than running)
       makeTask({
-        id: "t-review",
+        id: "t-review-old",
         taskNumber: 4,
-        title: "Review task",
+        title: "Review older task",
+        status: "needs_review",
+        projectId: "p-review",
+        projectName: "ReviewProj",
+        createdAt: "2026-11-26T08:30:00.000Z",
+        updatedAt: "2026-11-26T08:30:00.000Z",
+      }),
+      makeTask({
+        id: "t-review-latest",
+        taskNumber: 5,
+        title: "Review latest task",
         status: "needs_review",
         projectId: "p-review",
         projectName: "ReviewProj",
         createdAt: "2026-11-26T11:00:00.000Z",
         updatedAt: "2026-11-26T11:00:00.000Z",
       }),
-      // Tier 1: queued / failed
       makeTask({
         id: "t-queued",
-        taskNumber: 5,
+        taskNumber: 6,
         title: "Queued task",
         status: "queued",
         projectId: "p-queued",
@@ -503,30 +590,19 @@ describe("task-sidebar helpers", () => {
         createdAt: "2026-11-26T12:00:00.000Z",
         updatedAt: "2026-11-26T12:00:00.000Z",
       }),
-      // Tier 0: done (newest createdAt, still lowest tier)
-      makeTask({
-        id: "t-done",
-        taskNumber: 6,
-        title: "Done task",
-        status: "done",
-        projectId: "p-done",
-        projectName: "DoneProj",
-        createdAt: "2026-11-26T13:00:00.000Z",
-        updatedAt: "2026-11-26T13:00:00.000Z",
-      }),
     ];
 
-    const beforeUpdate = groupTasksByProject(initialTasks, [], "ja");
-    expect(beforeUpdate.map((g) => g.groupKey)).toEqual([
-      "inputproj",
+    const activeBefore = partitionSidebarTasks(initialTasks, null).activeTasks;
+    const beforeGroups = groupTasksByProject(activeBefore, [], "ja", initialTasks);
+    expect(beforeGroups.map((g) => g.groupKey)).toEqual([
+      "queuedproj",
+      "reviewproj",
       "runnew",
       "runold",
-      "reviewproj",
-      "queuedproj",
-      "doneproj",
+      "inputproj",
     ]);
 
-    // Simulate frequent progress/step updates advancing updatedAt on the older running task
+    // 1. Progress / updatedAt updates never change project order
     const afterProgressUpdate = initialTasks.map((task) =>
       task.id === "t-run-old"
         ? {
@@ -536,19 +612,64 @@ describe("task-sidebar helpers", () => {
           }
         : task,
     );
-    const reorderedAfterUpdate = groupTasksByProject(afterProgressUpdate, [], "ja");
-    expect(reorderedAfterUpdate.map((g) => g.groupKey)).toEqual([
-      "inputproj",
+    expect(
+      groupTasksByProject(
+        partitionSidebarTasks(afterProgressUpdate, null).activeTasks,
+        [],
+        "ja",
+        afterProgressUpdate,
+      ).map((g) => g.groupKey),
+    ).toEqual(["queuedproj", "reviewproj", "runnew", "runold", "inputproj"]);
+
+    // 2. Status transitions (running -> needs_review, needs_input -> running, queued -> needs_input) never reorder groups
+    const afterStatusChanges = afterProgressUpdate.map((task) => {
+      if (task.id === "t-run-new") {
+        return { ...task, status: "needs_review" as const, updatedAt: "2026-11-26T15:05:00.000Z" };
+      }
+      if (task.id === "t-input") {
+        return { ...task, status: "running" as const, updatedAt: "2026-11-26T15:06:00.000Z" };
+      }
+      if (task.id === "t-run-old") {
+        return { ...task, status: "needs_input" as const, updatedAt: "2026-11-26T15:07:00.000Z" };
+      }
+      return task;
+    });
+    expect(
+      groupTasksByProject(
+        partitionSidebarTasks(afterStatusChanges, null).activeTasks,
+        [],
+        "ja",
+        afterStatusChanges,
+      ).map((g) => g.groupKey),
+    ).toEqual(["queuedproj", "reviewproj", "runnew", "runold", "inputproj"]);
+
+    // 3. Marking ReviewProj's newest task (t-review-latest) as done leaves ReviewProj's remaining
+    //    older task (t-review-old, 08:30) in the exact same group slot instead of dropping below RunNew/RunOld!
+    const afterDone = afterStatusChanges.map((task) =>
+      task.id === "t-review-latest"
+        ? { ...task, status: "done" as const, updatedAt: "2026-11-26T16:00:00.000Z" }
+        : task,
+    );
+    const partitionedAfterDone = partitionSidebarTasks(afterDone, null);
+    const activeAfterDoneGroups = groupTasksByProject(
+      partitionedAfterDone.activeTasks,
+      [],
+      "ja",
+      afterDone,
+    );
+    expect(activeAfterDoneGroups.map((g) => g.groupKey)).toEqual([
+      "queuedproj",
+      "reviewproj",
       "runnew",
       "runold",
-      "reviewproj",
-      "queuedproj",
-      "doneproj",
+      "inputproj",
+    ]);
+    expect(activeAfterDoneGroups.find((g) => g.groupKey === "reviewproj")?.tasks.map((t) => t.id)).toEqual([
+      "t-review-old",
     ]);
 
-    // Adding a newly created task to RunOld moves it above RunNew within the running tier
+    // 4. Adding a brand-new task to RunOld moves RunOld to the top (the ONLY time order changes)
     const afterNewTaskCreated: AgentTask[] = [
-      ...afterProgressUpdate,
       makeTask({
         id: "t-run-old-2",
         taskNumber: 7,
@@ -559,19 +680,25 @@ describe("task-sidebar helpers", () => {
         createdAt: "2026-11-26T14:00:00.000Z",
         updatedAt: "2026-11-26T14:00:00.000Z",
       }),
+      ...afterDone,
     ];
-    const reorderedAfterCreate = groupTasksByProject(afterNewTaskCreated, [], "ja");
+    const reorderedAfterCreate = groupTasksByProject(
+      partitionSidebarTasks(afterNewTaskCreated, null).activeTasks,
+      [],
+      "ja",
+      afterNewTaskCreated,
+    );
     expect(reorderedAfterCreate.map((g) => g.groupKey)).toEqual([
-      "inputproj",
       "runold",
-      "runnew",
-      "reviewproj",
       "queuedproj",
-      "doneproj",
+      "reviewproj",
+      "runnew",
+      "inputproj",
     ]);
+    expect(reorderedAfterCreate[0]?.tasks.map((t) => t.id)).toEqual(["t-run-old-2", "t-run-old"]);
   });
 
-  it("preserves tie-breakers (status counts, unassigned last, projectName) when tier and latestCreatedAtMs are equal", () => {
+  it("preserves creation-order tie-breakers (latestTaskNumber desc, unassigned last, projectName) and ignores status counts and updatedAt", () => {
     const sameCreatedAt = Date.parse("2026-11-26T10:00:00.000Z");
     const makeGroup = (overrides: Partial<TaskProjectGroup> & { groupKey: string; projectName: string }): TaskProjectGroup => ({
       projectId: overrides.groupKey,
@@ -584,6 +711,7 @@ describe("task-sidebar helpers", () => {
       failedCount: 0,
       doneCount: 0,
       latestCreatedAtMs: sameCreatedAt,
+      latestTaskNumber: 10,
       latestUpdatedAtMs: sameCreatedAt,
       ...overrides,
     });
@@ -597,31 +725,37 @@ describe("task-sidebar helpers", () => {
       makeGroup({
         groupKey: "zeta",
         projectName: "Zeta",
+        needsInputCount: 3,
         latestUpdatedAtMs: Date.parse("2026-11-26T19:00:00.000Z"),
       }),
       makeGroup({
         groupKey: "alpha",
         projectName: "alpha",
+        runningCount: 0,
+        doneCount: 1,
         latestUpdatedAtMs: Date.parse("2026-11-26T11:00:00.000Z"),
       }),
       makeGroup({
-        groupKey: "more-review",
-        projectName: "MoreReview",
-        needsReviewCount: 2,
+        groupKey: "newer-task-num",
+        projectName: "NewerTaskNum",
+        runningCount: 0,
+        doneCount: 1,
+        latestTaskNumber: 12,
         latestUpdatedAtMs: Date.parse("2026-11-26T10:00:00.000Z"),
       }),
       makeGroup({
-        groupKey: "more-running",
-        projectName: "MoreRunning",
-        runningCount: 2,
+        groupKey: "middle-task-num",
+        projectName: "MiddleTaskNum",
+        needsReviewCount: 2,
+        latestTaskNumber: 11,
         latestUpdatedAtMs: Date.parse("2026-11-26T10:00:00.000Z"),
       }),
     ];
 
     const sorted = [...groups].sort(compareTaskProjectGroups);
     expect(sorted.map((g) => g.groupKey)).toEqual([
-      "more-running",
-      "more-review",
+      "newer-task-num",
+      "middle-task-num",
       "alpha",
       "zeta",
       UNASSIGNED_PROJECT_GROUP_KEY,
@@ -702,7 +836,7 @@ describe("task-sidebar helpers", () => {
     expect(() => saveCollapsedProjectGroups(new Set([k1]), throwingStorage)).not.toThrow();
   });
 
-  it("ranks project filter entries by activity tier & recency, caps visible pills for 75+ projects, pins selected project, and supports search", () => {
+  it("ranks project filter entries strictly by latest task creation order, stays stable across status/done/updatedAt changes, caps visible pills for 75+ projects, pins selected project, and supports search", () => {
     const projects: Project[] = Array.from({ length: 76 }, (_, idx) => {
       const n = idx + 1;
       const padded = String(n).padStart(2, "0");
@@ -717,19 +851,23 @@ describe("task-sidebar helpers", () => {
       };
     });
 
-    // Give 75 projects tasks (leaving proj-76 without tasks)
+    // Give 75 projects tasks (leaving proj-76 without tasks), with proj-02, proj-03, proj-01 having the newest createdAt
     const tasks: AgentTask[] = projects.slice(0, 75).map((project, idx) => {
       let status: AgentTaskStatus = "done";
-      let updatedAt = `2026-11-20T00:${String(idx % 60).padStart(2, "0")}:00.000Z`;
+      let createdAt = `2026-11-20T00:${String(idx % 60).padStart(2, "0")}:00.000Z`;
+      let updatedAt = createdAt;
       if (project.id === "proj-02") {
         status = "needs_input";
-        updatedAt = "2026-12-01T10:00:00.000Z";
+        createdAt = "2026-12-01T12:00:00.000Z";
+        updatedAt = "2026-12-01T12:00:00.000Z";
       } else if (project.id === "proj-03") {
         status = "running";
+        createdAt = "2026-12-01T11:00:00.000Z";
         updatedAt = "2026-12-01T11:00:00.000Z";
       } else if (project.id === "proj-01") {
         status = "needs_review";
-        updatedAt = "2026-12-01T12:00:00.000Z";
+        createdAt = "2026-12-01T10:00:00.000Z";
+        updatedAt = "2026-12-01T10:00:00.000Z";
       }
       return makeTask({
         id: `task-${idx + 1}`,
@@ -739,6 +877,7 @@ describe("task-sidebar helpers", () => {
         projectId: project.id,
         projectName: project.name,
         projectPath: project.path,
+        createdAt,
         updatedAt,
       });
     });
@@ -747,8 +886,47 @@ describe("task-sidebar helpers", () => {
     expect(catalog.withTasks).toHaveLength(75);
     expect(catalog.withoutTasks.map((e) => e.project.id)).toEqual(["proj-76"]);
 
-    // Priority order: needs_input (proj-02) -> running (proj-03) -> needs_review (proj-01) -> done...
+    // Order matches latest task creation order: proj-02 (12:00) -> proj-03 (11:00) -> proj-01 (10:00)
     expect(catalog.withTasks.slice(0, 3).map((e) => e.project.id)).toEqual([
+      "proj-02",
+      "proj-03",
+      "proj-01",
+    ]);
+
+    // Marking proj-02 done and advancing updatedAt on proj-01 must NOT reorder project filter pills
+    const afterStatusAndUpdate = tasks.map((task) => {
+      if (task.projectId === "proj-02") {
+        return { ...task, status: "done" as const, updatedAt: "2026-12-01T15:00:00.000Z" };
+      }
+      if (task.projectId === "proj-01") {
+        return { ...task, status: "needs_input" as const, updatedAt: "2026-12-01T16:00:00.000Z" };
+      }
+      return task;
+    });
+    const catalogAfterUpdate = buildProjectFilterEntries(projects, afterStatusAndUpdate, null);
+    expect(catalogAfterUpdate.withTasks.slice(0, 3).map((e) => e.project.id)).toEqual([
+      "proj-02",
+      "proj-03",
+      "proj-01",
+    ]);
+
+    // Adding a brand-new task to proj-10 moves proj-10 to the front
+    const afterAdd = [
+      makeTask({
+        id: "task-76",
+        taskNumber: 76,
+        title: "Brand new task for proj-10",
+        status: "queued",
+        projectId: "proj-10",
+        projectName: "repo-10",
+        projectPath: "/Users/dev/workspaces/repo-10",
+        createdAt: "2026-12-02T00:00:00.000Z",
+        updatedAt: "2026-12-02T00:00:00.000Z",
+      }),
+      ...afterStatusAndUpdate,
+    ];
+    expect(buildProjectFilterEntries(projects, afterAdd, null).withTasks.slice(0, 4).map((e) => e.project.id)).toEqual([
+      "proj-10",
       "proj-02",
       "proj-03",
       "proj-01",

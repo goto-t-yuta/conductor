@@ -216,15 +216,15 @@ export const TaskSidebar: React.FC<TaskSidebarProps> = React.memo(function TaskS
     hasCompletedQuery,
   );
   const activeProjectGroups = useMemo(
-    () => (groupByProject ? groupTasksByProject(visibleActiveTasks, projects, locale) : []),
-    [groupByProject, visibleActiveTasks, projects, locale],
+    () => (groupByProject ? groupTasksByProject(visibleActiveTasks, projects, locale, tasks) : []),
+    [groupByProject, visibleActiveTasks, projects, locale, tasks],
   );
   const completedProjectGroups = useMemo(
     () =>
       completedExpanded && groupByProject
-        ? groupTasksByProject(visibleCompletedTasks, projects, locale)
+        ? groupTasksByProject(visibleCompletedTasks, projects, locale, tasks)
         : [],
-    [completedExpanded, groupByProject, visibleCompletedTasks, projects, locale],
+    [completedExpanded, groupByProject, visibleCompletedTasks, projects, locale, tasks],
   );
   const completedTotalByGroup = useMemo(
     () =>

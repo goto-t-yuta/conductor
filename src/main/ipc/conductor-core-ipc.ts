@@ -2,6 +2,9 @@ import fs from "node:fs";
 import { dialog, shell, type BrowserWindow } from "electron";
 import type {
   AgentProvider,
+  ChromeCsvCommitInput,
+  ChromeCsvPreviewInput,
+  CredentialUpsertInput,
   IntegrationMode,
   PreferredLanguage,
   QuotaDisplayMode,
@@ -20,6 +23,11 @@ export interface ConductorCoreIpcContext {
   getController: () => ConductorController | null;
   getMainWindow: () => BrowserWindow | null;
   resolveFallbackFilePathOrUrl: (pathOrUrl: string) => string;
+  /** Optional dialog override for unit tests */
+  showOpenDialog?: (
+    window: BrowserWindow,
+    options: Electron.OpenDialogOptions,
+  ) => Promise<Electron.OpenDialogReturnValue>;
 }
 
 export function registerConductorCoreIpcHandlers(
@@ -190,5 +198,57 @@ export function registerConductorCoreIpcHandlers(
     "conductor:setSubagentGuardrails",
     (_e, config: Partial<SubagentGuardrailConfig>) =>
       getController()?.setSubagentGuardrails(config),
+  );
+  ipcMain.handle("conductor:getCredentials", () => getController()?.getCredentials());
+  ipcMain.handle("conductor:upsertCredential", (_e, input: CredentialUpsertInput) =>
+    getController()?.upsertCredential(input),
+  );
+  ipcMain.handle("conductor:deleteCredential", (_e, credentialId: string) =>
+    getController()?.deleteCredential(credentialId),
+  );
+  ipcMain.handle("conductor:pickAndPreviewChromeCsv", async () => {
+    const mainWindow = getMainWindow();
+    const activeController = getController();
+    if (!mainWindow || !activeController) {
+      return { ok: false, error: "Window or controller is not ready." };
+    }
+    const openDialog =
+      ctx.showOpenDialog ??
+      ((win: BrowserWindow, opts: Electron.OpenDialogOptions) =>
+        dialog.showOpenDialog(win, opts));
+    const res = await openDialog(mainWindow, {
+      title: "Chrome パスワード CSV を選択",
+      properties: ["openFile"],
+      filters: [{ name: "CSV", extensions: ["csv"] }],
+      buttonLabel: "読み込む",
+    });
+    if (res.canceled || res.filePaths.length === 0) {
+      return { ok: true, canceled: true };
+    }
+    return activeController.previewChromeCsvImport({ filePath: res.filePaths[0] });
+  });
+  ipcMain.handle("conductor:previewChromeCsv", (_e, input: ChromeCsvPreviewInput) =>
+    getController()?.previewChromeCsvImport(input ?? {}) ?? {
+      ok: false,
+      error: "Controller is not ready.",
+    },
+  );
+  ipcMain.handle("conductor:commitChromeCsvImport", (_e, input: ChromeCsvCommitInput) =>
+    getController()?.commitChromeCsvImport(input) ?? {
+      ok: false,
+      error: "Controller is not ready.",
+      selectedSiteCount: 0,
+      createdCount: 0,
+      updatedCount: 0,
+      skippedCount: 0,
+      failedCount: 0,
+      importedKeys: [],
+      updatedKeys: [],
+      skippedKeys: [],
+      errors: [],
+    },
+  );
+  ipcMain.handle("conductor:cancelChromeCsvImport", (_e, sessionId: string) =>
+    getController()?.cancelChromeCsvImport(sessionId) ?? { ok: true },
   );
 }
