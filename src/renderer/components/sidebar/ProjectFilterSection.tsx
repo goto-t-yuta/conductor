@@ -76,8 +76,8 @@ export const ProjectFilterSection: React.FC<ProjectFilterSectionProps> = React.m
     const projectFilterSearchInputRef = useRef<HTMLInputElement | null>(null);
     const projectFilterTriggerRef = useRef<HTMLButtonElement | null>(null);
 
-    // Rank projects with tasks by active status & recent activity, then cap visible quick pills
-    // so 70+ projects never wrap into many vertical rows.
+    // Rank projects with tasks strictly by latest task creation order, then cap visible quick
+    // pills so 70+ projects never wrap into many vertical rows and status updates never reshuffle pills.
     const projectFilterCatalog = useMemo(
       () => buildProjectFilterEntries(projects, tasks, selectedProjectId),
       [projects, tasks, selectedProjectId],

@@ -1,5 +1,12 @@
 import type { AgentTask, AgentTaskStatus, Project } from "../../shared/types.js";
 import { t, type UiLocale } from "../../shared/i18n.js";
+import {
+  compareTasksByCreationOrder,
+  parseTaskCreatedAtMs,
+  sortTasksByCreationOrder,
+} from "../../shared/task-order.js";
+
+export { compareTasksByCreationOrder, sortTasksByCreationOrder };
 
 export const REOPEN_TARGET_STATUS: AgentTaskStatus = "needs_review";
 
@@ -40,17 +47,19 @@ export interface PartitionedSidebarTasks {
 }
 
 /**
- * Filters tasks by selected project (when set) and splits them into:
- * - activeTasks: all non-done tasks (running, queued, needs_review, failed)
+ * Filters tasks by selected project (when set), enforces creation-order sorting
+ * (newest created first, independent of status/updatedAt), and splits them into:
+ * - activeTasks: all non-done tasks (running, queued, needs_input, needs_review, failed)
  * - completedTasks: only completed ("done") tasks
  */
 export function partitionSidebarTasks(
   tasks: readonly AgentTask[],
   selectedProjectId: string | null,
 ): PartitionedSidebarTasks {
-  const filteredTasks = selectedProjectId
+  const scopedTasks = selectedProjectId
     ? tasks.filter((t) => t.projectId === selectedProjectId)
-    : [...tasks];
+    : tasks;
+  const filteredTasks = sortTasksByCreationOrder(scopedTasks);
 
   const activeTasks: AgentTask[] = [];
   const completedTasks: AgentTask[] = [];
@@ -159,6 +168,8 @@ export interface ProjectFilterEntry {
   needsReviewCount: number;
   doneCount: number;
   totalCount: number;
+  latestTaskCreatedAtMs: number;
+  latestTaskNumber: number;
   latestTaskUpdatedAtMs: number;
   lastActiveAtMs: number;
 }
@@ -189,6 +200,7 @@ export interface TaskProjectGroup {
   failedCount: number;
   doneCount: number;
   latestCreatedAtMs: number;
+  latestTaskNumber?: number;
   latestUpdatedAtMs: number;
 }
 
@@ -258,39 +270,23 @@ function parseIsoTimestampMs(raw: string | null | undefined): number {
   return Number.isFinite(ms) ? ms : 0;
 }
 
-function parseTaskCreatedAtMs(task: AgentTask): number {
-  return parseIsoTimestampMs(task.createdAt);
-}
-
 function parseTaskTimestampMs(task: AgentTask): number {
   const updatedMs = Date.parse(task.updatedAt);
   if (Number.isFinite(updatedMs)) return updatedMs;
   return parseTaskCreatedAtMs(task);
 }
 
-function getProjectGroupPriorityTier(group: TaskProjectGroup): number {
-  if (group.needsInputCount > 0) return 4;
-  if (group.runningCount > 0) return 3;
-  if (group.needsReviewCount > 0) return 2;
-  if (group.queuedCount > 0 || group.failedCount > 0) return 1;
-  return 0;
-}
-
+/**
+ * Orders project groups strictly by latest task creation order (latestCreatedAtMs desc,
+ * then latestTaskNumber desc) so status transitions, Done/Reopen actions, and updatedAt
+ * refreshes never reorder project groups. Only adding a new task changes group order.
+ */
 export function compareTaskProjectGroups(a: TaskProjectGroup, b: TaskProjectGroup): number {
-  const tierDiff = getProjectGroupPriorityTier(b) - getProjectGroupPriorityTier(a);
-  if (tierDiff !== 0) return tierDiff;
-
   const createdDiff = b.latestCreatedAtMs - a.latestCreatedAtMs;
   if (createdDiff !== 0) return createdDiff;
 
-  const needsInputDiff = b.needsInputCount - a.needsInputCount;
-  if (needsInputDiff !== 0) return needsInputDiff;
-
-  const runningDiff = b.runningCount - a.runningCount;
-  if (runningDiff !== 0) return runningDiff;
-
-  const reviewDiff = b.needsReviewCount - a.needsReviewCount;
-  if (reviewDiff !== 0) return reviewDiff;
+  const taskNumberDiff = (b.latestTaskNumber ?? 0) - (a.latestTaskNumber ?? 0);
+  if (taskNumberDiff !== 0) return taskNumberDiff;
 
   if (a.groupKey === UNASSIGNED_PROJECT_GROUP_KEY && b.groupKey !== UNASSIGNED_PROJECT_GROUP_KEY) {
     return 1;
@@ -303,30 +299,72 @@ export function compareTaskProjectGroups(a: TaskProjectGroup, b: TaskProjectGrou
 }
 
 /**
- * Groups tasks by projectName (case-insensitive) and sorts groups by status priority tier
- * (needs_input > running > needs_review > queued/failed > done) and then by latest task
- * createdAt descending so in-progress updatedAt updates do not reorder project groups.
+ * Groups tasks by projectName (case-insensitive) and sorts both groups and tasks
+ * strictly by creation order (createdAt desc, then taskNumber desc).
+ *
+ * When `referenceTasks` is provided (e.g. all tasks across active + completed sections),
+ * each project group's `latestCreatedAtMs` and `latestTaskNumber` reflect the newest task
+ * created in that project overall so marking a task `done` or reopening it never reshuffles
+ * the remaining project groups.
  */
 export function groupTasksByProject(
   tasks: readonly AgentTask[],
   projects: readonly Project[] = [],
   locale: UiLocale = "ja",
+  referenceTasks?: readonly AgentTask[],
 ): TaskProjectGroup[] {
   if (tasks.length === 0) return [];
   const projectIndex = buildProjectLookupIndex(projects);
+  const referenceOrderByGroupKey = new Map<
+    string,
+    { latestCreatedAtMs: number; latestTaskNumber: number }
+  >();
+
+  if (referenceTasks && referenceTasks.length > 0) {
+    for (const task of referenceTasks) {
+      const matchedProject = findMatchingProjectForTask(projectIndex, task);
+      const rawName = task.projectName.trim() || matchedProject?.name.trim() || "";
+      const groupKey = normalizeProjectGroupKey(rawName);
+      const taskCreatedMs = parseTaskCreatedAtMs(task);
+      const taskNumber = task.taskNumber ?? 0;
+      const existing = referenceOrderByGroupKey.get(groupKey);
+      if (!existing) {
+        referenceOrderByGroupKey.set(groupKey, {
+          latestCreatedAtMs: taskCreatedMs,
+          latestTaskNumber: taskNumber,
+        });
+      } else if (
+        taskCreatedMs > existing.latestCreatedAtMs ||
+        (taskCreatedMs === existing.latestCreatedAtMs && taskNumber > existing.latestTaskNumber)
+      ) {
+        existing.latestCreatedAtMs = taskCreatedMs;
+        existing.latestTaskNumber = taskNumber;
+      }
+    }
+  }
+
+  const orderedTasks = sortTasksByCreationOrder(tasks);
   const groups = new Map<string, TaskProjectGroup>();
 
-  for (const task of tasks) {
+  for (const task of orderedTasks) {
     const matchedProject = findMatchingProjectForTask(projectIndex, task);
-    const rawName = task.projectName.trim() || matchedProject?.name.trim() || "";
+    const canonicalProjectName = matchedProject?.name.trim() || "";
+    const rawName = task.projectName.trim() || canonicalProjectName;
     const groupKey = normalizeProjectGroupKey(rawName);
-    const displayName = rawName || t(locale, "sidebar.unassignedProject");
+    const displayName = canonicalProjectName || rawName || t(locale, "sidebar.unassignedProject");
     const colorHex = matchedProject?.colorHex ?? "#6366F1";
     const taskCreatedMs = parseTaskCreatedAtMs(task);
+    const taskNumber = task.taskNumber ?? 0;
     const taskUpdatedMs = parseTaskTimestampMs(task);
 
     let group = groups.get(groupKey);
     if (!group) {
+      const refOrder = referenceOrderByGroupKey.get(groupKey);
+      const useRef =
+        refOrder !== undefined &&
+        (refOrder.latestCreatedAtMs > taskCreatedMs ||
+          (refOrder.latestCreatedAtMs === taskCreatedMs &&
+            refOrder.latestTaskNumber > taskNumber));
       group = {
         groupKey,
         projectName: displayName,
@@ -340,11 +378,15 @@ export function groupTasksByProject(
         queuedCount: 0,
         failedCount: 0,
         doneCount: 0,
-        latestCreatedAtMs: taskCreatedMs,
+        latestCreatedAtMs: useRef ? refOrder.latestCreatedAtMs : taskCreatedMs,
+        latestTaskNumber: useRef ? refOrder.latestTaskNumber : taskNumber,
         latestUpdatedAtMs: taskUpdatedMs,
       };
       groups.set(groupKey, group);
     } else {
+      if (canonicalProjectName && group.projectName !== canonicalProjectName) {
+        group.projectName = canonicalProjectName;
+      }
       if (!group.projectId && (matchedProject?.id ?? task.projectId)) {
         group.projectId = matchedProject?.id ?? task.projectId ?? null;
       }
@@ -354,8 +396,13 @@ export function groupTasksByProject(
       if (group.colorHex === "#6366F1" && matchedProject?.colorHex) {
         group.colorHex = matchedProject.colorHex;
       }
-      if (taskCreatedMs > group.latestCreatedAtMs) {
+      if (
+        taskCreatedMs > group.latestCreatedAtMs ||
+        (taskCreatedMs === group.latestCreatedAtMs &&
+          taskNumber > (group.latestTaskNumber ?? 0))
+      ) {
         group.latestCreatedAtMs = taskCreatedMs;
+        group.latestTaskNumber = taskNumber;
       }
       if (taskUpdatedMs > group.latestUpdatedAtMs) {
         group.latestUpdatedAtMs = taskUpdatedMs;
@@ -407,24 +454,17 @@ export function countTasksByProjectGroup(
   return counts;
 }
 
-function getProjectFilterPriorityTier(entry: ProjectFilterEntry): number {
-  if (entry.needsInputCount > 0) return 5;
-  if (entry.runningCount > 0) return 4;
-  if (entry.needsReviewCount > 0) return 3;
-  if (entry.activeCount > 0) return 2;
-  if (entry.doneCount > 0) return 1;
-  return 0;
-}
-
+/**
+ * Orders project filter entries strictly by latest task creation order
+ * (latestTaskCreatedAtMs desc, then latestTaskNumber desc) so status changes,
+ * Done/Reopen actions, and updatedAt refreshes never reorder sidebar filter pills.
+ */
 export function compareProjectFilterEntries(a: ProjectFilterEntry, b: ProjectFilterEntry): number {
-  const tierDiff = getProjectFilterPriorityTier(b) - getProjectFilterPriorityTier(a);
-  if (tierDiff !== 0) return tierDiff;
+  const createdDiff = b.latestTaskCreatedAtMs - a.latestTaskCreatedAtMs;
+  if (createdDiff !== 0) return createdDiff;
 
-  const updatedDiff = b.latestTaskUpdatedAtMs - a.latestTaskUpdatedAtMs;
-  if (updatedDiff !== 0) return updatedDiff;
-
-  const activeDiff = b.activeCount - a.activeCount;
-  if (activeDiff !== 0) return activeDiff;
+  const taskNumberDiff = b.latestTaskNumber - a.latestTaskNumber;
+  if (taskNumberDiff !== 0) return taskNumberDiff;
 
   const totalDiff = b.totalCount - a.totalCount;
   if (totalDiff !== 0) return totalDiff;
@@ -436,9 +476,9 @@ export function compareProjectFilterEntries(a: ProjectFilterEntry, b: ProjectFil
 }
 
 /**
- * Aggregates task counts and recency per project and splits projects into:
+ * Aggregates task counts and creation recency per project and splits projects into:
  * - withTasks: projects that currently have >=1 task (or match selectedProjectId),
- *   ranked by active status tier and latest task activity
+ *   ranked strictly by latest task creation order (matching sidebar project groups)
  * - withoutTasks: remaining projects ranked by recent activity then name
  */
 export function buildProjectFilterEntries(
@@ -455,6 +495,8 @@ export function buildProjectFilterEntries(
       needsReviewCount: number;
       doneCount: number;
       totalCount: number;
+      latestTaskCreatedAtMs: number;
+      latestTaskNumber: number;
       latestTaskUpdatedAtMs: number;
     }
   >();
@@ -470,6 +512,8 @@ export function buildProjectFilterEntries(
         needsReviewCount: 0,
         doneCount: 0,
         totalCount: 0,
+        latestTaskCreatedAtMs: 0,
+        latestTaskNumber: 0,
         latestTaskUpdatedAtMs: 0,
       };
       statsByProjectId.set(task.projectId, stat);
@@ -483,6 +527,16 @@ export function buildProjectFilterEntries(
       if (task.status === "needs_input") stat.needsInputCount += 1;
       else if (task.status === "running") stat.runningCount += 1;
       else if (task.status === "needs_review") stat.needsReviewCount += 1;
+    }
+
+    const createdMs = parseTaskCreatedAtMs(task);
+    const taskNumber = task.taskNumber ?? 0;
+    if (
+      createdMs > stat.latestTaskCreatedAtMs ||
+      (createdMs === stat.latestTaskCreatedAtMs && taskNumber > stat.latestTaskNumber)
+    ) {
+      stat.latestTaskCreatedAtMs = createdMs;
+      stat.latestTaskNumber = taskNumber;
     }
 
     const updatedMs = parseTaskTimestampMs(task);
@@ -504,6 +558,8 @@ export function buildProjectFilterEntries(
       needsReviewCount: stat?.needsReviewCount ?? 0,
       doneCount: stat?.doneCount ?? 0,
       totalCount: stat?.totalCount ?? 0,
+      latestTaskCreatedAtMs: stat?.latestTaskCreatedAtMs ?? 0,
+      latestTaskNumber: stat?.latestTaskNumber ?? 0,
       latestTaskUpdatedAtMs: stat?.latestTaskUpdatedAtMs ?? 0,
       lastActiveAtMs:
         parseIsoTimestampMs(project.lastActiveAt) || parseIsoTimestampMs(project.addedAt),

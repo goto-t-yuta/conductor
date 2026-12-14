@@ -529,14 +529,17 @@ describe("T322 performance & memory optimizations", () => {
     const browseHtml = renderToStaticMarkup(<TaskSidebar {...baseProps} />);
     expect(browseHtml).toContain('data-testid="completed-load-more-btn"');
     expect(browseHtml).toContain("残り 15 件");
-    expect(browseHtml).toContain("Completed target item 30");
-    expect(browseHtml).not.toContain("Completed target item 45");
+    // Newest 30 tasks by creation order (T45..T16) are shown first; oldest 15 (T15..T1) are paginated
+    expect(browseHtml).toContain("Completed target item 45");
+    expect(browseHtml).toContain("Completed target item 16");
+    expect(browseHtml).not.toContain("Completed target item 15");
+    expect(browseHtml).not.toContain("Completed target item 1<");
 
     const searchHtml = renderToStaticMarkup(
       <TaskSidebar {...baseProps} defaultCompletedSearch="Completed target item" />,
     );
     expect(searchHtml).not.toContain('data-testid="completed-load-more-btn"');
-    expect(searchHtml).toContain("Completed target item 45");
+    expect(searchHtml).toContain("Completed target item 1<");
   });
 
   it("P1-4: releases subagent beforeSnapshot immediately in finalizeSubagent", async () => {

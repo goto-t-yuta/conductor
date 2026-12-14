@@ -204,6 +204,7 @@ function areTaskProjectGroupsEqual(a: TaskProjectGroup, b: TaskProjectGroup): bo
     a.failedCount !== b.failedCount ||
     a.doneCount !== b.doneCount ||
     a.latestCreatedAtMs !== b.latestCreatedAtMs ||
+    (a.latestTaskNumber ?? 0) !== (b.latestTaskNumber ?? 0) ||
     a.latestUpdatedAtMs !== b.latestUpdatedAtMs ||
     a.tasks.length !== b.tasks.length
   ) {

@@ -659,7 +659,7 @@ describe("TaskCard & TaskSidebar rendering and click isolation", () => {
       }),
     ];
 
-    // 1. Default grouped view: toggle is pressed, groups sorted beta (running) -> alpha (needs_review) -> gamma (queued)
+    // 1. Default grouped view: toggle is pressed, groups sorted strictly by latest task creation order (beta T13 -> alpha T11 -> gamma T10)
     const groupedHtml = renderToStaticMarkup(
       <TaskSidebar {...makeSidebarProps({ projects, tasks })} />,
     );
@@ -861,7 +861,7 @@ describe("TaskCard & TaskSidebar rendering and click isolation", () => {
       });
     });
 
-    // 75 projects with tasks, 1 without tasks (proj-76)
+    // 75 projects with tasks, 1 without tasks (proj-76), with proj-01, proj-02, proj-03 having the newest createdAt
     const manyTasks: AgentTask[] = manyProjects.slice(0, 75).map((project, idx) =>
       makeTask({
         id: `many-t-${idx + 1}`,
@@ -878,6 +878,14 @@ describe("TaskCard & TaskSidebar rendering and click isolation", () => {
         projectId: project.id,
         projectName: project.name,
         projectPath: project.path,
+        createdAt:
+          project.id === "proj-01"
+            ? "2026-12-01T12:00:00.000Z"
+            : project.id === "proj-02"
+              ? "2026-12-01T11:30:00.000Z"
+              : project.id === "proj-03"
+                ? "2026-12-01T11:00:00.000Z"
+                : `2026-11-20T00:${String(idx % 60).padStart(2, "0")}:00.000Z`,
         updatedAt:
           project.id === "proj-01"
             ? "2026-12-01T12:00:00.000Z"
@@ -1117,52 +1125,173 @@ describe("TaskCard & TaskSidebar rendering and click isolation", () => {
     expect(enHtml).not.toMatch(/[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff]/);
   });
 
-  it("keeps rendered active project group order stable when running tasks update updatedAt", () => {
+  it("keeps rendered sidebar group, flat task, and filter pill order stable across status changes, updatedAt updates, and Done/Reopen, changing only when a new task is added", () => {
     const projects: Project[] = [
       makeProject({ id: "proj-alpha", name: "alpha-web", colorHex: "#3B82F6" }),
       makeProject({ id: "proj-beta", name: "beta-api", colorHex: "#10B981" }),
+      makeProject({ id: "proj-gamma", name: "gamma-cli", colorHex: "#F59E0B" }),
     ];
 
     const initialTasks: AgentTask[] = [
       makeTask({
-        id: "t-alpha-running",
+        id: "t-alpha-old",
         taskNumber: 20,
-        title: "Alpha older running",
+        title: "Alpha older task",
         projectId: "proj-alpha",
         projectName: "alpha-web",
-        status: "running",
+        status: "needs_review",
         createdAt: "2026-11-26T09:00:00.000Z",
         updatedAt: "2026-11-26T09:05:00.000Z",
       }),
       makeTask({
         id: "t-beta-running",
         taskNumber: 21,
-        title: "Beta newer running",
+        title: "Beta running task",
         projectId: "proj-beta",
         projectName: "beta-api",
         status: "running",
         createdAt: "2026-11-26T10:00:00.000Z",
         updatedAt: "2026-11-26T10:00:00.000Z",
       }),
+      makeTask({
+        id: "t-alpha-latest",
+        taskNumber: 22,
+        title: "Alpha latest task",
+        projectId: "proj-alpha",
+        projectName: "alpha-web",
+        status: "needs_review",
+        createdAt: "2026-11-26T11:00:00.000Z",
+        updatedAt: "2026-11-26T11:00:00.000Z",
+      }),
+      makeTask({
+        id: "t-gamma-old",
+        taskNumber: 19,
+        title: "Gamma oldest task",
+        projectId: "proj-gamma",
+        projectName: "gamma-cli",
+        status: "needs_input",
+        createdAt: "2026-11-26T08:00:00.000Z",
+        updatedAt: "2026-11-26T08:00:00.000Z",
+      }),
     ];
 
+    const extractGroupOrder = (html: string, section: "active" | "completed"): string[] => {
+      const regex = new RegExp(
+        `data-testid="project-group-section"[^>]*data-project-group="([^"]+)"[^>]*data-section="${section}"`,
+        "g",
+      );
+      return Array.from(html.matchAll(regex), (m) => m[1]!);
+    };
+    const extractFilterPills = (html: string): string[] =>
+      Array.from(html.matchAll(/data-testid="project-filter-pill-([^"]+)"/g), (m) => m[1]!);
+
+    // Initial order strictly follows latest createdAt: alpha (11:00) -> beta (10:00) -> gamma (08:00)
     const beforeHtml = renderToStaticMarkup(
       <TaskSidebar {...makeSidebarProps({ projects, tasks: initialTasks })} />,
     );
-    expect(beforeHtml.indexOf('data-project-group="beta-api"')).toBeLessThan(
-      beforeHtml.indexOf('data-project-group="alpha-web"'),
+    expect(extractGroupOrder(beforeHtml, "active")).toEqual([
+      "alpha-web",
+      "beta-api",
+      "gamma-cli",
+    ]);
+    expect(extractFilterPills(beforeHtml)).toEqual(["proj-alpha", "proj-beta", "proj-gamma"]);
+    expect(beforeHtml.indexOf("Alpha latest task")).toBeLessThan(
+      beforeHtml.indexOf("Alpha older task"),
     );
 
-    const updatedTasks = initialTasks.map((task) =>
-      task.id === "t-alpha-running"
-        ? { ...task, currentStep: "ビルド中...", updatedAt: "2026-11-26T12:00:00.000Z" }
+    // 1. Updating updatedAt and changing statuses (running -> needs_review, needs_input -> running) never changes order
+    const afterStatusAndUpdate = initialTasks.map((task) => {
+      if (task.id === "t-beta-running") {
+        return {
+          ...task,
+          status: "needs_review" as const,
+          currentStep: "完了・確認待ち",
+          updatedAt: "2026-11-26T12:00:00.000Z",
+        };
+      }
+      if (task.id === "t-gamma-old") {
+        return {
+          ...task,
+          status: "running" as const,
+          currentStep: "ビルド中...",
+          updatedAt: "2026-11-26T12:30:00.000Z",
+        };
+      }
+      return task;
+    });
+    const afterStatusHtml = renderToStaticMarkup(
+      <TaskSidebar {...makeSidebarProps({ projects, tasks: afterStatusAndUpdate })} />,
+    );
+    expect(extractGroupOrder(afterStatusHtml, "active")).toEqual([
+      "alpha-web",
+      "beta-api",
+      "gamma-cli",
+    ]);
+    expect(extractFilterPills(afterStatusHtml)).toEqual(["proj-alpha", "proj-beta", "proj-gamma"]);
+
+    // 2. Marking alpha's newest task (t-alpha-latest) Done must NOT drop alpha-web below beta-api!
+    const afterDone = afterStatusAndUpdate.map((task) =>
+      task.id === "t-alpha-latest"
+        ? { ...task, status: "done" as const, updatedAt: "2026-11-26T13:00:00.000Z" }
         : task,
     );
-    const afterHtml = renderToStaticMarkup(
-      <TaskSidebar {...makeSidebarProps({ projects, tasks: updatedTasks })} />,
+    const afterDoneHtml = renderToStaticMarkup(
+      <TaskSidebar
+        {...makeSidebarProps({
+          projects,
+          tasks: afterDone,
+          defaultCompletedExpanded: true,
+        })}
+      />,
     );
-    expect(afterHtml.indexOf('data-project-group="beta-api"')).toBeLessThan(
-      afterHtml.indexOf('data-project-group="alpha-web"'),
+    expect(extractGroupOrder(afterDoneHtml, "active")).toEqual([
+      "alpha-web",
+      "beta-api",
+      "gamma-cli",
+    ]);
+    expect(extractGroupOrder(afterDoneHtml, "completed")).toEqual(["alpha-web"]);
+    expect(extractFilterPills(afterDoneHtml)).toEqual(["proj-alpha", "proj-beta", "proj-gamma"]);
+
+    // 3. Flat mode preserves creation order across Done/updatedAt updates too
+    const flatHtml = renderToStaticMarkup(
+      <TaskSidebar
+        {...makeSidebarProps({
+          projects,
+          tasks: afterDone,
+          defaultGroupByProject: false,
+          defaultCompletedExpanded: true,
+        })}
+      />,
     );
+    expect(flatHtml.indexOf("Beta running task")).toBeLessThan(
+      flatHtml.indexOf("Alpha older task"),
+    );
+    expect(flatHtml.indexOf("Alpha older task")).toBeLessThan(
+      flatHtml.indexOf("Gamma oldest task"),
+    );
+
+    // 4. Adding a brand-new task to gamma-cli moves gamma-cli to the top (both groups and filter pills)
+    const afterNewTask: AgentTask[] = [
+      makeTask({
+        id: "t-gamma-new",
+        taskNumber: 23,
+        title: "Gamma brand new task",
+        projectId: "proj-gamma",
+        projectName: "gamma-cli",
+        status: "queued",
+        createdAt: "2026-11-26T14:00:00.000Z",
+        updatedAt: "2026-11-26T14:00:00.000Z",
+      }),
+      ...afterDone,
+    ];
+    const afterNewTaskHtml = renderToStaticMarkup(
+      <TaskSidebar {...makeSidebarProps({ projects, tasks: afterNewTask })} />,
+    );
+    expect(extractGroupOrder(afterNewTaskHtml, "active")).toEqual([
+      "gamma-cli",
+      "alpha-web",
+      "beta-api",
+    ]);
+    expect(extractFilterPills(afterNewTaskHtml)).toEqual(["proj-gamma", "proj-alpha", "proj-beta"]);
   });
 });
