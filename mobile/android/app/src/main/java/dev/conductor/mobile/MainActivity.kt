@@ -48,6 +48,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -199,6 +200,7 @@ private fun ConductorMobileApp(viewModel: ConductorViewModel) {
     val colors = ConductorTheme.colors
     val snackbarHostState = remember { SnackbarHostState() }
     var currentTab by rememberSaveable { mutableStateOf(MainTab.CHAT) }
+    var settingsFocusUpdateNonce by rememberSaveable { mutableLongStateOf(0L) }
     var showQrScanner by rememberSaveable { mutableStateOf(false) }
     var showNodeSwitcherSheet by remember { mutableStateOf(false) }
     var nodeEditorMode by remember { mutableStateOf<TailnetEditorMode?>(null) }
@@ -550,7 +552,19 @@ private fun ConductorMobileApp(viewModel: ConductorViewModel) {
             if (currentTab != MainTab.SETTINGS && state.appUpdate.shouldShowTopBanner) {
                 UpdateAvailableBanner(
                     appUpdate = state.appUpdate,
-                    onOpenSettings = { currentTab = MainTab.SETTINGS },
+                    onStartUpdate = {
+                        settingsFocusUpdateNonce += 1L
+                        currentTab = MainTab.SETTINGS
+                        if (state.appUpdate.status == AppUpdateStatus.DOWNLOADED) {
+                            viewModel.installDownloadedApk()
+                        } else {
+                            viewModel.downloadAndInstallUpdate()
+                        }
+                    },
+                    onOpenSettings = {
+                        settingsFocusUpdateNonce += 1L
+                        currentTab = MainTab.SETTINGS
+                    },
                     onDismiss = viewModel::dismissUpdateBanner,
                     modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
                 )
@@ -685,6 +699,7 @@ private fun ConductorMobileApp(viewModel: ConductorViewModel) {
                         onCheckAllNodesHealth = { viewModel.checkAllTailnetNodesHealth(silent = false) },
                         onReconnect = viewModel::reconnect,
                         onDisconnect = viewModel::disconnect,
+                        focusAppUpdateNonce = settingsFocusUpdateNonce,
                     )
                 }
             }

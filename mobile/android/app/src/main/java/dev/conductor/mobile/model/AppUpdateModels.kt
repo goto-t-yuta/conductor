@@ -139,6 +139,24 @@ data class AppUpdateState(
         get() = updateAvailable ||
             status == AppUpdateStatus.DOWNLOADING ||
             status == AppUpdateStatus.DOWNLOADED
+
+    /**
+     * Whether the in-app APK download/install button can be triggered from the current state.
+     * Includes transient error recovery when a newer release with a valid APK asset is still known.
+     */
+    val canDownloadUpdate: Boolean
+        get() = latestRelease?.apkAsset != null && (
+            status == AppUpdateStatus.AVAILABLE ||
+                (status == AppUpdateStatus.ERROR && updateAvailable)
+            )
+
+    /**
+     * Promote AppUpdateCard to the top of SettingsScreen while an update is available,
+     * downloading, or ready to install so users (and XR/small-height viewports) see
+     * the update action immediately without scrolling past connection/node cards.
+     */
+    val shouldPrioritizeInSettings: Boolean
+        get() = hasAttentionBadge
 }
 
 object AppUpdateLogic {
@@ -157,7 +175,7 @@ object AppUpdateLogic {
     private val multipleBlankLinesRegex = Regex("""\n{3,}""")
     private val fullChangelogLineRegex = Regex("""^\*\*Full Changelog\*\*:""", RegexOption.IGNORE_CASE)
     private val macOsGatekeeperLineRegex = Regex(
-        """^>\s*\*\*macOS\s*\(unsigned build\)\*\*:.*$""",
+        """^>\s*\*\*macOS\s*\((?:unsigned|non-notarized)\s+build\)\*\*:.*$""",
         RegexOption.IGNORE_CASE,
     )
     private val unsafeFileNameCharsRegex = Regex("""[<>:"/\\|?*\u0000-\u001F]""")
