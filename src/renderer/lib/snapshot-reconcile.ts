@@ -968,6 +968,12 @@ export function reconcileAppSnapshot(
     JSON.stringify(prev.credentials) === JSON.stringify(next.credentials)
       ? prev.credentials
       : next.credentials;
+  // パスキー（WebAuthn）変更（登録・認証・削除・自動応答切替）を即座に反映し、未変更時は参照を保つ。
+  const passkeys =
+    prev.passkeys === next.passkeys ||
+    JSON.stringify(prev.passkeys) === JSON.stringify(next.passkeys)
+      ? prev.passkeys
+      : next.passkeys;
   const usageRecords =
     prev.usageRecords && next.usageRecords
       ? reconcileKeyedArray(prev.usageRecords, next.usageRecords, areUsageRecordsEqual)
@@ -1036,6 +1042,7 @@ export function reconcileAppSnapshot(
     tailnet === prev.tailnet &&
     desktopPet === prev.desktopPet &&
     credentials === prev.credentials &&
+    passkeys === prev.passkeys &&
     usageRecords === prev.usageRecords &&
     usageBudgets === prev.usageBudgets &&
     prev.quotaDisplayMode === next.quotaDisplayMode &&
@@ -1064,6 +1071,7 @@ export function reconcileAppSnapshot(
     tailnet,
     desktopPet,
     credentials,
+    passkeys,
     usageRecords,
     usageBudgets,
     providerQuotas,

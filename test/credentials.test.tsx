@@ -23,18 +23,21 @@ import { LocalMCPServer, conductorMCPTools } from "../src/main/local-mcp-server.
 import { buildRemoteSnapshot } from "../src/main/remote-server.js";
 import { StateStore } from "../src/main/state-store.js";
 import {
+  CredentialsListView,
   CredentialsSettingsSection,
   SettingsModal,
 } from "../src/renderer/components/SettingsModal.js";
 import {
   MASKED_CREDENTIAL_VALUE,
   evaluateCredentialDomainAccess,
+  filterCredentials,
   maskCredentialValue,
   normalizeAllowedDomainPattern,
   parseAllowedDomainsInput,
   parseCredentialSecretRef,
   scrubRawSecretsFromText,
   suggestCredentialKeyFromLabel,
+  summarizeCredentialVault,
 } from "../src/shared/credentials.js";
 import { getFriendlyToolLabel } from "../src/shared/i18n.js";
 import type { AppSnapshot, Project } from "../src/shared/types.js";
@@ -781,7 +784,37 @@ describe("SettingsModal & CredentialsSettingsSection UI", () => {
     ],
   };
 
-  it("renders CredentialsSettingsSection inside SettingsModal in Japanese and English without Japanese leakage in EN", () => {
+  it("filters stored credentials by multi-keyword search and domain scope, and summarizes vault counts", () => {
+    expect(summarizeCredentialVault(sampleVault.credentials)).toEqual({
+      total: 2,
+      restrictedCount: 1,
+      unrestrictedCount: 1,
+      uniqueDomainCount: 2,
+    });
+    expect(summarizeCredentialVault([])).toEqual({
+      total: 0,
+      restrictedCount: 0,
+      unrestrictedCount: 0,
+      uniqueDomainCount: 0,
+    });
+
+    expect(filterCredentials(sampleVault.credentials, "")).toHaveLength(2);
+    expect(filterCredentials(sampleVault.credentials, "github")).toHaveLength(1);
+    expect(filterCredentials(sampleVault.credentials, "secret://github-personal")).toHaveLength(1);
+    expect(filterCredentials(sampleVault.credentials, "*.github.com developer")).toHaveLength(1);
+    expect(filterCredentials(sampleVault.credentials, "staging-admin")).toHaveLength(1);
+    expect(filterCredentials(sampleVault.credentials, "nonexistent")).toHaveLength(0);
+
+    expect(filterCredentials(sampleVault.credentials, "", "restricted").map((c) => c.key)).toEqual([
+      "github-personal",
+    ]);
+    expect(
+      filterCredentials(sampleVault.credentials, "", "unrestricted").map((c) => c.key),
+    ).toEqual(["staging-admin"]);
+    expect(filterCredentials(sampleVault.credentials, "github", "unrestricted")).toHaveLength(0);
+  });
+
+  it("renders a compact CredentialsSettingsSection inside SettingsModal without enumerating rows inline", () => {
     const jaHtml = renderToStaticMarkup(
       <SettingsModal
         defaultIntegrationMode="feature-branch"
@@ -796,13 +829,17 @@ describe("SettingsModal & CredentialsSettingsSection UI", () => {
     );
     expect(jaHtml).toContain("クレデンシャル管理");
     expect(jaHtml).toContain("macOS Keychain");
-    expect(jaHtml).toContain("GitHub Personal Login");
-    expect(jaHtml).toContain("secret://github-personal");
-    expect(jaHtml).toContain("github.com");
-    expect(jaHtml).toContain("*.github.com");
-    expect(jaHtml).toContain(MASKED_CREDENTIAL_VALUE);
-    expect(jaHtml).toContain("参照キーをコピー");
-    expect(jaHtml).toContain("ドメイン制限なし");
+    expect(jaHtml).toContain("credentials-summary-card");
+    expect(jaHtml).toContain("2 件");
+    expect(jaHtml).toContain("制限あり 1 · 制限なし 1");
+    expect(jaHtml).toContain("保存済みクレデンシャル一覧を開く (2件)");
+    expect(jaHtml).toContain("Chrome CSV からインポート");
+    expect(jaHtml).toContain("credentials-add-btn");
+    // Must NOT list individual credentials directly on the main settings page
+    expect(jaHtml).not.toContain("credentials-list");
+    expect(jaHtml).not.toContain("credential-row-github-personal");
+    expect(jaHtml).not.toContain("GitHub Personal Login");
+    expect(jaHtml).not.toContain("secret://github-personal");
 
     const enHtml = renderToStaticMarkup(
       <SettingsModal
@@ -818,10 +855,11 @@ describe("SettingsModal & CredentialsSettingsSection UI", () => {
     );
     expect(enHtml).toContain("Credentials");
     expect(enHtml).toContain("macOS Keychain");
-    expect(enHtml).toContain("secret://github-personal");
-    expect(enHtml).toContain("Copy ref");
-    expect(enHtml).toContain("Any domain");
+    expect(enHtml).toContain("Open Saved Credentials (2)");
+    expect(enHtml).toContain("1 scoped · 1 any");
     expect(enHtml).not.toContain("クレデンシャル管理");
+    expect(enHtml).not.toContain("credential-row-github-personal");
+    expect(enHtml).not.toContain("secret://github-personal");
 
     const enSectionHtml = renderToStaticMarkup(
       <CredentialsSettingsSection locale="en" vault={sampleVault} initialFormMode="create" />,
@@ -846,6 +884,130 @@ describe("SettingsModal & CredentialsSettingsSection UI", () => {
     );
     expect(enUnavailableHtml).toContain("Encryption Unavailable");
     expect(enUnavailableHtml).not.toMatch(JAPANESE_CHAR_RE);
+  });
+
+  it("renders dedicated Credentials list subview inside SettingsModal with back navigation, search, domain filters, and row actions in JA and EN", () => {
+    const jaSubViewHtml = renderToStaticMarkup(
+      <SettingsModal
+        defaultIntegrationMode="feature-branch"
+        preferredLanguage="ja"
+        locale="ja"
+        initialSubView="credentials"
+        projects={[sampleProject]}
+        credentials={sampleVault}
+        onClose={vi.fn()}
+        onSetDefaultIntegrationMode={vi.fn()}
+        onSetProjectIntegrationMode={vi.fn()}
+      />,
+    );
+    // Dedicated 1-page subview header & back button; general settings sections are hidden
+    expect(jaSubViewHtml).toContain("credentials-back-btn");
+    expect(jaSubViewHtml).toContain("設定に戻る");
+    expect(jaSubViewHtml).toContain("保存済みクレデンシャル一覧");
+    expect(jaSubViewHtml).not.toContain("settings-tab-general");
+    expect(jaSubViewHtml).not.toContain("Git Worktree 統合モード");
+
+    // Search, domain filters, scroll container, and full credential rows with actions
+    expect(jaSubViewHtml).toContain("credentials-list-view");
+    expect(jaSubViewHtml).toContain("credentials-search-input");
+    expect(jaSubViewHtml).toContain("credentials-filter-all");
+    expect(jaSubViewHtml).toContain("credentials-filter-restricted");
+    expect(jaSubViewHtml).toContain("credentials-filter-unrestricted");
+    expect(jaSubViewHtml).toContain("credentials-scroll-container");
+    expect(jaSubViewHtml).toContain("macOS Keychain");
+    expect(jaSubViewHtml).toContain("GitHub Personal Login");
+    expect(jaSubViewHtml).toContain("secret://github-personal");
+    expect(jaSubViewHtml).toContain("github.com");
+    expect(jaSubViewHtml).toContain("*.github.com");
+    expect(jaSubViewHtml).toContain(MASKED_CREDENTIAL_VALUE);
+    expect(jaSubViewHtml).toContain("参照キーをコピー");
+    expect(jaSubViewHtml).toContain("ドメイン制限なし");
+    expect(jaSubViewHtml).toContain("credential-edit-github-personal");
+    expect(jaSubViewHtml).toContain("credential-delete-github-personal");
+
+    const enSubViewHtml = renderToStaticMarkup(
+      <SettingsModal
+        defaultIntegrationMode="feature-branch"
+        preferredLanguage="en"
+        locale="en"
+        initialSubView="credentials"
+        projects={[sampleProject]}
+        credentials={sampleVault}
+        onClose={vi.fn()}
+        onSetDefaultIntegrationMode={vi.fn()}
+        onSetProjectIntegrationMode={vi.fn()}
+      />,
+    );
+    expect(enSubViewHtml).toContain("Back to Settings");
+    expect(enSubViewHtml).toContain("Saved Credentials");
+    expect(enSubViewHtml).toContain("secret://github-personal");
+    expect(enSubViewHtml).toContain("Copy ref");
+    expect(enSubViewHtml).toContain("Any domain");
+    expect(enSubViewHtml).toContain("Domain-scoped (1)");
+    expect(enSubViewHtml).not.toMatch(JAPANESE_CHAR_RE);
+  });
+
+  it("supports search filtering, domain scope filtering, no-match reset, inline editing, and standalone subview rendering in CredentialsListView", () => {
+    const filteredHtml = renderToStaticMarkup(
+      <CredentialsListView
+        vault={sampleVault}
+        locale="ja"
+        initialSearchQuery="github"
+        onBack={vi.fn()}
+      />,
+    );
+    expect(filteredHtml).toContain("credentials-back-btn");
+    expect(filteredHtml).toContain("credential-row-github-personal");
+    expect(filteredHtml).not.toContain("credential-row-staging-admin");
+    expect(filteredHtml).toContain("1 / 2 件");
+    expect(filteredHtml).toContain("credentials-clear-filters-btn");
+
+    const unrestrictedOnlyHtml = renderToStaticMarkup(
+      <CredentialsListView
+        vault={sampleVault}
+        locale="ja"
+        initialDomainFilter="unrestricted"
+      />,
+    );
+    expect(unrestrictedOnlyHtml).toContain("credential-row-staging-admin");
+    expect(unrestrictedOnlyHtml).not.toContain("credential-row-github-personal");
+
+    const noMatchHtml = renderToStaticMarkup(
+      <CredentialsListView
+        vault={sampleVault}
+        locale="en"
+        initialSearchQuery="does-not-exist"
+      />,
+    );
+    expect(noMatchHtml).toContain("credentials-no-match");
+    expect(noMatchHtml).toContain("No credentials match your filter");
+    expect(noMatchHtml).toContain("Reset filter");
+    expect(noMatchHtml).not.toMatch(JAPANESE_CHAR_RE);
+
+    const inlineEditHtml = renderToStaticMarkup(
+      <CredentialsListView
+        vault={sampleVault}
+        locale="ja"
+        initialEditingId="cred-1"
+      />,
+    );
+    expect(inlineEditHtml).toContain("credentials-form");
+    expect(inlineEditHtml).toContain("クレデンシャルを編集");
+    expect(inlineEditHtml).toContain("変更を保存");
+    expect(inlineEditHtml).toContain("GitHub Personal Login");
+    expect(inlineEditHtml).toContain("credential-row-staging-admin");
+
+    // Standalone CredentialsSettingsSection can also toggle directly into list view
+    const standaloneListHtml = renderToStaticMarkup(
+      <CredentialsSettingsSection
+        vault={sampleVault}
+        locale="ja"
+        initialView="list"
+      />,
+    );
+    expect(standaloneListHtml).toContain("credentials-list-view");
+    expect(standaloneListHtml).toContain("credentials-back-btn");
+    expect(standaloneListHtml).toContain("credential-row-github-personal");
   });
 
   it("renders unavailable safeStorage warning and create form cleanly", () => {

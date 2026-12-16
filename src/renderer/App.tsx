@@ -2764,6 +2764,16 @@ export const App: React.FC = () => {
     [],
   );
 
+  const handleSetPasskeyAutoRespond = useCallback(
+    (enabled: boolean) => window.conductor.setPasskeyAutoRespond(enabled),
+    [],
+  );
+
+  const handleDeletePasskey = useCallback(
+    (passkeyId: string) => window.conductor.deletePasskey(passkeyId),
+    [],
+  );
+
   const handleRefreshProviderQuotas = useCallback(
     () => window.conductor.refreshProviderQuotas(),
     [],
@@ -3285,6 +3295,9 @@ export const App: React.FC = () => {
             onPreviewChromeCsv={handlePreviewChromeCsv}
             onCommitChromeCsvImport={handleCommitChromeCsvImport}
             onCancelChromeCsvImport={handleCancelChromeCsvImport}
+            passkeys={snapshot.passkeys}
+            onSetPasskeyAutoRespond={handleSetPasskeyAutoRespond}
+            onDeletePasskey={handleDeletePasskey}
           />
         </Suspense>
       )}

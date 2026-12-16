@@ -141,6 +141,11 @@ const api: ConductorAPI = {
     ipcRenderer.invoke("conductor:commitChromeCsvImport", input),
   cancelChromeCsvImport: (sessionId: string) =>
     ipcRenderer.invoke("conductor:cancelChromeCsvImport", sessionId),
+  getPasskeys: () => ipcRenderer.invoke("conductor:getPasskeys"),
+  setPasskeyAutoRespond: (enabled: boolean) =>
+    ipcRenderer.invoke("conductor:setPasskeyAutoRespond", enabled),
+  deletePasskey: (passkeyId: string) =>
+    ipcRenderer.invoke("conductor:deletePasskey", passkeyId),
 
   voiceSpeak: (request: VoiceSpeakRequest) => ipcRenderer.invoke("voice:speak", request),
   voiceStop: () => ipcRenderer.invoke("voice:stop"),

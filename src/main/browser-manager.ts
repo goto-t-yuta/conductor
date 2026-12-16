@@ -20,7 +20,9 @@ import {
 } from "./browser-context-menu.js";
 import { executeBrowserTypeWithCredentials } from "./browser-credential-injector.js";
 import { getCdpSelectAllModifier } from "./browser-detector.js";
+import { BrowserWebAuthnManager } from "./browser-webauthn-manager.js";
 import type { CredentialStore } from "./credential-store.js";
+import type { PasskeyStore } from "./passkey-store.js";
 import { normalizeUrl, shortTitleFromUrl } from "./shell-env.js";
 import type { StateStore } from "./state-store.js";
 
@@ -149,6 +151,7 @@ export class BrowserManager {
   private readonly resolvePathFallback?: (pathOrUrl: string) => string;
   private readonly getPreferredLanguage?: () => PreferredLanguage | null | undefined;
   private credentialStore: CredentialStore | null = null;
+  private readonly webAuthnManager: BrowserWebAuthnManager;
 
   private tabs = new Map<string, ManagedTab>();
   private tabOrder: string[] = [];
@@ -167,6 +170,8 @@ export class BrowserManager {
     resolvePathFallback?: (pathOrUrl: string) => string;
     getPreferredLanguage?: () => PreferredLanguage | null | undefined;
     credentialStore?: CredentialStore | null;
+    passkeyStore?: PasskeyStore | null;
+    onPasskeysChanged?: () => void;
   }) {
     this.win = options.window;
     this.store = options.store;
@@ -175,10 +180,32 @@ export class BrowserManager {
     this.resolvePathFallback = options.resolvePathFallback;
     this.getPreferredLanguage = options.getPreferredLanguage;
     this.credentialStore = options.credentialStore ?? null;
+    this.webAuthnManager = new BrowserWebAuthnManager({
+      passkeyStore: options.passkeyStore ?? null,
+      onPasskeysChanged: options.onPasskeysChanged ?? null,
+    });
   }
 
   public setCredentialStore(credentialStore: CredentialStore | null): void {
     this.credentialStore = credentialStore;
+  }
+
+  public setPasskeyStore(
+    passkeyStore: PasskeyStore | null,
+    onPasskeysChanged?: () => void,
+  ): void {
+    this.webAuthnManager.setPasskeyStore(passkeyStore, onPasskeysChanged);
+  }
+
+  public async syncWebAuthnAllTabs(): Promise<void> {
+    for (const managed of this.tabs.values()) {
+      this.ensureDebugger(managed);
+    }
+    await this.webAuthnManager.syncAllTabs({ force: true });
+  }
+
+  public async notifyPasskeyDeleted(rpId: string, credentialId?: string): Promise<void> {
+    await this.webAuthnManager.onPasskeyDeleted(rpId, credentialId);
   }
 
   public restore(
@@ -321,6 +348,7 @@ export class BrowserManager {
     const idx = this.tabOrder.indexOf(tabId);
     if (idx !== -1) this.tabOrder.splice(idx, 1);
     this.tabs.delete(tabId);
+    this.webAuthnManager.onTabClosed(tabId);
 
     if (this.attachedView === managed.view) {
       this.detachCurrentView();
@@ -412,6 +440,7 @@ export class BrowserManager {
     await targetManaged.view.webContents.loadURL(url).catch(() => {
       // ignore navigation interruption errors
     });
+    await this.webAuthnManager.waitForTabSync(targetManaged.meta.id);
     return url;
   }
 
@@ -623,6 +652,7 @@ export class BrowserManager {
       throw new Error("No active page in In-App Browser");
     }
     this.ensureDebugger(managed);
+    await this.webAuthnManager.waitForTabSync(managed.meta.id);
     const pt = await this.locateAndScrollTarget(managed, target);
     const dbg = managed.view.webContents.debugger;
     await dbg.sendCommand("Input.dispatchMouseEvent", {
@@ -782,6 +812,7 @@ export class BrowserManager {
   public destroyAll(): void {
     this.detachCurrentView();
     for (const managed of this.tabs.values()) {
+      this.webAuthnManager.onTabClosed(managed.meta.id);
       try {
         if (managed.debuggerAttached && managed.view.webContents.debugger.isAttached()) {
           managed.view.webContents.debugger.detach();
@@ -905,6 +936,11 @@ export class BrowserManager {
         this.onTabsChanged("transient");
       }
     });
+    wc.on("did-start-navigation", (_event, url, isInPlace, isMainFrame) => {
+      if (isMainFrame && !isInPlace && url) {
+        void this.webAuthnManager.onTabWillNavigate(managed.meta.id, url);
+      }
+    });
     wc.on("did-stop-loading", syncMeta);
     wc.on("did-navigate", () => {
       const hadErrors =
@@ -918,6 +954,10 @@ export class BrowserManager {
         this.onTabsChanged("transient");
       }
       this.ensureDebugger(managed);
+      void this.webAuthnManager.onTabNavigated(
+        managed.meta.id,
+        wc.getURL() || managed.meta.url,
+      );
     });
     wc.on("did-navigate-in-page", syncMeta);
     wc.on("page-title-updated", syncMeta);
@@ -1085,6 +1125,22 @@ export class BrowserManager {
       });
       dbg.once("detach", () => {
         managed.debuggerAttached = false;
+        this.webAuthnManager.onDebuggerDetached(managed.meta.id);
+      });
+      void this.webAuthnManager.onDebuggerAttached({
+        tabId: managed.meta.id,
+        getUrl: () => {
+          try {
+            return managed.view.webContents.getURL() || managed.meta.url;
+          } catch {
+            return managed.meta.url;
+          }
+        },
+        getDebugger: () => managed.view.webContents.debugger,
+        ensureDebuggerAttached: () => {
+          this.ensureDebugger(managed);
+          return managed.debuggerAttached && managed.view.webContents.debugger.isAttached();
+        },
       });
     } catch {
       managed.debuggerAttached = false;
@@ -1096,6 +1152,9 @@ export class BrowserManager {
     method: string,
     params: Record<string, unknown>,
   ): void {
+    if (this.webAuthnManager.handleCdpEvent(managed.meta.id, method, params)) {
+      return;
+    }
     if (method === "Runtime.consoleAPICalled") {
       const type = String(params.type ?? "log");
       if (type !== "error" && type !== "warning") return;

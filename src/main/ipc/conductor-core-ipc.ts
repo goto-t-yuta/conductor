@@ -251,4 +251,11 @@ export function registerConductorCoreIpcHandlers(
   ipcMain.handle("conductor:cancelChromeCsvImport", (_e, sessionId: string) =>
     getController()?.cancelChromeCsvImport(sessionId) ?? { ok: true },
   );
+  ipcMain.handle("conductor:getPasskeys", () => getController()?.getPasskeys());
+  ipcMain.handle("conductor:setPasskeyAutoRespond", (_e, enabled: boolean) =>
+    getController()?.setPasskeyAutoRespond(Boolean(enabled)),
+  );
+  ipcMain.handle("conductor:deletePasskey", (_e, passkeyId: string) =>
+    getController()?.deletePasskey(passkeyId),
+  );
 }
