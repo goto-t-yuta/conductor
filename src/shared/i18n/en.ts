@@ -1319,4 +1319,31 @@ export const EN_STRINGS = {
   "credentials.csvErrorImportFailed": "Failed to import selected credentials.",
   "credentials.csvMaskedPasswordAria": "Password (masked)",
   "credentials.csvRowSelectAria": "Select {name} for import",
+
+  // Passkeys (WebAuthn / FIDO2 virtual authenticator)
+  "passkeys.title": "Passkeys (WebAuthn)",
+  "passkeys.infoAria": "Show how passkey auto-response works",
+  "passkeys.infoBody":
+    "Handles WebAuthn passkey registration and automatic sign-in via the built-in Chromium CDP virtual authenticator. Private keys are encrypted with Electron safeStorage (macOS Keychain) and loaded only on secure origins matching the passkey RP ID. Private keys are never exposed to logs or agents.",
+  "passkeys.unavailableWarning":
+    "OS Keychain / safeStorage encryption is unavailable. Passkey persistence and automatic WebAuthn authentication are disabled to prevent plaintext private key exposure.",
+  "passkeys.autoRespondLabel": "Auto-respond",
+  "passkeys.autoRespondOn": "Auto-respond ON",
+  "passkeys.autoRespondOff": "Auto-respond OFF",
+  "passkeys.autoRespondToggleAria": "Toggle passkey auto-response",
+  "passkeys.empty": "No saved passkeys yet (registering a passkey in the In-App Browser saves it automatically).",
+  "passkeys.searchPlaceholder": "Filter by RP ID or username…",
+  "passkeys.noFilterMatch": "No passkeys match your search filter.",
+  "passkeys.residentBadge": "Passkey",
+  "passkeys.nonResidentBadge": "Security Key",
+  "passkeys.unnamedAccount": "Unnamed account",
+  "passkeys.createdAtLabel": "Added {date}",
+  "passkeys.lastUsedAtLabel": "Last used {date}",
+  "passkeys.signCountLabel": "Signs {count}",
+  "passkeys.maskedKeyAria": "Encrypted private key (masked)",
+  "passkeys.deleteBtn": "Delete",
+  "passkeys.confirmDeleteBtn": "Confirm Delete",
+  "passkeys.cancelBtn": "Cancel",
+  "passkeys.errorToggleFailed": "Failed to update passkey auto-response setting.",
+  "passkeys.errorDeleteFailed": "Failed to delete passkey.",
 } as const;

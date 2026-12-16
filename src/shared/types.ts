@@ -184,6 +184,7 @@ export type {
 
 export * from "./desktop-pet.js";
 export * from "./credentials.js";
+export * from "./passkeys.js";
 import type {
   ChromeCsvCommitInput,
   ChromeCsvCommitResult,
@@ -194,6 +195,11 @@ import type {
   CredentialUpsertInput,
   CredentialVaultSnapshot,
 } from "./credentials.js";
+import type {
+  PasskeyDeleteResult,
+  PasskeyToggleResult,
+  PasskeyVaultSnapshot,
+} from "./passkeys.js";
 import type {
   DesktopPetControlInput,
   DesktopPetControlResult,
@@ -852,6 +858,7 @@ export interface AppSnapshot {
   scheduledJobs?: ScheduledJob[];
   desktopPet?: DesktopPetState;
   credentials?: CredentialVaultSnapshot;
+  passkeys?: PasskeyVaultSnapshot;
   lastErrorBanner: string | null;
 }
 
@@ -915,6 +922,7 @@ export interface PersistedState {
   scheduledJobs?: ScheduledJob[];
   desktopPetEnabled?: boolean;
   desktopPetStopOnQuit?: boolean;
+  passkeyAutoRespondEnabled?: boolean;
 }
 
 export interface TaskStatusUpdateResult {
@@ -1020,6 +1028,11 @@ export interface ConductorAPI {
   previewChromeCsv(input: ChromeCsvPreviewInput): Promise<ChromeCsvPreviewResult>;
   commitChromeCsvImport(input: ChromeCsvCommitInput): Promise<ChromeCsvCommitResult>;
   cancelChromeCsvImport(sessionId: string): Promise<{ ok: boolean }>;
+
+  // Passkeys (WebAuthn / FIDO2 virtual authenticator backed by Keychain / safeStorage)
+  getPasskeys(): Promise<PasskeyVaultSnapshot>;
+  setPasskeyAutoRespond(enabled: boolean): Promise<PasskeyToggleResult>;
+  deletePasskey(passkeyId: string): Promise<PasskeyDeleteResult>;
 
   // Voice (TTS & macOS Microphone Permission)
   voiceSpeak(request: VoiceSpeakRequest): Promise<VoiceSpeakResult>;

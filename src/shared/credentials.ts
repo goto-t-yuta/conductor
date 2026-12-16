@@ -86,12 +86,22 @@ export type CredentialAuditAction =
   | "import"
   | "list"
   | "inject_allowed"
-  | "inject_denied";
+  | "inject_denied"
+  | "passkey_register"
+  | "passkey_register_denied"
+  | "passkey_assert"
+  | "passkey_assert_denied"
+  | "passkey_load_for_origin"
+  | "passkey_delete"
+  | "passkey_list"
+  | "passkey_auto_respond_toggle";
 
 export interface CredentialAuditEntry {
   timestamp: string;
   action: CredentialAuditAction;
   credentialId?: string | null;
+  passkeyId?: string | null;
+  rpId?: string | null;
   key?: string | null;
   ref?: string | null;
   targetHost?: string | null;

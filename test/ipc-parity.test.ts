@@ -205,6 +205,9 @@ describe("IPC handler registration & preload channel parity", () => {
     expect(allMainHandles).toContain("conductor:previewChromeCsv");
     expect(allMainHandles).toContain("conductor:commitChromeCsvImport");
     expect(allMainHandles).toContain("conductor:cancelChromeCsvImport");
+    expect(allMainHandles).toContain("conductor:getPasskeys");
+    expect(allMainHandles).toContain("conductor:setPasskeyAutoRespond");
+    expect(allMainHandles).toContain("conductor:deletePasskey");
     expect(allMainHandles).toContain("conductor:openExternalUrl");
     expect(allMainHandles).toContain("conductor:listInboxItems");
     expect(allMainHandles).toContain("conductor:upsertInboxItem");

@@ -1319,4 +1319,31 @@ export const JA_STRINGS = {
   "credentials.csvErrorImportFailed": "CSV のインポートに失敗しました。",
   "credentials.csvMaskedPasswordAria": "パスワード（マスク表示）",
   "credentials.csvRowSelectAria": "{name} をインポート対象として選択",
+
+  // Passkeys (WebAuthn / FIDO2 virtual authenticator)
+  "passkeys.title": "パスキー（WebAuthn）",
+  "passkeys.infoAria": "パスキー自動応答の仕組みを表示",
+  "passkeys.infoBody":
+    "内蔵 Chromium ブラウザの CDP 仮想認証器を通じて WebAuthn パスキーの登録・自動認証を行います。秘密鍵は Electron safeStorage（macOS Keychain）で暗号化保存され、RP ID（ドメイン）が一致する安全なページでのみ復号・応答します。秘密鍵はログやエージェントへ出力されません。",
+  "passkeys.unavailableWarning":
+    "OS Keychain / safeStorage が利用できないため、平文保存を防ぐ目的でパスキーの登録保存および自動応答は無効化されています。",
+  "passkeys.autoRespondLabel": "自動応答",
+  "passkeys.autoRespondOn": "自動応答 ON",
+  "passkeys.autoRespondOff": "自動応答 OFF",
+  "passkeys.autoRespondToggleAria": "パスキー自動応答の切り替え",
+  "passkeys.empty": "保存済みのパスキーはありません（内蔵ブラウザでパスキー登録すると自動保存されます）",
+  "passkeys.searchPlaceholder": "RP ID・ユーザー名で絞り込み…",
+  "passkeys.noFilterMatch": "条件に一致するパスキーがありません。",
+  "passkeys.residentBadge": "パスキー",
+  "passkeys.nonResidentBadge": "セキュリティキー",
+  "passkeys.unnamedAccount": "ユーザー名なし",
+  "passkeys.createdAtLabel": "登録 {date}",
+  "passkeys.lastUsedAtLabel": "最終認証 {date}",
+  "passkeys.signCountLabel": "署名 {count}回",
+  "passkeys.maskedKeyAria": "暗号化済み秘密鍵（マスク表示）",
+  "passkeys.deleteBtn": "削除",
+  "passkeys.confirmDeleteBtn": "削除確定",
+  "passkeys.cancelBtn": "キャンセル",
+  "passkeys.errorToggleFailed": "パスキー自動応答の設定変更に失敗しました。",
+  "passkeys.errorDeleteFailed": "パスキーの削除に失敗しました。",
 } as const;

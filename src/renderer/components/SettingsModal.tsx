@@ -19,6 +19,9 @@ import type {
   CredentialMutationResult,
   CredentialUpsertInput,
   CredentialVaultSnapshot,
+  PasskeyDeleteResult,
+  PasskeyToggleResult,
+  PasskeyVaultSnapshot,
   DesktopPetControlInput,
   DesktopPetCustomizeInput,
   DesktopPetCustomizeResult,
@@ -60,6 +63,10 @@ import {
   CredentialsSettingsSection,
   type CredentialsSettingsSectionProps,
 } from "./settings/CredentialsSettingsSection.js";
+import {
+  PasskeySettingsSection,
+  type PasskeySettingsSectionProps,
+} from "./settings/PasskeySettingsSection.js";
 import { IntegrationModeSettingsSection } from "./settings/IntegrationModeSettingsSection.js";
 import {
   LanguageSettingsSection,
@@ -87,6 +94,8 @@ export {
   type CredentialsListViewProps,
   CredentialsSettingsSection,
   type CredentialsSettingsSectionProps,
+  PasskeySettingsSection,
+  type PasskeySettingsSectionProps,
   DesktopPetPanel,
   DesktopPetSummaryCard,
   LanguageSettingsSection,
@@ -177,6 +186,13 @@ export interface SettingsModalProps {
   onCancelChromeCsvImport?: (
     sessionId: string,
   ) => Promise<{ ok: boolean } | void> | { ok: boolean } | void;
+  passkeys?: PasskeyVaultSnapshot | null;
+  onSetPasskeyAutoRespond?: (
+    enabled: boolean,
+  ) => Promise<PasskeyToggleResult | void> | PasskeyToggleResult | void;
+  onDeletePasskey?: (
+    passkeyId: string,
+  ) => Promise<PasskeyDeleteResult | void> | PasskeyDeleteResult | void;
 }
 
 const EMPTY_USAGE_RECORDS: UsageRecord[] = [];
@@ -243,6 +259,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = React.memo(function S
   onPreviewChromeCsv,
   onCommitChromeCsvImport,
   onCancelChromeCsvImport,
+  passkeys,
+  onSetPasskeyAutoRespond,
+  onDeletePasskey,
 }) {
   const [activeTab, setActiveTab] = useState<SettingsModalTab>(initialTab);
   const [activeSubView, setActiveSubView] = useState<SettingsModalSubView>(initialSubView);
@@ -709,6 +728,16 @@ export const SettingsModal: React.FC<SettingsModalProps> = React.memo(function S
                   onPreviewChromeCsv={onPreviewChromeCsv}
                   onCommitChromeCsvImport={onCommitChromeCsvImport}
                   onCancelChromeCsvImport={onCancelChromeCsvImport}
+                />
+              )}
+
+              {/* Passkeys (WebAuthn / FIDO2 Virtual Authenticator) */}
+              {passkeys && (
+                <PasskeySettingsSection
+                  vault={passkeys}
+                  locale={activeLocale}
+                  onSetPasskeyAutoRespond={onSetPasskeyAutoRespond}
+                  onDeletePasskey={onDeletePasskey}
                 />
               )}
 

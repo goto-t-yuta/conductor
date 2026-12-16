@@ -739,13 +739,13 @@ export function conductorMCPTools(): MCPToolDefinition[] {
     {
       name: "list_credentials",
       description:
-        "Strictly read-only lookup of Conductor's stored masked credentials. Returns ONLY metadata (`key`, `ref` as `secret://<key>`, `label`, `allowed_domains`, `memo`, `has_secret`, timestamps) and encryption backend status — NEVER returns raw secret values. Pass `secret://<key>` to `browser_type` to inject into matching allowed domains.",
+        "Strictly read-only lookup of Conductor's stored masked credentials and WebAuthn passkeys. Returns ONLY metadata (`credentials`: `key`, `ref` as `secret://<key>`, `label`, `allowed_domains`, `memo`, `has_secret`, timestamps; `passkeys`: `id`, `rp_id`, `user_name`, `user_display_name`, `credential_id_preview`, `is_resident`, `sign_count`, `origin`, timestamps; plus `passkey_auto_respond_enabled` and encryption backend status) — NEVER returns raw secrets or passkey private keys. Pass `secret://<key>` to `browser_type` to inject into matching allowed domains; saved passkeys are automatically loaded into the In-App Browser's CDP WebAuthn virtual authenticator on matching RP ID domains when auto-respond is enabled.",
       inputSchema: schema({
         query: s(
-          "Optional case-insensitive filter matching credential key, label, allowed domain, or memo",
+          "Optional case-insensitive filter matching credential key, label, allowed domain, memo, or passkey RP ID / username",
         ),
         domain: s(
-          "Optional hostname or full URL to return only credentials permitted on that domain",
+          "Optional hostname or full URL to return only credentials and passkeys permitted on that domain",
         ),
       }),
     },

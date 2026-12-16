@@ -25,6 +25,9 @@ import type {
   CredentialMutationResult,
   CredentialUpsertInput,
   CredentialVaultSnapshot,
+  PasskeyDeleteResult,
+  PasskeyToggleResult,
+  PasskeyVaultSnapshot,
   ExplicitMentionTarget,
   InboxFilterCriteria,
   InboxItem,
@@ -176,6 +179,7 @@ import {
 } from "./codex-client.js";
 import { ChromeCsvImportManager } from "./chrome-csv-import.js";
 import { CredentialStore, type SafeStorageAdapter } from "./credential-store.js";
+import { PasskeyStore } from "./passkey-store.js";
 import {
   captureParentRepoLandContextAsync,
   createTaskWorktree,
@@ -655,7 +659,9 @@ export class ConductorController {
   private readonly onVoiceReadbackDisabled?: () => void;
   private readonly desktopPetManager: DesktopPetManager;
   private readonly credentialStore: CredentialStore;
+  private readonly passkeyStore: PasskeyStore;
   private readonly chromeCsvImportManager = new ChromeCsvImportManager();
+  private passkeyAutoRespondEnabled = true;
   private desktopPetEnabled: boolean =
     process.platform === "darwin" ? DEFAULT_DESKTOP_PET_ENABLED_MACOS : false;
   private desktopPetStopOnQuit: boolean = DEFAULT_DESKTOP_PET_STOP_ON_QUIT;
@@ -693,6 +699,7 @@ export class ConductorController {
     desktopPetOptions?: Partial<DesktopPetManagerOptions>;
     safeStorage?: SafeStorageAdapter | null;
     credentialStore?: CredentialStore;
+    passkeyStore?: PasskeyStore;
   }) {
     this.store = options.store;
     this.browser = options.browser;
@@ -735,6 +742,20 @@ export class ConductorController {
         safeStorage: options.safeStorage,
       });
     this.browser.setCredentialStore?.(this.credentialStore);
+
+    this.passkeyStore =
+      options.passkeyStore ??
+      new PasskeyStore({
+        baseDir: this.store.baseDir,
+        safeStorage: options.safeStorage,
+        autoRespondEnabled: this.passkeyAutoRespondEnabled,
+        onAudit: (entry) => this.credentialStore.recordAudit(entry),
+      });
+    this.browser.setPasskeyStore?.(this.passkeyStore, () => {
+      if (!this.isShuttingDown) {
+        this.scheduleBroadcast();
+      }
+    });
 
     this.desktopPetManager = new DesktopPetManager({
       conductorDataDir: this.store.baseDir,
@@ -984,6 +1005,7 @@ export class ConductorController {
       scheduledJobs: this.scheduledJobs,
       desktopPet: this.desktopPetManager.getState(),
       credentials: this.credentialStore.getVaultSnapshot(),
+      passkeys: this.passkeyStore.getVaultSnapshot(),
       lastErrorBanner: this.lastErrorBanner,
     };
   }
@@ -2204,6 +2226,42 @@ export class ConductorController {
 
   public cancelChromeCsvImport(sessionId: string): { ok: boolean } {
     return this.chromeCsvImportManager.cancel(sessionId);
+  }
+
+  public getPasskeyStore(): PasskeyStore {
+    return this.passkeyStore;
+  }
+
+  public getPasskeys(): PasskeyVaultSnapshot {
+    return this.passkeyStore.getVaultSnapshot();
+  }
+
+  public async setPasskeyAutoRespond(enabled: boolean): Promise<PasskeyToggleResult> {
+    this.passkeyAutoRespondEnabled = Boolean(enabled);
+    const result = this.passkeyStore.setAutoRespondEnabled(this.passkeyAutoRespondEnabled);
+    this.persist();
+    await this.browser.syncWebAuthnAllTabs?.();
+    this.broadcastSnapshot();
+    return result;
+  }
+
+  public async deletePasskey(passkeyId: string): Promise<PasskeyDeleteResult> {
+    const internal = this.passkeyStore.deleteWithCredentialInfo(passkeyId);
+    if (!internal.ok) {
+      return { ok: false, error: internal.error };
+    }
+    if (internal.deletedRpId) {
+      await this.browser.notifyPasskeyDeleted?.(
+        internal.deletedRpId,
+        internal.deletedCredentialId,
+      );
+    }
+    this.broadcastSnapshot();
+    return {
+      ok: true,
+      deletedId: internal.deletedId,
+      deletedRpId: internal.deletedRpId,
+    };
   }
 
   public saveRemoteImageAttachment(args: {
@@ -8769,6 +8827,12 @@ export class ConductorController {
           );
         }
 
+        const listedPasskeys = this.passkeyStore.listForAgent({
+          query: rawQuery || undefined,
+          domainUrl: probeUrl || undefined,
+          recordAudit: false,
+        });
+
         return {
           text: JSON.stringify(
             {
@@ -8777,6 +8841,11 @@ export class ConductorController {
               count: filtered.length,
               total_count: listed.credentials.length,
               credentials: filtered,
+              passkey_auto_respond_enabled: listedPasskeys.status.autoRespondEnabled,
+              passkey_effective_enabled: listedPasskeys.status.effectiveEnabled,
+              passkey_count: listedPasskeys.passkeys.length,
+              passkey_total_count: listedPasskeys.totalCount,
+              passkeys: listedPasskeys.passkeys,
             },
             null,
             2,
@@ -12056,6 +12125,10 @@ export class ConductorController {
       typeof saved.desktopPetStopOnQuit === "boolean"
         ? saved.desktopPetStopOnQuit
         : DEFAULT_DESKTOP_PET_STOP_ON_QUIT;
+    this.passkeyAutoRespondEnabled =
+      typeof saved.passkeyAutoRespondEnabled === "boolean"
+        ? saved.passkeyAutoRespondEnabled
+        : true;
     this.browser.restore(saved.browserTabs, saved.activeBrowserTabId);
     if (normalized.changed || normalizedChats.changed || resumePrep.changed) {
       this.persist();
@@ -12103,6 +12176,7 @@ export class ConductorController {
       scheduledJobs: this.scheduledJobs,
       desktopPetEnabled: this.desktopPetEnabled,
       desktopPetStopOnQuit: this.desktopPetStopOnQuit,
+      passkeyAutoRespondEnabled: this.passkeyAutoRespondEnabled,
     };
   }
 
