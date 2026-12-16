@@ -1,5 +1,5 @@
-import React, { useEffect, useMemo, useState } from "react";
-import { BarChart3, ChevronRight, Network, Settings, Sparkles, X } from "lucide-react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
+import { ArrowLeft, BarChart3, ChevronRight, KeyRound, Network, Settings, Sparkles, X } from "lucide-react";
 import { resolveUiLocale, t, type UiLocale } from "../../shared/i18n.js";
 import { DEFAULT_PREFERRED_LANGUAGE } from "../../shared/language.js";
 import {
@@ -53,6 +53,10 @@ import {
   type AppUpdateSettingsSectionProps,
 } from "./settings/AppUpdateSettingsSection.js";
 import {
+  CredentialsListView,
+  type CredentialsListViewProps,
+} from "./settings/CredentialsListView.js";
+import {
   CredentialsSettingsSection,
   type CredentialsSettingsSectionProps,
 } from "./settings/CredentialsSettingsSection.js";
@@ -79,6 +83,8 @@ import {
 export {
   AppUpdateSettingsSection,
   type AppUpdateSettingsSectionProps,
+  CredentialsListView,
+  type CredentialsListViewProps,
   CredentialsSettingsSection,
   type CredentialsSettingsSectionProps,
   DesktopPetPanel,
@@ -92,6 +98,7 @@ export {
 };
 
 export type SettingsModalTab = "general" | "pet" | "tailnet" | "usage";
+export type SettingsModalSubView = "credentials" | null;
 
 export interface SettingsModalProps {
   defaultIntegrationMode: IntegrationMode;
@@ -104,6 +111,7 @@ export interface SettingsModalProps {
   locale?: UiLocale;
   projects: Project[];
   initialTab?: SettingsModalTab;
+  initialSubView?: SettingsModalSubView;
   usageRecords?: UsageRecord[];
   usageBudgets?: UsageBudgetSettings;
   quotaDisplayMode?: QuotaDisplayMode;
@@ -184,6 +192,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = React.memo(function S
   locale,
   projects,
   initialTab = "general",
+  initialSubView = null,
   usageRecords = EMPTY_USAGE_RECORDS,
   usageBudgets,
   quotaDisplayMode,
@@ -236,11 +245,41 @@ export const SettingsModal: React.FC<SettingsModalProps> = React.memo(function S
   onCancelChromeCsvImport,
 }) {
   const [activeTab, setActiveTab] = useState<SettingsModalTab>(initialTab);
+  const [activeSubView, setActiveSubView] = useState<SettingsModalSubView>(initialSubView);
+  const generalBodyRef = useRef<HTMLDivElement | null>(null);
+  const generalScrollTopRef = useRef<number>(0);
   const activeLocale = locale ?? resolveUiLocale(preferredLanguage);
 
   useEffect(() => {
     setActiveTab(initialTab);
   }, [initialTab]);
+
+  useEffect(() => {
+    setActiveSubView(initialSubView);
+  }, [initialSubView]);
+
+  const isCredentialsSubView =
+    activeTab === "general" && activeSubView === "credentials" && Boolean(credentials);
+
+  useEffect(() => {
+    if (activeTab === "general" && activeSubView === null && generalBodyRef.current) {
+      generalBodyRef.current.scrollTop = generalScrollTopRef.current;
+    }
+  }, [activeTab, activeSubView]);
+
+  const handleSelectTab = (tab: SettingsModalTab) => {
+    setActiveTab(tab);
+    setActiveSubView(null);
+  };
+
+  const handleOpenCredentialsSubView = () => {
+    generalScrollTopRef.current = generalBodyRef.current?.scrollTop ?? 0;
+    setActiveSubView("credentials");
+  };
+
+  const handleCloseCredentialsSubView = () => {
+    setActiveSubView(null);
+  };
 
   useEffect(() => {
     onRefreshRemoteAccessStatus?.();
@@ -288,156 +327,212 @@ export const SettingsModal: React.FC<SettingsModalProps> = React.memo(function S
     >
       <div
         className={`w-full ${
-          activeTab === "usage" || activeTab === "tailnet" || activeTab === "pet"
+          activeTab === "usage" ||
+          activeTab === "tailnet" ||
+          activeTab === "pet" ||
+          isCredentialsSubView
             ? "max-w-3xl"
             : "max-w-2xl"
-        } max-h-[84vh] flex flex-col rounded-2xl bg-white dark:bg-[#161a22] border border-zinc-200 dark:border-zinc-800 shadow-2xl overflow-hidden`}
+        } ${
+          isCredentialsSubView ? "h-[min(84vh,640px)]" : "max-h-[84vh]"
+        } flex flex-col rounded-2xl bg-white dark:bg-[#161a22] border border-zinc-200 dark:border-zinc-800 shadow-2xl overflow-hidden`}
         onClick={(e) => e.stopPropagation()}
       >
         {/* Header */}
         <div className="flex items-center gap-2.5 px-5 py-3.5 border-b border-zinc-200 dark:border-zinc-800">
-          {activeTab === "usage" ? (
-            <BarChart3 className="w-4 h-4 text-indigo-500 shrink-0" />
-          ) : activeTab === "tailnet" ? (
-            <Network className="w-4 h-4 text-indigo-500 shrink-0" />
-          ) : activeTab === "pet" ? (
-            <Sparkles className="w-4 h-4 text-indigo-500 shrink-0" />
+          {isCredentialsSubView && credentials ? (
+            <>
+              <button
+                type="button"
+                data-testid="credentials-back-btn"
+                onClick={handleCloseCredentialsSubView}
+                className="inline-flex items-center gap-1 px-2 py-1 -ml-1 rounded-lg text-[12px] font-medium text-zinc-600 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800 hover:text-zinc-900 dark:hover:text-zinc-100 transition-colors cursor-pointer shrink-0"
+              >
+                <ArrowLeft className="w-3.5 h-3.5 shrink-0" />
+                <span>{t(activeLocale, "credentials.backToSettingsBtn")}</span>
+              </button>
+              <span className="h-4 w-px bg-zinc-200 dark:bg-zinc-800 shrink-0" />
+              <KeyRound className="w-4 h-4 text-indigo-500 shrink-0" />
+              <h2 className="text-[15px] font-semibold truncate">
+                {t(activeLocale, "credentials.listViewTitle")}
+              </h2>
+              <span className="px-1.5 py-0.5 rounded-full text-[10.5px] tabular-nums font-medium bg-zinc-100 dark:bg-zinc-800 text-zinc-600 dark:text-zinc-300 shrink-0">
+                {credentials.credentials.length}
+              </span>
+              <div className="flex-1 flex items-center justify-end">
+                <button
+                  type="button"
+                  onClick={onClose}
+                  aria-label={t(activeLocale, "settings.closeAria")}
+                  className="p-1.5 rounded-lg hover:bg-zinc-100 dark:hover:bg-zinc-800 text-zinc-500 cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+            </>
           ) : (
-            <Settings className="w-4 h-4 text-indigo-500 shrink-0" />
-          )}
-          <h2 className="text-[15px] font-semibold">
-            {activeTab === "usage"
-              ? t(activeLocale, "settings.usageTabTitle")
-              : activeTab === "tailnet"
-                ? t(activeLocale, "settings.tailnetTabTitle")
-                : activeTab === "pet"
-                  ? t(activeLocale, "settings.petTabTitle")
-                  : t(activeLocale, "settings.title")}
-          </h2>
+            <>
+              {activeTab === "usage" ? (
+                <BarChart3 className="w-4 h-4 text-indigo-500 shrink-0" />
+              ) : activeTab === "tailnet" ? (
+                <Network className="w-4 h-4 text-indigo-500 shrink-0" />
+              ) : activeTab === "pet" ? (
+                <Sparkles className="w-4 h-4 text-indigo-500 shrink-0" />
+              ) : (
+                <Settings className="w-4 h-4 text-indigo-500 shrink-0" />
+              )}
+              <h2 className="text-[15px] font-semibold">
+                {activeTab === "usage"
+                  ? t(activeLocale, "settings.usageTabTitle")
+                  : activeTab === "tailnet"
+                    ? t(activeLocale, "settings.tailnetTabTitle")
+                    : activeTab === "pet"
+                      ? t(activeLocale, "settings.petTabTitle")
+                      : t(activeLocale, "settings.title")}
+              </h2>
 
-          <div className="flex-1 flex items-center justify-end gap-2">
-            <div
-              role="tablist"
-              aria-label={t(activeLocale, "settings.tabsAria")}
-              className="inline-flex items-center p-0.5 rounded-lg bg-zinc-100 dark:bg-zinc-900 border border-zinc-200/80 dark:border-zinc-800"
-            >
-              <button
-                type="button"
-                role="tab"
-                data-testid="settings-tab-general"
-                aria-selected={activeTab === "general"}
-                onClick={() => setActiveTab("general")}
-                className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-[11.5px] font-medium transition-colors cursor-pointer ${
-                  activeTab === "general"
-                    ? "bg-white dark:bg-zinc-800 text-zinc-900 dark:text-zinc-100 shadow-xs"
-                    : "text-zinc-500 dark:text-zinc-400 hover:text-zinc-800 dark:hover:text-zinc-200"
-                }`}
-              >
-                <Settings className="w-3 h-3" />
-                <span>{t(activeLocale, "settings.generalTab")}</span>
-              </button>
-              {desktopPet?.supported && (
-                <button
-                  type="button"
-                  role="tab"
-                  data-testid="settings-tab-pet"
-                  aria-selected={activeTab === "pet"}
-                  onClick={() => setActiveTab("pet")}
-                  className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-[11.5px] font-medium transition-colors cursor-pointer ${
-                    activeTab === "pet"
-                      ? "bg-white dark:bg-zinc-800 text-zinc-900 dark:text-zinc-100 shadow-xs"
-                      : "text-zinc-500 dark:text-zinc-400 hover:text-zinc-800 dark:hover:text-zinc-200"
-                  }`}
+              <div className="flex-1 flex items-center justify-end gap-2">
+                <div
+                  role="tablist"
+                  aria-label={t(activeLocale, "settings.tabsAria")}
+                  className="inline-flex items-center p-0.5 rounded-lg bg-zinc-100 dark:bg-zinc-900 border border-zinc-200/80 dark:border-zinc-800"
                 >
-                  <Sparkles className="w-3 h-3" />
-                  <span>{t(activeLocale, "settings.petTabTitle")}</span>
-                  <span
-                    className={`w-1.5 h-1.5 rounded-full shrink-0 ${
-                      desktopPet.running ? "bg-emerald-500" : "bg-zinc-400"
+                  <button
+                    type="button"
+                    role="tab"
+                    data-testid="settings-tab-general"
+                    aria-selected={activeTab === "general"}
+                    onClick={() => handleSelectTab("general")}
+                    className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-[11.5px] font-medium transition-colors cursor-pointer ${
+                      activeTab === "general"
+                        ? "bg-white dark:bg-zinc-800 text-zinc-900 dark:text-zinc-100 shadow-xs"
+                        : "text-zinc-500 dark:text-zinc-400 hover:text-zinc-800 dark:hover:text-zinc-200"
                     }`}
-                  />
-                </button>
-              )}
-              {tailnet && (
-                <button
-                  type="button"
-                  role="tab"
-                  data-testid="settings-tab-tailnet"
-                  aria-selected={activeTab === "tailnet"}
-                  onClick={() => setActiveTab("tailnet")}
-                  className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-[11.5px] font-medium transition-colors cursor-pointer ${
-                    activeTab === "tailnet"
-                      ? "bg-white dark:bg-zinc-800 text-zinc-900 dark:text-zinc-100 shadow-xs"
-                      : "text-zinc-500 dark:text-zinc-400 hover:text-zinc-800 dark:hover:text-zinc-200"
-                  }`}
-                >
-                  <Network className="w-3 h-3" />
-                  <span>{t(activeLocale, "settings.tailnetTabTitle")}</span>
-                  {tailnet.nodes.length > 0 && (
-                    <span className="px-1.2 py-0.2 rounded-full text-[10px] tabular-nums bg-indigo-500/15 text-indigo-600 dark:text-indigo-300">
-                      {tailnet.nodes.length}
-                    </span>
-                  )}
-                </button>
-              )}
-              <button
-                type="button"
-                role="tab"
-                data-testid="settings-tab-usage"
-                aria-selected={activeTab === "usage"}
-                onClick={() => setActiveTab("usage")}
-                className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-[11.5px] font-medium transition-colors cursor-pointer ${
-                  activeTab === "usage"
-                    ? "bg-white dark:bg-zinc-800 text-zinc-900 dark:text-zinc-100 shadow-xs"
-                    : "text-zinc-500 dark:text-zinc-400 hover:text-zinc-800 dark:hover:text-zinc-200"
-                }`}
-              >
-                <BarChart3
-                  className={`w-3 h-3 shrink-0 ${
-                    usageAlertSeverity === "exceeded"
-                      ? "text-rose-500"
-                      : usageAlertSeverity === "warning"
-                        ? "text-amber-500"
-                        : ""
-                  }`}
-                />
-                <span>{t(activeLocale, "settings.usageTabTitle")}</span>
-                {usageAlertSeverity !== "ok" && (
-                  <span
-                    data-testid="settings-usage-alert-dot"
-                    aria-hidden="true"
-                    className={`w-1.5 h-1.5 rounded-full shrink-0 ${
-                      usageAlertSeverity === "exceeded" ? "bg-rose-500" : "bg-amber-500"
-                    }`}
-                  />
-                )}
-                {todayUsage.totalTokens > 0 && (
-                  <span
-                    data-testid="settings-tab-usage-today"
-                    className="px-1.5 py-0.2 rounded-full text-[10px] tabular-nums bg-indigo-500/12 text-indigo-600 dark:text-indigo-300"
                   >
-                    {formatUsdCost(todayUsage.costUsd, {
-                      estimated: todayUsage.hasEstimatedCost,
-                      compact: true,
-                    })}
-                  </span>
-                )}
-              </button>
-            </div>
+                    <Settings className="w-3 h-3" />
+                    <span>{t(activeLocale, "settings.generalTab")}</span>
+                  </button>
+                  {desktopPet?.supported && (
+                    <button
+                      type="button"
+                      role="tab"
+                      data-testid="settings-tab-pet"
+                      aria-selected={activeTab === "pet"}
+                      onClick={() => handleSelectTab("pet")}
+                      className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-[11.5px] font-medium transition-colors cursor-pointer ${
+                        activeTab === "pet"
+                          ? "bg-white dark:bg-zinc-800 text-zinc-900 dark:text-zinc-100 shadow-xs"
+                          : "text-zinc-500 dark:text-zinc-400 hover:text-zinc-800 dark:hover:text-zinc-200"
+                      }`}
+                    >
+                      <Sparkles className="w-3 h-3" />
+                      <span>{t(activeLocale, "settings.petTabTitle")}</span>
+                      <span
+                        className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                          desktopPet.running ? "bg-emerald-500" : "bg-zinc-400"
+                        }`}
+                      />
+                    </button>
+                  )}
+                  {tailnet && (
+                    <button
+                      type="button"
+                      role="tab"
+                      data-testid="settings-tab-tailnet"
+                      aria-selected={activeTab === "tailnet"}
+                      onClick={() => handleSelectTab("tailnet")}
+                      className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-[11.5px] font-medium transition-colors cursor-pointer ${
+                        activeTab === "tailnet"
+                          ? "bg-white dark:bg-zinc-800 text-zinc-900 dark:text-zinc-100 shadow-xs"
+                          : "text-zinc-500 dark:text-zinc-400 hover:text-zinc-800 dark:hover:text-zinc-200"
+                      }`}
+                    >
+                      <Network className="w-3 h-3" />
+                      <span>{t(activeLocale, "settings.tailnetTabTitle")}</span>
+                      {tailnet.nodes.length > 0 && (
+                        <span className="px-1.2 py-0.2 rounded-full text-[10px] tabular-nums bg-indigo-500/15 text-indigo-600 dark:text-indigo-300">
+                          {tailnet.nodes.length}
+                        </span>
+                      )}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    role="tab"
+                    data-testid="settings-tab-usage"
+                    aria-selected={activeTab === "usage"}
+                    onClick={() => handleSelectTab("usage")}
+                    className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-[11.5px] font-medium transition-colors cursor-pointer ${
+                      activeTab === "usage"
+                        ? "bg-white dark:bg-zinc-800 text-zinc-900 dark:text-zinc-100 shadow-xs"
+                        : "text-zinc-500 dark:text-zinc-400 hover:text-zinc-800 dark:hover:text-zinc-200"
+                    }`}
+                  >
+                    <BarChart3
+                      className={`w-3 h-3 shrink-0 ${
+                        usageAlertSeverity === "exceeded"
+                          ? "text-rose-500"
+                          : usageAlertSeverity === "warning"
+                            ? "text-amber-500"
+                            : ""
+                      }`}
+                    />
+                    <span>{t(activeLocale, "settings.usageTabTitle")}</span>
+                    {usageAlertSeverity !== "ok" && (
+                      <span
+                        data-testid="settings-usage-alert-dot"
+                        aria-hidden="true"
+                        className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                          usageAlertSeverity === "exceeded" ? "bg-rose-500" : "bg-amber-500"
+                        }`}
+                      />
+                    )}
+                    {todayUsage.totalTokens > 0 && (
+                      <span
+                        data-testid="settings-tab-usage-today"
+                        className="px-1.5 py-0.2 rounded-full text-[10px] tabular-nums bg-indigo-500/12 text-indigo-600 dark:text-indigo-300"
+                      >
+                        {formatUsdCost(todayUsage.costUsd, {
+                          estimated: todayUsage.hasEstimatedCost,
+                          compact: true,
+                        })}
+                      </span>
+                    )}
+                  </button>
+                </div>
 
-            <button
-              type="button"
-              onClick={onClose}
-              aria-label={t(activeLocale, "settings.closeAria")}
-              className="p-1.5 rounded-lg hover:bg-zinc-100 dark:hover:bg-zinc-800 text-zinc-500 cursor-pointer"
-            >
-              <X className="w-4 h-4" />
-            </button>
-          </div>
+                <button
+                  type="button"
+                  onClick={onClose}
+                  aria-label={t(activeLocale, "settings.closeAria")}
+                  className="p-1.5 rounded-lg hover:bg-zinc-100 dark:hover:bg-zinc-800 text-zinc-500 cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+            </>
+          )}
         </div>
 
         {/* Body */}
-        <div className="flex-1 overflow-y-auto p-5 space-y-6 select-text">
+        {isCredentialsSubView && credentials ? (
+          <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
+            <CredentialsListView
+              vault={credentials}
+              locale={activeLocale}
+              showBackHeader={false}
+              padded={true}
+              onBack={handleCloseCredentialsSubView}
+              onUpsertCredential={onUpsertCredential}
+              onDeleteCredential={onDeleteCredential}
+              onPickAndPreviewChromeCsv={onPickAndPreviewChromeCsv}
+              onPreviewChromeCsv={onPreviewChromeCsv}
+              onCommitChromeCsvImport={onCommitChromeCsvImport}
+              onCancelChromeCsvImport={onCancelChromeCsvImport}
+            />
+          </div>
+        ) : (
+        <div ref={generalBodyRef} className="flex-1 overflow-y-auto p-5 space-y-6 select-text">
           {activeTab === "usage" ? (
             <UsagePanel
               usageRecords={usageRecords}
@@ -607,6 +702,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = React.memo(function S
                 <CredentialsSettingsSection
                   vault={credentials}
                   locale={activeLocale}
+                  onOpenListView={handleOpenCredentialsSubView}
                   onUpsertCredential={onUpsertCredential}
                   onDeleteCredential={onDeleteCredential}
                   onPickAndPreviewChromeCsv={onPickAndPreviewChromeCsv}
@@ -672,6 +768,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = React.memo(function S
             </>
           )}
         </div>
+        )}
 
         {/* Footer */}
         <div className="flex items-center justify-end px-5 py-3 border-t border-zinc-200 dark:border-zinc-800 bg-zinc-50/70 dark:bg-zinc-900/40">

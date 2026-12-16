@@ -213,6 +213,15 @@ export interface ChromeCsvSelectionSummary {
   conflictSiteCount: number;
 }
 
+export type CredentialDomainFilter = "all" | "restricted" | "unrestricted";
+
+export interface CredentialVaultSummary {
+  total: number;
+  restrictedCount: number;
+  unrestrictedCount: number;
+  uniqueDomainCount: number;
+}
+
 /**
  * Always returns a fixed-length mask so neither characters nor secret length leak.
  */
@@ -674,5 +683,69 @@ export function summarizeChromeCsvSelection(
     credentialCount,
     conflictKeyCount,
     conflictSiteCount,
+  };
+}
+
+/**
+ * Filters stored credential views by multi-keyword search (matching label, key,
+ * canonical `secret://` reference, allowed domains, and memo) and optional
+ * domain-restriction filter.
+ */
+export function filterCredentials(
+  credentials: readonly CredentialView[],
+  rawQuery: string,
+  domainFilter: CredentialDomainFilter = "all",
+): CredentialView[] {
+  const query = rawQuery.trim().toLowerCase();
+  const terms = query ? query.split(/\s+/).filter(Boolean) : [];
+
+  return credentials.filter((cred) => {
+    if (domainFilter === "restricted" && cred.allowedDomains.length === 0) {
+      return false;
+    }
+    if (domainFilter === "unrestricted" && cred.allowedDomains.length > 0) {
+      return false;
+    }
+    if (terms.length === 0) return true;
+
+    const haystack = [
+      cred.label,
+      cred.key,
+      cred.ref,
+      cred.memo,
+      ...cred.allowedDomains,
+    ]
+      .join(" ")
+      .toLowerCase();
+    return terms.every((term) => haystack.includes(term));
+  });
+}
+
+/**
+ * Computes compact count & domain-scope summary metrics for the Settings overview card.
+ */
+export function summarizeCredentialVault(
+  credentials: readonly CredentialView[],
+): CredentialVaultSummary {
+  let restrictedCount = 0;
+  let unrestrictedCount = 0;
+  const uniqueDomains = new Set<string>();
+
+  for (const cred of credentials) {
+    if (cred.allowedDomains.length > 0) {
+      restrictedCount += 1;
+      for (const dom of cred.allowedDomains) {
+        uniqueDomains.add(dom.toLowerCase());
+      }
+    } else {
+      unrestrictedCount += 1;
+    }
+  }
+
+  return {
+    total: credentials.length,
+    restrictedCount,
+    unrestrictedCount,
+    uniqueDomainCount: uniqueDomains.size,
   };
 }
