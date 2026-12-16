@@ -102,7 +102,7 @@ Download installers directly from the **[Conductor Product Page](https://goto-t-
 | **Linux** | `.AppImage` / `.deb` (`x64`) |
 | **Android** | Companion app `.apk` (`conductor-android.apk`, direct latest download via `releases/latest/download/conductor-android.apk`, see [mobile/android/README.md](./mobile/android/README.md)) |
 
-> **Note**: Unless code-signing secrets (`CSC_LINK` / `WIN_CSC_LINK`) are configured in repository settings, desktop CI releases are unsigned and macOS Gatekeeper or Windows SmartScreen may prompt for confirmation on first launch. The Android APK is built with debug signing so it can be sideloaded directly onto Android devices without a release keystore.
+> **Note**: Unless code-signing secrets (`MACOS_CERT_P12_BASE64` / `MACOS_CERT_PASSWORD`, legacy `CSC_LINK` / `CSC_KEY_PASSWORD`, or `WIN_CSC_LINK`) are configured in repository settings, desktop CI releases fall back to unsigned / ad-hoc builds and macOS Gatekeeper or Windows SmartScreen may prompt for confirmation on first launch.
 
 ### Installing on macOS (Non-Notarized Builds)
 
@@ -119,7 +119,7 @@ xattr -cr /Applications/Conductor.app
 
 ### Persistent macOS Code Signing (Preserving TCC Permissions Across Updates)
 
-macOS ties TCC privacy grants (`Documents` folder, Full Disk Access, Microphone, etc.) to the app's Bundle ID (`com.conductor.app`) and its code signature **Designated Requirement**. To prevent macOS from resetting permissions on every local rebuild or self-update, generate a persistent self-signed code signing certificate (`Conductor Local Signing`) once and reuse it locally and in GitHub Actions:
+macOS ties TCC privacy grants (`Documents` folder, Full Disk Access, Microphone, etc.) to the app's Bundle ID (`com.conductor.app`) and its code signature **Designated Requirement**. To prevent macOS from resetting permissions on every local rebuild or self-update, generate a persistent self-signed code signing certificate (`Conductor Local Signing`, 10-year validity with Code Signing EKU) once and reuse it across local builds and GitHub Actions (see [`docs/macos-code-signing.md`](./docs/macos-code-signing.md) for full details):
 
 ```bash
 # 1. Create ~/.config/conductor/signing/conductor-local-signing.{p12,pass,crt}
@@ -130,13 +130,15 @@ pnpm signing:setup
 #    (triggers a macOS Touch ID / login password prompt)
 pnpm signing:trust
 
-# 3. Print safe 'gh secret set' commands so GitHub Actions (CSC_LINK / CSC_KEY_PASSWORD)
-#    signs CI releases with the exact same certificate
+# 3. Print safe 'gh secret set' commands so GitHub Actions (MACOS_CERT_P12_BASE64 / MACOS_CERT_PASSWORD)
+#    imports the certificate into a temporary keychain and signs CI releases with the exact same identity
 pnpm signing:github-secrets
 
-# 4. Inspect current local certificate & /Applications/Conductor.app signature state
+# 4. Inspect current local certificate, GitHub Secrets & /Applications/Conductor.app signature state
 pnpm signing:status
 ```
+
+Local builds (`pnpm package:mac` / `pnpm package:dir`) automatically sign with `~/.config/conductor/signing/conductor-local-signing.p12` or a matching local Keychain identity (`Conductor Local Signing` / `Conductor Local Dev`) when present, and fall back to ad-hoc signing otherwise. GitHub Actions macOS builds sign via an isolated temporary keychain when `MACOS_CERT_P12_BASE64` + `MACOS_CERT_PASSWORD` (or legacy `CSC_LINK` + `CSC_KEY_PASSWORD`) are configured, and fall back cleanly to ad-hoc signing when unset.
 
 ---
 

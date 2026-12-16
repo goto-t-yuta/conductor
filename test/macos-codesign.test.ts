@@ -9,6 +9,7 @@ import { EXPECTED_MAC_BUNDLE_ID } from "../src/main/mac-self-updater.js";
 import {
   DEFAULT_CONDUCTOR_BUNDLE_ID,
   DEFAULT_CONDUCTOR_CERT_NAME,
+  KNOWN_LOCAL_CERT_NAMES,
   inspectAppSignature,
   parseSecurityIdentities,
   resolveLocalP12Config,
@@ -59,7 +60,15 @@ describe("macOS Bundle ID & electron-builder signing configuration", () => {
       "utf8",
     );
     expect(releaseYml).toContain("CONDUCTOR_REQUIRE_CERT_SIGNING=true");
+    expect(releaseYml).toContain("MACOS_CERT_P12_BASE64");
+    expect(releaseYml).toContain("MACOS_CERT_PASSWORD");
+    expect(releaseYml).toContain("CSC_KEYCHAIN=");
+    expect(releaseYml).toContain("security create-keychain");
+    expect(releaseYml).toContain("security set-key-partition-list");
+    expect(releaseYml).toContain("if: always() && matrix.platform == 'macos'");
+    expect(releaseYml).toContain("if: matrix.platform == 'windows'");
     expect(releaseYml).toContain("Identifier=com.conductor.app");
+    expect(releaseYml).toContain("Identifier=com.conductor.app.pet");
   });
 
   it("parses keychain identities and ignores unrelated or expired certificates", () => {
@@ -101,9 +110,34 @@ describe("macOS Bundle ID & electron-builder signing configuration", () => {
     const withoutConductor = parsed.filter((item) => item.name !== DEFAULT_CONDUCTOR_CERT_NAME);
     expect(selectSigningIdentity(withoutConductor, { isIsolatedKeychain: false })).toBeNull();
 
-    // In an isolated CSC_LINK keychain, custom cert names are accepted
+    // In an isolated CSC_LINK / CSC_KEYCHAIN keychain, custom cert names are accepted
     expect(selectSigningIdentity(withoutConductor, { isIsolatedKeychain: true })?.hash).toBe(
       "B2495FFABD59FCEBC33A4E4D28568F9F5BB0CD8A",
+    );
+  });
+
+  it("supports Conductor Local Dev alias in shared keychain while still preferring Conductor Local Signing", () => {
+    expect(KNOWN_LOCAL_CERT_NAMES).toContain(DEFAULT_CONDUCTOR_CERT_NAME);
+    expect(KNOWN_LOCAL_CERT_NAMES).toContain("Conductor Local Dev");
+
+    const withLocalDevOnly = parseSecurityIdentities(
+      [
+        '  1) B2495FFABD59FCEBC33A4E4D28568F9F5BB0CD8A "Mother Ship Local Code Signing" (CSSMERR_TP_NOT_TRUSTED)',
+        '  2) AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA "Conductor Local Dev" (CSSMERR_TP_NOT_TRUSTED)',
+      ].join("\n"),
+    );
+    expect(selectSigningIdentity(withLocalDevOnly, { isIsolatedKeychain: false })?.name).toBe(
+      "Conductor Local Dev",
+    );
+
+    const withBoth = parseSecurityIdentities(
+      [
+        '  1) AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA "Conductor Local Dev" (CSSMERR_TP_NOT_TRUSTED)',
+        '  2) AD507A1076FF44C1C017A5DD7201B732BE5EFF5E "Conductor Local Signing" (CSSMERR_TP_NOT_TRUSTED)',
+      ].join("\n"),
+    );
+    expect(selectSigningIdentity(withBoth, { isIsolatedKeychain: false })?.name).toBe(
+      DEFAULT_CONDUCTOR_CERT_NAME,
     );
   });
 
@@ -141,7 +175,10 @@ describe.runIf(process.platform === "darwin")(
     async function createMinimalMachOApp(
       parentDir: string,
       version: string,
-      options?: { includeNonExecutableSpawnHelper?: boolean },
+      options?: {
+        includeNonExecutableSpawnHelper?: boolean;
+        includeNestedPetApp?: boolean;
+      },
     ): Promise<string> {
       const appPath = path.join(parentDir, `Conductor-${version}.app`);
       const macOsDir = path.join(appPath, "Contents", "MacOS");
@@ -192,6 +229,31 @@ describe.runIf(process.platform === "darwin")(
         fs.chmodSync(helperPath, 0o644);
       }
 
+      if (options?.includeNestedPetApp) {
+        const petAppDir = path.join(resourcesDir, "ConductorPet.app");
+        const petMacOsDir = path.join(petAppDir, "Contents", "MacOS");
+        fs.mkdirSync(petMacOsDir, { recursive: true });
+        const petBinPath = path.join(petMacOsDir, "ConductorPetApp");
+        fs.copyFileSync(binPath, petBinPath);
+        fs.chmodSync(petBinPath, 0o755);
+        const petPlist = [
+          '<?xml version="1.0" encoding="UTF-8"?>',
+          '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">',
+          '<plist version="1.0">',
+          "<dict>",
+          "  <key>CFBundleDisplayName</key><string>Conductor Pet</string>",
+          "  <key>CFBundleExecutable</key><string>ConductorPetApp</string>",
+          "  <key>CFBundleIdentifier</key><string>com.conductor.app.pet</string>",
+          "  <key>CFBundleName</key><string>ConductorPet</string>",
+          "  <key>CFBundlePackageType</key><string>APPL</string>",
+          `  <key>CFBundleShortVersionString</key><string>${version}</string>`,
+          `  <key>CFBundleVersion</key><string>${version}</string>`,
+          "</dict>",
+          "</plist>",
+        ].join("\n");
+        fs.writeFileSync(path.join(petAppDir, "Contents", "Info.plist"), petPlist, "utf8");
+      }
+
       return appPath;
     }
 
@@ -208,9 +270,11 @@ describe.runIf(process.platform === "darwin")(
           CONDUCTOR_SKIP_LOGIN_KEYCHAIN_IMPORT: "1",
         };
 
-        // 1st run generates certificate
-        const firstRun = await execFileAsync("bash", [setupScript], { env: setupEnv });
+        // 1st run generates certificate (also test under stock /bin/bash)
+        const firstRun = await execFileAsync("/bin/bash", [setupScript], { env: setupEnv });
         expect(firstRun.stdout).toContain("Created 'Conductor Local Signing'");
+        expect(firstRun.stdout).toContain("MACOS_CERT_P12_BASE64");
+        expect(firstRun.stdout).toContain("MACOS_CERT_PASSWORD");
 
         const crtPath = path.join(signingDir, "conductor-local-signing.crt");
         const p12Path = path.join(signingDir, "conductor-local-signing.p12");
@@ -220,16 +284,27 @@ describe.runIf(process.platform === "darwin")(
         expect(fs.existsSync(passPath)).toBe(true);
         const crtContentFirst = fs.readFileSync(crtPath, "utf8");
 
+        // Export copy helper creates a 0600 PKCS#12 archive
+        const exportedP12Path = path.join(tempRoot, "exported", "conductor.p12");
+        await execFileAsync("/bin/bash", [setupScript, "--export-p12", exportedP12Path], {
+          env: setupEnv,
+        });
+        expect(fs.existsSync(exportedP12Path)).toBe(true);
+        expect(fs.statSync(exportedP12Path).mode & 0o777).toBe(0o600);
+
         // 2nd run must reuse existing certificate without changing fingerprint
-        const secondRun = await execFileAsync("bash", [setupScript], { env: setupEnv });
+        const secondRun = await execFileAsync("/bin/bash", [setupScript], { env: setupEnv });
         expect(secondRun.stdout).toContain("Reusing existing 'Conductor Local Signing'");
         expect(fs.readFileSync(crtPath, "utf8")).toBe(crtContentFirst);
 
         // Build two distinct app versions (simulating an app rebuild / update)
         const appV1 = await createMinimalMachOApp(tempRoot, "0.1.0", {
           includeNonExecutableSpawnHelper: true,
+          includeNestedPetApp: true,
         });
-        const appV2 = await createMinimalMachOApp(tempRoot, "0.2.0");
+        const appV2 = await createMinimalMachOApp(tempRoot, "0.2.0", {
+          includeNestedPetApp: true,
+        });
 
         const entitlementsPath = path.join(repoRoot, "build", "entitlements.mac.plist");
         const origSigningDir = process.env.CONDUCTOR_SIGNING_DIR;
@@ -309,6 +384,159 @@ describe.runIf(process.platform === "darwin")(
           `-R=${sigV1.designatedRequirement}`,
           appV2,
         ]);
+
+        // Nested ConductorPet.app must also be signed with the same certificate (not left ad-hoc)
+        const petSigV1 = await inspectAppSignature(
+          path.join(appV1, "Contents", "Resources", "ConductorPet.app"),
+        );
+        expect(petSigV1.identifier).toBe("com.conductor.app.pet");
+        expect(petSigV1.isAdhoc).toBe(false);
+        expect(petSigV1.authorities).toContain(DEFAULT_CONDUCTOR_CERT_NAME);
+        expect(petSigV1.usesCdHashRequirement).toBe(false);
+      },
+      30_000,
+    );
+
+    it(
+      "signs cleanly from an isolated CI-style temporary keychain via CSC_KEYCHAIN",
+      async () => {
+        const tempRoot = makeTempDir("conductor-ci-kc-");
+        const signingDir = path.join(tempRoot, "signing");
+        const emptySigningDir = path.join(tempRoot, "empty-signing");
+        fs.mkdirSync(emptySigningDir, { recursive: true });
+        const setupScript = path.join(repoRoot, "scripts", "setup-macos-signing.sh");
+        const entitlementsPath = path.join(repoRoot, "build", "entitlements.mac.plist");
+
+        await execFileAsync("/bin/bash", [setupScript], {
+          env: {
+            ...process.env,
+            CONDUCTOR_CODESIGN_IDENTITY: "Conductor Local Dev",
+            CONDUCTOR_SIGNING_DIR: signingDir,
+            CONDUCTOR_SKIP_LOGIN_KEYCHAIN_IMPORT: "1",
+          },
+        });
+
+        const p12Path = path.join(signingDir, "conductor-local-signing.p12");
+        const passPath = path.join(signingDir, "conductor-local-signing.pass");
+        const p12Pass = fs.readFileSync(passPath, "utf8").trim();
+
+        const ciKeychainPath = path.join(tempRoot, "ci-signing.keychain-db");
+        const ciKeychainPass = "ci-temp-keychain-pass-123";
+        const { stdout: origKeychainsRaw } = await execFileAsync("/usr/bin/security", [
+          "list-keychains",
+          "-d",
+          "user",
+        ]);
+        const origKeychains = origKeychainsRaw
+          .split(/\r?\n/)
+          .map((line) => line.trim().replace(/^"|"$/g, ""))
+          .filter(Boolean);
+
+        const savedEnv = {
+          CONDUCTOR_SIGNING_DIR: process.env.CONDUCTOR_SIGNING_DIR,
+          CSC_KEYCHAIN: process.env.CSC_KEYCHAIN,
+          CSC_IDENTITY_AUTO_DISCOVERY: process.env.CSC_IDENTITY_AUTO_DISCOVERY,
+          CONDUCTOR_REQUIRE_CERT_SIGNING: process.env.CONDUCTOR_REQUIRE_CERT_SIGNING,
+          CSC_LINK: process.env.CSC_LINK,
+          CSC_NAME: process.env.CSC_NAME,
+          CONDUCTOR_CODESIGN_IDENTITY: process.env.CONDUCTOR_CODESIGN_IDENTITY,
+        };
+
+        try {
+          await execFileAsync("/usr/bin/security", [
+            "create-keychain",
+            "-p",
+            ciKeychainPass,
+            ciKeychainPath,
+          ]);
+          await execFileAsync("/usr/bin/security", [
+            "unlock-keychain",
+            "-p",
+            ciKeychainPass,
+            ciKeychainPath,
+          ]);
+          await execFileAsync("/usr/bin/security", [
+            "list-keychains",
+            "-d",
+            "user",
+            "-s",
+            ciKeychainPath,
+            ...origKeychains,
+          ]);
+          await execFileAsync("/usr/bin/security", [
+            "import",
+            p12Path,
+            "-k",
+            ciKeychainPath,
+            "-P",
+            p12Pass,
+            "-f",
+            "pkcs12",
+            "-A",
+            "-T",
+            "/usr/bin/codesign",
+            "-T",
+            "/usr/bin/security",
+          ]);
+          await execFileAsync("/usr/bin/security", [
+            "set-key-partition-list",
+            "-S",
+            "apple-tool:,apple:,codesign:",
+            "-s",
+            "-k",
+            ciKeychainPass,
+            ciKeychainPath,
+          ]);
+
+          process.env.CONDUCTOR_SIGNING_DIR = emptySigningDir;
+          process.env.CSC_KEYCHAIN = ciKeychainPath;
+          process.env.CSC_IDENTITY_AUTO_DISCOVERY = "true";
+          process.env.CONDUCTOR_REQUIRE_CERT_SIGNING = "true";
+          delete process.env.CSC_LINK;
+          delete process.env.CSC_NAME;
+          delete process.env.CONDUCTOR_CODESIGN_IDENTITY;
+
+          const appCi = await createMinimalMachOApp(tempRoot, "0.5.0", {
+            includeNestedPetApp: true,
+          });
+          const sig = await sign(
+            {
+              app: appCi,
+              platform: "darwin",
+              type: "distribution",
+              optionsForFile: () => ({
+                entitlements: entitlementsPath,
+                hardenedRuntime: false,
+              }),
+            },
+            { appInfo: { id: "com.conductor.app" } },
+          );
+
+          expect(sig.identifier).toBe("com.conductor.app");
+          expect(sig.isAdhoc).toBe(false);
+          expect(sig.authorities).toContain("Conductor Local Dev");
+          expect(sig.usesCdHashRequirement).toBe(false);
+          expect(sig.designatedRequirement).toMatch(
+            /^identifier "com\.conductor\.app" and certificate root = H"[0-9a-f]{40}"$/,
+          );
+        } finally {
+          for (const [key, val] of Object.entries(savedEnv)) {
+            if (val === undefined) delete process.env[key];
+            else process.env[key] = val;
+          }
+          if (origKeychains.length > 0) {
+            await execFileAsync("/usr/bin/security", [
+              "list-keychains",
+              "-d",
+              "user",
+              "-s",
+              ...origKeychains,
+            ]).catch(() => {});
+          }
+          await execFileAsync("/usr/bin/security", ["delete-keychain", ciKeychainPath]).catch(
+            () => {},
+          );
+        }
       },
       30_000,
     );
@@ -323,6 +551,7 @@ describe.runIf(process.platform === "darwin")(
 
         const savedEnv = {
           CONDUCTOR_SIGNING_DIR: process.env.CONDUCTOR_SIGNING_DIR,
+          CSC_KEYCHAIN: process.env.CSC_KEYCHAIN,
           CSC_IDENTITY_AUTO_DISCOVERY: process.env.CSC_IDENTITY_AUTO_DISCOVERY,
           CONDUCTOR_REQUIRE_CERT_SIGNING: process.env.CONDUCTOR_REQUIRE_CERT_SIGNING,
           CSC_LINK: process.env.CSC_LINK,
@@ -333,6 +562,7 @@ describe.runIf(process.platform === "darwin")(
         try {
           process.env.CONDUCTOR_SIGNING_DIR = emptySigningDir;
           process.env.CSC_IDENTITY_AUTO_DISCOVERY = "false";
+          delete process.env.CSC_KEYCHAIN;
           delete process.env.CSC_LINK;
           delete process.env.CSC_NAME;
           delete process.env.CONDUCTOR_CODESIGN_IDENTITY;
