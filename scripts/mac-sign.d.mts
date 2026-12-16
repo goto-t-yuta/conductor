@@ -1,5 +1,6 @@
 export const DEFAULT_CONDUCTOR_BUNDLE_ID: "com.conductor.app";
 export const DEFAULT_CONDUCTOR_CERT_NAME: "Conductor Local Signing";
+export const KNOWN_LOCAL_CERT_NAMES: readonly string[];
 
 export interface ParsedSecurityIdentity {
   hash: string;

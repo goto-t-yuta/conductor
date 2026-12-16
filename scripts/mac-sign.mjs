@@ -10,6 +10,10 @@ const execFileAsync = promisify(execFile);
 
 export const DEFAULT_CONDUCTOR_BUNDLE_ID = "com.conductor.app";
 export const DEFAULT_CONDUCTOR_CERT_NAME = "Conductor Local Signing";
+export const KNOWN_LOCAL_CERT_NAMES = [
+  DEFAULT_CONDUCTOR_CERT_NAME,
+  "Conductor Local Dev",
+];
 
 const UNUSABLE_CERT_STATUS_PATTERNS = [
   /CSSMERR_TP_CERT_EXPIRED/i,
@@ -131,10 +135,15 @@ export function selectSigningIdentity(identities, options = {}) {
     return appleDevId[0];
   }
 
-  // 2. Conductor's dedicated fixed signing certificate
-  const conductorCert = identities.filter((item) => item.name === defaultCertName);
-  if (conductorCert.length > 0) {
-    return preferTrustedFirst(conductorCert);
+  // 2. Conductor's dedicated fixed signing certificate(s)
+  const preferredLocalNames = Array.from(
+    new Set([defaultCertName, ...KNOWN_LOCAL_CERT_NAMES].filter(Boolean)),
+  );
+  for (const certName of preferredLocalNames) {
+    const matches = identities.filter((item) => item.name === certName);
+    if (matches.length > 0) {
+      return preferTrustedFirst(matches);
+    }
   }
 
   // 3. In an isolated keychain explicitly populated from CSC_LINK / CONDUCTOR_SIGNING_P12_PATH,
@@ -186,7 +195,7 @@ async function listUserKeychains() {
 
 async function queryKeychainIdentities(keychainPath) {
   const validArgs = ["find-identity", "-v", "-p", "codesigning"];
-  const allArgs = ["find-identity"];
+  const allArgs = ["find-identity", "-p", "codesigning"];
   if (keychainPath) {
     validArgs.push(keychainPath);
     allArgs.push(keychainPath);
@@ -417,6 +426,21 @@ async function verifySignedAppBundle(appPath, expectedBundleId, expectCertificat
         `[mac-sign] Designated Requirement does not bind identifier "${expectedBundleId}": ${info.designatedRequirement}`,
       );
     }
+
+    const nestedPetAppPath = path.join(appPath, "Contents", "Resources", "ConductorPet.app");
+    if (fs.existsSync(nestedPetAppPath)) {
+      const petInfo = await inspectAppSignature(nestedPetAppPath);
+      if (petInfo.isAdhoc) {
+        throw new Error(
+          `[mac-sign] Nested ConductorPet.app was only ad-hoc signed despite certificate signing on ${appPath}.`,
+        );
+      }
+      if (petInfo.usesCdHashRequirement) {
+        throw new Error(
+          `[mac-sign] Nested ConductorPet.app Designated Requirement still depends on cdhash: ${petInfo.designatedRequirement || "(none)"}`,
+        );
+      }
+    }
   }
 
   return info;
@@ -431,17 +455,20 @@ async function signMacAppInternal(opts, packager, env = process.env) {
 
   const requestedName = (env.CONDUCTOR_CODESIGN_IDENTITY || env.CSC_NAME || "").trim();
   const defaultCertName = (env.CONDUCTOR_DEFAULT_CERT_NAME || DEFAULT_CONDUCTOR_CERT_NAME).trim();
+  const envKeychain = (env.CSC_KEYCHAIN || "").trim();
   const hasCscLink = Boolean((env.CSC_LINK || "").trim());
+  const hasCscKeychain = Boolean(envKeychain);
   const hasExplicitP12 = Boolean((env.CONDUCTOR_SIGNING_P12_PATH || "").trim());
   const autoDiscoveryEnabled = !isExplicitlyFalse(env.CSC_IDENTITY_AUTO_DISCOVERY);
   const requireCertSigning =
     isTruthy(env.CONDUCTOR_REQUIRE_CERT_SIGNING) ||
     hasCscLink ||
+    hasCscKeychain ||
     hasExplicitP12 ||
     Boolean(requestedName && requestedName !== "-");
 
   let selectedIdentity = null;
-  let activeKeychain = opts.keychain || undefined;
+  let activeKeychain = opts.keychain || envKeychain || undefined;
   let ephemeralCleanup = null;
 
   try {
@@ -489,7 +516,7 @@ async function signMacAppInternal(opts, packager, env = process.env) {
       throw new Error(
         `[mac-sign] Required macOS code signing certificate was not found` +
           (requestedName ? ` (requested: "${requestedName}")` : "") +
-          `. Run 'pnpm signing:setup' locally or verify CSC_LINK / CSC_KEY_PASSWORD in CI.`,
+          `. Run 'pnpm signing:setup' locally or verify MACOS_CERT_P12_BASE64 / MACOS_CERT_PASSWORD (or CSC_LINK / CSC_KEY_PASSWORD) in CI.`,
       );
     }
 

@@ -2,9 +2,10 @@
 set -euo pipefail
 
 # Manages a persistent self-signed macOS code signing certificate ("Conductor Local Signing")
-# so local builds (`pnpm package:mac` / `pnpm package:dir`) and GitHub Actions (`CSC_LINK` /
-# `CSC_KEY_PASSWORD`) share the exact same Designated Requirement across updates, preserving
-# macOS TCC permissions (Documents, Full Disk Access, Microphone, etc.).
+# so local builds (`pnpm package:mac` / `pnpm package:dir`) and GitHub Actions
+# (`MACOS_CERT_P12_BASE64` / `MACOS_CERT_PASSWORD`, or legacy `CSC_LINK` / `CSC_KEY_PASSWORD`)
+# share the exact same Designated Requirement across updates, preserving macOS TCC permissions
+# (Documents, Full Disk Access, Microphone, etc.).
 
 CERT_NAME="${CONDUCTOR_CODESIGN_IDENTITY:-Conductor Local Signing}"
 SIGNING_DIR="${CONDUCTOR_SIGNING_DIR:-${HOME}/.config/conductor/signing}"
@@ -19,6 +20,16 @@ SECURITY_BIN="/usr/bin/security"
 
 ACTION="setup"
 FORCE_REGENERATE=0
+EXPORT_P12_DEST=""
+_CERT_GEN_TMP_DIR=""
+
+cleanup_cert_gen_tmp() {
+  if [ -n "${_CERT_GEN_TMP_DIR:-}" ] && [ -d "${_CERT_GEN_TMP_DIR}" ]; then
+    rm -rf "${_CERT_GEN_TMP_DIR}"
+  fi
+  _CERT_GEN_TMP_DIR=""
+}
+trap cleanup_cert_gen_tmp EXIT
 
 usage() {
   cat <<EOF
@@ -30,8 +41,10 @@ Options:
   --status                 Show current signing certificate, keychain, and /Applications/Conductor.app status.
   --trust                  Mark "${CERT_NAME}" as trusted for Code Signing in the login keychain
                            (triggers a macOS Touch ID / password authorization prompt).
-  --print-github-secrets   Print safe 'gh secret set' commands for GitHub Actions (CSC_LINK / CSC_KEY_PASSWORD).
-  --apply-github-secrets   Upload CSC_LINK and CSC_KEY_PASSWORD to GitHub Actions via 'gh secret set'.
+  --export-p12 <path>      Copy the persistent PKCS#12 (.p12) file to <path> with mode 0600.
+  --print-github-secrets   Print safe 'gh secret set' commands for GitHub Actions
+                           (MACOS_CERT_P12_BASE64 / MACOS_CERT_PASSWORD).
+  --apply-github-secrets   Upload MACOS_CERT_P12_BASE64 and MACOS_CERT_PASSWORD to GitHub Actions via 'gh secret set'.
   --force-regenerate       Regenerate a brand-new certificate (WARNING: changes certificate hash and resets TCC).
   -h, --help               Show this help message.
 EOF
@@ -46,6 +59,15 @@ while [ $# -gt 0 ]; do
     --trust)
       ACTION="trust"
       shift
+      ;;
+    --export-p12)
+      if [ $# -lt 2 ] || [ -z "${2:-}" ]; then
+        echo "ERROR: --export-p12 requires a destination file path." >&2
+        exit 1
+      fi
+      ACTION="export-p12"
+      EXPORT_P12_DEST="$2"
+      shift 2
       ;;
     --print-github-secrets)
       ACTION="print-github-secrets"
@@ -151,6 +173,25 @@ print_status() {
     fi
   fi
 
+  if [ "${ACTION}" = "status" ] && [ "${CONDUCTOR_SKIP_GH_STATUS:-0}" != "1" ] && command -v gh >/dev/null 2>&1; then
+    local gh_secrets=""
+    if gh_secrets="$(gh secret list 2>/dev/null)"; then
+      echo ""
+      echo "=== GitHub Actions macOS Signing Secrets ==="
+      local has_p12="missing"
+      local has_pass="missing"
+      local has_legacy="missing"
+      printf '%s\n' "${gh_secrets}" | awk '{print $1}' | grep -Fxq "MACOS_CERT_P12_BASE64" && has_p12="configured"
+      printf '%s\n' "${gh_secrets}" | awk '{print $1}' | grep -Fxq "MACOS_CERT_PASSWORD" && has_pass="configured"
+      printf '%s\n' "${gh_secrets}" | awk '{print $1}' | grep -Fxq "CSC_LINK" && has_legacy="configured"
+      echo "MACOS_CERT_P12_BASE64 : ${has_p12}"
+      echo "MACOS_CERT_PASSWORD   : ${has_pass}"
+      if [ "${has_legacy}" = "configured" ]; then
+        echo "CSC_LINK (legacy)     : configured"
+      fi
+    fi
+  fi
+
   if [ -d "/Applications/Conductor.app" ]; then
     echo ""
     echo "=== Installed /Applications/Conductor.app ==="
@@ -180,7 +221,8 @@ generate_certificate_if_needed() {
   local tmp_dir
   tmp_dir="$(mktemp -d "${TMPDIR:-/tmp}/conductor-cert-gen.XXXXXX")"
   chmod 700 "${tmp_dir}"
-  trap 'rm -rf "${tmp_dir}"' RETURN
+  _CERT_GEN_TMP_DIR="${tmp_dir}"
+  trap cleanup_cert_gen_tmp RETURN
 
   local key_file="${tmp_dir}/cert.key"
   local crt_file="${tmp_dir}/cert.crt"
@@ -270,6 +312,20 @@ import_into_login_keychain_if_needed() {
   fi
 }
 
+export_p12_copy() {
+  if [ ! -f "${P12_PATH}" ]; then
+    echo "ERROR: PKCS#12 file not found at ${P12_PATH}. Run 'pnpm signing:setup' first." >&2
+    exit 1
+  fi
+  local dest_dir
+  dest_dir="$(dirname "${EXPORT_P12_DEST}")"
+  mkdir -p "${dest_dir}"
+  cp "${P12_PATH}" "${EXPORT_P12_DEST}"
+  chmod 600 "${EXPORT_P12_DEST}"
+  echo "[signing:setup] Exported PKCS#12 copy to ${EXPORT_P12_DEST} (mode 0600)."
+  echo "                Password file remains at ${PASS_PATH}."
+}
+
 print_github_secrets_instructions() {
   if [ ! -f "${P12_PATH}" ] || [ ! -f "${PASS_PATH}" ]; then
     echo "ERROR: Certificate files not found in ${SIGNING_DIR}. Run 'pnpm signing:setup' first." >&2
@@ -278,15 +334,20 @@ print_github_secrets_instructions() {
   local sha1
   sha1="$(cert_sha1_fingerprint "${CRT_PATH}")"
   cat <<EOF
-=== GitHub Actions Code Signing Secrets (CSC_LINK / CSC_KEY_PASSWORD) ===
+=== GitHub Actions macOS Code Signing Secrets ===
 Certificate CN : ${CERT_NAME}
 SHA-1 Root Hash: ${sha1}
 
-Run the following two commands (authenticated with 'gh auth status') to upload the exact same
-signing certificate to GitHub Actions so CI releases and macOS self-updates preserve TCC grants:
+Run the following two commands (authenticated with a repo-admin account via 'gh auth status')
+to upload this signing certificate to GitHub Actions so CI releases and macOS self-updates
+preserve TCC permissions (Documents, Full Disk Access, Microphone, etc.):
 
-  base64 -i "${P12_PATH}" | tr -d '\r\n ' | gh secret set CSC_LINK
-  gh secret set CSC_KEY_PASSWORD < "${PASS_PATH}"
+  base64 -i "${P12_PATH}" | tr -d '\r\n ' | gh secret set MACOS_CERT_P12_BASE64
+  gh secret set MACOS_CERT_PASSWORD < "${PASS_PATH}"
+
+(Legacy fallback secrets CSC_LINK / CSC_KEY_PASSWORD are still accepted on macOS CI jobs,
+ but MACOS_CERT_P12_BASE64 / MACOS_CERT_PASSWORD are recommended so macOS credentials stay
+ strictly isolated from Windows builds.)
 EOF
 }
 
@@ -300,9 +361,14 @@ apply_github_secrets() {
     exit 1
   fi
   gh auth status >/dev/null
-  base64 -i "${P12_PATH}" | tr -d '\r\n ' | gh secret set CSC_LINK
-  gh secret set CSC_KEY_PASSWORD < "${PASS_PATH}"
-  echo "[signing:setup] Successfully updated CSC_LINK and CSC_KEY_PASSWORD secrets via gh."
+  if ! (
+    base64 -i "${P12_PATH}" | tr -d '\r\n ' | gh secret set MACOS_CERT_P12_BASE64 &&
+    gh secret set MACOS_CERT_PASSWORD < "${PASS_PATH}"
+  ); then
+    echo "ERROR: Failed to upload GitHub Actions secrets. Ensure your active 'gh' account has admin access to this repository (check 'gh auth status' / 'gh auth switch')." >&2
+    exit 1
+  fi
+  echo "[signing:setup] Successfully updated MACOS_CERT_P12_BASE64 and MACOS_CERT_PASSWORD secrets via gh."
 }
 
 trust_certificate_interactively() {
@@ -325,6 +391,9 @@ trust_certificate_interactively() {
 case "${ACTION}" in
   status)
     print_status
+    ;;
+  export-p12)
+    export_p12_copy
     ;;
   print-github-secrets)
     print_github_secrets_instructions

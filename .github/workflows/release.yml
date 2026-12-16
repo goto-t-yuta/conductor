@@ -56,11 +56,130 @@ jobs:
         if: matrix.platform == 'linux'
         run: pnpm test
 
-      - name: Configure optional code signing
+      - name: Configure optional macOS code signing (temporary keychain)
+        if: matrix.platform == 'macos'
         shell: bash
         env:
-          RAW_CSC_LINK: ${{ secrets.CSC_LINK }}
-          RAW_CSC_KEY_PASSWORD: ${{ secrets.CSC_KEY_PASSWORD }}
+          MACOS_CERT_P12_BASE64: ${{ secrets.MACOS_CERT_P12_BASE64 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+          MACOS_CERT_IDENTITY: ${{ secrets.MACOS_CERT_IDENTITY }}
+          LEGACY_CSC_LINK: ${{ secrets.CSC_LINK }}
+          LEGACY_CSC_KEY_PASSWORD: ${{ secrets.CSC_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          write_env() {
+            local key="$1"
+            local val="$2"
+            local delim="__EOF_${key}__"
+            {
+              echo "${key}<<${delim}"
+              printf '%s\n' "${val}"
+              echo "${delim}"
+            } >> "$GITHUB_ENV"
+          }
+
+          CERT_SOURCE=""
+          RAW_CERT_DATA=""
+          CERT_PASSWORD=""
+
+          if [ -n "${MACOS_CERT_P12_BASE64}" ]; then
+            CERT_SOURCE="MACOS_CERT_P12_BASE64"
+            RAW_CERT_DATA="${MACOS_CERT_P12_BASE64}"
+            CERT_PASSWORD="${MACOS_CERT_PASSWORD}"
+          elif [ -n "${LEGACY_CSC_LINK}" ]; then
+            CERT_SOURCE="CSC_LINK"
+            RAW_CERT_DATA="${LEGACY_CSC_LINK}"
+            CERT_PASSWORD="${LEGACY_CSC_KEY_PASSWORD}"
+          fi
+
+          if [ -z "${CERT_SOURCE}" ]; then
+            echo "No macOS code signing secret configured (MACOS_CERT_P12_BASE64 / CSC_LINK); falling back to ad-hoc signing."
+            echo "CSC_IDENTITY_AUTO_DISCOVERY=false" >> "$GITHUB_ENV"
+            exit 0
+          fi
+
+          TRIMMED_CERT_DATA="$(printf '%s' "${RAW_CERT_DATA}" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
+          if [[ "${TRIMMED_CERT_DATA}" == https://* ]]; then
+            echo "Using remote macOS certificate URL from ${CERT_SOURCE}."
+            write_env CSC_LINK "${TRIMMED_CERT_DATA}"
+            if [ -n "${CERT_PASSWORD}" ]; then
+              write_env CSC_KEY_PASSWORD "${CERT_PASSWORD}"
+            fi
+            echo "CSC_IDENTITY_AUTO_DISCOVERY=true" >> "$GITHUB_ENV"
+            echo "CONDUCTOR_REQUIRE_CERT_SIGNING=true" >> "$GITHUB_ENV"
+            if [ -n "${MACOS_CERT_IDENTITY}" ]; then
+              write_env CONDUCTOR_CODESIGN_IDENTITY "${MACOS_CERT_IDENTITY}"
+            fi
+            exit 0
+          fi
+
+          P12_PATH="${RUNNER_TEMP}/conductor-macos-signing.p12"
+          KEYCHAIN_PATH="${RUNNER_TEMP}/conductor-macos-signing.keychain-db"
+          KEYCHAIN_PASSWORD="$(openssl rand -base64 32 | tr -d '\r\n')"
+          trap 'rm -f "${P12_PATH}"' EXIT
+
+          RAW_CERT_INPUT="${TRIMMED_CERT_DATA}" P12_OUT="${P12_PATH}" node -e '
+            const fs = require("node:fs");
+            let raw = (process.env.RAW_CERT_INPUT || "").trim();
+            raw = raw.replace(/^data:[^;]*;base64,/i, "").replace(/\s+/g, "");
+            const buf = Buffer.from(raw, "base64");
+            if (buf.length === 0) {
+              throw new Error("Decoded PKCS#12 certificate is empty.");
+            }
+            fs.writeFileSync(process.env.P12_OUT, buf, { mode: 0o600 });
+          '
+          chmod 600 "${P12_PATH}"
+
+          security delete-keychain "${KEYCHAIN_PATH}" >/dev/null 2>&1 || true
+          security create-keychain -p "${KEYCHAIN_PASSWORD}" "${KEYCHAIN_PATH}"
+          security set-keychain-settings -lut 21600 "${KEYCHAIN_PATH}"
+          security unlock-keychain -p "${KEYCHAIN_PASSWORD}" "${KEYCHAIN_PATH}"
+
+          EXISTING_KEYCHAINS=()
+          while IFS= read -r kc_line; do
+            kc_path="$(printf '%s' "${kc_line}" | sed 's/^[[:space:]]*"//; s/"[[:space:]]*$//')"
+            if [ -n "${kc_path}" ] && [ "${kc_path}" != "${KEYCHAIN_PATH}" ]; then
+              EXISTING_KEYCHAINS+=("${kc_path}")
+            fi
+          done < <(security list-keychains -d user)
+          security list-keychains -d user -s "${KEYCHAIN_PATH}" "${EXISTING_KEYCHAINS[@]+"${EXISTING_KEYCHAINS[@]}"}"
+
+          security import "${P12_PATH}" \
+            -k "${KEYCHAIN_PATH}" \
+            -P "${CERT_PASSWORD}" \
+            -f pkcs12 \
+            -A \
+            -T /usr/bin/codesign \
+            -T /usr/bin/security \
+            -T /usr/bin/productbuild
+          security set-key-partition-list \
+            -S apple-tool:,apple:,codesign: \
+            -s \
+            -k "${KEYCHAIN_PASSWORD}" \
+            "${KEYCHAIN_PATH}" >/dev/null
+
+          rm -f "${P12_PATH}"
+
+          IDENTITIES_OUT="$(security find-identity -p codesigning "${KEYCHAIN_PATH}" 2>&1 || true)"
+          echo "Imported macOS signing certificate from ${CERT_SOURCE} into temporary keychain:"
+          echo "${IDENTITIES_OUT}"
+          if ! printf '%s\n' "${IDENTITIES_OUT}" | grep -Eq '^[[:space:]]*[0-9]+\)[[:space:]]+[0-9A-Fa-f]{40}[[:space:]]+"'; then
+            echo "ERROR: No code-signing identity found in temporary keychain after importing ${CERT_SOURCE}." >&2
+            exit 1
+          fi
+
+          echo "CSC_KEYCHAIN=${KEYCHAIN_PATH}" >> "$GITHUB_ENV"
+          echo "CONDUCTOR_CI_KEYCHAIN=${KEYCHAIN_PATH}" >> "$GITHUB_ENV"
+          echo "CSC_IDENTITY_AUTO_DISCOVERY=true" >> "$GITHUB_ENV"
+          echo "CONDUCTOR_REQUIRE_CERT_SIGNING=true" >> "$GITHUB_ENV"
+          if [ -n "${MACOS_CERT_IDENTITY}" ]; then
+            write_env CONDUCTOR_CODESIGN_IDENTITY "${MACOS_CERT_IDENTITY}"
+          fi
+
+      - name: Configure optional Windows code signing
+        if: matrix.platform == 'windows'
+        shell: bash
+        env:
           RAW_WIN_CSC_LINK: ${{ secrets.WIN_CSC_LINK }}
           RAW_WIN_CSC_KEY_PASSWORD: ${{ secrets.WIN_CSC_KEY_PASSWORD }}
         run: |
@@ -76,26 +195,6 @@ jobs:
             } >> "$GITHUB_ENV"
           }
 
-          if [ -n "${RAW_CSC_LINK}" ]; then
-            TRIMMED_CSC_LINK="$(printf '%s' "${RAW_CSC_LINK}" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
-            case "${TRIMMED_CSC_LINK}" in
-              https://*|data:*|/*|./*|../*)
-                NORMALIZED_CSC_LINK="${TRIMMED_CSC_LINK}"
-                ;;
-              *)
-                CLEAN_B64="$(printf '%s' "${TRIMMED_CSC_LINK}" | tr -d '\r\n ')"
-                NORMALIZED_CSC_LINK="data:application/x-pkcs12;base64,${CLEAN_B64}"
-                ;;
-            esac
-            write_env CSC_LINK "${NORMALIZED_CSC_LINK}"
-            echo "CSC_IDENTITY_AUTO_DISCOVERY=true" >> "$GITHUB_ENV"
-            echo "CONDUCTOR_REQUIRE_CERT_SIGNING=true" >> "$GITHUB_ENV"
-          else
-            echo "CSC_IDENTITY_AUTO_DISCOVERY=false" >> "$GITHUB_ENV"
-          fi
-          if [ -n "${RAW_CSC_KEY_PASSWORD}" ]; then
-            write_env CSC_KEY_PASSWORD "${RAW_CSC_KEY_PASSWORD}"
-          fi
           if [ -n "${RAW_WIN_CSC_LINK}" ]; then
             write_env WIN_CSC_LINK "${RAW_WIN_CSC_LINK}"
           fi
@@ -133,16 +232,69 @@ jobs:
             echo "${REQ_INFO}"
             if [ "${CONDUCTOR_REQUIRE_CERT_SIGNING:-false}" = "true" ]; then
               if printf '%s\n' "${SIGN_INFO}" | grep -Fxq "Signature=adhoc"; then
-                echo "ERROR: CSC_LINK was configured, but ${app} was only ad-hoc signed!" >&2
+                echo "ERROR: macOS signing secret was configured, but ${app} was only ad-hoc signed!" >&2
+                exit 1
+              fi
+              if ! printf '%s\n' "${SIGN_INFO}" | grep -q '^Authority='; then
+                echo "ERROR: ${app} signature is missing Authority= certificate metadata!" >&2
                 exit 1
               fi
               if printf '%s\n' "${REQ_INFO}" | grep -q 'cdhash H"'; then
                 echo "ERROR: Designated requirement for ${app} still depends on cdhash!" >&2
                 exit 1
               fi
+              if ! printf '%s\n' "${REQ_INFO}" | grep -Fq 'identifier "com.conductor.app"'; then
+                echo "ERROR: Designated requirement for ${app} does not bind identifier com.conductor.app!" >&2
+                exit 1
+              fi
+              PET_APP="${app}/Contents/Resources/ConductorPet.app"
+              if [ -d "${PET_APP}" ]; then
+                PET_SIGN_INFO="$(codesign -dv --verbose=4 "${PET_APP}" 2>&1)"
+                PET_REQ_INFO="$(codesign -d -r- "${PET_APP}" 2>&1)"
+                echo "=== Verifying nested ${PET_APP} ==="
+                echo "${PET_SIGN_INFO}"
+                echo "${PET_REQ_INFO}"
+                if ! printf '%s\n' "${PET_SIGN_INFO}" | grep -Fxq "Identifier=com.conductor.app.pet"; then
+                  echo "ERROR: Nested ${PET_APP} does not have Identifier=com.conductor.app.pet!" >&2
+                  exit 1
+                fi
+                if printf '%s\n' "${PET_SIGN_INFO}" | grep -Fxq "Signature=adhoc"; then
+                  echo "ERROR: Nested ${PET_APP} was only ad-hoc signed!" >&2
+                  exit 1
+                fi
+                if printf '%s\n' "${PET_REQ_INFO}" | grep -q 'cdhash H"'; then
+                  echo "ERROR: Designated requirement for nested ${PET_APP} still depends on cdhash!" >&2
+                  exit 1
+                fi
+              fi
             fi
             codesign --verify --deep --strict --verbose=2 "${app}"
           done
+
+      - name: Clean up temporary macOS signing keychain
+        if: always() && matrix.platform == 'macos'
+        shell: bash
+        run: |
+          set -euo pipefail
+          KEYCHAIN_PATH="${CONDUCTOR_CI_KEYCHAIN:-${RUNNER_TEMP}/conductor-macos-signing.keychain-db}"
+          if [ -n "${KEYCHAIN_PATH}" ]; then
+            REMAINING_KEYCHAINS=()
+            FOUND_IN_LIST=0
+            while IFS= read -r kc_line; do
+              kc_path="$(printf '%s' "${kc_line}" | sed 's/^[[:space:]]*"//; s/"[[:space:]]*$//')"
+              if [ "${kc_path}" = "${KEYCHAIN_PATH}" ]; then
+                FOUND_IN_LIST=1
+              elif [ -n "${kc_path}" ]; then
+                REMAINING_KEYCHAINS+=("${kc_path}")
+              fi
+            done < <(security list-keychains -d user || true)
+            if [ "${FOUND_IN_LIST}" -eq 1 ] && [ "${#REMAINING_KEYCHAINS[@]}" -gt 0 ]; then
+              security list-keychains -d user -s "${REMAINING_KEYCHAINS[@]}" >/dev/null 2>&1 || true
+            fi
+            security delete-keychain "${KEYCHAIN_PATH}" >/dev/null 2>&1 || true
+            rm -f "${KEYCHAIN_PATH}"
+          fi
+          rm -f "${RUNNER_TEMP}/conductor-macos-signing.p12"
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4
