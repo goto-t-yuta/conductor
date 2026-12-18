@@ -1,4 +1,14 @@
 import type {
+  BrowserAutofillCandidate,
+  BrowserAutofillCandidateKind,
+  BrowserAutofillErrorCode,
+  BrowserAutofillFillMode,
+  BrowserAutofillFocusedFieldKind,
+  BrowserAutofillPageState,
+  BrowserAutofillRequest,
+  BrowserAutofillResult,
+} from "./browser-autofill.js";
+import type {
   ListDirectoryResult,
   ProjectFileEntry,
   ProjectFileKind,
@@ -133,6 +143,17 @@ export type {
   TailnetStateSnapshot,
   TailnetSwitchResult,
 } from "./tailnet.js";
+
+export type {
+  BrowserAutofillCandidate,
+  BrowserAutofillCandidateKind,
+  BrowserAutofillErrorCode,
+  BrowserAutofillFillMode,
+  BrowserAutofillFocusedFieldKind,
+  BrowserAutofillPageState,
+  BrowserAutofillRequest,
+  BrowserAutofillResult,
+} from "./browser-autofill.js";
 
 export type {
   ListDirectoryResult,
@@ -1096,6 +1117,9 @@ export interface ConductorAPI {
   browserCaptureScreenshot(): Promise<ChatAttachment | null>;
   browserGetConsoleAttachment(): Promise<ChatAttachment | null>;
   browserOpenExternal(): Promise<void>;
+  browserAutofillCredential(request: BrowserAutofillRequest): Promise<BrowserAutofillResult>;
+  browserGetAutofillState(): Promise<BrowserAutofillPageState | null>;
+  onBrowserAutofillState(listener: (state: BrowserAutofillPageState | null) => void): () => void;
 
   // Local Markdown Viewer
   markdownOpenDialog(): Promise<string[]>;

@@ -5,6 +5,8 @@ import type {
   AppSnapshot,
   AppSnapshotDelta,
   AppUpdateState,
+  BrowserAutofillPageState,
+  BrowserAutofillRequest,
   BrowserBounds,
   ChatAttachment,
   ChromeCsvCommitInput,
@@ -208,6 +210,17 @@ const api: ConductorAPI = {
   browserCaptureScreenshot: () => ipcRenderer.invoke("browser:captureScreenshot"),
   browserGetConsoleAttachment: () => ipcRenderer.invoke("browser:getConsoleAttachment"),
   browserOpenExternal: () => ipcRenderer.invoke("browser:openExternal"),
+  browserAutofillCredential: (request: BrowserAutofillRequest) =>
+    ipcRenderer.invoke("browser:autofillCredential", request),
+  browserGetAutofillState: () => ipcRenderer.invoke("browser:getAutofillState"),
+  onBrowserAutofillState: (listener) => {
+    const handler = (
+      _event: Electron.IpcRendererEvent,
+      state: BrowserAutofillPageState | null,
+    ) => listener(state);
+    ipcRenderer.on("browser:autofillState", handler);
+    return () => ipcRenderer.off("browser:autofillState", handler);
+  },
 
   markdownOpenDialog: () => ipcRenderer.invoke("markdown:openDialog"),
   markdownReadFile: (filePathOrUrl, baseFilePath) =>

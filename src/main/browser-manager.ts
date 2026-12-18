@@ -7,6 +7,9 @@ import {
 } from "../shared/browser-bounds.js";
 import { resolveUiLocale } from "../shared/i18n.js";
 import type {
+  BrowserAutofillPageState,
+  BrowserAutofillRequest,
+  BrowserAutofillResult,
   BrowserBounds,
   BrowserConsoleEntry,
   BrowserNetworkError,
@@ -14,6 +17,15 @@ import type {
   ChatAttachment,
   PreferredLanguage,
 } from "../shared/types.js";
+import {
+  AUTOFILL_CONSOLE_PREFIX,
+  AUTOFILL_ISOLATED_WORLD_ID,
+  BrowserAutofillManager,
+  buildPrepareAutofillFieldsScript,
+  executeBrowserAutofillWithCredentials,
+  type AutofillSlotName,
+  type BrowserAutofillTargetSlots,
+} from "./browser-autofill-manager.js";
 import {
   buildBrowserViewContextMenuTemplate,
   extractNormalizedLocalPathFromBrowserUrl,
@@ -152,6 +164,7 @@ export class BrowserManager {
   private readonly getPreferredLanguage?: () => PreferredLanguage | null | undefined;
   private credentialStore: CredentialStore | null = null;
   private readonly webAuthnManager: BrowserWebAuthnManager;
+  private readonly autofillManager: BrowserAutofillManager;
 
   private tabs = new Map<string, ManagedTab>();
   private tabOrder: string[] = [];
@@ -172,6 +185,7 @@ export class BrowserManager {
     credentialStore?: CredentialStore | null;
     passkeyStore?: PasskeyStore | null;
     onPasskeysChanged?: () => void;
+    onAutofillStateChanged?: (state: BrowserAutofillPageState | null) => void;
   }) {
     this.win = options.window;
     this.store = options.store;
@@ -184,10 +198,38 @@ export class BrowserManager {
       passkeyStore: options.passkeyStore ?? null,
       onPasskeysChanged: options.onPasskeysChanged ?? null,
     });
+    this.autofillManager = new BrowserAutofillManager({
+      credentialStore: options.credentialStore ?? null,
+      getLocale: () => resolveUiLocale(this.getPreferredLanguage?.()),
+      onStateChanged: options.onAutofillStateChanged,
+    });
   }
 
   public setCredentialStore(credentialStore: CredentialStore | null): void {
     this.credentialStore = credentialStore;
+    this.autofillManager.setCredentialStore(credentialStore);
+  }
+
+  public async syncAutofillAllTabs(): Promise<void> {
+    await this.autofillManager.syncAllTabs();
+  }
+
+  public getActiveAutofillState(): BrowserAutofillPageState | null {
+    return this.autofillManager.getActivePageState();
+  }
+
+  public async autofillActiveTab(request: BrowserAutofillRequest): Promise<BrowserAutofillResult> {
+    const managed = this.activeManaged();
+    if (!managed || !managed.meta.url) {
+      return {
+        ok: false,
+        filledFields: [],
+        filledRefs: [],
+        code: "no_active_page",
+        error: "No active page in In-App Browser.",
+      };
+    }
+    return this.autofillManagedTab(managed, request);
   }
 
   public setPasskeyStore(
@@ -307,6 +349,22 @@ export class BrowserManager {
     this.wireWebContentsEvents(managed);
     this.tabs.set(id, managed);
     this.tabOrder.push(id);
+    this.autofillManager.registerTab({
+      tabId: id,
+      getUrl: () => {
+        try {
+          return managed.view.webContents.getURL() || managed.meta.url;
+        } catch {
+          return managed.meta.url;
+        }
+      },
+      executeInIsolatedWorld: <T = unknown>(code: string) =>
+        managed.view.webContents.executeJavaScriptInIsolatedWorld(
+          AUTOFILL_ISOLATED_WORLD_ID,
+          [{ code }],
+        ) as Promise<T>,
+      performAutofill: (req) => this.autofillManagedTab(managed, req),
+    });
 
     if (url) {
       void view.webContents.loadURL(url).catch(() => {
@@ -330,6 +388,8 @@ export class BrowserManager {
     }
     this.activeTabId = tabId;
     this.syncAttachedView();
+    this.autofillManager.setActiveTab(tabId);
+    void this.autofillManager.syncTab(tabId);
     if (changed) {
       this.onTabsChanged("persistent");
     }
@@ -349,6 +409,7 @@ export class BrowserManager {
     if (idx !== -1) this.tabOrder.splice(idx, 1);
     this.tabs.delete(tabId);
     this.webAuthnManager.onTabClosed(tabId);
+    this.autofillManager.onTabClosed(tabId);
 
     if (this.attachedView === managed.view) {
       this.detachCurrentView();
@@ -375,6 +436,7 @@ export class BrowserManager {
       }
     }
     this.syncAttachedView();
+    this.autofillManager.setActiveTab(this.activeTabId);
     this.onTabsChanged();
   }
 
@@ -813,6 +875,7 @@ export class BrowserManager {
     this.detachCurrentView();
     for (const managed of this.tabs.values()) {
       this.webAuthnManager.onTabClosed(managed.meta.id);
+      this.autofillManager.onTabClosed(managed.meta.id);
       try {
         if (managed.debuggerAttached && managed.view.webContents.debugger.isAttached()) {
           managed.view.webContents.debugger.detach();
@@ -938,8 +1001,15 @@ export class BrowserManager {
     });
     wc.on("did-start-navigation", (_event, url, isInPlace, isMainFrame) => {
       if (isMainFrame && !isInPlace && url) {
+        this.autofillManager.onTabWillNavigate(managed.meta.id);
         void this.webAuthnManager.onTabWillNavigate(managed.meta.id, url);
       }
+    });
+    wc.on("dom-ready", () => {
+      void this.autofillManager.syncTab(managed.meta.id);
+    });
+    wc.on("did-finish-load", () => {
+      void this.autofillManager.syncTab(managed.meta.id);
     });
     wc.on("did-stop-loading", syncMeta);
     wc.on("did-navigate", () => {
@@ -958,8 +1028,12 @@ export class BrowserManager {
         managed.meta.id,
         wc.getURL() || managed.meta.url,
       );
+      void this.autofillManager.syncTab(managed.meta.id);
     });
-    wc.on("did-navigate-in-page", syncMeta);
+    wc.on("did-navigate-in-page", () => {
+      syncMeta();
+      void this.autofillManager.syncTab(managed.meta.id);
+    });
     wc.on("page-title-updated", syncMeta);
 
     wc.on("context-menu", (_event, params) => {
@@ -1018,10 +1092,15 @@ export class BrowserManager {
       }
     });
 
-    // Intercept Orca-style picker console message cleanly
-    wc.on("console-message", (_event, _level, message) => {
-      if (!message.startsWith(PICKER_PREFIX)) return;
-      const jsonStr = message.slice(PICKER_PREFIX.length);
+    // Intercept isolated-world autofill bridge and Orca-style picker console messages cleanly
+    wc.on("console-message", (event) => {
+      const rawMessage = typeof event?.message === "string" ? event.message : "";
+      if (!rawMessage) return;
+      if (this.autofillManager.handleConsoleMessage(managed.meta.id, rawMessage)) {
+        return;
+      }
+      if (!rawMessage.startsWith(PICKER_PREFIX)) return;
+      const jsonStr = rawMessage.slice(PICKER_PREFIX.length);
       if (this.pickingElement) {
         this.pickingElement = false;
         this.onTabsChanged("transient");
@@ -1168,7 +1247,7 @@ export class BrowserManager {
         })
         .join(" ")
         .slice(0, 600);
-      if (text.startsWith(PICKER_PREFIX)) return;
+      if (text.startsWith(PICKER_PREFIX) || text.startsWith(AUTOFILL_CONSOLE_PREFIX)) return;
 
       managed.consoleEntries.push({
         id: crypto.randomUUID(),
@@ -1313,6 +1392,202 @@ export class BrowserManager {
       throw new Error(`Element not found for target: ${target}. Run browser_snapshot first to inspect refs.`);
     }
     return pt;
+  }
+
+  private async autofillManagedTab(
+    managed: ManagedTab,
+    request: BrowserAutofillRequest,
+  ): Promise<BrowserAutofillResult> {
+    this.ensureDebugger(managed);
+    const wc = managed.view.webContents;
+    const dbg = wc.debugger;
+
+    const findSlotScript = (slot: AutofillSlotName) => `
+      (() => {
+        const slotName = ${JSON.stringify(slot)};
+        const nodes = Array.from(document.querySelectorAll('[data-conductor-autofill-slot]'));
+        const el = nodes.find((n) =>
+          String(n.getAttribute('data-conductor-autofill-slot') || '')
+            .split(',')
+            .includes(slotName),
+        );
+        if (!el) return null;
+        el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+        el.focus({ preventScroll: true });
+        if (typeof el.select === 'function' && typeof el.value === 'string' && el.value.length > 0) {
+          try { el.select(); } catch {}
+        }
+        const r = el.getBoundingClientRect();
+        return {
+          focused: document.activeElement === el,
+          x: Math.round(r.left + r.width / 2),
+          y: Math.round(r.top + r.height / 2),
+        };
+      })()
+    `;
+
+    return executeBrowserAutofillWithCredentials({
+      request,
+      credentialStore: this.credentialStore,
+      driver: {
+        getCurrentUrl: () => {
+          try {
+            return wc.getURL() || managed.meta.url;
+          } catch {
+            return managed.meta.url;
+          }
+        },
+        prepareFields: async () => {
+          const res = (await wc.executeJavaScriptInIsolatedWorld(
+            AUTOFILL_ISOLATED_WORLD_ID,
+            [{ code: buildPrepareAutofillFieldsScript() }],
+          )) as BrowserAutofillTargetSlots | null;
+          return (
+            res ?? {
+              hasUsernameField: false,
+              hasPasswordField: false,
+              hasFocusedField: false,
+              focusedFieldKind: "none",
+            }
+          );
+        },
+        focusSlot: async (slot) => {
+          try {
+            wc.focus();
+          } catch {
+            // ignore focus errors if window is hidden
+          }
+          const located = (await wc.executeJavaScriptInIsolatedWorld(
+            AUTOFILL_ISOLATED_WORLD_ID,
+            [{ code: findSlotScript(slot) }],
+            true,
+          )) as { focused: boolean; x: number; y: number } | null;
+          if (!located) return false;
+          if (!located.focused) {
+            await dbg.sendCommand("Input.dispatchMouseEvent", {
+              type: "mouseMoved",
+              x: located.x,
+              y: located.y,
+            });
+            await dbg.sendCommand("Input.dispatchMouseEvent", {
+              type: "mousePressed",
+              x: located.x,
+              y: located.y,
+              button: "left",
+              clickCount: 1,
+            });
+            await dbg.sendCommand("Input.dispatchMouseEvent", {
+              type: "mouseReleased",
+              x: located.x,
+              y: located.y,
+              button: "left",
+              clickCount: 1,
+            });
+            await wc.executeJavaScriptInIsolatedWorld(
+              AUTOFILL_ISOLATED_WORLD_ID,
+              [{ code: findSlotScript(slot) }],
+              true,
+            );
+          }
+          return true;
+        },
+        markSlotSecretFilled: async (slot) => {
+          await wc.executeJavaScriptInIsolatedWorld(
+            AUTOFILL_ISOLATED_WORLD_ID,
+            [
+              {
+                code: `
+                  (() => {
+                    const slotName = ${JSON.stringify(slot)};
+                    const nodes = Array.from(document.querySelectorAll('[data-conductor-autofill-slot]'));
+                    const el = nodes.find((n) =>
+                      String(n.getAttribute('data-conductor-autofill-slot') || '')
+                        .split(',')
+                        .includes(slotName),
+                    );
+                    if (el) el.setAttribute('data-conductor-secret-filled', '1');
+                  })()
+                `,
+              },
+            ],
+          );
+        },
+        clearFocusedInput: async () => {
+          const selectAllModifiers = getCdpSelectAllModifier();
+          await dbg.sendCommand("Input.dispatchKeyEvent", {
+            type: "keyDown",
+            key: "a",
+            code: "KeyA",
+            modifiers: selectAllModifiers,
+            windowsVirtualKeyCode: 65,
+          });
+          await dbg.sendCommand("Input.dispatchKeyEvent", {
+            type: "keyUp",
+            key: "a",
+            code: "KeyA",
+            modifiers: selectAllModifiers,
+            windowsVirtualKeyCode: 65,
+          });
+          await dbg.sendCommand("Input.dispatchKeyEvent", {
+            type: "keyDown",
+            key: "Backspace",
+            code: "Backspace",
+            windowsVirtualKeyCode: 8,
+          });
+          await dbg.sendCommand("Input.dispatchKeyEvent", {
+            type: "keyUp",
+            key: "Backspace",
+            code: "Backspace",
+            windowsVirtualKeyCode: 8,
+          });
+        },
+        insertText: async (value) => {
+          await dbg.sendCommand("Input.insertText", { text: value });
+        },
+        dispatchSlotChange: async (slot) => {
+          await wc.executeJavaScriptInIsolatedWorld(
+            AUTOFILL_ISOLATED_WORLD_ID,
+            [
+              {
+                code: `
+                  (() => {
+                    const slotName = ${JSON.stringify(slot)};
+                    const nodes = Array.from(document.querySelectorAll('[data-conductor-autofill-slot]'));
+                    const el = nodes.find((n) =>
+                      String(n.getAttribute('data-conductor-autofill-slot') || '')
+                        .split(',')
+                        .includes(slotName),
+                    );
+                    if (el) {
+                      el.dispatchEvent(new Event('change', { bubbles: true }));
+                    }
+                  })()
+                `,
+              },
+            ],
+          );
+        },
+        cleanupTargets: async () => {
+          await wc.executeJavaScriptInIsolatedWorld(
+            AUTOFILL_ISOLATED_WORLD_ID,
+            [
+              {
+                code: `
+                  (() => {
+                    document.querySelectorAll('[data-conductor-autofill-slot]').forEach((n) => {
+                      n.removeAttribute('data-conductor-autofill-slot');
+                    });
+                    document.querySelectorAll('[data-conductor-autofill-focused]').forEach((n) => {
+                      n.removeAttribute('data-conductor-autofill-focused');
+                    });
+                  })()
+                `,
+              },
+            ],
+          );
+        },
+      },
+    });
   }
 
   private async markTargetAsSecretFilled(managed: ManagedTab, target: string): Promise<void> {

@@ -1924,6 +1924,7 @@ export class ConductorController {
     this.persist();
     this.broadcastSnapshot();
     this.refreshIdleOrchestratorLanes();
+    void this.browser.syncAutofillAllTabs?.();
   }
 
   public setVoiceReadbackEnabled(enabled: boolean): void {
@@ -2197,6 +2198,7 @@ export class ConductorController {
     const result = this.credentialStore.upsert(input);
     if (result.ok) {
       this.broadcastSnapshot();
+      void this.browser.syncAutofillAllTabs?.();
     }
     return result;
   }
@@ -2205,6 +2207,7 @@ export class ConductorController {
     const result = this.credentialStore.delete(credentialId);
     if (result.ok) {
       this.broadcastSnapshot();
+      void this.browser.syncAutofillAllTabs?.();
     }
     return result;
   }
@@ -2220,6 +2223,7 @@ export class ConductorController {
     const result = this.chromeCsvImportManager.commit(input, this.credentialStore);
     if (result.createdCount > 0 || result.updatedCount > 0) {
       this.broadcastSnapshot();
+      void this.browser.syncAutofillAllTabs?.();
     }
     return result;
   }

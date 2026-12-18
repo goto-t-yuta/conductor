@@ -798,7 +798,12 @@ export class CredentialStore {
   public precheckInjection(
     rawKey: string,
     currentUrl: string | null | undefined,
-    options?: { targetSelector?: string; recordAuditOnDeny?: boolean },
+    options?: {
+      targetSelector?: string;
+      recordAuditOnDeny?: boolean;
+      /** When true, credentials with empty `allowedDomains` are denied (strict browser autofill). */
+      requireExplicitAllowedDomains?: boolean;
+    },
   ): CredentialInjectionPrecheckResult {
     const key = normalizeCredentialKey(rawKey);
     const ref = formatCredentialRef(key || rawKey.trim());
@@ -816,6 +821,30 @@ export class CredentialStore {
         });
       }
       return { ok: false, code: "not_found", error, ref, currentHost: null };
+    }
+
+    if (options?.requireExplicitAllowedDomains && meta.allowedDomains.length === 0) {
+      const domainInfo = evaluateCredentialDomainAccess([], currentUrl);
+      const error = `Credential autofill denied for ${ref}: allowedDomains must be explicitly configured.`;
+      if (options?.recordAuditOnDeny) {
+        this.recordAudit({
+          action: "inject_denied",
+          credentialId: meta.id,
+          key: meta.key,
+          ref,
+          targetHost: domainInfo.currentHost,
+          targetSelector: options.targetSelector ?? null,
+          allowed: false,
+          reason: "allowed_domains_required",
+        });
+      }
+      return {
+        ok: false,
+        code: "domain_not_allowed",
+        error,
+        ref,
+        currentHost: domainInfo.currentHost,
+      };
     }
 
     const domainCheck = evaluateCredentialDomainAccess(meta.allowedDomains, currentUrl);
@@ -905,11 +934,16 @@ export class CredentialStore {
   public resolveSecretForUrl(
     rawKey: string,
     currentUrl: string | null | undefined,
-    options?: { targetSelector?: string; recordAuditOnDeny?: boolean },
+    options?: {
+      targetSelector?: string;
+      recordAuditOnDeny?: boolean;
+      requireExplicitAllowedDomains?: boolean;
+    },
   ): CredentialResolveResult {
     const precheck = this.precheckInjection(rawKey, currentUrl, {
       targetSelector: options?.targetSelector,
       recordAuditOnDeny: options?.recordAuditOnDeny ?? true,
+      requireExplicitAllowedDomains: options?.requireExplicitAllowedDomains,
     });
     if (!precheck.ok) {
       return precheck;

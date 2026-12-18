@@ -4,6 +4,8 @@ import type {
   AgentTaskStatus,
   AppSnapshot,
   AppUpdateState,
+  BrowserAutofillPageState,
+  BrowserAutofillRequest,
   BrowserTab,
   ChatAttachment,
   ChatMessage,
@@ -53,7 +55,7 @@ import { ImageContextMenuProvider } from "./components/ImageContextMenu.js";
 import { LinkContextMenuProvider } from "./components/LinkContextMenu.js";
 import type { MarkdownOpenedImage } from "./components/MarkdownView.js";
 import type { MarkdownViewerTab } from "./components/MarkdownViewerPane.js";
-import type { SettingsModalTab } from "./components/SettingsModal.js";
+import type { SettingsModalSubView, SettingsModalTab } from "./components/SettingsModal.js";
 import { TaskSidebar } from "./components/TaskSidebar.js";
 import { UnifiedChat, type ChatJumpRequest } from "./components/UnifiedChat.js";
 import { UnifiedRightPane } from "./components/UnifiedRightPane.js";
@@ -228,6 +230,9 @@ export const App: React.FC = () => {
   const [selectedProjectId, setSelectedProjectId] = useState<string | null>(null);
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
   const [settingsModalTab, setSettingsModalTab] = useState<SettingsModalTab | null>(null);
+  const [settingsModalSubView, setSettingsModalSubView] = useState<SettingsModalSubView>(null);
+  const [browserAutofillPageState, setBrowserAutofillPageState] =
+    useState<BrowserAutofillPageState | null>(null);
   const [inboxModalTab, setInboxModalTab] = useState<InboxModalTab | null>(null);
   const [appUpdate, setAppUpdate] = useState<AppUpdateState | null>(null);
   const [dismissedUpdateTag, setDismissedUpdateTag] = useState<string | null>(null);
@@ -569,6 +574,12 @@ export const App: React.FC = () => {
     const unsubAtt = window.conductor.onAttachmentFromBrowser((att) => {
       updateAttachments((prev) => [...prev, att]);
     });
+    void window.conductor.browserGetAutofillState?.().then((state) => {
+      setBrowserAutofillPageState(state ?? null);
+    });
+    const unsubAutofillState = window.conductor.onBrowserAutofillState?.((state) => {
+      setBrowserAutofillPageState(state ?? null);
+    });
     const unsubTermData = window.conductor.onTerminalData?.((event) => {
       terminalOutputStore.append(event.sessionId, event.data);
     });
@@ -601,6 +612,7 @@ export const App: React.FC = () => {
       unsubSnap();
       unsubSnapDelta?.();
       unsubAtt();
+      unsubAutofillState?.();
       unsubTermData?.();
       unsubTermExit?.();
       unsubUpdater?.();
@@ -2471,6 +2483,15 @@ export const App: React.FC = () => {
     void window.conductor.browserOpenExternal();
   }, []);
 
+  const handleBrowserAutofillCredential = useCallback((request: BrowserAutofillRequest) => {
+    return window.conductor.browserAutofillCredential(request);
+  }, []);
+
+  const handleOpenCredentialsSettings = useCallback(() => {
+    setSettingsModalSubView("credentials");
+    setSettingsModalTab("general");
+  }, []);
+
   const handleClearMdPendingAnchor = useCallback(() => {
     setMdPendingAnchor(null);
   }, []);
@@ -2712,6 +2733,7 @@ export const App: React.FC = () => {
 
   const handleCloseSettingsModal = useCallback(() => {
     setSettingsModalTab(null);
+    setSettingsModalSubView(null);
   }, []);
 
   const handleClearUsage = useCallback(() => {
@@ -3162,6 +3184,10 @@ export const App: React.FC = () => {
               onBrowserAttachUrl={handleAttachCurrentUrl}
               onBrowserAttachErrors={handleAttachConsoleErrorsClick}
               onBrowserOpenExternal={handleBrowserOpenExternal}
+              credentials={snapshot.credentials}
+              browserAutofillPageState={browserAutofillPageState}
+              onBrowserAutofillCredential={handleBrowserAutofillCredential}
+              onOpenCredentialsSettings={handleOpenCredentialsSettings}
               mdAutoReload={mdAutoReload}
               mdIsWatching={mdIsWatching}
               mdJustReloadedAt={mdJustReloadedAt}
@@ -3245,6 +3271,7 @@ export const App: React.FC = () => {
             locale={uiLocale}
             projects={snapshot.projects}
             initialTab={settingsModalTab}
+            initialSubView={settingsModalSubView}
             usageRecords={snapshot.usageRecords ?? EMPTY_USAGE_RECORDS}
             usageBudgets={snapshot.usageBudgets}
             quotaDisplayMode={snapshot.quotaDisplayMode}

@@ -233,6 +233,10 @@ async function createWindow(): Promise<void> {
         if (browserManager !== nextBrowserManager) return;
         sendToRenderer("conductor:browserAttachment", attachment);
       },
+      onAutofillStateChanged: (state) => {
+        if (browserManager !== nextBrowserManager) return;
+        sendToRenderer("browser:autofillState", state);
+      },
     });
     browserManager = nextBrowserManager;
 
