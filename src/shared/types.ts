@@ -544,6 +544,7 @@ export interface LandTaskResult {
   ok: boolean;
   mode: IntegrationMode;
   action: "landed" | "noop" | "pushed" | "pr_created" | "conflict" | "error";
+  errorCode?: "permission_denied" | "not_git_repo";
   targetBranch?: string | null;
   parentHead?: string | null;
   commitHash?: string | null;

@@ -3,6 +3,13 @@ import fs from "node:fs";
 import path from "node:path";
 import type { ModelOption } from "../shared/types.js";
 import { normalizeRawTokenUsage, type NormalizedRawUsage } from "../shared/usage.js";
+import {
+  CliBinaryTracker,
+  resolveFreshVerifiedExecutable,
+  type BinaryChangeCheckResult,
+  type BinaryFingerprint,
+  type BinaryWatcherFsAdapter,
+} from "./cli-binary-watcher.js";
 import { normalizeAgyModelDefaults } from "./cli-agent-runner.js";
 import { prepareSpawnCommand, terminateProcessTree } from "./platform.js";
 import { enrichedEnvironment, resolveAgyExecutable } from "./shell-env.js";
@@ -61,6 +68,10 @@ export interface AgyAcpClientOptions {
     options: { cwd?: string; env: NodeJS.ProcessEnv },
   ) => ChildProcessWithoutNullStreams;
   resolveExecutable?: () => string | null;
+  resolveFreshExecutable?: () => string | null;
+  binaryFs?: BinaryWatcherFsAdapter;
+  enableBinaryFsWatch?: boolean;
+  binaryWatchDebounceMs?: number;
   requestTimeoutMs?: number;
 }
 
@@ -278,6 +289,9 @@ export class AgyAcpClient {
   public readonly label: string;
   private readonly spawnProcess: NonNullable<AgyAcpClientOptions["spawnProcess"]>;
   private readonly resolveExecutable: NonNullable<AgyAcpClientOptions["resolveExecutable"]>;
+  private readonly resolveFreshExecutable: () => string | null;
+  private readonly binaryFs?: BinaryWatcherFsAdapter;
+  private readonly binaryTracker: CliBinaryTracker;
   private readonly requestTimeoutMs: number;
 
   private proc: ChildProcessWithoutNullStreams | null = null;
@@ -293,6 +307,8 @@ export class AgyAcpClient {
   private cachedModels: ModelOption[] = [];
   private sessionResumeSupported = false;
   private activeSessionIds = new Set<string>();
+  private inFlightPromptCount = 0;
+  private lastConnectOptions: { cwd?: string } | undefined;
 
   private updateListeners = new Set<(update: AgyAcpSessionUpdate) => void>();
   private disconnectListeners = new Set<(reason: string) => void>();
@@ -312,6 +328,21 @@ export class AgyAcpClient {
         });
       });
     this.resolveExecutable = options.resolveExecutable ?? resolveAgyExecutable;
+    this.resolveFreshExecutable =
+      options.resolveFreshExecutable ??
+      (options.resolveExecutable
+        ? options.resolveExecutable
+        : () => resolveAgyExecutable({ bypassCache: true }));
+    this.binaryFs = options.binaryFs;
+    this.binaryTracker = new CliBinaryTracker({
+      label: `agy:${label}`,
+      provider: "agy",
+      resolveExecutable: this.resolveExecutable,
+      resolveFreshExecutable: this.resolveFreshExecutable,
+      fsAdapter: options.binaryFs,
+      enableFsWatch: options.enableBinaryFsWatch,
+      watchDebounceMs: options.binaryWatchDebounceMs,
+    });
     this.requestTimeoutMs = options.requestTimeoutMs ?? 45_000;
   }
 
@@ -321,6 +352,44 @@ export class AgyAcpClient {
 
   public isConnected(): boolean {
     return this.connected && this.proc !== null;
+  }
+
+  public getBinaryFingerprint(): BinaryFingerprint | null {
+    return this.binaryTracker.getRecordedFingerprint();
+  }
+
+  public checkBinaryChanged(
+    options?: { bypassCache?: boolean },
+  ): BinaryChangeCheckResult {
+    if (!this.isConnected()) {
+      return {
+        changed: false,
+        reason: "untracked",
+        previous: null,
+        current: null,
+        previousUnlinked: false,
+      };
+    }
+    return this.binaryTracker.checkForChange({
+      notify: false,
+      bypassCache: options?.bypassCache,
+    });
+  }
+
+  public onBinaryChanged(listener: (result: BinaryChangeCheckResult) => void): () => void {
+    return this.binaryTracker.onBinaryChanged(listener);
+  }
+
+  public isBusy(): boolean {
+    return this.inFlightPromptCount > 0 || this.pending.size > 0 || this.connectPromise !== null;
+  }
+
+  public getInFlightPromptCount(): number {
+    return this.inFlightPromptCount;
+  }
+
+  public getLastConnectOptions(): { cwd?: string } | undefined {
+    return this.lastConnectOptions;
   }
 
   public getUptimeMs(): number {
@@ -368,12 +437,19 @@ export class AgyAcpClient {
   }
 
   private async doConnect(options?: { cwd?: string }): Promise<void> {
-    const agyBin = this.resolveExecutable();
+    this.lastConnectOptions = options;
+    const resolved = resolveFreshVerifiedExecutable({
+      resolveCached: this.resolveExecutable,
+      resolveFresh: this.resolveFreshExecutable,
+      fsAdapter: this.binaryFs,
+    });
+    const agyBin = resolved.executablePath;
     if (!agyBin) {
       throw new Error("agy CLI が見つかりませんでした。PATH またはインストール先を確認してください。");
     }
 
     this.intentionalStop = false;
+    this.binaryTracker.recordSpawnedBinary(agyBin);
     const proc = this.spawnProcess(agyBin, ["acp", "--dangerously-skip-permissions"], {
       cwd: options?.cwd,
       env: enrichedEnvironment(),
@@ -415,6 +491,7 @@ export class AgyAcpClient {
       this.proc = null;
       this.connectedAtMs = 0;
       this.activeSessionIds.clear();
+      this.binaryTracker.clear();
       const tail = this.stderrTail.trim();
       const reason = `AGY ACP (${this.label}) exited (code=${code ?? "null"}, signal=${signal ?? "null"})${tail ? `: ${tail}` : ""}`;
       this.rejectAllPending(new Error(reason));
@@ -439,6 +516,7 @@ export class AgyAcpClient {
       this.proc = null;
       this.connectedAtMs = 0;
       this.activeSessionIds.clear();
+      this.binaryTracker.clear();
       this.rejectAllPending(err);
       if (wasConnected && !wasIntentional) {
         const reason = `AGY ACP (${this.label}) error: ${err.message}`;
@@ -481,6 +559,7 @@ export class AgyAcpClient {
         this.connected = false;
         this.proc = null;
         this.connectedAtMs = 0;
+        this.binaryTracker.clear();
         if (!proc.killed) {
           terminateProcessTree(proc, { initialSignal: "SIGTERM" });
         }
@@ -495,6 +574,7 @@ export class AgyAcpClient {
     this.connectedAtMs = 0;
     this.connectPromise = null;
     this.activeSessionIds.clear();
+    this.binaryTracker.clear();
     const proc = this.proc;
     this.proc = null;
     this.rejectAllPending(new Error(`AGY ACP (${this.label}) stopped`));
@@ -675,16 +755,22 @@ export class AgyAcpClient {
     blocks.unshift({ type: "text", text });
 
     // No short timeout on session/prompt because turns with tool execution can run for minutes.
-    const res = asRecord(
-      await this.request(
-        "session/prompt",
-        {
-          sessionId: options.sessionId,
-          prompt: blocks,
-        },
-        0,
-      ),
-    );
+    this.inFlightPromptCount += 1;
+    let res: Record<string, unknown> | null;
+    try {
+      res = asRecord(
+        await this.request(
+          "session/prompt",
+          {
+            sessionId: options.sessionId,
+            prompt: blocks,
+          },
+          0,
+        ),
+      );
+    } finally {
+      this.inFlightPromptCount = Math.max(0, this.inFlightPromptCount - 1);
+    }
 
     const rawUsage =
       asRecord(res?.usage) ??

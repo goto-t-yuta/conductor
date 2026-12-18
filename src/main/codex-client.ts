@@ -6,6 +6,13 @@ import type {
   ProviderQuotaWindow,
 } from "../shared/types.js";
 import { normalizeRawTokenUsage, type NormalizedRawUsage } from "../shared/usage.js";
+import {
+  CliBinaryTracker,
+  resolveFreshVerifiedExecutable,
+  type BinaryChangeCheckResult,
+  type BinaryFingerprint,
+  type BinaryWatcherFsAdapter,
+} from "./cli-binary-watcher.js";
 import { prepareSpawnCommand, terminateProcessTree } from "./platform.js";
 import { enrichedEnvironment, resolveCodexExecutable } from "./shell-env.js";
 
@@ -224,23 +231,106 @@ export function extractCodexRateLimitUpdate(
   return null;
 }
 
+export interface CodexAppServerClientOptions {
+  spawnProcess?: (
+    command: string,
+    args: string[],
+    options: { env: NodeJS.ProcessEnv },
+  ) => ChildProcessWithoutNullStreams;
+  resolveExecutable?: () => string | null;
+  resolveFreshExecutable?: () => string | null;
+  binaryFs?: BinaryWatcherFsAdapter;
+  enableBinaryFsWatch?: boolean;
+  binaryWatchDebounceMs?: number;
+}
+
 export class CodexAppServerClient {
   public readonly label: string;
+  private readonly spawnProcess: NonNullable<CodexAppServerClientOptions["spawnProcess"]>;
+  private readonly resolveExecutable: NonNullable<CodexAppServerClientOptions["resolveExecutable"]>;
+  private readonly resolveFreshExecutable: () => string | null;
+  private readonly binaryFs?: BinaryWatcherFsAdapter;
+  private readonly binaryTracker: CliBinaryTracker;
+
   private proc: ChildProcessWithoutNullStreams | null = null;
   private stdoutBuffer = "";
   private stderrTail = "";
   private nextId = 1;
   private pending = new Map<number, PendingRpc>();
   private connected = false;
+  private intentionalStop = false;
+  private connectPromise: Promise<void> | null = null;
+  private lastMcpConfig: CodexMCPConfig | undefined;
   private notificationListeners = new Set<(n: CodexNotification) => void>();
   private disconnectListeners = new Set<(reason: string) => void>();
 
-  constructor(label: string) {
+  constructor(label: string, options: CodexAppServerClientOptions = {}) {
     this.label = label;
+    this.spawnProcess =
+      options.spawnProcess ??
+      ((command, args, spawnOpts) => {
+        const prepared = prepareSpawnCommand(command, args, { env: spawnOpts.env });
+        return spawn(prepared.command, prepared.args, {
+          stdio: ["pipe", "pipe", "pipe"],
+          env: prepared.envPatch ? { ...spawnOpts.env, ...prepared.envPatch } : spawnOpts.env,
+          shell: prepared.shell,
+          windowsHide: prepared.windowsHide,
+        });
+      });
+    this.resolveExecutable = options.resolveExecutable ?? resolveCodexExecutable;
+    this.resolveFreshExecutable =
+      options.resolveFreshExecutable ??
+      (options.resolveExecutable
+        ? options.resolveExecutable
+        : () => resolveCodexExecutable({ bypassCache: true }));
+    this.binaryFs = options.binaryFs;
+    this.binaryTracker = new CliBinaryTracker({
+      label: `codex:${label}`,
+      provider: "codex",
+      resolveExecutable: this.resolveExecutable,
+      resolveFreshExecutable: this.resolveFreshExecutable,
+      fsAdapter: options.binaryFs,
+      enableFsWatch: options.enableBinaryFsWatch,
+      watchDebounceMs: options.binaryWatchDebounceMs,
+    });
   }
 
   public isConnected(): boolean {
     return this.connected && this.proc !== null;
+  }
+
+  public getBinaryFingerprint(): BinaryFingerprint | null {
+    return this.binaryTracker.getRecordedFingerprint();
+  }
+
+  public checkBinaryChanged(
+    options?: { bypassCache?: boolean },
+  ): BinaryChangeCheckResult {
+    if (!this.isConnected()) {
+      return {
+        changed: false,
+        reason: "untracked",
+        previous: null,
+        current: null,
+        previousUnlinked: false,
+      };
+    }
+    return this.binaryTracker.checkForChange({
+      notify: false,
+      bypassCache: options?.bypassCache,
+    });
+  }
+
+  public onBinaryChanged(listener: (result: BinaryChangeCheckResult) => void): () => void {
+    return this.binaryTracker.onBinaryChanged(listener);
+  }
+
+  public hasPendingRpc(): boolean {
+    return this.pending.size > 0 || this.connectPromise !== null;
+  }
+
+  public getLastMcpConfig(): CodexMCPConfig | undefined {
+    return this.lastMcpConfig;
   }
 
   public onNotification(listener: (n: CodexNotification) => void): () => void {
@@ -255,39 +345,60 @@ export class CodexAppServerClient {
 
   public async connect(mcpConfig?: CodexMCPConfig): Promise<void> {
     if (this.isConnected()) return;
+    if (this.connectPromise) return this.connectPromise;
 
-    const codexBin = resolveCodexExecutable();
+    const promise = this.doConnect(mcpConfig);
+    this.connectPromise = promise;
+    try {
+      await promise;
+    } finally {
+      if (this.connectPromise === promise) {
+        this.connectPromise = null;
+      }
+    }
+  }
+
+  private async doConnect(mcpConfig?: CodexMCPConfig): Promise<void> {
+    if (mcpConfig !== undefined) {
+      this.lastMcpConfig = mcpConfig;
+    }
+    const effectiveMcpConfig = mcpConfig ?? this.lastMcpConfig;
+
+    const resolved = resolveFreshVerifiedExecutable({
+      resolveCached: this.resolveExecutable,
+      resolveFresh: this.resolveFreshExecutable,
+      fsAdapter: this.binaryFs,
+    });
+    const codexBin = resolved.executablePath;
     if (!codexBin) {
       throw new Error("codex CLI が見つかりませんでした。`codex` をインストールして PATH に通してください。");
     }
 
     const args = ["app-server"];
     const extraEnv: Record<string, string> = {};
-    if (mcpConfig) {
+    if (effectiveMcpConfig) {
       args.push(
         "-c",
-        `mcp_servers.${mcpConfig.serverName}.url="${mcpConfig.url}"`,
+        `mcp_servers.${effectiveMcpConfig.serverName}.url="${effectiveMcpConfig.url}"`,
         "-c",
-        `mcp_servers.${mcpConfig.serverName}.bearer_token_env_var="${mcpConfig.bearerTokenEnvVar}"`,
+        `mcp_servers.${effectiveMcpConfig.serverName}.bearer_token_env_var="${effectiveMcpConfig.bearerTokenEnvVar}"`,
       );
-      extraEnv[mcpConfig.bearerTokenEnvVar] = mcpConfig.bearerToken;
+      extraEnv[effectiveMcpConfig.bearerTokenEnvVar] = effectiveMcpConfig.bearerToken;
     }
 
+    this.intentionalStop = false;
+    this.binaryTracker.recordSpawnedBinary(codexBin);
     const env = enrichedEnvironment(extraEnv);
-    const prepared = prepareSpawnCommand(codexBin, args, { env });
-    const proc = spawn(prepared.command, prepared.args, {
-      stdio: ["pipe", "pipe", "pipe"],
-      env: prepared.envPatch ? { ...env, ...prepared.envPatch } : env,
-      shell: prepared.shell,
-      windowsHide: prepared.windowsHide,
-    });
+    const proc = this.spawnProcess(codexBin, args, { env });
 
     this.proc = proc;
     this.stdoutBuffer = "";
     this.stderrTail = "";
+    this.connected = false;
 
     proc.stdout.setEncoding("utf8");
     proc.stdout.on("data", (chunk: string) => {
+      if (this.proc !== proc) return;
       this.stdoutBuffer += chunk;
       let idx = this.stdoutBuffer.indexOf("\n");
       while (idx !== -1) {
@@ -302,54 +413,104 @@ export class CodexAppServerClient {
 
     proc.stderr.setEncoding("utf8");
     proc.stderr.on("data", (chunk: string) => {
+      if (this.proc !== proc) return;
       this.stderrTail = (this.stderrTail + chunk).slice(-4000);
     });
 
     proc.on("exit", (code, signal) => {
+      if (this.proc !== proc) return;
       const wasConnected = this.connected;
+      const wasIntentional = this.intentionalStop;
       this.connected = false;
       this.proc = null;
+      this.binaryTracker.clear();
       const reason = `Codex app-server (${this.label}) exited (code=${code ?? "null"}, signal=${signal ?? "null"}): ${this.stderrTail.trim()}`;
       this.rejectAllPending(new Error(reason));
-      if (wasConnected) {
+      if (wasConnected && !wasIntentional) {
         for (const listener of this.disconnectListeners) {
-          listener(reason);
+          try {
+            listener(reason);
+          } catch {
+            // isolate subscriber errors
+          }
         }
       }
     });
 
     proc.on("error", (err) => {
+      if (this.proc !== proc) return;
+      const wasConnected = this.connected;
+      const wasIntentional = this.intentionalStop;
       this.connected = false;
       this.proc = null;
+      this.binaryTracker.clear();
       this.rejectAllPending(err);
+      if (wasConnected && !wasIntentional) {
+        const reason = `Codex app-server (${this.label}) error: ${err.message}`;
+        for (const listener of this.disconnectListeners) {
+          try {
+            listener(reason);
+          } catch {
+            // isolate subscriber errors
+          }
+        }
+      }
     });
 
-    await this.request(
-      "initialize",
-      {
-        clientInfo: {
-          name: "conductor-electron",
-          title: "Conductor",
-          version: "0.1.0",
+    try {
+      await this.request(
+        "initialize",
+        {
+          clientInfo: {
+            name: "conductor-electron",
+            title: "Conductor",
+            version: "0.1.0",
+          },
+          capabilities: {
+            experimentalApi: true,
+            requestAttestation: false,
+          },
         },
-        capabilities: {
-          experimentalApi: true,
-          requestAttestation: false,
-        },
-      },
-      60_000,
-    );
-    this.sendRaw({ method: "initialized" });
-    this.connected = true;
+        60_000,
+      );
+      if (this.proc !== proc) {
+        throw new Error(`Codex app-server (${this.label}) stopped during initialization`);
+      }
+      this.sendRaw({ method: "initialized" });
+      this.connected = true;
+    } catch (err) {
+      if (this.proc === proc) {
+        this.intentionalStop = true;
+        this.connected = false;
+        this.proc = null;
+        this.binaryTracker.clear();
+        if (!proc.killed) {
+          terminateProcessTree(proc, { initialSignal: "SIGTERM" });
+        }
+      }
+      throw err;
+    }
   }
 
   public stop(): void {
+    this.intentionalStop = true;
     this.connected = false;
+    this.connectPromise = null;
+    this.binaryTracker.clear();
     const proc = this.proc;
     this.proc = null;
     this.rejectAllPending(new Error("Codex client stopped"));
-    if (proc && !proc.killed) {
-      terminateProcessTree(proc, { initialSignal: "SIGTERM" });
+    if (proc) {
+      try {
+        if (proc.stdin.writable) {
+          proc.stdin.end();
+        }
+      } catch {
+        // ignore
+      }
+      if (!proc.killed) {
+        terminateProcessTree(proc, { initialSignal: "SIGTERM" });
+      }
     }
   }
 
