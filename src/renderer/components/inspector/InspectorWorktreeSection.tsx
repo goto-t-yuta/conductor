@@ -41,6 +41,10 @@ const SYNC_REASON_I18N_KEY: Record<
   local_ahead: "inspector.syncReason.local_ahead",
   diverged: "inspector.syncReason.diverged",
   ff_merge_failed: "inspector.syncReason.ff_merge_failed",
+  land_has_unmerged_changes: "inspector.syncReason.land_has_unmerged_changes",
+  active_tasks_running: "inspector.syncReason.active_tasks_running",
+  land_dirty: "inspector.syncReason.land_dirty",
+  land_operation_in_progress: "inspector.syncReason.land_operation_in_progress",
 };
 
 function formatDefaultBranchSyncSummary(
@@ -261,7 +265,11 @@ export const InspectorWorktreeSection: React.FC<InspectorWorktreeSectionProps> =
           {worktreeStatus?.parentDirty && effectiveMode !== "per-task-pr" && (
             <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-medium bg-amber-500/15 text-amber-700 dark:text-amber-300">
               <AlertTriangle className="w-3 h-3 shrink-0" />
-              <span>{t(locale, "inspector.parentDirty")}</span>
+              <span>
+                {effectiveMode === "feature-branch"
+                  ? t(locale, "inspector.landDirty")
+                  : t(locale, "inspector.parentDirty")}
+              </span>
             </span>
           )}
         </div>
@@ -290,6 +298,17 @@ export const InspectorWorktreeSection: React.FC<InspectorWorktreeSectionProps> =
             Worktree: {task.worktreePath}
           </div>
         )}
+
+        {(worktreeStatus?.landWorktreePath ?? task.landWorktreePath) &&
+          effectiveMode === "feature-branch" && (
+            <div
+              data-testid="inspector-land-worktree-path"
+              className="text-[11px] font-mono text-zinc-400 truncate"
+              title={(worktreeStatus?.landWorktreePath ?? task.landWorktreePath) ?? undefined}
+            >
+              Land Worktree: {worktreeStatus?.landWorktreePath ?? task.landWorktreePath}
+            </div>
+          )}
 
         {task.prUrl && (
           <div className="flex items-center gap-2">

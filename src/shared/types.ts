@@ -295,7 +295,11 @@ export type DefaultBranchSyncReason =
   | "remote_ref_missing"
   | "local_ahead"
   | "diverged"
-  | "ff_merge_failed";
+  | "ff_merge_failed"
+  | "land_has_unmerged_changes"
+  | "active_tasks_running"
+  | "land_dirty"
+  | "land_operation_in_progress";
 
 export interface DefaultBranchSyncResult {
   status: DefaultBranchSyncStatus;
@@ -540,6 +544,8 @@ export interface AgentTask {
   worktreeBranch?: string | null;
   baseBranch?: string | null;
   baseCommit?: string | null;
+  landBranch?: string | null;
+  landWorktreePath?: string | null;
   defaultBranchSync?: DefaultBranchSyncResult | null;
   landStatus?: TaskLandStatus;
   landedBranch?: string | null;
@@ -567,6 +573,8 @@ export interface TaskWorktreeStatus {
   diffSummary: string | null;
   effectiveMode: IntegrationMode;
   suggestedTargetBranch: string | null;
+  landBranch?: string | null;
+  landWorktreePath?: string | null;
   ghAvailable: boolean;
 }
 
@@ -576,6 +584,7 @@ export interface LandTaskResult {
   action: "landed" | "noop" | "pushed" | "pr_created" | "conflict" | "error";
   errorCode?: "permission_denied" | "not_git_repo" | "review_blocker";
   targetBranch?: string | null;
+  targetWorktreePath?: string | null;
   parentHead?: string | null;
   commitHash?: string | null;
   prUrl?: string | null;

@@ -11,6 +11,7 @@ import type {
   SyncTaskLandStatusResult,
   TaskSubagentDetail,
 } from "../../shared/types.js";
+import { isNonDefaultWorkingBranch } from "../../shared/git-branch.js";
 import { t, type UiLocale } from "../../shared/i18n.js";
 import { formatTaskCode } from "../../shared/mentions.js";
 import { canRecheckAndMarkDoneFromUi, requiresLandBeforeDone } from "../../shared/task-status.js";
@@ -446,7 +447,12 @@ export const TaskInspectorModal: React.FC<TaskInspectorModalProps> = React.memo(
       worktreeStatus?.suggestedTargetBranch ??
       (effectiveMode === "per-task-pr"
         ? task.worktreeBranch ?? null
-        : project?.gitBranch ?? task.baseBranch ?? null);
+        : task.landBranch ??
+          (effectiveMode === "feature-branch"
+            ? isNonDefaultWorkingBranch(project?.gitBranch)
+              ? project?.gitBranch ?? null
+              : "conductor/land"
+            : project?.gitBranch ?? task.baseBranch ?? null));
 
     const taskMarkdownBasePath = useMemo(
       () => buildTaskMarkdownBasePath(task),

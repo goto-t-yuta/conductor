@@ -599,6 +599,9 @@ export function resolveDeletedWorktreeFallback(
     candidateRoots.push(resolved);
   };
 
+  // Priority 0: Layer-2 land worktree directory (where feature-branch tasks land)
+  addCandidateRoot(safeCanonicalPath(path.join(extracted.baseDir, projectSlug, "land")));
+
   // Priority 1: Exact task ID prefix match
   for (const task of options.tasks ?? []) {
     if (!task.projectPath) continue;

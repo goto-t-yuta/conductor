@@ -453,6 +453,8 @@ export function areAgentTasksEqual(a: AgentTask, b: AgentTask): boolean {
     a.worktreeBranch === b.worktreeBranch &&
     a.baseBranch === b.baseBranch &&
     a.baseCommit === b.baseCommit &&
+    a.landBranch === b.landBranch &&
+    a.landWorktreePath === b.landWorktreePath &&
     areDefaultBranchSyncEqual(a.defaultBranchSync, b.defaultBranchSync) &&
     a.landStatus === b.landStatus &&
     a.landedBranch === b.landedBranch &&

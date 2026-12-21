@@ -211,6 +211,7 @@ import {
   getGitHeadCommit,
   getGitRepoRoot,
   getGitRepoRootAsync,
+  getLandTargetInfo,
   inspectTaskWorktree,
   inspectTaskWorktreeAsync,
   isValidIntegrationMode,
@@ -6842,12 +6843,18 @@ export class ConductorController {
       };
     }
 
+    const effectiveMode = this.getEffectiveIntegrationModeForProject(
+      task.projectId,
+      task.projectPath,
+    );
     const landEval = evaluateWorktreeLandState({
       parentPath: task.projectPath,
       worktreePath: task.worktreePath,
       worktreeBranch: task.worktreeBranch,
       baseBranch: task.baseBranch,
       baseCommit: task.baseCommit,
+      mode: effectiveMode,
+      landWorktreePath: task.landWorktreePath,
     });
     return this.applyReconcileTaskLandEvaluation(taskId, task, landEval, options);
   }
@@ -6901,12 +6908,18 @@ export class ConductorController {
       };
     }
 
+    const effectiveMode = this.getEffectiveIntegrationModeForProject(
+      task.projectId,
+      task.projectPath,
+    );
     const landEval = await evaluateWorktreeLandStateAsync({
       parentPath: task.projectPath,
       worktreePath: task.worktreePath,
       worktreeBranch: task.worktreeBranch,
       baseBranch: task.baseBranch,
       baseCommit: task.baseCommit,
+      mode: effectiveMode,
+      landWorktreePath: task.landWorktreePath,
       parentContext: options?.parentContext,
       skipPatchIdCheck: options?.skipPatchIdCheck,
     });
@@ -6996,7 +7009,10 @@ export class ConductorController {
     }
 
     const previousWorktreePath = task.worktreePath ?? null;
-    const targetRootPath = landEval.repoRoot ?? this.resolveWorktreeTargetRoot(task.projectPath);
+    const targetRootPath =
+      landEval.targetWorktreePath ??
+      landEval.repoRoot ??
+      this.resolveWorktreeTargetRoot(task.projectPath);
 
     const removed = removeTaskWorktree({
       parentPath: landEval.repoRoot,
@@ -7035,6 +7051,12 @@ export class ConductorController {
       t.landStatus = "landed";
       t.landedBranch = targetBranch;
       t.landedCommit = commitHash;
+      if (landEval.targetWorktreePath) {
+        t.landWorktreePath = landEval.targetWorktreePath;
+      }
+      if (targetBranch) {
+        t.landBranch = targetBranch;
+      }
       t.worktreePath = null;
       t.worktreeBranch = null;
       t.landError = null;
@@ -7320,6 +7342,8 @@ export class ConductorController {
         worktreeBranch: task.worktreeBranch,
         baseBranch: task.baseBranch,
         baseCommit: task.baseCommit,
+        mode: effectiveMode,
+        landWorktreePath: task.landWorktreePath,
       });
     if (!preEval.repoRoot || !preEval.parentCanLandCleanly) {
       return { attempted: false, landed: false, result: null };
@@ -7331,6 +7355,9 @@ export class ConductorController {
       worktreeBranch: task.worktreeBranch ?? "",
       baseBranch: task.baseBranch,
       baseCommit: task.baseCommit,
+      worktreesBaseDir: this.store.worktreesDir,
+      landWorktreePath: task.landWorktreePath,
+      projectName: task.projectName,
       taskTitle: task.title,
       taskSummary: task.summary,
       taskNumber: task.taskNumber,
@@ -7346,11 +7373,16 @@ export class ConductorController {
     if (result.action === "landed" || result.action === "noop") {
       mutated = true;
       const previousWorktreePath = task.worktreePath ?? null;
-      const targetRootPath = preEval.repoRoot ?? this.resolveWorktreeTargetRoot(task.projectPath);
+      const targetRootPath =
+        result.targetWorktreePath ??
+        preEval.repoRoot ??
+        this.resolveWorktreeTargetRoot(task.projectPath);
       this.updateTask(taskId, (t) => {
         t.landStatus = "landed";
         t.landedBranch = result.targetBranch ?? null;
         t.landedCommit = result.commitHash ?? null;
+        if (result.targetBranch) t.landBranch = result.targetBranch;
+        if (result.targetWorktreePath) t.landWorktreePath = result.targetWorktreePath;
         t.worktreePath = null;
         t.worktreeBranch = null;
         t.landError = null;
@@ -8125,6 +8157,8 @@ export class ConductorController {
       taskNumber: task.taskNumber,
       taskId: task.id,
       effectiveMode,
+      worktreesBaseDir: this.store.worktreesDir,
+      landWorktreePath: task.landWorktreePath,
     });
   }
 
@@ -8141,8 +8175,28 @@ export class ConductorController {
       taskNumber: task.taskNumber,
       taskId: task.id,
       effectiveMode,
+      worktreesBaseDir: this.store.worktreesDir,
+      landWorktreePath: task.landWorktreePath,
       skipTargetBranchSuggestion: task.landStatus === "landed" && Boolean(task.landedBranch),
     });
+  }
+
+  private hasOtherActiveTasksForRepo(projectPath: string, excludeTaskId: string): boolean {
+    const targetRepoKey = this.resolveRepoLockKey(projectPath);
+    for (const t of this.tasks) {
+      if (t.id === excludeTaskId) continue;
+      if (!t.projectPath) continue;
+      const isTaskActive =
+        t.status === "running" ||
+        t.landStatus === "landing" ||
+        this.hasActiveWorkerForTask(t) ||
+        (t.status === "queued" && Boolean(t.worktreePath));
+      if (!isTaskActive) continue;
+      if (this.resolveRepoLockKey(t.projectPath) === targetRepoKey) {
+        return true;
+      }
+    }
+    return false;
   }
 
   private formatDefaultBranchSyncActivity(sync: DefaultBranchSyncResult): {
@@ -8185,6 +8239,8 @@ export class ConductorController {
     created: boolean;
     worktreePath: string | null;
     worktreeBranch: string | null;
+    landWorktreePath?: string | null;
+    landBranch?: string | null;
     reason?: CreateWorktreeResult["reason"] | "existing" | "git_repo_unavailable";
     error?: string;
     defaultBranchSync?: DefaultBranchSyncResult;
@@ -8197,10 +8253,15 @@ export class ConductorController {
         created: false,
         worktreePath: existing.worktreePath,
         worktreeBranch: existing.worktreeBranch ?? null,
+        landWorktreePath: existing.landWorktreePath ?? null,
+        landBranch: existing.landBranch ?? null,
         reason: "existing",
         defaultBranchSync: existing.defaultBranchSync ?? undefined,
       };
     }
+
+    const effectiveMode = this.getEffectiveIntegrationModeForProject(project.id, project.path);
+    const hasActiveTasks = this.hasOtherActiveTasksForRepo(project.path, taskId);
 
     let res = this.createTaskWorktreeFn({
       projectPath: project.path,
@@ -8208,6 +8269,8 @@ export class ConductorController {
       worktreesBaseDir: this.store.worktreesDir,
       taskId,
       taskNumber: existing?.taskNumber,
+      mode: effectiveMode,
+      hasActiveTasks,
     });
 
     // Safe single retry when permission_denied occurred transiently (e.g. stale child TCC cache)
@@ -8224,6 +8287,8 @@ export class ConductorController {
           worktreesBaseDir: this.store.worktreesDir,
           taskId,
           taskNumber: existing?.taskNumber,
+          mode: effectiveMode,
+          hasActiveTasks,
         });
       }
     }
@@ -8239,8 +8304,10 @@ export class ConductorController {
       );
     }
 
-    if (res.baseBranch !== undefined) {
-      const nextBranch = res.baseBranch ?? null;
+    const resolvedParentBranch =
+      res.parentBranch !== undefined ? res.parentBranch : res.baseBranch;
+    if (resolvedParentBranch !== undefined) {
+      const nextBranch = resolvedParentBranch ?? null;
       let projectBranchChanged = false;
       this.projects = this.projects.map((p) => {
         if (p.id !== project.id && p.path !== project.path) return p;
@@ -8262,6 +8329,8 @@ export class ConductorController {
         t.worktreeBranch = res.worktreeBranch;
         t.baseBranch = res.baseBranch ?? null;
         t.baseCommit = res.baseCommit ?? null;
+        t.landBranch = res.landBranch ?? null;
+        t.landWorktreePath = res.landWorktreePath ?? null;
         t.defaultBranchSync = res.defaultBranchSync ?? null;
         t.landStatus = "unlanded";
         t.landedBranch = null;
@@ -8288,6 +8357,8 @@ export class ConductorController {
         created: true,
         worktreePath: res.worktreePath,
         worktreeBranch: res.worktreeBranch,
+        landWorktreePath: res.landWorktreePath ?? null,
+        landBranch: res.landBranch ?? null,
         defaultBranchSync: res.defaultBranchSync,
       };
     }
@@ -8560,7 +8631,7 @@ export class ConductorController {
       this.broadcastSnapshot();
 
       const previousWorktreePath = task.worktreePath ?? null;
-      const targetRootPath = this.resolveWorktreeTargetRoot(task.projectPath);
+      const fallbackTargetRootPath = this.resolveWorktreeTargetRoot(task.projectPath);
 
       const result = landTaskWorktree({
         parentPath: task.projectPath,
@@ -8568,6 +8639,9 @@ export class ConductorController {
         worktreeBranch: task.worktreeBranch ?? "",
         baseBranch: task.baseBranch,
         baseCommit: task.baseCommit,
+        worktreesBaseDir: this.store.worktreesDir,
+        landWorktreePath: task.landWorktreePath,
+        projectName: task.projectName,
         taskTitle: task.title,
         taskSummary: task.summary,
         taskNumber: task.taskNumber,
@@ -8577,6 +8651,7 @@ export class ConductorController {
         preserveReportArtifacts: () => this.preserveTaskReportArtifacts(task),
       });
 
+      const targetRootPath = result.targetWorktreePath ?? fallbackTargetRootPath;
       const now = new Date().toISOString();
       const worktreeRemoved = result.action === "landed" || result.action === "noop";
       this.updateTask(taskId, (t) => {
@@ -8584,6 +8659,8 @@ export class ConductorController {
           t.landStatus = "landed";
           t.landedBranch = result.targetBranch ?? null;
           t.landedCommit = result.commitHash ?? null;
+          if (result.targetBranch) t.landBranch = result.targetBranch;
+          if (result.targetWorktreePath) t.landWorktreePath = result.targetWorktreePath;
           t.worktreePath = null;
           t.worktreeBranch = null;
           t.landError = null;
@@ -8598,6 +8675,8 @@ export class ConductorController {
           t.landStatus = "landed";
           t.landedBranch = result.targetBranch ?? null;
           t.landedCommit = result.commitHash ?? null;
+          if (result.targetBranch) t.landBranch = result.targetBranch;
+          if (result.targetWorktreePath) t.landWorktreePath = result.targetWorktreePath;
           t.worktreePath = null;
           t.worktreeBranch = null;
           t.landError = null;
@@ -8633,10 +8712,13 @@ export class ConductorController {
           t.conflictFiles = result.conflictFiles ?? [];
           t.conflictParentHead = result.parentHead ?? null;
           t.conflictTargetBranch = result.targetBranch ?? null;
+          if (result.targetBranch) t.landBranch = result.targetBranch;
+          if (result.targetWorktreePath) t.landWorktreePath = result.targetWorktreePath;
           t.currentStep = "リベースコンフリクト";
         } else {
           t.landStatus = "error";
           t.landError = result.message;
+          if (result.targetWorktreePath) t.landWorktreePath = result.targetWorktreePath;
         }
 
         appendTaskActivity(t.activities, {
@@ -9204,6 +9286,9 @@ export class ConductorController {
         worktreeBranch: task.worktreeBranch ?? "",
         baseBranch: task.baseBranch,
         baseCommit: task.baseCommit,
+        worktreesBaseDir: this.store.worktreesDir,
+        landWorktreePath: task.landWorktreePath,
+        projectName: task.projectName,
         taskTitle: task.title,
         taskSummary: task.summary,
         taskNumber: task.taskNumber,
@@ -9260,7 +9345,8 @@ export class ConductorController {
     if (result.action === "landed" || result.action === "noop") {
       let updatedTask: AgentTask | undefined;
       const previousWorktreePath = latestTask.worktreePath ?? null;
-      const targetRootPath = this.resolveWorktreeTargetRoot(latestTask.projectPath);
+      const targetRootPath =
+        result.targetWorktreePath ?? this.resolveWorktreeTargetRoot(latestTask.projectPath);
       const resolvedAfterConflict =
         options.wasConflictResolveTurn || (latestTask.autoResolveConflictAttempts ?? 0) > 0;
       this.updateTask(taskId, (tTask) => {
@@ -9268,6 +9354,8 @@ export class ConductorController {
         tTask.landStatus = "landed";
         tTask.landedBranch = result.targetBranch ?? null;
         tTask.landedCommit = result.commitHash ?? null;
+        if (result.targetBranch) tTask.landBranch = result.targetBranch;
+        if (result.targetWorktreePath) tTask.landWorktreePath = result.targetWorktreePath;
         tTask.worktreePath = null;
         tTask.worktreeBranch = null;
         tTask.landError = null;
@@ -9334,11 +9422,22 @@ export class ConductorController {
     if (result.action === "conflict") {
       const currentAttempts = latestTask.autoResolveConflictAttempts ?? 0;
       const conflictFiles = result.conflictFiles ?? [];
+      const effectiveMode = this.getEffectiveIntegrationModeForProject(
+        latestTask.projectId,
+        latestTask.projectPath,
+      );
+      const landTarget = getLandTargetInfo({
+        parentPath: latestTask.projectPath,
+        mode: effectiveMode,
+        landWorktreePath: result.targetWorktreePath ?? latestTask.landWorktreePath,
+      });
       const parentHead =
         result.parentHead ??
+        landTarget.targetHead ??
         (latestTask.projectPath ? getGitHeadCommit(latestTask.projectPath) : null) ??
         "HEAD";
-      const targetBranch = result.targetBranch ?? latestTask.baseBranch ?? "HEAD";
+      const targetBranch =
+        result.targetBranch ?? landTarget.targetBranch ?? latestTask.baseBranch ?? "HEAD";
 
       this.updateTask(taskId, (t) => {
         t.landStatus = "conflict";
@@ -9346,6 +9445,8 @@ export class ConductorController {
         t.conflictFiles = conflictFiles;
         t.conflictParentHead = parentHead;
         t.conflictTargetBranch = targetBranch;
+        if (result.targetBranch) t.landBranch = result.targetBranch;
+        if (result.targetWorktreePath) t.landWorktreePath = result.targetWorktreePath;
         t.updatedAt = now;
       });
 
@@ -9422,13 +9523,30 @@ export class ConductorController {
       return { ok: false, error: "有効な Worktree が見つかりません。" };
     }
 
-    const parentHead = getGitHeadCommit(task.projectPath) ?? task.conflictParentHead ?? null;
+    const effectiveMode = this.getEffectiveIntegrationModeForProject(
+      task.projectId,
+      task.projectPath,
+    );
+    const landTarget = getLandTargetInfo({
+      parentPath: task.projectPath,
+      mode: effectiveMode,
+      landWorktreePath: task.landWorktreePath,
+    });
+    const parentHead =
+      landTarget.targetHead ??
+      task.conflictParentHead ??
+      getGitHeadCommit(task.projectPath) ??
+      null;
     if (!parentHead) {
-      return { ok: false, error: "親リポジトリの HEAD コミットを取得できませんでした。" };
+      return { ok: false, error: "Land 先ブランチの HEAD コミットを取得できませんでした。" };
     }
 
     const targetBranch =
-      task.conflictTargetBranch ?? getGitBranchFast(task.projectPath) ?? task.baseBranch ?? "HEAD";
+      task.conflictTargetBranch ??
+      landTarget.targetBranch ??
+      getGitBranchFast(task.projectPath) ??
+      task.baseBranch ??
+      "HEAD";
     const conflictFiles = task.conflictFiles ?? [];
 
     // Reset attempt counter so manual trigger gets a fresh full retry budget (1/2, then up to 2/2)
