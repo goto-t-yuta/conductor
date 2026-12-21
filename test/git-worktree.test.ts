@@ -9,7 +9,9 @@ import {
   createTaskWorktree,
   evaluateWorktreeLandState,
   findOverlappingParentDirtyPaths,
+  inspectGitRepoRoot,
   inspectTaskWorktree,
+  isPermissionDeniedError,
   landTaskWorktree,
   parsePorcelainStatusZ,
   pathsOverlap,
@@ -1311,5 +1313,447 @@ describe("Default Branch Safe Auto-Sync on createTaskWorktree", () => {
     expect(changed).toBe(true);
     const updatedProject = controller.getSnapshot().projects.find((p) => p.id === project.id)!;
     expect(updatedProject.gitBranch).toBe("feat/external-switch");
+  });
+});
+
+describe("TCC / EPERM permission error separation & silent worktree fallback prevention", () => {
+  it("classifies EPERM / Operation not permitted / Permission denied separately from not_git_repo in inspectGitRepoRoot, createTaskWorktree, and landTaskWorktree", () => {
+    const repo = initGitRepo();
+    const worktreesDir = makeTempDir("conductor-eperm-wt-");
+
+    // 1. Direct helper checks
+    expect(isPermissionDeniedError("fatal: cannot change to '/Users/x/Documents/repo': Operation not permitted")).toBe(true);
+    expect(isPermissionDeniedError("fatal: failed to stat '.git': Permission denied")).toBe(true);
+    expect(isPermissionDeniedError({ code: "EPERM", message: "operation not permitted" })).toBe(true);
+    expect(isPermissionDeniedError({ errnoCode: "EACCES", stderr: "" })).toBe(true);
+    expect(isPermissionDeniedError("fatal: not a git repository (or any of the parent directories): .git")).toBe(false);
+
+    // 2. Directory access probe returns EPERM (macOS TCC denial on ~/Documents)
+    const dirDeniedDeps = {
+      probeDirectoryReadable: () => ({
+        ok: false as const,
+        permissionDenied: true,
+        error: "EPERM: operation not permitted, scandir '/Users/me/Documents/repo'",
+      }),
+    };
+    const probeDirDenied = inspectGitRepoRoot(repo, dirDeniedDeps);
+    expect(probeDirDenied).toMatchObject({ ok: false, reason: "permission_denied" });
+
+    const createDirDenied = createTaskWorktree({
+      projectPath: repo,
+      worktreesBaseDir: worktreesDir,
+      taskId: "eperm-dir-1",
+      gitDeps: dirDeniedDeps,
+    });
+    expect(createDirDenied.created).toBe(false);
+    expect(createDirDenied.reason).toBe("permission_denied");
+    expect(createDirDenied.error).toContain("アクセス権限エラー");
+
+    const landDirDenied = landTaskWorktree({
+      parentPath: repo,
+      worktreePath: path.join(worktreesDir, "wt-1"),
+      worktreeBranch: "conductor/task-eperm",
+      taskTitle: "Test",
+      taskNumber: 1,
+      taskId: "eperm-dir-1",
+      mode: "feature-branch",
+      gitDeps: dirDeniedDeps,
+    });
+    expect(landDirDenied.ok).toBe(false);
+    expect(landDirDenied.action).toBe("error");
+    expect(landDirDenied.errorCode).toBe("permission_denied");
+    expect(landDirDenied.message).toContain("アクセス権限エラー");
+    expect(landDirDenied.message).not.toContain("Git リポジトリではありません");
+
+    // 3. git rev-parse stderr reports Operation not permitted / Permission denied
+    for (const stderr of [
+      "fatal: cannot change to '/Users/me/Documents/repo': Operation not permitted",
+      "fatal: Unable to read current working directory: Operation not permitted",
+      "fatal: failed to stat '/Users/me/Documents/repo/.git': Permission denied",
+    ]) {
+      const gitDeniedDeps = {
+        probeDirectoryReadable: () => ({ ok: true as const }),
+        runGit: () => ({ ok: false, stdout: "", stderr, exitCode: 128 }),
+      };
+      expect(inspectGitRepoRoot(repo, gitDeniedDeps)).toMatchObject({
+        ok: false,
+        reason: "permission_denied",
+      });
+      const wtRes = createTaskWorktree({
+        projectPath: repo,
+        worktreesBaseDir: worktreesDir,
+        taskId: "eperm-git-1",
+        gitDeps: gitDeniedDeps,
+      });
+      expect(wtRes.created).toBe(false);
+      expect(wtRes.reason).toBe("permission_denied");
+
+      const landRes = landTaskWorktree({
+        parentPath: repo,
+        worktreePath: path.join(worktreesDir, "wt-1"),
+        worktreeBranch: "conductor/task-eperm",
+        taskTitle: "Test",
+        taskNumber: 1,
+        taskId: "eperm-git-1",
+        mode: "feature-branch",
+        gitDeps: gitDeniedDeps,
+      });
+      expect(landRes.errorCode).toBe("permission_denied");
+      expect(landRes.message).not.toContain("Git リポジトリではありません");
+    }
+
+    // 4. git worktree add itself fails with Operation not permitted -> classified as permission_denied
+    const wtAddDeniedDeps = {
+      probeDirectoryReadable: () => ({ ok: true as const }),
+      runGit: (_cwd: string, args: string[]) => {
+        if (args[0] === "rev-parse" && args[1] === "--is-inside-work-tree") {
+          return { ok: true, stdout: "true", stderr: "", exitCode: 0 };
+        }
+        if (args[0] === "rev-parse" && args[1] === "--show-toplevel") {
+          return { ok: true, stdout: repo, stderr: "", exitCode: 0 };
+        }
+        if (args[0] === "rev-parse" && args[1] === "--verify") {
+          return { ok: true, stdout: "abcdef1234567890", stderr: "", exitCode: 0 };
+        }
+        if (args[0] === "rev-parse" && args[1] === "--abbrev-ref") {
+          return { ok: true, stdout: "main", stderr: "", exitCode: 0 };
+        }
+        if (args[0] === "worktree" && args[1] === "add") {
+          return {
+            ok: false,
+            stdout: "",
+            stderr: "fatal: could not create worktree dir: Operation not permitted",
+            exitCode: 128,
+          };
+        }
+        return { ok: true, stdout: "", stderr: "", exitCode: 0 };
+      },
+    };
+    const wtAddDenied = createTaskWorktree({
+      projectPath: repo,
+      worktreesBaseDir: worktreesDir,
+      taskId: "eperm-add-1",
+      gitDeps: wtAddDeniedDeps,
+    });
+    expect(wtAddDenied.created).toBe(false);
+    expect(wtAddDenied.reason).toBe("permission_denied");
+
+    // 5. Genuine non-git directory still returns not_git_repo cleanly
+    const plainDir = makeTempDir("conductor-non-git-");
+    expect(inspectGitRepoRoot(plainDir)).toMatchObject({ ok: false, reason: "not_git_repo" });
+    const plainLand = landTaskWorktree({
+      parentPath: plainDir,
+      worktreePath: path.join(worktreesDir, "wt-1"),
+      worktreeBranch: "conductor/task-plain",
+      taskTitle: "Plain",
+      taskNumber: 1,
+      taskId: "plain-1",
+      mode: "feature-branch",
+    });
+    expect(plainLand.ok).toBe(false);
+    expect(plainLand.errorCode).toBe("not_git_repo");
+    expect(plainLand.message).toBe("親ディレクトリが Git リポジトリではありません。");
+  });
+
+  it("classifies an OS-level unreadable git repo (chmod 000 on non-root POSIX) as permission_denied", () => {
+    if (process.platform === "win32" || (typeof process.getuid === "function" && process.getuid() === 0)) {
+      return;
+    }
+    const repo = initGitRepo();
+    const worktreesDir = makeTempDir("conductor-chmod-wt-");
+    fs.chmodSync(repo, 0o000);
+    try {
+      const probe = inspectGitRepoRoot(repo);
+      expect(probe).toMatchObject({ ok: false, reason: "permission_denied" });
+
+      const createRes = createTaskWorktree({
+        projectPath: repo,
+        worktreesBaseDir: worktreesDir,
+        taskId: "chmod000",
+      });
+      expect(createRes.created).toBe(false);
+      expect(createRes.reason).toBe("permission_denied");
+
+      const landRes = landTaskWorktree({
+        parentPath: repo,
+        worktreePath: path.join(worktreesDir, "wt-chmod"),
+        worktreeBranch: "conductor/task-chmod",
+        taskTitle: "Chmod test",
+        taskNumber: 1,
+        taskId: "chmod000",
+        mode: "feature-branch",
+      });
+      expect(landRes.ok).toBe(false);
+      expect(landRes.errorCode).toBe("permission_denied");
+      expect(landRes.message).not.toContain("Git リポジトリではありません");
+
+      const evalRes = evaluateWorktreeLandState({
+        parentPath: repo,
+        worktreePath: path.join(worktreesDir, "wt-chmod"),
+        worktreeBranch: "conductor/task-chmod",
+      });
+      expect(evalRes.repoRoot).toBeNull();
+      expect(evalRes.permissionDenied).toBe(true);
+    } finally {
+      fs.chmodSync(repo, 0o755);
+    }
+  });
+
+  it("blocks silent fallback to parent directory in provisionWorktreeForTask, start_worker, and convertInboxItemToTask when permission_denied or worktree_add_failed occurs, and safely retries once on transient permission_denied", async () => {
+    const repo = initGitRepo();
+    const dataDir = makeTempDir("conductor-fallback-guard-");
+    let workerStartCount = 0;
+
+    const fakeWorkerClient = {
+      isConnected: () => true,
+      onNotification: () => () => {},
+      onDisconnect: () => () => {},
+      stop: () => {},
+      startThread: async () => {
+        workerStartCount += 1;
+        return "thr-should-not-start";
+      },
+      startTurn: async () => "turn-should-not-start",
+    } as unknown as import("../src/main/codex-client.js").CodexAppServerClient;
+
+    // --- Scenario A: persistent permission_denied -> abort cleanly, NEVER launch worker ---
+    const storeA = new StateStore(path.join(dataDir, "a"));
+    const ctrlA = new ConductorController({
+      store: storeA,
+      browser: makeFakeBrowser(),
+      onSnapshot: () => {},
+      workerClient: fakeWorkerClient,
+      createTaskWorktree: () => ({
+        created: false,
+        reason: "permission_denied",
+        error: "ディレクトリへのアクセス権限エラー (EPERM: operation not permitted)",
+        cwd: repo,
+      }),
+      probeProjectDirectoryReadable: () => ({
+        ok: false,
+        permissionDenied: true,
+        error: "EPERM: operation not permitted",
+      }),
+      cliBinaryCheckIntervalMs: 0,
+      enableCliBinaryFsWatch: false,
+    });
+
+    const projectA = ctrlA.registerProject(repo, "tcc-guarded-repo")!;
+    const internalsA = ctrlA as unknown as {
+      isConnected: boolean;
+      providers: Record<string, { available: boolean; label: string; id: string; detail: string; models: unknown[] }>;
+      handleMCPToolCall: (
+        name: string,
+        args: Record<string, unknown>,
+      ) => Promise<{ text: string; isError?: boolean }>;
+    };
+    internalsA.isConnected = true;
+    internalsA.providers.codex = {
+      id: "codex",
+      label: "Codex",
+      available: true,
+      detail: "ready",
+      models: [],
+    };
+
+    const startRes = await internalsA.handleMCPToolCall("start_worker", {
+      project_name: "tcc-guarded-repo",
+      title: "Must not fallback on EPERM",
+      prompt: "Do work",
+      provider: "codex",
+    });
+    expect(startRes.isError).toBe(true);
+    const parsedStart = JSON.parse(startRes.text) as { ok: boolean; code: string; error: string };
+    expect(parsedStart.ok).toBe(false);
+    expect(parsedStart.code).toBe("permission_denied");
+    expect(parsedStart.error).toContain("アクセス権限エラー");
+    expect(workerStartCount).toBe(0);
+
+    const snapA = ctrlA.getSnapshot();
+    expect(snapA.lastErrorBanner).toContain("アクセス権限エラー");
+    const failedTask = snapA.tasks[0]!;
+    expect(failedTask.status).toBe("failed");
+    expect(failedTask.worktreePath).toBeNull();
+    expect(failedTask.activities.some((a) => a.kind === "error" && a.title.includes("TCC"))).toBe(true);
+    expect(
+      snapA.messages.some(
+        (m) => m.role === "taskEvent" && m.text.includes("アクセス権限エラーのためワーカー起動を中止"),
+      ),
+    ).toBe(true);
+
+    // Inbox conversion also refuses silent fallback and keeps inbox item unconverted
+    const inboxUpsert = ctrlA.upsertInboxItem({
+      source: "Teams",
+      sourceKey: "teams:tcc-eperm-guard",
+      title: "Fix bug",
+      summary: "Investigate issue",
+      suggestedProjectId: projectA.id,
+    });
+    expect(inboxUpsert.ok).toBe(true);
+    const convertRes = await ctrlA.convertInboxItemToTask(inboxUpsert.item!.id, {
+      projectId: projectA.id,
+    });
+    expect(convertRes.ok).toBe(false);
+    expect(convertRes.error).toContain("アクセス権限エラー");
+    expect(workerStartCount).toBe(0);
+    expect(
+      ctrlA.getSnapshot().inboxItems?.find((i) => i.id === inboxUpsert.item!.id)?.status,
+    ).toBe("open");
+    await ctrlA.dispose();
+
+    // --- Scenario B: worktree_add_failed on Git repo -> block without silent fallback ---
+    const storeB = new StateStore(path.join(dataDir, "b"));
+    const ctrlB = new ConductorController({
+      store: storeB,
+      browser: makeFakeBrowser(),
+      onSnapshot: () => {},
+      workerClient: fakeWorkerClient,
+      createTaskWorktree: () => ({
+        created: false,
+        reason: "worktree_add_failed",
+        error: "fatal: invalid reference",
+        cwd: repo,
+        repoRoot: repo,
+      }),
+      cliBinaryCheckIntervalMs: 0,
+      enableCliBinaryFsWatch: false,
+    });
+    const projectB = ctrlB.registerProject(repo, "wt-add-fail-repo")!;
+    const internalsB = ctrlB as unknown as typeof internalsA;
+    internalsB.isConnected = true;
+    internalsB.providers.codex = {
+      id: "codex",
+      label: "Codex",
+      available: true,
+      detail: "ready",
+      models: [],
+    };
+    const startResB = await internalsB.handleMCPToolCall("start_worker", {
+      project_name: projectB.name,
+      title: "Must not fallback on worktree_add_failed",
+      prompt: "Do work",
+      provider: "codex",
+    });
+    expect(startResB.isError).toBe(true);
+    expect(JSON.parse(startResB.text).code).toBe("worktree_add_failed");
+    expect(workerStartCount).toBe(0);
+    await ctrlB.dispose();
+
+    // --- Scenario C: transient permission_denied recovers via single safe retry when direct probe succeeds ---
+    const storeC = new StateStore(path.join(dataDir, "c"));
+    let attempts = 0;
+    const ctrlC = new ConductorController({
+      store: storeC,
+      browser: makeFakeBrowser(),
+      onSnapshot: () => {},
+      createTaskWorktree: (opts) => {
+        attempts += 1;
+        if (attempts === 1) {
+          return {
+            created: false,
+            reason: "permission_denied",
+            error: "transient EPERM",
+            cwd: opts.projectPath,
+          };
+        }
+        return createTaskWorktree(opts);
+      },
+      probeProjectDirectoryReadable: () => ({ ok: true }),
+      cliBinaryCheckIntervalMs: 0,
+      enableCliBinaryFsWatch: false,
+    });
+    const projectC = ctrlC.registerProject(repo, "transient-eperm-repo")!;
+    (ctrlC as unknown as { tasks: Array<Record<string, unknown>> }).tasks = [
+      {
+        id: "task-retry-ok",
+        taskNumber: 1,
+        title: "Transient EPERM retry",
+        summary: "",
+        projectId: projectC.id,
+        projectName: projectC.name,
+        projectPath: projectC.path,
+        status: "running",
+        currentStep: null,
+        workerThreadId: null,
+        activeTurnId: null,
+        previewURL: null,
+        latestOutput: "",
+        activities: [],
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      },
+    ];
+    const retriedWt = ctrlC.provisionWorktreeForTask("task-retry-ok", projectC);
+    expect(attempts).toBe(2);
+    expect(retriedWt.ok).toBe(true);
+    expect(retriedWt.created).toBe(true);
+    expect(retriedWt.worktreePath).toBeTruthy();
+    await ctrlC.dispose();
+
+    // --- Scenario D: not_git_repo on a Git project that HAS .git still blocks (git_repo_unavailable), while plain non-Git dir succeeds ---
+    const storeD = new StateStore(path.join(dataDir, "d"));
+    const ctrlD = new ConductorController({
+      store: storeD,
+      browser: makeFakeBrowser(),
+      onSnapshot: () => {},
+      createTaskWorktree: (opts) => ({
+        created: false,
+        reason: "not_git_repo",
+        cwd: opts.projectPath,
+      }),
+      cliBinaryCheckIntervalMs: 0,
+      enableCliBinaryFsWatch: false,
+    });
+    const gitProjD = ctrlD.registerProject(repo, "has-dotgit-repo")!;
+    const plainDir = makeTempDir("conductor-genuinely-plain-");
+    const plainProjD = ctrlD.registerProject(plainDir, "genuinely-plain")!;
+    (ctrlD as unknown as { tasks: Array<Record<string, unknown>> }).tasks = [
+      {
+        id: "task-dotgit-blocked",
+        taskNumber: 1,
+        title: "Git dir blocked",
+        summary: "",
+        projectId: gitProjD.id,
+        projectName: gitProjD.name,
+        projectPath: gitProjD.path,
+        status: "running",
+        currentStep: null,
+        workerThreadId: null,
+        activeTurnId: null,
+        previewURL: null,
+        latestOutput: "",
+        activities: [],
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      },
+      {
+        id: "task-plain-allowed",
+        taskNumber: 2,
+        title: "Plain dir allowed",
+        summary: "",
+        projectId: plainProjD.id,
+        projectName: plainProjD.name,
+        projectPath: plainProjD.path,
+        status: "running",
+        currentStep: null,
+        workerThreadId: null,
+        activeTurnId: null,
+        previewURL: null,
+        latestOutput: "",
+        activities: [],
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      },
+    ];
+    const blockedDotGit = ctrlD.provisionWorktreeForTask("task-dotgit-blocked", gitProjD);
+    expect(blockedDotGit.ok).toBe(false);
+    expect(blockedDotGit.reason).toBe("git_repo_unavailable");
+
+    const allowedPlain = ctrlD.provisionWorktreeForTask("task-plain-allowed", plainProjD);
+    expect(allowedPlain.ok).toBe(true);
+    expect(allowedPlain.created).toBe(false);
+    expect(allowedPlain.worktreePath).toBeNull();
+    expect(allowedPlain.cwd).toBe(plainProjD.path);
+    await ctrlD.dispose();
   });
 });

@@ -4,6 +4,10 @@ import path from "node:path";
 import type { ModelOption, ProviderQuotaWindow } from "../shared/types.js";
 import { normalizeRawTokenUsage, type NormalizedRawUsage } from "../shared/usage.js";
 import { WorkerOutputCollector } from "../shared/worker-output.js";
+import {
+  captureBinaryFingerprint,
+  resolveFreshVerifiedExecutable,
+} from "./cli-binary-watcher.js";
 import { prepareSpawnCommand, terminateProcessTree } from "./platform.js";
 import {
   enrichedEnvironment,
@@ -326,6 +330,7 @@ export interface ListAgyModelsResult {
 
 interface AgyModelsMemoryCacheEntry {
   agyBin: string;
+  binarySignature: string | null;
   models: ModelOption[];
   expiresAt: number;
 }
@@ -566,13 +571,21 @@ async function probeLiveAgyModelsWithRetry(
 export async function listAgyModelsWithMeta(
   options: ListAgyModelsOptions = {},
 ): Promise<ListAgyModelsResult> {
-  const resolveBin = options.resolveExecutable ?? resolveAgyExecutable;
-  const agyBin = resolveBin();
+  const agyBin = options.resolveExecutable
+    ? options.resolveExecutable()
+    : resolveFreshVerifiedExecutable({
+        resolveCached: () => resolveAgyExecutable(),
+        resolveFresh: () => resolveAgyExecutable({ bypassCache: true }),
+      }).executablePath;
   if (!agyBin) {
     return { models: [], source: "unavailable" };
   }
 
   const hasCustomProbe = Boolean(options.runProbe || options.resolveExecutable);
+  const currentFp = hasCustomProbe ? null : captureBinaryFingerprint(agyBin);
+  const currentBinarySig = currentFp
+    ? `${currentFp.realPath}|${currentFp.dev}|${currentFp.ino}|${currentFp.mtimeMs}|${currentFp.size}`
+    : null;
   const nowFn = options.now ?? Date.now;
   const now = nowFn();
 
@@ -581,6 +594,7 @@ export async function listAgyModelsWithMeta(
     !options.forceRefresh &&
     agyModelsMemoryCache &&
     agyModelsMemoryCache.agyBin === agyBin &&
+    agyModelsMemoryCache.binarySignature === currentBinarySig &&
     now < agyModelsMemoryCache.expiresAt &&
     agyModelsMemoryCache.models.length > 0
   ) {
@@ -623,6 +637,7 @@ export async function listAgyModelsWithMeta(
     if (!hasCustomProbe) {
       agyModelsMemoryCache = {
         agyBin,
+        binarySignature: currentBinarySig,
         models: liveModels,
         expiresAt: nowFn() + AGY_MODELS_MEMORY_CACHE_TTL_MS,
       };
@@ -1367,7 +1382,10 @@ export function runAgyTurn(
   },
   callbacks: CliTurnCallbacks,
 ): RunningCliTurn {
-  const agyBin = resolveAgyExecutable();
+  const agyBin = resolveFreshVerifiedExecutable({
+    resolveCached: () => resolveAgyExecutable(),
+    resolveFresh: () => resolveAgyExecutable({ bypassCache: true }),
+  }).executablePath;
   if (!agyBin) {
     callbacks.onComplete?.({
       ok: false,
@@ -1528,7 +1546,10 @@ export function runClaudeTurn(
   },
   callbacks: CliTurnCallbacks,
 ): RunningCliTurn {
-  const claudeBin = resolveClaudeExecutable();
+  const claudeBin = resolveFreshVerifiedExecutable({
+    resolveCached: () => resolveClaudeExecutable(),
+    resolveFresh: () => resolveClaudeExecutable({ bypassCache: true }),
+  }).executablePath;
   if (!claudeBin) {
     callbacks.onComplete?.({
       ok: false,

@@ -20,6 +20,8 @@ export interface ResolveExecutableOptions {
   readDirSync?: (dirPath: string) => string[];
   existsSync?: (targetPath: string) => boolean;
   resolveViaSystem?: (binaryName: string) => string | null;
+  /** Bypass the in-memory executable path cache and re-probe immediately. */
+  bypassCache?: boolean;
 }
 
 const SHELL_ENV_CACHE_TTL_MS = 30_000;
@@ -50,6 +52,16 @@ export function clearShellEnvCache(): void {
   executableCache.clear();
   cachedEnrichedPath = null;
   cachedGitExecutable = undefined;
+}
+
+export function invalidateExecutableCache(
+  cacheKey?: "codex" | "agy" | "claude" | "gh",
+): void {
+  if (cacheKey) {
+    executableCache.delete(cacheKey);
+    return;
+  }
+  executableCache.clear();
 }
 
 function hasCustomResolveOptions(options: ResolveExecutableOptions | undefined): boolean {
@@ -100,15 +112,17 @@ function resolveWithExecutableCache(
   const now = Date.now();
   const pathValue = getPathEnvValue(process.env);
   const homeDir = resolveHomeDir(process.platform, process.env);
-  const cached = executableCache.get(cacheKey);
-  if (
-    cached &&
-    now >= cached.createdAt &&
-    now < cached.expiresAt &&
-    cached.pathValue === pathValue &&
-    cached.homeDir === homeDir
-  ) {
-    return cached.value;
+  if (!options.bypassCache) {
+    const cached = executableCache.get(cacheKey);
+    if (
+      cached &&
+      now >= cached.createdAt &&
+      now < cached.expiresAt &&
+      cached.pathValue === pathValue &&
+      cached.homeDir === homeDir
+    ) {
+      return cached.value;
+    }
   }
   const value = resolver();
   executableCache.set(cacheKey, {

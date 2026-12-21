@@ -27,12 +27,114 @@ export function isValidIntegrationMode(value: unknown): value is IntegrationMode
   return typeof value === "string" && VALID_INTEGRATION_MODES.includes(value as IntegrationMode);
 }
 
-interface ExecResult {
+export interface ExecResult {
   ok: boolean;
   stdout: string;
   stderr: string;
   exitCode: number;
+  errnoCode?: string;
   timedOut?: boolean;
+}
+
+const PERMISSION_DENIED_ERRNO_CODES = new Set(["EPERM", "EACCES"]);
+const PERMISSION_DENIED_TEXT_PATTERN =
+  /\b(?:EPERM|EACCES)\b|operation not permitted|permission denied|access is denied/i;
+
+/**
+ * Returns true when an error object, errno code, or stderr string indicates
+ * OS/TCC permission denial (`EPERM` / `EACCES` / `Operation not permitted` / `Permission denied`).
+ */
+export function isPermissionDeniedError(errorOrMessage: unknown): boolean {
+  if (!errorOrMessage) return false;
+  if (typeof errorOrMessage === "string") {
+    return PERMISSION_DENIED_TEXT_PATTERN.test(errorOrMessage);
+  }
+  if (typeof errorOrMessage === "object") {
+    const rec = errorOrMessage as {
+      code?: unknown;
+      errnoCode?: unknown;
+      stderr?: unknown;
+      message?: unknown;
+    };
+    if (
+      typeof rec.code === "string" &&
+      PERMISSION_DENIED_ERRNO_CODES.has(rec.code.toUpperCase())
+    ) {
+      return true;
+    }
+    if (
+      typeof rec.errnoCode === "string" &&
+      PERMISSION_DENIED_ERRNO_CODES.has(rec.errnoCode.toUpperCase())
+    ) {
+      return true;
+    }
+    if (typeof rec.stderr === "string" && PERMISSION_DENIED_TEXT_PATTERN.test(rec.stderr)) {
+      return true;
+    }
+    if (typeof rec.message === "string" && PERMISSION_DENIED_TEXT_PATTERN.test(rec.message)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export type DirectoryReadProbeResult =
+  | { ok: true }
+  | { ok: false; permissionDenied: boolean; error?: string };
+
+/**
+ * Probes whether the current process can open/read a directory.
+ * On macOS TCC-protected folders (`~/Documents`, etc.), `opendirSync` triggers the actual
+ * folder read check and surfaces `EPERM` even when `statSync` succeeds.
+ */
+export function probeDirectoryReadableSync(dir: string): DirectoryReadProbeResult {
+  try {
+    fs.accessSync(dir, fs.constants.R_OK);
+    const handle = fs.opendirSync(dir);
+    try {
+      // Opening and closing the directory handle verifies folder read permission in O(1).
+    } finally {
+      handle.closeSync();
+    }
+    return { ok: true };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return {
+      ok: false,
+      permissionDenied: isPermissionDeniedError(err),
+      error: msg,
+    };
+  }
+}
+
+export async function probeDirectoryReadableAsync(dir: string): Promise<DirectoryReadProbeResult> {
+  try {
+    await fsp.access(dir, fs.constants.R_OK);
+    const handle = await fsp.opendir(dir);
+    try {
+      // Opening and closing verifies folder read permission in O(1).
+    } finally {
+      await handle.close();
+    }
+    return { ok: true };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return {
+      ok: false,
+      permissionDenied: isPermissionDeniedError(err),
+      error: msg,
+    };
+  }
+}
+
+function formatPermissionDeniedWorktreeMessage(targetPath: string, detail?: string): string {
+  const suffix = detail ? ` (${detail})` : "";
+  return `ディレクトリへのアクセス権限エラー (Operation not permitted / macOS TCC 権限拒否の可能性) のため Git Worktree を作成できませんでした: ${targetPath}${suffix}`;
+}
+
+function formatPermissionDeniedLandMessage(targetPath: string, detail?: string): string {
+  const suffix = detail ? ` (${detail})` : "";
+  return `親ディレクトリへのアクセス権限エラー (Operation not permitted / macOS TCC 権限拒否の可能性) のため Land できませんでした: ${targetPath}${suffix}`;
 }
 
 function runGitRaw(
@@ -70,11 +172,13 @@ function runGitRaw(
         ? e.stderr
         : e.stderr?.toString("utf8") ?? e.message ?? "git command failed";
     const timedOut = e.code === "ETIMEDOUT" || Boolean(e.killed && e.signal === "SIGTERM");
+    const errnoCode = typeof e.code === "string" ? e.code : undefined;
     return {
       ok: false,
       stdout,
       stderr: stderr.trim(),
       exitCode: typeof e.status === "number" ? e.status : 1,
+      ...(errnoCode ? { errnoCode } : {}),
       timedOut,
     };
   }
@@ -133,11 +237,13 @@ function runGitRawAsync(
             ? stderr
             : e.message ?? "git command failed";
         const timedOut = e.code === "ETIMEDOUT" || Boolean(e.killed && e.signal === "SIGTERM");
+        const errnoCode = typeof e.code === "string" ? e.code : undefined;
         resolve({
           ok: false,
           stdout: outStr,
           stderr: errStr.trim(),
           exitCode: typeof e.code === "number" ? e.code : typeof e.status === "number" ? e.status : 1,
+          ...(errnoCode ? { errnoCode } : {}),
           timedOut,
         });
       },
@@ -250,16 +356,79 @@ export function resolveEffectiveIntegrationMode(options: {
   return isValidIntegrationMode(options.globalDefault) ? options.globalDefault : "feature-branch";
 }
 
+export type RepoRootProbeResult =
+  | { ok: true; repoRoot: string }
+  | { ok: false; reason: "permission_denied"; error: string }
+  | { ok: false; reason: "not_git_repo"; error?: string };
+
+export interface GitProbeDeps {
+  probeDirectoryReadable?: (dir: string) => DirectoryReadProbeResult;
+  runGit?: (cwd: string, args: string[], timeoutMs?: number) => ExecResult;
+}
+
+export function inspectGitRepoRoot(dir: string, deps?: GitProbeDeps): RepoRootProbeResult {
+  const probeDir = deps?.probeDirectoryReadable ?? probeDirectoryReadableSync;
+  const runGitFn = deps?.runGit ?? runGit;
+
+  const access = probeDir(dir);
+  if (!access.ok && access.permissionDenied) {
+    return {
+      ok: false,
+      reason: "permission_denied",
+      error: access.error || "Operation not permitted",
+    };
+  }
+
+  const inside = runGitFn(dir, ["rev-parse", "--is-inside-work-tree"]);
+  if (!inside.ok) {
+    if (isPermissionDeniedError(inside)) {
+      return {
+        ok: false,
+        reason: "permission_denied",
+        error: inside.stderr || inside.errnoCode || "Operation not permitted",
+      };
+    }
+    return {
+      ok: false,
+      reason: "not_git_repo",
+      ...(inside.stderr ? { error: inside.stderr } : {}),
+    };
+  }
+  if (inside.stdout.trim() !== "true") {
+    return { ok: false, reason: "not_git_repo" };
+  }
+
+  const top = runGitFn(dir, ["rev-parse", "--show-toplevel"]);
+  if (!top.ok) {
+    if (isPermissionDeniedError(top)) {
+      return {
+        ok: false,
+        reason: "permission_denied",
+        error: top.stderr || top.errnoCode || "Operation not permitted",
+      };
+    }
+    return {
+      ok: false,
+      reason: "not_git_repo",
+      ...(top.stderr ? { error: top.stderr } : {}),
+    };
+  }
+  if (!top.stdout.trim()) {
+    return { ok: false, reason: "not_git_repo" };
+  }
+  return {
+    ok: true,
+    repoRoot: canonicalDirectory(top.stdout.trim()) ?? top.stdout.trim(),
+  };
+}
+
 export function getGitRepoRoot(dir: string): string | null {
   return getRepoRoot(dir);
 }
 
-function getRepoRoot(dir: string): string | null {
-  const inside = runGit(dir, ["rev-parse", "--is-inside-work-tree"]);
-  if (!inside.ok || inside.stdout.trim() !== "true") return null;
-  const top = runGit(dir, ["rev-parse", "--show-toplevel"]);
-  if (!top.ok || !top.stdout.trim()) return null;
-  return canonicalDirectory(top.stdout.trim()) ?? top.stdout.trim();
+function getRepoRoot(dir: string, deps?: GitProbeDeps): string | null {
+  const probed = inspectGitRepoRoot(dir, deps);
+  return probed.ok ? probed.repoRoot : null;
 }
 
 function getCurrentBranch(dir: string): string | null {
@@ -914,7 +1083,7 @@ export function syncDefaultBranchBeforeWorktree(
 
 export interface CreateWorktreeResult {
   created: boolean;
-  reason?: "not_git_repo" | "no_commits" | "worktree_add_failed";
+  reason?: "not_git_repo" | "no_commits" | "worktree_add_failed" | "permission_denied";
   error?: string;
   cwd: string;
   repoRoot?: string;
@@ -932,36 +1101,82 @@ export function createTaskWorktree(options: {
   taskId: string;
   taskNumber?: number;
   syncFetchTimeoutMs?: number;
+  gitDeps?: GitProbeDeps;
 }): CreateWorktreeResult {
+  const runGitFn = options.gitDeps?.runGit ?? runGit;
   const canonicalProject = canonicalDirectory(options.projectPath) ?? options.projectPath;
-  const repoRoot = getRepoRoot(canonicalProject);
-  if (!repoRoot) {
+  const repoProbe = inspectGitRepoRoot(canonicalProject, options.gitDeps);
+  if (!repoProbe.ok) {
+    if (repoProbe.reason === "permission_denied") {
+      return {
+        created: false,
+        reason: "permission_denied",
+        error: formatPermissionDeniedWorktreeMessage(canonicalProject, repoProbe.error),
+        cwd: canonicalProject,
+      };
+    }
     return { created: false, reason: "not_git_repo", cwd: canonicalProject };
   }
+  const repoRoot = repoProbe.repoRoot;
 
-  const initialHead = getHeadCommit(repoRoot);
+  const headRes = runGitFn(repoRoot, ["rev-parse", "--verify", "HEAD"]);
+  if (!headRes.ok) {
+    if (isPermissionDeniedError(headRes)) {
+      return {
+        created: false,
+        reason: "permission_denied",
+        error: formatPermissionDeniedWorktreeMessage(repoRoot, headRes.stderr || headRes.errnoCode),
+        cwd: canonicalProject,
+        repoRoot,
+      };
+    }
+    return { created: false, reason: "no_commits", cwd: canonicalProject, repoRoot };
+  }
+  const initialHead = headRes.stdout.trim();
   if (!initialHead) {
-    return { created: false, reason: "no_commits", cwd: canonicalProject };
+    return { created: false, reason: "no_commits", cwd: canonicalProject, repoRoot };
   }
 
-  const defaultBranchSync = syncDefaultBranchBeforeWorktree(repoRoot, {
-    fetchTimeoutMs: options.syncFetchTimeoutMs,
-  });
+  const defaultBranchSync = options.gitDeps
+    ? undefined
+    : syncDefaultBranchBeforeWorktree(repoRoot, {
+        fetchTimeoutMs: options.syncFetchTimeoutMs,
+      });
 
-  const baseCommit = getHeadCommit(repoRoot) ?? initialHead;
-  const baseBranch = getCurrentBranch(repoRoot);
+  const baseCommit = (options.gitDeps ? initialHead : getHeadCommit(repoRoot)) ?? initialHead;
+  const baseBranch = options.gitDeps
+    ? (() => {
+        const res = runGitFn(repoRoot, ["rev-parse", "--abbrev-ref", "HEAD"]);
+        if (!res.ok) return null;
+        const name = res.stdout.trim();
+        return name && name !== "HEAD" ? name : null;
+      })()
+    : getCurrentBranch(repoRoot);
   const shortId = options.taskId.replace(/[^a-zA-Z0-9]/g, "").slice(0, 8).toLowerCase() || "wt";
-  const worktreeBranch = pickUniqueTaskBranch(repoRoot, shortId);
+  const worktreeBranch = options.gitDeps
+    ? `conductor/task-${shortId}`
+    : pickUniqueTaskBranch(repoRoot, shortId);
   const projectLabel = options.projectName || path.basename(repoRoot);
   const worktreePath = pickUniqueWorktreePath(options.worktreesBaseDir, projectLabel, shortId);
 
-  const addRes = runGit(repoRoot, ["worktree", "add", "-b", worktreeBranch, worktreePath, baseCommit]);
+  const addRes = runGitFn(repoRoot, ["worktree", "add", "-b", worktreeBranch, worktreePath, baseCommit]);
   if (!addRes.ok) {
+    if (isPermissionDeniedError(addRes)) {
+      return {
+        created: false,
+        reason: "permission_denied",
+        error: formatPermissionDeniedWorktreeMessage(repoRoot, addRes.stderr || addRes.errnoCode),
+        cwd: canonicalProject,
+        repoRoot,
+        defaultBranchSync,
+      };
+    }
     return {
       created: false,
       reason: "worktree_add_failed",
       error: addRes.stderr || "git worktree add failed",
       cwd: canonicalProject,
+      repoRoot,
       defaultBranchSync,
     };
   }
@@ -1309,6 +1524,8 @@ export type WorktreeLandReconcileReason =
 
 export interface WorktreeLandEvaluation {
   repoRoot: string | null;
+  permissionDenied?: boolean;
+  permissionError?: string | null;
   worktreeExists: boolean;
   branchExists: boolean;
   worktreeDirty: boolean;
@@ -1363,10 +1580,18 @@ export function evaluateWorktreeLandState(options: {
     return emptyResult;
   }
 
-  const repoRoot = getRepoRoot(options.parentPath);
-  if (!repoRoot) {
+  const repoProbe = inspectGitRepoRoot(options.parentPath);
+  if (!repoProbe.ok) {
+    if (repoProbe.reason === "permission_denied") {
+      return {
+        ...emptyResult,
+        permissionDenied: true,
+        permissionError: repoProbe.error,
+      };
+    }
     return emptyResult;
   }
+  const repoRoot = repoProbe.repoRoot;
 
   const worktreeExists = Boolean(options.worktreePath && fs.existsSync(options.worktreePath));
   const hasBranch = Boolean(options.worktreeBranch && branchExists(repoRoot, options.worktreeBranch));
@@ -1689,6 +1914,7 @@ export interface LandTaskWorktreeOptions {
   mode: IntegrationMode;
   createPr?: boolean;
   preserveReportArtifacts?: () => void;
+  gitDeps?: GitProbeDeps;
 }
 
 export function landTaskWorktree(options: LandTaskWorktreeOptions): LandTaskResult {
@@ -1706,15 +1932,26 @@ export function landTaskWorktree(options: LandTaskWorktreeOptions): LandTaskResu
     createPr = false,
   } = options;
 
-  const repoRoot = getRepoRoot(parentPath);
-  if (!repoRoot) {
+  const repoProbe = inspectGitRepoRoot(parentPath, options.gitDeps);
+  if (!repoProbe.ok) {
+    if (repoProbe.reason === "permission_denied") {
+      return {
+        ok: false,
+        mode,
+        action: "error",
+        errorCode: "permission_denied",
+        message: formatPermissionDeniedLandMessage(parentPath, repoProbe.error),
+      };
+    }
     return {
       ok: false,
       mode,
       action: "error",
+      errorCode: "not_git_repo",
       message: "親ディレクトリが Git リポジトリではありません。",
     };
   }
+  const repoRoot = repoProbe.repoRoot;
 
   const worktreeExists = Boolean(worktreePath && fs.existsSync(worktreePath));
   let artifactsPreserved = false;
@@ -2118,17 +2355,62 @@ export function landTaskWorktree(options: LandTaskWorktreeOptions): LandTaskResu
 // (Prevents main-thread UI stalls / macOS beachball on focus & inspector open)
 // ============================================================================
 
-async function getRepoRootAsync(dir: string): Promise<string | null> {
+export async function inspectGitRepoRootAsync(dir: string): Promise<RepoRootProbeResult> {
+  const access = await probeDirectoryReadableAsync(dir);
+  if (!access.ok && access.permissionDenied) {
+    return {
+      ok: false,
+      reason: "permission_denied",
+      error: access.error || "Operation not permitted",
+    };
+  }
   const inside = await runGitAsync(dir, ["rev-parse", "--is-inside-work-tree"]);
-  if (!inside.ok || inside.stdout.trim() !== "true") return null;
+  if (!inside.ok) {
+    if (isPermissionDeniedError(inside)) {
+      return {
+        ok: false,
+        reason: "permission_denied",
+        error: inside.stderr || inside.errnoCode || "Operation not permitted",
+      };
+    }
+    return {
+      ok: false,
+      reason: "not_git_repo",
+      ...(inside.stderr ? { error: inside.stderr } : {}),
+    };
+  }
+  if (inside.stdout.trim() !== "true") {
+    return { ok: false, reason: "not_git_repo" };
+  }
   const top = await runGitAsync(dir, ["rev-parse", "--show-toplevel"]);
-  if (!top.ok || !top.stdout.trim()) return null;
+  if (!top.ok) {
+    if (isPermissionDeniedError(top)) {
+      return {
+        ok: false,
+        reason: "permission_denied",
+        error: top.stderr || top.errnoCode || "Operation not permitted",
+      };
+    }
+    return {
+      ok: false,
+      reason: "not_git_repo",
+      ...(top.stderr ? { error: top.stderr } : {}),
+    };
+  }
+  if (!top.stdout.trim()) {
+    return { ok: false, reason: "not_git_repo" };
+  }
   const rawTop = top.stdout.trim();
   try {
-    return await fsp.realpath(rawTop);
+    return { ok: true, repoRoot: await fsp.realpath(rawTop) };
   } catch {
-    return rawTop;
+    return { ok: true, repoRoot: rawTop };
   }
+}
+
+async function getRepoRootAsync(dir: string): Promise<string | null> {
+  const probed = await inspectGitRepoRootAsync(dir);
+  return probed.ok ? probed.repoRoot : null;
 }
 
 export async function getGitRepoRootAsync(dir: string): Promise<string | null> {
@@ -2491,10 +2773,10 @@ export interface ParentRepoLandContext {
 
 export async function captureParentRepoLandContextAsync(
   parentPath: string,
-  options?: { skipParentReadinessCheck?: boolean },
+  options?: { skipParentReadinessCheck?: boolean; knownRepoRoot?: string },
 ): Promise<ParentRepoLandContext | null> {
   if (!parentPath) return null;
-  const repoRoot = await getRepoRootAsync(parentPath);
+  const repoRoot = options?.knownRepoRoot ?? (await getRepoRootAsync(parentPath));
   if (!repoRoot) return null;
 
   const skipParentReadiness = Boolean(options?.skipParentReadinessCheck);
@@ -2564,11 +2846,24 @@ export async function evaluateWorktreeLandStateAsync(options: {
   }
 
   const skipParentReadiness = Boolean(options.skipParentReadinessCheck);
-  const parentCtx =
-    options.parentContext ??
-    (await captureParentRepoLandContextAsync(options.parentPath, {
+  let parentCtx = options.parentContext ?? null;
+  if (!parentCtx) {
+    const repoProbe = await inspectGitRepoRootAsync(options.parentPath);
+    if (!repoProbe.ok) {
+      if (repoProbe.reason === "permission_denied") {
+        return {
+          ...emptyResult,
+          permissionDenied: true,
+          permissionError: repoProbe.error,
+        };
+      }
+      return emptyResult;
+    }
+    parentCtx = await captureParentRepoLandContextAsync(repoProbe.repoRoot, {
       skipParentReadinessCheck: skipParentReadiness,
-    }));
+      knownRepoRoot: repoProbe.repoRoot,
+    });
+  }
   if (!parentCtx) {
     return emptyResult;
   }

@@ -1,6 +1,10 @@
 package dev.conductor.mobile
 
 import dev.conductor.mobile.model.AppUpdateLogic
+import dev.conductor.mobile.model.AppUpdateReleaseAsset
+import dev.conductor.mobile.model.AppUpdateReleaseInfo
+import dev.conductor.mobile.model.AppUpdateState
+import dev.conductor.mobile.model.AppUpdateStatus
 import dev.conductor.mobile.model.CurrentBuildInfo
 import dev.conductor.mobile.model.GitHubReleaseAssetDto
 import dev.conductor.mobile.model.GitHubReleaseDto
@@ -235,6 +239,17 @@ class AppUpdateLogicTest {
         assertTrue(excerpt.contains("What's Changed"))
         assertTrue(excerpt.contains("PR #8"))
         assertFalse(excerpt.contains("https://github.com"))
+
+        // Also strips current release.yml "non-notarized build" macOS note
+        val nonNotarizedBody = """
+            > **macOS (non-notarized build)**: After dragging `Conductor.app` to `/Applications`, run `xattr -cr /Applications/Conductor.app`.
+
+            ## What's Changed
+            * feat/ui: クレデンシャル一覧のサブビュー分離 by @goto-t-yuta
+        """.trimIndent()
+        val nonNotarizedExcerpt = AppUpdateLogic.extractReleaseNotesExcerpt(nonNotarizedBody)
+        assertFalse(nonNotarizedExcerpt.contains("macOS (non-notarized build)"))
+        assertTrue(nonNotarizedExcerpt.contains("クレデンシャル一覧のサブビュー分離"))
     }
 
     @Test
@@ -264,5 +279,102 @@ class AppUpdateLogicTest {
         assertEquals("19.8 MB", AppUpdateLogic.formatBytes(20_806_755L))
         assertTrue(AppUpdateLogic.isValidApkHeader(byteArrayOf(0x50, 0x4B, 0x03, 0x04, 0x14)))
         assertFalse(AppUpdateLogic.isValidApkHeader("<html>404</html>".toByteArray()))
+    }
+
+    @Test
+    fun appUpdateStatePrioritizesSettingsCardAndAllowsDownloadRetry() {
+        val apkAsset = AppUpdateReleaseAsset(
+            name = "conductor-android.apk",
+            downloadUrl = "https://github.com/goto-t-yuta/conductor/releases/download/v0.1.0-34-c8c5280/conductor-android.apk",
+            size = 26_745_975L,
+            contentType = "application/vnd.android.package-archive",
+        )
+        val releaseWithApk = AppUpdateReleaseInfo(
+            tagName = "v0.1.0-34-c8c5280",
+            version = "0.1.0",
+            name = "Conductor v0.1.0-34-c8c5280",
+            body = "## What's Changed\n* Fix update UI",
+            notesExcerpt = "## What's Changed\n* Fix update UI",
+            htmlUrl = "https://github.com/goto-t-yuta/conductor/releases/tag/v0.1.0-34-c8c5280",
+            publishedAt = "2026-12-16T08:23:50Z",
+            apkAsset = apkAsset,
+            allAssetsCount = 10,
+        )
+        val releaseWithoutApk = releaseWithApk.copy(apkAsset = null)
+
+        // Idle & up-to-date states stay in default bottom Settings placement
+        val idle = AppUpdateState(status = AppUpdateStatus.IDLE, updateAvailable = false)
+        assertFalse(idle.shouldPrioritizeInSettings)
+        assertFalse(idle.canDownloadUpdate)
+
+        val upToDate = AppUpdateState(
+            status = AppUpdateStatus.UP_TO_DATE,
+            updateAvailable = false,
+            latestRelease = releaseWithApk,
+        )
+        assertFalse(upToDate.shouldPrioritizeInSettings)
+        assertFalse(upToDate.canDownloadUpdate)
+
+        // Available update with APK is promoted to top of Settings and directly downloadable
+        val available = AppUpdateState(
+            status = AppUpdateStatus.AVAILABLE,
+            updateAvailable = true,
+            latestRelease = releaseWithApk,
+        )
+        assertTrue(available.shouldPrioritizeInSettings)
+        assertTrue(available.canDownloadUpdate)
+        assertTrue(available.shouldShowTopBanner)
+
+        // Available update without APK is still promoted for visibility, but download button stays hidden
+        val availableNoApk = available.copy(latestRelease = releaseWithoutApk)
+        assertTrue(availableNoApk.shouldPrioritizeInSettings)
+        assertFalse(availableNoApk.canDownloadUpdate)
+
+        // Transient error while a newer release with APK is known keeps card promoted and retryable
+        val downloadError = available.copy(status = AppUpdateStatus.ERROR, errorMessage = "ネットワークエラー")
+        assertTrue(downloadError.shouldPrioritizeInSettings)
+        assertTrue(downloadError.canDownloadUpdate)
+
+        // Error without known available update does not prioritize or expose download button
+        val checkError = AppUpdateState(
+            status = AppUpdateStatus.ERROR,
+            updateAvailable = false,
+            latestRelease = null,
+            errorMessage = "GitHub に接続できません",
+        )
+        assertFalse(checkError.shouldPrioritizeInSettings)
+        assertFalse(checkError.canDownloadUpdate)
+
+        // Downloading & Downloaded stay promoted at top of Settings
+        val downloading = available.copy(status = AppUpdateStatus.DOWNLOADING)
+        assertTrue(downloading.shouldPrioritizeInSettings)
+        assertFalse(downloading.canDownloadUpdate)
+
+        val downloaded = available.copy(status = AppUpdateStatus.DOWNLOADED)
+        assertTrue(downloaded.shouldPrioritizeInSettings)
+        assertFalse(downloaded.canDownloadUpdate)
+
+        // Exact Aura scenario: v0.1.0-32-c47677c -> v0.1.0-34-c8c5280 on arm64-v8a
+        val auraBuild = CurrentBuildInfo(
+            versionName = "0.1.0-32-c47677c",
+            versionCode = 32,
+            buildTag = "v0.1.0-32-c47677c",
+            commitSha = "c47677c",
+            runNumber = 32,
+        )
+        assertTrue(AppUpdateLogic.isUpdateAvailable(auraBuild, "v0.1.0-34-c8c5280"))
+        val selected = AppUpdateLogic.selectAndroidApkAsset(
+            assets = listOf(
+                GitHubReleaseAssetDto(
+                    name = "conductor-android.apk",
+                    browserDownloadUrl = apkAsset.downloadUrl,
+                    size = apkAsset.size,
+                    contentType = apkAsset.contentType,
+                ),
+            ),
+            supportedAbis = listOf("arm64-v8a"),
+        )
+        assertNotNull(selected)
+        assertEquals("conductor-android.apk", selected!!.name)
     }
 }

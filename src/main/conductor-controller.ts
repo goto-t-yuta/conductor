@@ -150,6 +150,7 @@ import {
   type AgyAcpSessionUpdate,
 } from "./agy-acp-client.js";
 import {
+  clearAgyModelsMemoryCache,
   defaultClaudeModels,
   fallbackAgyModels,
   fastestAgyModel,
@@ -171,10 +172,18 @@ import {
   type RunningCliTurn,
 } from "./cli-agent-runner.js";
 import {
+  CliBinaryLifecycleCoordinator,
+  CliBinaryTracker,
+  type BinaryChangeCheckResult,
+  type BinaryChangeTrigger,
+  type BinaryWatcherFsAdapter,
+} from "./cli-binary-watcher.js";
+import {
   CodexAppServerClient,
   extractCodexRateLimitUpdate,
   extractCodexTokenUsage,
   type CodexExtractedTokenUsage,
+  type CodexMCPConfig,
   type CodexNotification,
 } from "./codex-client.js";
 import { ChromeCsvImportManager } from "./chrome-csv-import.js";
@@ -192,8 +201,11 @@ import {
   inspectTaskWorktreeAsync,
   isValidIntegrationMode,
   landTaskWorktree,
+  probeDirectoryReadableSync,
   removeTaskWorktree,
   resolveEffectiveIntegrationMode,
+  type CreateWorktreeResult,
+  type DirectoryReadProbeResult,
   type ParentRepoLandContext,
   type WorktreeLandEvaluation,
 } from "./git-worktree.js";
@@ -239,6 +251,7 @@ import {
   getGitBranchFastAsync,
   getGitStatusSummary,
   getGitStatusSummaryAsync,
+  invalidateExecutableCache,
   resolveClaudeExecutable,
   resolveCodexExecutable,
 } from "./shell-env.js";
@@ -569,11 +582,27 @@ export class ConductorController {
   private readonly detectRemoteNetwork?: () => TailscaleNetworkInfo;
   private claudeMcpConfigPath: string | null = null;
   private agyMcpConfig: AgyAcpMcpServerConfig | null = null;
+  private codexOrchestratorMcpConfig: CodexMCPConfig | undefined;
+  private codexWorkerMcpConfig: CodexMCPConfig | undefined;
+  private codexOrchestratorStoppedForRestart = false;
+  private codexWorkerStoppedForRestart = false;
+  private codexWorkerHasRestarted = false;
+  private readonly loadedCodexWorkerThreadIds = new Set<string>();
+  private codexOrchestratorStartingCount = 0;
+  private codexWorkerStartingCount = 0;
+  private codexSubagentStartingCount = 0;
+  private agyOrchestratorJobStartingCount = 0;
+  private agyWorkerStartingCount = 0;
   private readonly orchestratorClient: CodexAppServerClient;
   private readonly workerClient: CodexAppServerClient;
   private readonly subagentCodexClient: CodexAppServerClient;
   private readonly agyOrchestratorClient: AgyAcpClient;
   private readonly agyWorkerClient: AgyAcpClient;
+  private readonly claudeBinaryTracker: CliBinaryTracker;
+  private readonly cliBinaryCoordinator: CliBinaryLifecycleCoordinator;
+  private readonly createTaskWorktreeFn: typeof createTaskWorktree;
+  private readonly probeProjectDirReadableFn: (dir: string) => DirectoryReadProbeResult;
+  private readonly resolveClaudeExecutableFn: () => string | null;
   private readonly agyModelsLoader: (
     options?: ListAgyModelsOptions,
   ) => Promise<ListAgyModelsResult>;
@@ -700,6 +729,12 @@ export class ConductorController {
     safeStorage?: SafeStorageAdapter | null;
     credentialStore?: CredentialStore;
     passkeyStore?: PasskeyStore;
+    createTaskWorktree?: typeof createTaskWorktree;
+    probeProjectDirectoryReadable?: (dir: string) => DirectoryReadProbeResult;
+    resolveClaudeExecutable?: () => string | null;
+    claudeBinaryFs?: BinaryWatcherFsAdapter;
+    cliBinaryCheckIntervalMs?: number;
+    enableCliBinaryFsWatch?: boolean;
   }) {
     this.store = options.store;
     this.browser = options.browser;
@@ -717,6 +752,24 @@ export class ConductorController {
     this.agyModelsLoader = options.agyModelsLoader ?? listAgyModelsWithMeta;
     this.subagentCodexClient = options.subagentCodexClient ?? new CodexAppServerClient("subagent");
     this.agyWorkerClient = options.agyWorkerClient ?? new AgyAcpClient("worker");
+    this.createTaskWorktreeFn = options.createTaskWorktree ?? createTaskWorktree;
+    this.probeProjectDirReadableFn =
+      options.probeProjectDirectoryReadable ?? probeDirectoryReadableSync;
+    this.resolveClaudeExecutableFn =
+      options.resolveClaudeExecutable ?? (() => resolveClaudeExecutable());
+    this.claudeBinaryTracker = new CliBinaryTracker({
+      label: "claude:cli",
+      provider: "claude",
+      resolveExecutable: this.resolveClaudeExecutableFn,
+      resolveFreshExecutable:
+        options.resolveClaudeExecutable ?? (() => resolveClaudeExecutable({ bypassCache: true })),
+      fsAdapter: options.claudeBinaryFs,
+      enableFsWatch: options.enableCliBinaryFsWatch,
+    });
+    this.cliBinaryCoordinator = new CliBinaryLifecycleCoordinator({
+      checkIntervalMs: options.cliBinaryCheckIntervalMs,
+      onLog: (msg) => console.info(msg),
+    });
     this.runClaudeOrchestratorTurn = options.claudeOrchestratorRunner ?? runClaudeTurn;
     this.hasCustomAgyWorkerRunner = Boolean(options.cliWorkerRunner?.runAgyTurn);
     this.cliWorkerRunner = {
@@ -918,6 +971,384 @@ export class ConductorController {
     });
 
     this.subagentCodexClient.onNotification((n) => this.handleSubagentCodexNotification(n));
+    this.registerCliBinaryTargets();
+  }
+
+  private registerCliBinaryTargets(): void {
+    const safeCheck = (
+      client: { checkBinaryChanged?: (opts?: { bypassCache?: boolean }) => BinaryChangeCheckResult },
+      opts?: { bypassCache?: boolean },
+    ): BinaryChangeCheckResult => {
+      if (typeof client.checkBinaryChanged === "function") {
+        return client.checkBinaryChanged(opts);
+      }
+      return {
+        changed: false,
+        reason: "untracked",
+        previous: null,
+        current: null,
+        previousUnlinked: false,
+      };
+    };
+
+    this.cliBinaryCoordinator.register({
+      id: "agy-orchestrator",
+      provider: "agy",
+      isConnected: () =>
+        typeof this.agyOrchestratorClient.isConnected === "function" &&
+        this.agyOrchestratorClient.isConnected(),
+      isIdle: () => this.isAgyOrchestratorIdle(),
+      checkBinaryChanged: (opts) => safeCheck(this.agyOrchestratorClient, opts),
+      onBinaryChanged:
+        typeof this.agyOrchestratorClient.onBinaryChanged === "function"
+          ? (cb) => this.agyOrchestratorClient.onBinaryChanged(cb)
+          : undefined,
+      onBinaryReplacedWhenIdle: (result, trigger) =>
+        this.restartAgyOrchestratorOnBinaryUpdate(result, trigger),
+    });
+
+    this.cliBinaryCoordinator.register({
+      id: "agy-worker",
+      provider: "agy",
+      isConnected: () =>
+        typeof this.agyWorkerClient.isConnected === "function" &&
+        this.agyWorkerClient.isConnected(),
+      isIdle: () => this.isAgyWorkerIdle(),
+      checkBinaryChanged: (opts) => safeCheck(this.agyWorkerClient, opts),
+      onBinaryChanged:
+        typeof this.agyWorkerClient.onBinaryChanged === "function"
+          ? (cb) => this.agyWorkerClient.onBinaryChanged(cb)
+          : undefined,
+      onBinaryReplacedWhenIdle: (result, trigger) =>
+        this.restartAgyWorkerOnBinaryUpdate(result, trigger),
+    });
+
+    this.cliBinaryCoordinator.register({
+      id: "codex-orchestrator",
+      provider: "codex",
+      isConnected: () =>
+        typeof this.orchestratorClient.isConnected === "function" &&
+        this.orchestratorClient.isConnected(),
+      isIdle: () => this.isCodexOrchestratorIdle(),
+      checkBinaryChanged: (opts) => safeCheck(this.orchestratorClient, opts),
+      onBinaryChanged:
+        typeof this.orchestratorClient.onBinaryChanged === "function"
+          ? (cb) => this.orchestratorClient.onBinaryChanged(cb)
+          : undefined,
+      onBinaryReplacedWhenIdle: (result, trigger) =>
+        this.restartCodexOrchestratorOnBinaryUpdate(result, trigger),
+    });
+
+    this.cliBinaryCoordinator.register({
+      id: "codex-worker",
+      provider: "codex",
+      isConnected: () =>
+        typeof this.workerClient.isConnected === "function" &&
+        this.workerClient.isConnected(),
+      isIdle: () => this.isCodexWorkerIdle(),
+      checkBinaryChanged: (opts) => safeCheck(this.workerClient, opts),
+      onBinaryChanged:
+        typeof this.workerClient.onBinaryChanged === "function"
+          ? (cb) => this.workerClient.onBinaryChanged(cb)
+          : undefined,
+      onBinaryReplacedWhenIdle: (result, trigger) =>
+        this.restartCodexWorkerOnBinaryUpdate(result, trigger),
+    });
+
+    this.cliBinaryCoordinator.register({
+      id: "codex-subagent",
+      provider: "codex",
+      isConnected: () =>
+        typeof this.subagentCodexClient.isConnected === "function" &&
+        this.subagentCodexClient.isConnected(),
+      isIdle: () => this.isCodexSubagentIdle(),
+      checkBinaryChanged: (opts) => safeCheck(this.subagentCodexClient, opts),
+      onBinaryChanged:
+        typeof this.subagentCodexClient.onBinaryChanged === "function"
+          ? (cb) => this.subagentCodexClient.onBinaryChanged(cb)
+          : undefined,
+      onBinaryReplacedWhenIdle: (result, trigger) =>
+        this.restartCodexSubagentOnBinaryUpdate(result, trigger),
+    });
+
+    this.cliBinaryCoordinator.register({
+      id: "claude",
+      provider: "claude",
+      isConnected: () => this.claudeBinaryTracker.getRecordedFingerprint() !== null,
+      isIdle: () => this.isClaudeCliIdle(),
+      checkBinaryChanged: (opts) =>
+        this.claudeBinaryTracker.checkForChange({ notify: false, bypassCache: opts?.bypassCache }),
+      onBinaryChanged: (cb) => this.claudeBinaryTracker.onBinaryChanged(cb),
+      onBinaryReplacedWhenIdle: (result) => this.refreshClaudeOnBinaryUpdate(result),
+    });
+  }
+
+  public checkCliBinariesForUpdates(trigger: "periodic" | "focus" = "focus"): Promise<string[]> {
+    return this.cliBinaryCoordinator.checkAll(trigger);
+  }
+
+  private isAgyOrchestratorIdle(): boolean {
+    if (this.agyResponderLanes.some((l) => l.activeAssistantMessageId !== null)) return false;
+    if (this.activeJobAgySessions.size > 0 || this.agyOrchestratorJobStartingCount > 0) return false;
+    if (typeof this.agyOrchestratorClient.isBusy === "function" && this.agyOrchestratorClient.isBusy()) {
+      return false;
+    }
+    return true;
+  }
+
+  private isAgyWorkerIdle(): boolean {
+    if (this.activeAgyWorkerSessions.size > 0 || this.agyWorkerStartingCount > 0) return false;
+    if (typeof this.agyWorkerClient.isBusy === "function" && this.agyWorkerClient.isBusy()) {
+      return false;
+    }
+    return true;
+  }
+
+  private isCodexOrchestratorIdle(): boolean {
+    if (this.responderLanes.some((l) => l.activeAssistantMessageId !== null)) return false;
+    if (this.activeJobCodexTurns.size > 0 || this.codexOrchestratorStartingCount > 0) return false;
+    if (
+      typeof this.orchestratorClient.hasPendingRpc === "function" &&
+      this.orchestratorClient.hasPendingRpc()
+    ) {
+      return false;
+    }
+    return true;
+  }
+
+  private isCodexWorkerIdle(): boolean {
+    if (this.codexWorkerStartingCount > 0) return false;
+    const hasRunningCodexTask = this.tasks.some(
+      (t) =>
+        (t.provider ?? "codex") === "codex" &&
+        (Boolean(t.activeTurnId) || (t.status === "running" && t.landStatus !== "landing")),
+    );
+    if (hasRunningCodexTask) return false;
+    if (
+      typeof this.workerClient.hasPendingRpc === "function" &&
+      this.workerClient.hasPendingRpc()
+    ) {
+      return false;
+    }
+    return true;
+  }
+
+  private isCodexSubagentIdle(): boolean {
+    if (this.activeCodexSubagentTurns.size > 0 || this.codexSubagentStartingCount > 0) return false;
+    if (
+      typeof this.subagentCodexClient.hasPendingRpc === "function" &&
+      this.subagentCodexClient.hasPendingRpc()
+    ) {
+      return false;
+    }
+    return true;
+  }
+
+  private isClaudeCliIdle(): boolean {
+    if (this.activeCliResponders.size > 0) return false;
+    if (this.jobClaudeMcpConfigPaths.size > 0) return false;
+    for (const taskId of this.activeCliWorkers.keys()) {
+      const task = this.tasks.find((t) => t.id === taskId);
+      if (task?.provider === "claude") return false;
+    }
+    return true;
+  }
+
+  private async restartAgyOrchestratorOnBinaryUpdate(
+    result: BinaryChangeCheckResult,
+    trigger: BinaryChangeTrigger,
+  ): Promise<void> {
+    const lanesToClose = this.agyResponderLanes;
+    this.agyResponderLanes = [];
+    this.agyPrewarmPromise = null;
+    if (this.agyOrchestratorClient.isConnected()) {
+      await Promise.allSettled(
+        lanesToClose.map((l) => this.agyOrchestratorClient.closeSession(l.sessionId)),
+      );
+      this.agyOrchestratorClient.stop();
+    }
+    invalidateExecutableCache("agy");
+    clearAgyModelsMemoryCache();
+    if (this.isShuttingDown) return;
+    if (!result.current) {
+      if (this.providers.agy.available) {
+        this.providers = {
+          ...this.providers,
+          agy: {
+            ...this.providers.agy,
+            detail: `利用可能 (${this.providers.agy.models.length} models · ACP再接続待機)`,
+          },
+        };
+        this.broadcastSnapshot();
+      }
+      return;
+    }
+    if (trigger !== "before_turn" && this.chatProvider === "agy" && this.providers.agy.available) {
+      void this.ensureAgyReadyAndPrewarm();
+    }
+  }
+
+  private async restartAgyWorkerOnBinaryUpdate(
+    _result: BinaryChangeCheckResult,
+    _trigger: BinaryChangeTrigger,
+  ): Promise<void> {
+    this.clearAgyWorkerIdleTimer();
+    if (this.agyWorkerClient.isConnected()) {
+      this.agyWorkerClient.stop();
+    }
+    invalidateExecutableCache("agy");
+    clearAgyModelsMemoryCache();
+  }
+
+  private async restartCodexOrchestratorOnBinaryUpdate(
+    result: BinaryChangeCheckResult,
+    trigger: BinaryChangeTrigger,
+  ): Promise<void> {
+    this.responderLanes = [];
+    this.codexPrewarmPromise = null;
+    this.codexOrchestratorStoppedForRestart = true;
+    if (
+      typeof this.orchestratorClient.isConnected === "function" &&
+      this.orchestratorClient.isConnected()
+    ) {
+      this.orchestratorClient.stop();
+    }
+    invalidateExecutableCache("codex");
+    if (this.isShuttingDown || !result.current || trigger === "before_turn") {
+      return;
+    }
+    if (typeof this.orchestratorClient.connect !== "function") {
+      return;
+    }
+    const mcpConfig =
+      this.codexOrchestratorMcpConfig ??
+      (typeof this.orchestratorClient.getLastMcpConfig === "function"
+        ? this.orchestratorClient.getLastMcpConfig()
+        : undefined);
+    try {
+      await this.orchestratorClient.connect(mcpConfig);
+      this.codexOrchestratorStoppedForRestart = false;
+      if (!this.isShuttingDown && this.chatProvider === "codex" && this.providers.codex.available) {
+        void this.prewarmIdleLane();
+      }
+    } catch {
+      // Remain disconnected; next turn will reconnect via ensureCodexOrchestratorConnected()
+    }
+  }
+
+  private async restartCodexWorkerOnBinaryUpdate(
+    result: BinaryChangeCheckResult,
+    trigger: BinaryChangeTrigger,
+  ): Promise<void> {
+    this.loadedCodexWorkerThreadIds.clear();
+    this.codexWorkerHasRestarted = true;
+    this.codexWorkerStoppedForRestart = true;
+    if (
+      typeof this.workerClient.isConnected === "function" &&
+      this.workerClient.isConnected()
+    ) {
+      this.workerClient.stop();
+    }
+    invalidateExecutableCache("codex");
+    if (this.isShuttingDown || !result.current || trigger === "before_turn") {
+      return;
+    }
+    if (typeof this.workerClient.connect !== "function") {
+      return;
+    }
+    const mcpConfig =
+      this.codexWorkerMcpConfig ??
+      (typeof this.workerClient.getLastMcpConfig === "function"
+        ? this.workerClient.getLastMcpConfig()
+        : undefined);
+    try {
+      await this.workerClient.connect(mcpConfig);
+      this.codexWorkerStoppedForRestart = false;
+    } catch {
+      // Remain disconnected; next worker turn will reconnect via ensureCodexWorkerConnected()
+    }
+  }
+
+  private async restartCodexSubagentOnBinaryUpdate(
+    _result: BinaryChangeCheckResult,
+    _trigger: BinaryChangeTrigger,
+  ): Promise<void> {
+    if (
+      typeof this.subagentCodexClient.isConnected === "function" &&
+      this.subagentCodexClient.isConnected()
+    ) {
+      this.subagentCodexClient.stop();
+    }
+    invalidateExecutableCache("codex");
+  }
+
+  private async refreshClaudeOnBinaryUpdate(result: BinaryChangeCheckResult): Promise<void> {
+    invalidateExecutableCache("claude");
+    if (result.current?.executablePath) {
+      this.claudeBinaryTracker.recordSpawnedBinary(result.current.executablePath);
+      return;
+    }
+    const freshBin = this.resolveClaudeExecutableFn();
+    if (freshBin) {
+      this.claudeBinaryTracker.recordSpawnedBinary(freshBin);
+    } else {
+      this.claudeBinaryTracker.clear();
+    }
+  }
+
+  private refreshClaudeBinaryBeforeTurn(): void {
+    const recorded = this.claudeBinaryTracker.getRecordedFingerprint();
+    if (!recorded) {
+      const bin = this.resolveClaudeExecutableFn();
+      if (bin) {
+        this.claudeBinaryTracker.recordSpawnedBinary(bin);
+      }
+      return;
+    }
+    const check = this.claudeBinaryTracker.checkForChange({ notify: false, bypassCache: true });
+    if (check.changed) {
+      invalidateExecutableCache("claude");
+      const freshBin = check.current?.executablePath ?? this.resolveClaudeExecutableFn();
+      if (freshBin) {
+        this.claudeBinaryTracker.recordSpawnedBinary(freshBin);
+      } else {
+        this.claudeBinaryTracker.clear();
+      }
+    }
+  }
+
+  private async ensureCodexOrchestratorConnected(): Promise<void> {
+    await this.cliBinaryCoordinator.prepareForTurn("codex-orchestrator");
+    if (typeof this.orchestratorClient.isConnected !== "function") return;
+    if (this.orchestratorClient.isConnected()) return;
+    if (!this.codexOrchestratorStoppedForRestart && !this.codexOrchestratorMcpConfig) {
+      return;
+    }
+    if (typeof this.orchestratorClient.connect !== "function") return;
+    const mcpConfig =
+      this.codexOrchestratorMcpConfig ??
+      (typeof this.orchestratorClient.getLastMcpConfig === "function"
+        ? this.orchestratorClient.getLastMcpConfig()
+        : undefined);
+    await this.orchestratorClient.connect(mcpConfig);
+    this.codexOrchestratorStoppedForRestart = false;
+  }
+
+  private async ensureCodexWorkerConnected(): Promise<void> {
+    await this.cliBinaryCoordinator.prepareForTurn("codex-worker");
+    if (typeof this.workerClient.isConnected !== "function") return;
+    if (this.workerClient.isConnected()) return;
+    if (!this.codexWorkerStoppedForRestart && !this.codexWorkerMcpConfig) {
+      return;
+    }
+    if (typeof this.workerClient.connect !== "function") return;
+    const mcpConfig =
+      this.codexWorkerMcpConfig ??
+      (typeof this.workerClient.getLastMcpConfig === "function"
+        ? this.workerClient.getLastMcpConfig()
+        : undefined);
+    await this.workerClient.connect(mcpConfig);
+    this.codexWorkerStoppedForRestart = false;
   }
 
   public getRunningTasks(): AgentTask[] {
@@ -1133,6 +1564,7 @@ export class ConductorController {
       this.persist();
       this.broadcastSnapshot();
       this.scheduledJobScheduler.start();
+      this.cliBinaryCoordinator.start();
       void this.desktopPetManager
         .syncOnConductorStart({
           enabled: this.desktopPetEnabled,
@@ -1178,23 +1610,27 @@ export class ConductorController {
     }
     try {
       const workerMcpUrl = this.mcpServer?.getWorkerUrl();
+      const orchMcpConfig: CodexMCPConfig = {
+        serverName: "conductor",
+        url: appendUrlQueryParam(mcpUrl, "caller", "orchestrator"),
+        bearerTokenEnvVar: "CONDUCTOR_MCP_TOKEN",
+        bearerToken,
+      };
+      const workerMcpConfig: CodexMCPConfig | undefined = workerMcpUrl
+        ? {
+            serverName: "conductor_worker",
+            url: workerMcpUrl,
+            bearerTokenEnvVar: "CONDUCTOR_WORKER_MCP_TOKEN",
+            bearerToken,
+          }
+        : undefined;
+      this.codexOrchestratorMcpConfig = orchMcpConfig;
+      this.codexWorkerMcpConfig = workerMcpConfig;
+      this.codexOrchestratorStoppedForRestart = false;
+      this.codexWorkerStoppedForRestart = false;
       await Promise.all([
-        this.orchestratorClient.connect({
-          serverName: "conductor",
-          url: appendUrlQueryParam(mcpUrl, "caller", "orchestrator"),
-          bearerTokenEnvVar: "CONDUCTOR_MCP_TOKEN",
-          bearerToken,
-        }),
-        this.workerClient.connect(
-          workerMcpUrl
-            ? {
-                serverName: "conductor_worker",
-                url: workerMcpUrl,
-                bearerTokenEnvVar: "CONDUCTOR_WORKER_MCP_TOKEN",
-                bearerToken,
-              }
-            : undefined,
-        ),
+        this.orchestratorClient.connect(orchMcpConfig),
+        this.workerClient.connect(workerMcpConfig),
       ]);
       const models = await this.orchestratorClient.listModels().catch(() => []);
       this.providers = {
@@ -1491,13 +1927,16 @@ export class ConductorController {
   }
 
   private async initClaudeProvider(): Promise<void> {
-    if (!resolveClaudeExecutable()) {
+    const claudeBin = this.resolveClaudeExecutableFn();
+    if (!claudeBin) {
+      this.claudeBinaryTracker.clear();
       this.providers = {
         ...this.providers,
         claude: { id: "claude", label: "Claude", available: false, detail: "claude CLI 未検出", models: [] },
       };
       return;
     }
+    this.claudeBinaryTracker.recordSpawnedBinary(claudeBin);
     const models = defaultClaudeModels();
     this.providers = {
       ...this.providers,
@@ -1650,6 +2089,14 @@ export class ConductorController {
       this.focusReconcileTimer = null;
     }
     this.clearAgyModelsRefreshTimer();
+    this.cliBinaryCoordinator.dispose();
+    this.claudeBinaryTracker.dispose();
+    this.loadedCodexWorkerThreadIds.clear();
+    this.codexOrchestratorStartingCount = 0;
+    this.codexWorkerStartingCount = 0;
+    this.codexSubagentStartingCount = 0;
+    this.agyOrchestratorJobStartingCount = 0;
+    this.agyWorkerStartingCount = 0;
     this.focusReconcileInFlight = false;
     this.repoRootCache.clear();
     const marked = markTasksForAutoResumeOnShutdown(this.tasks, this.pendingAutoResumeTaskIds);
@@ -1924,6 +2371,7 @@ export class ConductorController {
     this.persist();
     this.broadcastSnapshot();
     this.refreshIdleOrchestratorLanes();
+    void this.browser.syncAutofillAllTabs?.();
   }
 
   public setVoiceReadbackEnabled(enabled: boolean): void {
@@ -2197,6 +2645,7 @@ export class ConductorController {
     const result = this.credentialStore.upsert(input);
     if (result.ok) {
       this.broadcastSnapshot();
+      void this.browser.syncAutofillAllTabs?.();
     }
     return result;
   }
@@ -2205,6 +2654,7 @@ export class ConductorController {
     const result = this.credentialStore.delete(credentialId);
     if (result.ok) {
       this.broadcastSnapshot();
+      void this.browser.syncAutofillAllTabs?.();
     }
     return result;
   }
@@ -2220,6 +2670,7 @@ export class ConductorController {
     const result = this.chromeCsvImportManager.commit(input, this.credentialStore);
     if (result.createdCount > 0 || result.updatedCount > 0) {
       this.broadcastSnapshot();
+      void this.browser.syncAutofillAllTabs?.();
     }
     return result;
   }
@@ -3303,63 +3754,76 @@ export class ConductorController {
       }
 
       const dispatchEpoch = this.chatSessionEpoch;
-      const acquired = await this.acquireResponderLane(
-        args.assistantMessageId,
-        args.chatSessionId,
-        dispatchEpoch,
-      );
-      if (!acquired) {
-        return;
-      }
-      const { lane, threadId, resumed, replacedStale, laneMode, rotationReason } = acquired;
+      await this.ensureCodexOrchestratorConnected();
       if (dispatchEpoch !== this.chatSessionEpoch || !this.isMessageStreaming(args.assistantMessageId)) {
-        this.responderLanes = this.responderLanes.filter(
-          (l) => !(l.threadId === threadId && l.activeAssistantMessageId === args.assistantMessageId),
+        return;
+      }
+      this.codexOrchestratorStartingCount += 1;
+      let acquired: Awaited<ReturnType<ConductorController["acquireResponderLane"]>> = null;
+      let turnId: string;
+      let selectedModel: string | null;
+      try {
+        acquired = await this.acquireResponderLane(
+          args.assistantMessageId,
+          args.chatSessionId,
+          dispatchEpoch,
         );
-        return;
-      }
-      const needsRebind = !resumed && this.rebindContextNeeded.has(rebindKey);
-      if (resumed || needsRebind) {
-        this.rebindContextNeeded.delete(rebindKey);
-      }
+        if (!acquired) {
+          return;
+        }
+        const { lane, threadId, resumed, replacedStale, laneMode, rotationReason } = acquired;
+        if (dispatchEpoch !== this.chatSessionEpoch || !this.isMessageStreaming(args.assistantMessageId)) {
+          this.responderLanes = this.responderLanes.filter(
+            (l) => !(l.threadId === threadId && l.activeAssistantMessageId === args.assistantMessageId),
+          );
+          return;
+        }
+        const needsRebind = !resumed && this.rebindContextNeeded.has(rebindKey);
+        if (resumed || needsRebind) {
+          this.rebindContextNeeded.delete(rebindKey);
+        }
 
-      this.updateMessage(args.assistantMessageId, (m) => {
-        m.responderThreadId = threadId;
-      });
-      this.recordBackendSessionId(args.chatSessionId, "codex", threadId, {
-        overwrite: replacedStale,
-      });
+        this.updateMessage(args.assistantMessageId, (m) => {
+          m.responderThreadId = threadId;
+        });
+        this.recordBackendSessionId(args.chatSessionId, "codex", threadId, {
+          overwrite: replacedStale,
+        });
 
-      const built = buildPromptForTurn(lane, needsRebind);
-      const selectedModel = this.chatModel;
-      const laneBeforeStart = this.responderLanes.find(
-        (l) => l.threadId === threadId && l.activeAssistantMessageId === args.assistantMessageId,
-      );
-      if (!laneBeforeStart) {
-        return;
+        const built = buildPromptForTurn(lane, needsRebind);
+        selectedModel = this.chatModel;
+        const laneBeforeStart = this.responderLanes.find(
+          (l) => l.threadId === threadId && l.activeAssistantMessageId === args.assistantMessageId,
+        );
+        if (!laneBeforeStart) {
+          return;
+        }
+        laneBeforeStart.activeModel = selectedModel;
+        laneBeforeStart.pendingUsage = null;
+        laneBeforeStart.lastUsedAt = this.now();
+        laneBeforeStart.pendingSyncProjectsHash = built.projectsHash;
+        laneBeforeStart.pendingPromptChars = built.prompt.length;
+
+        this.beginTurnMetrics(args.assistantMessageId, {
+          provider: "codex",
+          laneId: threadId,
+          laneMode,
+          rotationReason,
+          turnCount: (laneBeforeStart.turnCount ?? 0) + 1,
+          built,
+          sentAtMs: args.sentAtMs,
+        });
+        turnId = await this.orchestratorClient.startTurn({
+          threadId,
+          text: built.prompt,
+          imagePaths,
+          model: selectedModel,
+          effort: this.chatEffort,
+        });
+      } finally {
+        this.codexOrchestratorStartingCount = Math.max(0, this.codexOrchestratorStartingCount - 1);
       }
-      laneBeforeStart.activeModel = selectedModel;
-      laneBeforeStart.pendingUsage = null;
-      laneBeforeStart.lastUsedAt = this.now();
-      laneBeforeStart.pendingSyncProjectsHash = built.projectsHash;
-      laneBeforeStart.pendingPromptChars = built.prompt.length;
-
-      this.beginTurnMetrics(args.assistantMessageId, {
-        provider: "codex",
-        laneId: threadId,
-        laneMode,
-        rotationReason,
-        turnCount: (laneBeforeStart.turnCount ?? 0) + 1,
-        built,
-        sentAtMs: args.sentAtMs,
-      });
-      const turnId = await this.orchestratorClient.startTurn({
-        threadId,
-        text: built.prompt,
-        imagePaths,
-        model: selectedModel,
-        effort: this.chatEffort,
-      });
+      const { threadId } = acquired;
 
       const activeLane = this.responderLanes.find(
         (l) => l.threadId === threadId && l.activeAssistantMessageId === args.assistantMessageId,
@@ -3709,6 +4173,7 @@ export class ConductorController {
         }
         this.schedulePersist();
         this.broadcastSnapshot();
+        void this.cliBinaryCoordinator.notifyIdle("claude");
       },
     };
 
@@ -3734,6 +4199,7 @@ export class ConductorController {
       }
     }
 
+    this.refreshClaudeBinaryBeforeTurn();
     const running = this.runClaudeOrchestratorTurn(
       {
         cwd: this.store.baseDir,
@@ -3756,6 +4222,7 @@ export class ConductorController {
   // MARK: - Resident AGY ACP Orchestrator Pool
 
   private async ensureAgyOrchestratorConnected(): Promise<void> {
+    await this.cliBinaryCoordinator.prepareForTurn("agy-orchestrator");
     if (this.agyOrchestratorClient.isConnected()) return;
     await this.agyOrchestratorClient.connect({ cwd: this.store.baseDir });
     const count = this.providers.agy.models.length;
@@ -4138,7 +4605,11 @@ export class ConductorController {
     if (this.chatProvider !== "agy") {
       void this.shutdownAgyOrchestratorIfIdle();
     } else if (!this.isShuttingDown) {
-      void this.prewarmAgyIdleLane();
+      void this.cliBinaryCoordinator.notifyIdle("agy-orchestrator").then((restarted) => {
+        if (!restarted && !this.isShuttingDown && this.chatProvider === "agy") {
+          void this.prewarmAgyIdleLane();
+        }
+      });
     }
   }
 
@@ -4279,7 +4750,11 @@ export class ConductorController {
           if (this.chatProvider !== "agy") {
             void this.shutdownAgyOrchestratorIfIdle();
           } else if (!this.isShuttingDown) {
-            void this.prewarmAgyIdleLane();
+            void this.cliBinaryCoordinator.notifyIdle("agy-orchestrator").then((restarted) => {
+              if (!restarted && !this.isShuttingDown && this.chatProvider === "agy") {
+                void this.prewarmAgyIdleLane();
+              }
+            });
           }
           return;
         }
@@ -4652,6 +5127,7 @@ export class ConductorController {
 
     this.schedulePersist();
     this.broadcastSnapshot();
+    void this.cliBinaryCoordinator.notifyIdle("codex-orchestrator");
   }
 
   private finishAssistantMessage(messageId: string, fallbackText?: string): void {
@@ -4747,6 +5223,7 @@ export class ConductorController {
           errorMessage: errMsg,
           cancelled: turnStatus === "interrupted",
         });
+        void this.cliBinaryCoordinator.notifyIdle("codex-orchestrator");
       }
       return;
     }
@@ -5272,6 +5749,15 @@ export class ConductorController {
     message: string;
   } {
     if (!landEval.repoRoot) {
+      if (landEval.permissionDenied) {
+        const detail = landEval.permissionError ? ` (${landEval.permissionError})` : "";
+        return {
+          updated: false,
+          alreadyLanded: false,
+          eval: landEval,
+          message: `親ディレクトリへのアクセス権限エラー (Operation not permitted / macOS TCC 権限拒否の可能性) のため Git 状態を確認できませんでした${detail}。`,
+        };
+      }
       return {
         updated: false,
         alreadyLanded: false,
@@ -6211,6 +6697,8 @@ export class ConductorController {
     if (this.isShuttingDown) return;
     // Non-blocking async branch refresh so returning focus to Conductor never stalls the UI
     void this.refreshProjectBranchesAsync();
+    // Opportunistically check if any resident agent CLI binary was updated in the background
+    void this.cliBinaryCoordinator.checkAll("focus");
 
     if (this.focusReconcileInFlight || this.focusReconcileTimer) {
       return;
@@ -6370,6 +6858,7 @@ export class ConductorController {
     });
     this.persist();
     this.broadcastSnapshot();
+    void this.cliBinaryCoordinator.notifyIdle("codex-worker");
   }
 
   public async deleteTask(taskId: string): Promise<void> {
@@ -6483,30 +6972,53 @@ export class ConductorController {
     taskId: string,
     project: Project,
   ): {
+    ok: boolean;
     cwd: string;
     created: boolean;
     worktreePath: string | null;
     worktreeBranch: string | null;
+    reason?: CreateWorktreeResult["reason"] | "existing" | "git_repo_unavailable";
+    error?: string;
     defaultBranchSync?: DefaultBranchSyncResult;
   } {
     const existing = this.tasks.find((t) => t.id === taskId);
     if (existing?.worktreePath && fs.existsSync(existing.worktreePath)) {
       return {
+        ok: true,
         cwd: existing.worktreePath,
         created: false,
         worktreePath: existing.worktreePath,
         worktreeBranch: existing.worktreeBranch ?? null,
+        reason: "existing",
         defaultBranchSync: existing.defaultBranchSync ?? undefined,
       };
     }
 
-    const res = createTaskWorktree({
+    let res = this.createTaskWorktreeFn({
       projectPath: project.path,
       projectName: project.name,
       worktreesBaseDir: this.store.worktreesDir,
       taskId,
       taskNumber: existing?.taskNumber,
     });
+
+    // Safe single retry when permission_denied occurred transiently (e.g. stale child TCC cache)
+    // and Conductor's own signed main process can directly read the project directory.
+    if (!res.created && res.reason === "permission_denied") {
+      const directProbe = this.probeProjectDirReadableFn(project.path);
+      if (directProbe.ok) {
+        console.info(
+          `[Conductor] Direct main-process access probe succeeded for ${project.name}; retrying worktree creation once.`,
+        );
+        res = this.createTaskWorktreeFn({
+          projectPath: project.path,
+          projectName: project.name,
+          worktreesBaseDir: this.store.worktreesDir,
+          taskId,
+          taskNumber: existing?.taskNumber,
+        });
+      }
+    }
 
     if (res.defaultBranchSync) {
       const s = res.defaultBranchSync;
@@ -6563,10 +7075,89 @@ export class ConductorController {
         }
       });
       return {
+        ok: true,
         cwd: res.cwd,
         created: true,
         worktreePath: res.worktreePath,
         worktreeBranch: res.worktreeBranch,
+        defaultBranchSync: res.defaultBranchSync,
+      };
+    }
+
+    let hasDotGit = false;
+    try {
+      hasDotGit = fs.existsSync(path.join(project.path, ".git"));
+    } catch {
+      hasDotGit = false;
+    }
+    const dirReadProbe =
+      res.reason === "not_git_repo" ? this.probeProjectDirReadableFn(project.path) : { ok: true as const };
+    const isGitProjectWithUnavailableRepo =
+      res.reason === "not_git_repo" &&
+      (hasDotGit || (!dirReadProbe.ok && (dirReadProbe.permissionDenied || Boolean(project.gitBranch) || Boolean(existing?.baseBranch))));
+
+    const effectiveReason =
+      res.reason === "not_git_repo" && !dirReadProbe.ok && dirReadProbe.permissionDenied
+        ? ("permission_denied" as const)
+        : res.reason;
+
+    const shouldBlockFallback =
+      effectiveReason === "permission_denied" ||
+      effectiveReason === "worktree_add_failed" ||
+      isGitProjectWithUnavailableRepo;
+
+    if (shouldBlockFallback) {
+      const failureReason =
+        effectiveReason === "not_git_repo" ? ("git_repo_unavailable" as const) : effectiveReason;
+      const errorMessage =
+        effectiveReason === "permission_denied"
+          ? (res.error ??
+            `プロジェクトディレクトリ (${project.path}) へのアクセス権限エラー (Operation not permitted / macOS TCC 権限拒否の可能性) のため Git Worktree を作成できませんでした。親ディレクトリ直起動を中止しました。`)
+          : effectiveReason === "worktree_add_failed"
+            ? `Git Worktree の作成に失敗したためワーカー起動を中止しました (${project.name}): ${res.error ?? "git worktree add failed"}`
+            : `Git プロジェクト (${project.name}) のリポジトリ確認に失敗したため Worktree を作成できませんでした（アクセス権限または .git の状態を確認してください）。親ディレクトリ直起動を中止しました。`;
+      const stepLabel =
+        effectiveReason === "permission_denied"
+          ? "アクセス権限エラー (Worktree 作成中止)"
+          : "Worktree 作成失敗 (起動中止)";
+      const activityTitle =
+        effectiveReason === "permission_denied"
+          ? "Worktree 作成失敗 (アクセス権限エラー / TCC)"
+          : "Worktree 作成失敗 (フォールバック中止)";
+      const nowIso = new Date(this.now()).toISOString();
+
+      this.updateTask(taskId, (t) => {
+        t.status = "failed";
+        t.worktreePath = null;
+        t.worktreeBranch = null;
+        t.baseBranch = null;
+        t.baseCommit = null;
+        t.activeTurnId = null;
+        t.autoResumeOnStartup = false;
+        t.defaultBranchSync = res.defaultBranchSync ?? null;
+        t.currentStep = stepLabel;
+        t.latestOutput = errorMessage;
+        t.finalReport = null;
+        appendTaskActivity(t.activities, {
+          id: crypto.randomUUID(),
+          kind: "error",
+          title: activityTitle,
+          detail: errorMessage,
+          timestamp: nowIso,
+        });
+        t.updatedAt = nowIso;
+      });
+      this.lastErrorBanner = errorMessage;
+      this.persist();
+      this.broadcastSnapshot();
+      return {
+        ok: false,
+        cwd: project.path,
+        created: false,
+        worktreePath: null,
+        worktreeBranch: null,
+        reason: failureReason,
+        error: errorMessage,
         defaultBranchSync: res.defaultBranchSync,
       };
     }
@@ -6579,10 +7170,12 @@ export class ConductorController {
       t.defaultBranchSync = res.defaultBranchSync ?? null;
     });
     return {
+      ok: true,
       cwd: project.path,
       created: false,
       worktreePath: null,
       worktreeBranch: null,
+      reason: res.reason,
       defaultBranchSync: res.defaultBranchSync,
     };
   }
@@ -7239,6 +7832,7 @@ export class ConductorController {
 
     // Codex worker: resume existing worker thread cleanly, falling back to a fresh thread if needed
     try {
+      await this.ensureCodexWorkerConnected();
       if (!this.workerClient.isConnected()) {
         throw new Error("Codex Worker に接続されていないためコンフリクト解消を開始できませんでした。");
       }
@@ -7246,53 +7840,61 @@ export class ConductorController {
       let threadId: string | null = null;
       let turnId: string | null = null;
 
-      if (task.workerThreadId) {
-        try {
-          turnId = await this.workerClient.startTurn({
-            threadId: task.workerThreadId,
-            text: conflictPrompt,
-            model: effectiveModel,
-            effort: effectiveEffort,
-          });
-          threadId = task.workerThreadId;
-        } catch {
+      this.codexWorkerStartingCount += 1;
+      try {
+        if (task.workerThreadId) {
           try {
-            const resumedThreadId = await this.workerClient.resumeThread({
-              threadId: task.workerThreadId,
-              cwd: workerCwd,
-              model: effectiveModel,
-              developerInstructions: fullWorkerInstructions,
-            });
             turnId = await this.workerClient.startTurn({
-              threadId: resumedThreadId,
+              threadId: task.workerThreadId,
               text: conflictPrompt,
               model: effectiveModel,
               effort: effectiveEffort,
             });
-            threadId = resumedThreadId;
+            threadId = task.workerThreadId;
+            this.loadedCodexWorkerThreadIds.add(threadId);
           } catch {
-            // Fall through to fresh thread creation
+            try {
+              const resumedThreadId = await this.workerClient.resumeThread({
+                threadId: task.workerThreadId,
+                cwd: workerCwd,
+                model: effectiveModel,
+                developerInstructions: fullWorkerInstructions,
+              });
+              this.loadedCodexWorkerThreadIds.add(resumedThreadId);
+              turnId = await this.workerClient.startTurn({
+                threadId: resumedThreadId,
+                text: conflictPrompt,
+                model: effectiveModel,
+                effort: effectiveEffort,
+              });
+              threadId = resumedThreadId;
+            } catch {
+              // Fall through to fresh thread creation
+            }
           }
         }
-      }
 
-      if (this.isShuttingDown) {
-        this.activeConflictResolveTaskIds.delete(task.id);
-        return { ok: false, error: "終了処理中です。" };
-      }
+        if (this.isShuttingDown) {
+          this.activeConflictResolveTaskIds.delete(task.id);
+          return { ok: false, error: "終了処理中です。" };
+        }
 
-      if (!threadId || !turnId) {
-        threadId = await this.workerClient.startThread({
-          cwd: workerCwd,
-          model: effectiveModel,
-          developerInstructions: fullWorkerInstructions,
-        });
-        turnId = await this.workerClient.startTurn({
-          threadId,
-          text: conflictPrompt,
-          model: effectiveModel,
-          effort: effectiveEffort,
-        });
+        if (!threadId || !turnId) {
+          threadId = await this.workerClient.startThread({
+            cwd: workerCwd,
+            model: effectiveModel,
+            developerInstructions: fullWorkerInstructions,
+          });
+          this.loadedCodexWorkerThreadIds.add(threadId);
+          turnId = await this.workerClient.startTurn({
+            threadId,
+            text: conflictPrompt,
+            model: effectiveModel,
+            effort: effectiveEffort,
+          });
+        }
+      } finally {
+        this.codexWorkerStartingCount = Math.max(0, this.codexWorkerStartingCount - 1);
       }
 
       if (this.isShuttingDown) {
@@ -7883,6 +8485,7 @@ export class ConductorController {
           });
           this.persist();
           this.broadcastSnapshot();
+          void this.cliBinaryCoordinator.notifyIdle("codex-worker");
           break;
         }
 
@@ -7894,6 +8497,7 @@ export class ConductorController {
                 ? "コンフリクト解消ワーカーが中断されました。"
                 : "コンフリクト解消ワーカーがエラーで終了しました。",
             );
+            void this.cliBinaryCoordinator.notifyIdle("codex-worker");
             break;
           }
           const locale = this.getUiLocale();
@@ -7924,6 +8528,7 @@ export class ConductorController {
           }
           this.persist();
           this.broadcastSnapshot();
+          void this.cliBinaryCoordinator.notifyIdle("codex-worker");
           break;
         }
 
@@ -7955,6 +8560,7 @@ export class ConductorController {
             completionExcerpt: excerpt,
             wasConflictResolveTurn,
           });
+          void this.cliBinaryCoordinator.notifyIdle("codex-worker");
           break;
         }
 
@@ -7987,6 +8593,7 @@ export class ConductorController {
         }
         this.persist();
         this.broadcastSnapshot();
+        void this.cliBinaryCoordinator.notifyIdle("codex-worker");
         break;
       }
 
@@ -8528,6 +9135,35 @@ export class ConductorController {
         );
 
         const wt = this.provisionWorktreeForTask(task.id, project);
+        if (!wt.ok) {
+          const failedTask = this.tasks.find((t) => t.id === task!.id) ?? task;
+          const errorMsg =
+            wt.error ?? "Git Worktree の作成に失敗したためワーカー起動を中止しました。";
+          this.appendTaskEventMessage(
+            failedTask,
+            wt.reason === "permission_denied"
+              ? "アクセス権限エラーのためワーカー起動を中止"
+              : "Worktree 作成失敗のためワーカー起動を中止",
+            errorMsg,
+            "failed",
+          );
+          this.persist();
+          this.broadcastSnapshot();
+          return {
+            text: JSON.stringify(
+              {
+                ok: false,
+                status: "error",
+                code: wt.reason ?? "worktree_provision_failed",
+                error: errorMsg,
+                task: this.taskSummary(failedTask),
+              },
+              null,
+              2,
+            ),
+            isError: true,
+          };
+        }
         const workerCwd = wt.cwd;
         const hasWorkerMcp = Boolean(this.mcpServer?.getWorkerUrl());
         const canUseSubagents = this.subagentGuardrails.enabled && hasWorkerMcp;
@@ -8582,17 +9218,26 @@ export class ConductorController {
           return { text: JSON.stringify({ status: "started", provider: chosenProvider, task: this.taskSummary(latest) }, null, 2) };
         }
 
-        const threadId = await this.workerClient.startThread({
-          cwd: workerCwd,
-          model: effectiveModel,
-          developerInstructions: workerInstructions,
-        });
-        const turnId = await this.workerClient.startTurn({
-          threadId,
-          text: prompt,
-          model: effectiveModel,
-          effort: effectiveEffort,
-        });
+        await this.ensureCodexWorkerConnected();
+        let threadId: string;
+        let turnId: string;
+        this.codexWorkerStartingCount += 1;
+        try {
+          threadId = await this.workerClient.startThread({
+            cwd: workerCwd,
+            model: effectiveModel,
+            developerInstructions: workerInstructions,
+          });
+          this.loadedCodexWorkerThreadIds.add(threadId);
+          turnId = await this.workerClient.startTurn({
+            threadId,
+            text: prompt,
+            model: effectiveModel,
+            effort: effectiveEffort,
+          });
+        } finally {
+          this.codexWorkerStartingCount = Math.max(0, this.codexWorkerStartingCount - 1);
+        }
 
         this.codexWorkerOutputTrackers.set(task.id, {
           collector: new WorkerOutputCollector(),
@@ -9192,7 +9837,18 @@ export class ConductorController {
 
     const wt = project
       ? this.provisionWorktreeForTask(task.id, project)
-      : { cwd: generalWorkspaceDir, worktreeBranch: null };
+      : {
+          ok: true as const,
+          cwd: generalWorkspaceDir,
+          created: false,
+          worktreePath: null,
+          worktreeBranch: null,
+        };
+    if (!wt.ok) {
+      const errorMsg =
+        wt.error ?? "Git Worktree の作成に失敗したためワーカー起動を中止しました。";
+      return { ok: false, taskId: task.id, taskNumber: task.taskNumber, error: errorMsg };
+    }
     const workerCwd = wt.cwd;
     const hasWorkerMcp = Boolean(this.mcpServer?.getWorkerUrl());
     const canUseSubagents = this.subagentGuardrails.enabled && hasWorkerMcp;
@@ -9245,17 +9901,26 @@ export class ConductorController {
           resumeSessionId: null,
         });
       } else {
-        const threadId = await this.workerClient.startThread({
-          cwd: workerCwd,
-          model: effectiveModel,
-          developerInstructions: workerInstructions,
-        });
-        const turnId = await this.workerClient.startTurn({
-          threadId,
-          text: prompt,
-          model: effectiveModel,
-          effort: effectiveEffort,
-        });
+        await this.ensureCodexWorkerConnected();
+        let threadId: string;
+        let turnId: string;
+        this.codexWorkerStartingCount += 1;
+        try {
+          threadId = await this.workerClient.startThread({
+            cwd: workerCwd,
+            model: effectiveModel,
+            developerInstructions: workerInstructions,
+          });
+          this.loadedCodexWorkerThreadIds.add(threadId);
+          turnId = await this.workerClient.startTurn({
+            threadId,
+            text: prompt,
+            model: effectiveModel,
+            effort: effectiveEffort,
+          });
+        } finally {
+          this.codexWorkerStartingCount = Math.max(0, this.codexWorkerStartingCount - 1);
+        }
         this.updateTask(task.id, (tTask) => {
           tTask.workerThreadId = threadId;
           tTask.activeTurnId = turnId;
@@ -9412,6 +10077,7 @@ export class ConductorController {
       const promise = new Promise<ScheduledJobExecutionOutcome>((resolve) => {
         resolveOutcome = resolve;
       });
+      this.refreshClaudeBinaryBeforeTurn();
       const turn = this.cliWorkerRunner.runClaudeTurn(
         {
           cwd: context.cwd,
@@ -9430,6 +10096,7 @@ export class ConductorController {
               errorMessage: outcome.errorMessage ?? null,
               cancelled: outcome.interrupted,
             });
+            void this.cliBinaryCoordinator.notifyIdle("claude");
           },
         },
       );
@@ -9455,7 +10122,12 @@ export class ConductorController {
           this.agyOrchestratorClient.isAvailable()
         ) {
           let createdJobSessionId: string | null = null;
+          let incrementedJobStart = false;
           try {
+            await this.cliBinaryCoordinator.prepareForTurn("agy-orchestrator");
+            if (cancelled) return { ok: false, cancelled: true };
+            this.agyOrchestratorJobStartingCount += 1;
+            incrementedJobStart = true;
             await this.agyOrchestratorClient.connect();
             if (cancelled) return { ok: false, cancelled: true };
             const session = await this.agyOrchestratorClient.createSession({
@@ -9494,6 +10166,8 @@ export class ConductorController {
             if (cancelled) return { ok: false, cancelled: true };
             const tracker = { jobId: job.id, accumulated: "" };
             this.activeJobAgySessions.set(session.sessionId, tracker);
+            this.agyOrchestratorJobStartingCount = Math.max(0, this.agyOrchestratorJobStartingCount - 1);
+            incrementedJobStart = false;
             try {
               await this.agyOrchestratorClient.prompt({
                 sessionId: session.sessionId,
@@ -9512,9 +10186,13 @@ export class ConductorController {
             const msg = err instanceof Error ? err.message : String(err);
             return { ok: false, errorMessage: msg };
           } finally {
+            if (incrementedJobStart) {
+              this.agyOrchestratorJobStartingCount = Math.max(0, this.agyOrchestratorJobStartingCount - 1);
+            }
             if (createdJobSessionId) {
               void this.agyOrchestratorClient.closeSession(createdJobSessionId);
             }
+            void this.cliBinaryCoordinator.notifyIdle("agy-orchestrator");
           }
         }
 
@@ -9563,33 +10241,46 @@ export class ConductorController {
 
     void (async () => {
       try {
-        const threadId = await this.orchestratorClient.startThread({
-          cwd: context.cwd,
-          model: effectiveModel,
-          developerInstructions: context.systemInstructions,
-        });
-        activeThreadId = threadId;
+        await this.ensureCodexOrchestratorConnected();
         if (cancelled) {
           resolveTurn({ ok: false, cancelled: true });
           return;
         }
-        const turnId = await this.orchestratorClient.startTurn({
-          threadId,
-          text: job.prompt,
-          model: effectiveModel,
-          effort: effectiveEffort,
-        });
-        activeTurnId = turnId;
-        this.activeJobCodexTurns.set(threadId, {
-          jobId: job.id,
-          threadId,
-          turnId,
-          finalText: "",
-          resolve: resolveTurn,
-        });
+        this.codexOrchestratorStartingCount += 1;
+        let threadId: string;
+        let turnId: string;
+        try {
+          threadId = await this.orchestratorClient.startThread({
+            cwd: context.cwd,
+            model: effectiveModel,
+            developerInstructions: context.systemInstructions,
+          });
+          activeThreadId = threadId;
+          if (cancelled) {
+            resolveTurn({ ok: false, cancelled: true });
+            return;
+          }
+          turnId = await this.orchestratorClient.startTurn({
+            threadId,
+            text: job.prompt,
+            model: effectiveModel,
+            effort: effectiveEffort,
+          });
+          activeTurnId = turnId;
+          this.activeJobCodexTurns.set(threadId, {
+            jobId: job.id,
+            threadId,
+            turnId,
+            finalText: "",
+            resolve: resolveTurn,
+          });
+        } finally {
+          this.codexOrchestratorStartingCount = Math.max(0, this.codexOrchestratorStartingCount - 1);
+        }
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         resolveTurn({ ok: false, errorMessage: msg });
+        void this.cliBinaryCoordinator.notifyIdle("codex-orchestrator");
       }
     })();
 
@@ -9603,6 +10294,7 @@ export class ConductorController {
           }
         }
         resolveTurn({ ok: false, cancelled: true });
+        void this.cliBinaryCoordinator.notifyIdle("codex-orchestrator");
       },
       promise,
     };
@@ -10427,6 +11119,7 @@ export class ConductorController {
         return;
       }
 
+      await this.ensureCodexWorkerConnected();
       if (!this.workerClient.isConnected()) {
         this.markAutoResumeFailed(
           task.id,
@@ -10440,42 +11133,49 @@ export class ConductorController {
       let usedSessionResume = false;
       let resumeFallbackNote: string | null = null;
 
-      if (task.workerThreadId) {
-        try {
-          const resumedThreadId = await this.workerClient.resumeThread({
-            threadId: task.workerThreadId,
+      this.codexWorkerStartingCount += 1;
+      try {
+        if (task.workerThreadId) {
+          try {
+            const resumedThreadId = await this.workerClient.resumeThread({
+              threadId: task.workerThreadId,
+              cwd: workerCwd,
+              model: effectiveModel,
+              developerInstructions: workerInstructions,
+            });
+            this.loadedCodexWorkerThreadIds.add(resumedThreadId);
+            turnId = await this.workerClient.startTurn({
+              threadId: resumedThreadId,
+              text: sessionResumePrompt,
+              model: effectiveModel,
+              effort: effectiveEffort,
+            });
+            threadId = resumedThreadId;
+            usedSessionResume = true;
+          } catch (resumeErr) {
+            resumeFallbackNote = resumeErr instanceof Error ? resumeErr.message : String(resumeErr);
+          }
+        }
+
+        if (this.isShuttingDown) return;
+
+        if (!threadId || !turnId) {
+          threadId = await this.workerClient.startThread({
             cwd: workerCwd,
             model: effectiveModel,
             developerInstructions: workerInstructions,
           });
+          this.loadedCodexWorkerThreadIds.add(threadId);
           turnId = await this.workerClient.startTurn({
-            threadId: resumedThreadId,
-            text: sessionResumePrompt,
+            threadId,
+            text: fallbackRerunPrompt,
             model: effectiveModel,
             effort: effectiveEffort,
           });
-          threadId = resumedThreadId;
-          usedSessionResume = true;
-        } catch (resumeErr) {
-          resumeFallbackNote = resumeErr instanceof Error ? resumeErr.message : String(resumeErr);
+          usedSessionResume = false;
         }
-      }
-
-      if (this.isShuttingDown) return;
-
-      if (!threadId || !turnId) {
-        threadId = await this.workerClient.startThread({
-          cwd: workerCwd,
-          model: effectiveModel,
-          developerInstructions: workerInstructions,
-        });
-        turnId = await this.workerClient.startTurn({
-          threadId,
-          text: fallbackRerunPrompt,
-          model: effectiveModel,
-          effort: effectiveEffort,
-        });
-        usedSessionResume = false;
+      } finally {
+        this.codexWorkerStartingCount = Math.max(0, this.codexWorkerStartingCount - 1);
       }
 
       if (this.isShuttingDown) return;
@@ -10750,11 +11450,13 @@ export class ConductorController {
       }
     }
 
+    await this.ensureCodexWorkerConnected();
+    const followUpCwd = resolveTaskWorkingDir(task) ?? task.projectPath ?? process.cwd();
     const codexFollowUpToken = this.mcpServer?.getWorkerUrl()
       ? this.subagentManager.issueWorkerToken({
           taskId: task.id,
           generation: this.bumpCliWorkerGeneration(task.id),
-          cwd: resolveTaskWorkingDir(task) ?? task.projectPath ?? process.cwd(),
+          cwd: followUpCwd,
           projectName: task.projectName,
           provider: "codex",
           model,
@@ -10765,12 +11467,58 @@ export class ConductorController {
       ? `${codexFollowUpBaseText}\n\n[Worker MCP Session Token]: ${codexFollowUpToken} (pass as \`worker_token\` when calling any Conductor Worker MCP tool such as \`request_user_action\`, \`send_message_to_chat\`, scheduled jobs, Inbox, Settings, Browser, Projects/Tasks, or subagent tools)`
       : codexFollowUpBaseText;
 
-    const turnId = await this.workerClient.startTurn({
-      threadId: task.workerThreadId,
-      text: codexFollowUpText,
-      model,
-      effort,
-    });
+    let effectiveThreadId = task.workerThreadId;
+    let turnId: string;
+    this.codexWorkerStartingCount += 1;
+    try {
+      const shouldResumeFirst =
+        this.codexWorkerHasRestarted &&
+        !this.loadedCodexWorkerThreadIds.has(task.workerThreadId) &&
+        typeof this.workerClient.resumeThread === "function";
+
+      if (shouldResumeFirst) {
+        effectiveThreadId = await this.workerClient.resumeThread({
+          threadId: task.workerThreadId,
+          cwd: followUpCwd,
+          model,
+        });
+        this.loadedCodexWorkerThreadIds.add(effectiveThreadId);
+        turnId = await this.workerClient.startTurn({
+          threadId: effectiveThreadId,
+          text: codexFollowUpText,
+          model,
+          effort,
+        });
+      } else {
+        try {
+          turnId = await this.workerClient.startTurn({
+            threadId: effectiveThreadId,
+            text: codexFollowUpText,
+            model,
+            effort,
+          });
+          this.loadedCodexWorkerThreadIds.add(effectiveThreadId);
+        } catch (startErr) {
+          if (typeof this.workerClient.resumeThread !== "function") {
+            throw startErr;
+          }
+          effectiveThreadId = await this.workerClient.resumeThread({
+            threadId: task.workerThreadId,
+            cwd: followUpCwd,
+            model,
+          });
+          this.loadedCodexWorkerThreadIds.add(effectiveThreadId);
+          turnId = await this.workerClient.startTurn({
+            threadId: effectiveThreadId,
+            text: codexFollowUpText,
+            model,
+            effort,
+          });
+        }
+      }
+    } finally {
+      this.codexWorkerStartingCount = Math.max(0, this.codexWorkerStartingCount - 1);
+    }
     const now = new Date().toISOString();
     this.pendingUserActionTaskIds.delete(task.id);
     this.codexWorkerOutputTrackers.set(task.id, {
@@ -10779,6 +11527,7 @@ export class ConductorController {
     });
     this.updateTask(task.id, (t) => {
       t.status = "running";
+      t.workerThreadId = effectiveThreadId;
       t.pendingUserAction = null;
       t.autoResumeOnStartup = false;
       if (!t.workerPrompt) t.workerPrompt = trimmedPrompt;
@@ -11005,6 +11754,9 @@ export class ConductorController {
         if (this.isCurrentCliWorkerGeneration(args.taskId, generation)) {
           this.cliWorkerGenerations.delete(args.taskId);
         }
+        if (args.provider === "claude") {
+          void this.cliBinaryCoordinator.notifyIdle("claude");
+        }
 
         if (outcome.usage) {
           this.recordTurnUsage(
@@ -11206,6 +11958,10 @@ export class ConductorController {
       }
     }
 
+    if (args.provider === "claude") {
+      this.refreshClaudeBinaryBeforeTurn();
+    }
+
     const useAgyAcpWorker =
       args.provider === "agy" &&
       !this.hasCustomAgyWorkerRunner &&
@@ -11306,13 +12062,23 @@ export class ConductorController {
       this.activeAgyWorkerSessions.delete(sessionId);
       void this.agyWorkerClient.closeSession(sessionId);
       this.scheduleAgyWorkerIdleShutdown();
+      void this.cliBinaryCoordinator.notifyIdle("agy-worker");
     };
 
     this.clearAgyWorkerIdleTimer();
 
     void (async () => {
       let createdSessionId: string | null = null;
+      let incrementedStart = false;
       try {
+        await this.cliBinaryCoordinator.prepareForTurn("agy-worker");
+        if (cancelled) {
+          args.callbacks.onComplete({ ok: false, finalText: "", interrupted: true });
+          resolveDone();
+          return;
+        }
+        this.agyWorkerStartingCount += 1;
+        incrementedStart = true;
         await this.agyWorkerClient.connect();
         if (cancelled) {
           args.callbacks.onComplete({ ok: false, finalText: "", interrupted: true });
@@ -11405,6 +12171,8 @@ export class ConductorController {
             args.callbacks.onToolEvent(ev);
           },
         });
+        this.agyWorkerStartingCount = Math.max(0, this.agyWorkerStartingCount - 1);
+        incrementedStart = false;
 
         const promptRes = await this.agyWorkerClient.prompt({
           sessionId: session.sessionId,
@@ -11429,6 +12197,10 @@ export class ConductorController {
         });
         resolveDone();
       } catch {
+        if (incrementedStart) {
+          this.agyWorkerStartingCount = Math.max(0, this.agyWorkerStartingCount - 1);
+          incrementedStart = false;
+        }
         closeWorkerSessionOnce(activeSessionId ?? createdSessionId);
         if (cancelled) {
           const finalized = acpCollector.finalize({ ok: false, interrupted: true });
@@ -11463,6 +12235,11 @@ export class ConductorController {
             },
           },
         );
+      } finally {
+        if (incrementedStart) {
+          this.agyWorkerStartingCount = Math.max(0, this.agyWorkerStartingCount - 1);
+        }
+        void this.cliBinaryCoordinator.notifyIdle("agy-worker");
       }
     })();
 
@@ -11914,6 +12691,7 @@ export class ConductorController {
     }
 
     if (request.provider === "claude") {
+      this.refreshClaudeBinaryBeforeTurn();
       const running = this.cliWorkerRunner.runClaudeTurn(
         {
           cwd: request.cwd,
@@ -11959,30 +12737,38 @@ export class ConductorController {
     }
 
     // Codex subagent: lazy-connect dedicated MCP-less Codex client (depth=1 guard)
-    if (!this.subagentCodexClient.isConnected()) {
-      await this.subagentCodexClient.connect();
-    }
-    const threadId = await this.subagentCodexClient.startThread({
-      cwd: request.cwd,
-      model: request.model,
-      developerInstructions: request.systemInstructions,
-    });
-    const turnId = await this.subagentCodexClient.startTurn({
-      threadId,
-      text: request.prompt,
-      model: request.model,
-      effort: request.effort,
-    });
+    await this.cliBinaryCoordinator.prepareForTurn("codex-subagent");
+    let threadId: string;
+    let turnId: string;
+    this.codexSubagentStartingCount += 1;
+    try {
+      if (!this.subagentCodexClient.isConnected()) {
+        await this.subagentCodexClient.connect();
+      }
+      threadId = await this.subagentCodexClient.startThread({
+        cwd: request.cwd,
+        model: request.model,
+        developerInstructions: request.systemInstructions,
+      });
+      turnId = await this.subagentCodexClient.startTurn({
+        threadId,
+        text: request.prompt,
+        model: request.model,
+        effort: request.effort,
+      });
 
-    this.activeCodexSubagentTurns.set(threadId, {
-      threadId,
-      turnId,
-      finalText: "",
-      usage: null,
-      onTextDelta: callbacks.onTextDelta,
-      onActivity: callbacks.onActivity,
-      onComplete: callbacks.onComplete,
-    });
+      this.activeCodexSubagentTurns.set(threadId, {
+        threadId,
+        turnId,
+        finalText: "",
+        usage: null,
+        onTextDelta: callbacks.onTextDelta,
+        onActivity: callbacks.onActivity,
+        onComplete: callbacks.onComplete,
+      });
+    } finally {
+      this.codexSubagentStartingCount = Math.max(0, this.codexSubagentStartingCount - 1);
+    }
 
     return {
       cancel: async () => {
@@ -11991,6 +12777,7 @@ export class ConductorController {
           this.activeCodexSubagentTurns.delete(threadId);
         }
         await this.subagentCodexClient.interruptTurn(threadId, turnId).catch(() => {});
+        void this.cliBinaryCoordinator.notifyIdle("codex-subagent");
       },
     };
   }
@@ -12047,6 +12834,7 @@ export class ConductorController {
           interrupted: turnStatus === "interrupted",
           ...(active.usage ? { usage: { tokens: active.usage } } : {}),
         });
+        void this.cliBinaryCoordinator.notifyIdle("codex-subagent");
         break;
       }
       default:

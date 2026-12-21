@@ -14,7 +14,13 @@ import {
   Upload,
   X,
 } from "lucide-react";
-import type { ProjectFileEntry } from "../../shared/types.js";
+import type {
+  BrowserAutofillPageState,
+  BrowserAutofillRequest,
+  BrowserAutofillResult,
+  CredentialVaultSnapshot,
+  ProjectFileEntry,
+} from "../../shared/types.js";
 import { t, type UiLocale } from "../../shared/i18n.js";
 import { useDragResize } from "../hooks/useDragResize.js";
 import { hideBrowserBounds } from "../lib/browser-bounds-client.js";
@@ -78,6 +84,12 @@ export interface UnifiedRightPaneProps {
   onBrowserAttachUrl?: () => void;
   onBrowserAttachErrors: () => void;
   onBrowserOpenExternal: () => void;
+  credentials?: CredentialVaultSnapshot | null;
+  browserAutofillPageState?: BrowserAutofillPageState | null;
+  onBrowserAutofillCredential?: (
+    request: BrowserAutofillRequest,
+  ) => Promise<BrowserAutofillResult | void> | BrowserAutofillResult | void;
+  onOpenCredentialsSettings?: () => void;
   // Markdown props
   mdAutoReload: boolean;
   mdIsWatching: boolean;
@@ -141,6 +153,10 @@ export const UnifiedRightPane: React.FC<UnifiedRightPaneProps> = React.memo(({
   onBrowserAttachUrl,
   onBrowserAttachErrors,
   onBrowserOpenExternal,
+  credentials,
+  browserAutofillPageState,
+  onBrowserAutofillCredential,
+  onOpenCredentialsSettings,
   mdAutoReload,
   mdIsWatching,
   mdJustReloadedAt,
@@ -691,6 +707,10 @@ export const UnifiedRightPane: React.FC<UnifiedRightPaneProps> = React.memo(({
               onAttachErrors={onBrowserAttachErrors}
               onOpenExternal={onBrowserOpenExternal}
               onRevealInFinder={onRevealInFinder}
+              credentials={credentials}
+              autofillPageState={browserAutofillPageState}
+              onAutofillCredential={onBrowserAutofillCredential}
+              onOpenCredentialsSettings={onOpenCredentialsSettings}
             />
           ) : activeTab.kind === "markdown" ? (
             <Suspense fallback={null}>

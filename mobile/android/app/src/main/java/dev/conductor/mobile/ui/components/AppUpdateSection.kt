@@ -2,6 +2,7 @@ package dev.conductor.mobile.ui.components
 
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -61,15 +62,21 @@ fun UpdateAvailableBanner(
     onOpenSettings: () -> Unit,
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier,
+    onStartUpdate: (() -> Unit)? = null,
 ) {
     val release = appUpdate.latestRelease ?: return
     val colors = ConductorTheme.colors
     val isDownloaded = appUpdate.status == AppUpdateStatus.DOWNLOADED
     val isDownloading = appUpdate.status == AppUpdateStatus.DOWNLOADING
+    val canStartDirectDownload = appUpdate.status == AppUpdateStatus.AVAILABLE &&
+        release.apkAsset != null &&
+        onStartUpdate != null
+    val canStartDirectInstall = isDownloaded && onStartUpdate != null
 
     val containerBg = if (isDownloaded) colors.emeraldBg else colors.indigoBg
     val borderColor = if (isDownloaded) colors.emeraldBorder else colors.indigoBorder
     val accentColor = if (isDownloaded) colors.emeraldText else colors.indigoText
+    val primaryBtnColor = if (isDownloaded) colors.emerald else colors.indigoAction
 
     val headline = when {
         isDownloaded -> "更新の準備完了: ${release.tagName}"
@@ -86,49 +93,164 @@ fun UpdateAvailableBanner(
         border = BorderStroke(1.dp, borderColor),
         modifier = modifier.fillMaxWidth(),
     ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(start = 12.dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            Icon(
-                imageVector = if (isDownloaded) Icons.Default.InstallMobile else Icons.Default.SystemUpdate,
-                contentDescription = null,
-                tint = accentColor,
-                modifier = Modifier.size(16.dp),
-            )
-            Text(
-                text = headline,
-                fontSize = 12.sp,
-                fontWeight = FontWeight.Medium,
-                color = colors.textPrimary,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f),
-            )
-            TextButton(
-                onClick = onOpenSettings,
-                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
-            ) {
-                Text(
-                    text = if (isDownloaded) "更新" else "確認",
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = accentColor,
-                )
-            }
-            IconButton(
-                onClick = onDismiss,
-                modifier = Modifier.size(28.dp),
-            ) {
-                Icon(
-                    imageVector = Icons.Default.Close,
-                    contentDescription = "閉じる",
-                    tint = colors.textMuted,
-                    modifier = Modifier.size(15.dp),
-                )
+        BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+            val isWideBanner = maxWidth >= 460.dp
+            if (isWideBanner || (!canStartDirectDownload && !canStartDirectInstall)) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = 12.dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Icon(
+                        imageVector = if (isDownloaded) Icons.Default.InstallMobile else Icons.Default.SystemUpdate,
+                        contentDescription = null,
+                        tint = accentColor,
+                        modifier = Modifier.size(16.dp),
+                    )
+                    Text(
+                        text = headline,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = colors.textPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                    if (canStartDirectDownload || canStartDirectInstall) {
+                        Button(
+                            onClick = { onStartUpdate?.invoke() },
+                            shape = RoundedCornerShape(8.dp),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = primaryBtnColor,
+                                contentColor = Color.White,
+                            ),
+                            modifier = Modifier.height(30.dp),
+                        ) {
+                            Icon(
+                                imageVector = if (isDownloaded) Icons.Default.InstallMobile else Icons.Default.Download,
+                                contentDescription = null,
+                                modifier = Modifier.size(13.dp),
+                            )
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text(
+                                text = if (isDownloaded) "更新" else "アップデート",
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                            )
+                        }
+                    }
+                    TextButton(
+                        onClick = onOpenSettings,
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                    ) {
+                        Text(
+                            text = if (isDownloaded && !canStartDirectInstall) "更新" else "確認",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = accentColor,
+                        )
+                    }
+                    IconButton(
+                        onClick = onDismiss,
+                        modifier = Modifier.size(28.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Close,
+                            contentDescription = "閉じる",
+                            tint = colors.textMuted,
+                            modifier = Modifier.size(15.dp),
+                        )
+                    }
+                }
+            } else {
+                // Compact 2-row layout for narrow portrait screens so tag text isn't truncated
+                // while keeping both direct update and Settings detail buttons easily tappable.
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = 12.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Icon(
+                            imageVector = if (isDownloaded) Icons.Default.InstallMobile else Icons.Default.SystemUpdate,
+                            contentDescription = null,
+                            tint = accentColor,
+                            modifier = Modifier.size(16.dp),
+                        )
+                        Text(
+                            text = headline,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = colors.textPrimary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                        IconButton(
+                            onClick = onDismiss,
+                            modifier = Modifier.size(28.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Close,
+                                contentDescription = "閉じる",
+                                tint = colors.textMuted,
+                                modifier = Modifier.size(15.dp),
+                            )
+                        }
+                    }
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(end = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                    ) {
+                        TextButton(
+                            onClick = onOpenSettings,
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                            modifier = Modifier.height(30.dp),
+                        ) {
+                            Text(
+                                text = "確認",
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = accentColor,
+                            )
+                        }
+                        Button(
+                            onClick = { onStartUpdate?.invoke() },
+                            shape = RoundedCornerShape(8.dp),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = primaryBtnColor,
+                                contentColor = Color.White,
+                            ),
+                            modifier = Modifier.height(30.dp),
+                        ) {
+                            Icon(
+                                imageVector = if (isDownloaded) Icons.Default.InstallMobile else Icons.Default.Download,
+                                contentDescription = null,
+                                modifier = Modifier.size(13.dp),
+                            )
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text(
+                                text = if (isDownloaded) "更新" else "アップデート",
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                            )
+                        }
+                    }
+                }
             }
         }
     }
@@ -155,7 +277,6 @@ fun AppUpdateCard(
     val isChecking = appUpdate.status == AppUpdateStatus.CHECKING
     val isDownloading = appUpdate.status == AppUpdateStatus.DOWNLOADING
     val isDownloaded = appUpdate.status == AppUpdateStatus.DOWNLOADED
-    val isAvailable = appUpdate.status == AppUpdateStatus.AVAILABLE
     val isUpToDate = appUpdate.status == AppUpdateStatus.UP_TO_DATE
 
     val statusBadge: Triple<String, Color, Color>? = when (appUpdate.status) {
@@ -344,7 +465,7 @@ fun AppUpdateCard(
                                 fontSize = 11.5.sp,
                                 lineHeight = 16.5.sp,
                                 color = colors.textSecondary,
-                                maxLines = 6,
+                                maxLines = 4,
                                 overflow = TextOverflow.Ellipsis,
                             )
                         }
@@ -533,7 +654,8 @@ fun AppUpdateCard(
 
             // Action Buttons
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                if (isAvailable && asset != null) {
+                if (appUpdate.canDownloadUpdate && asset != null) {
+                    val isRetry = appUpdate.status == AppUpdateStatus.ERROR
                     Button(
                         onClick = onDownloadAndInstall,
                         shape = RoundedCornerShape(10.dp),
@@ -551,7 +673,11 @@ fun AppUpdateCard(
                         )
                         Spacer(modifier = Modifier.width(6.dp))
                         Text(
-                            text = "アップデート（ダウンロードしてインストール）",
+                            text = if (isRetry) {
+                                "アップデートを再試行"
+                            } else {
+                                "アップデート（ダウンロードしてインストール）"
+                            },
                             fontSize = 11.5.sp,
                             fontWeight = FontWeight.SemiBold,
                             maxLines = 1,

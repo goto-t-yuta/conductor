@@ -1,5 +1,6 @@
 import { app, clipboard, dialog, nativeImage, shell, type BrowserWindow } from "electron";
 import type {
+  BrowserAutofillRequest,
   BrowserBounds,
   DesktopPetControlInput,
   DesktopPetCustomizeInput,
@@ -90,6 +91,18 @@ export function registerWorkspaceToolsIpcHandlers(
     () => getBrowserManager()?.getConsoleErrorsAttachment() ?? null,
   );
   ipcMain.handle("browser:openExternal", () => getBrowserManager()?.openExternal());
+  ipcMain.handle("browser:autofillCredential", (_e, request: BrowserAutofillRequest) =>
+    getBrowserManager()?.autofillActiveTab(request ?? {}) ?? {
+      ok: false,
+      filledFields: [],
+      filledRefs: [],
+      code: "no_active_page",
+      error: "Browser manager is not initialized.",
+    },
+  );
+  ipcMain.handle("browser:getAutofillState", () =>
+    getBrowserManager()?.getActiveAutofillState() ?? null,
+  );
 
   // Local Markdown Viewer IPC
   ipcMain.handle("markdown:openDialog", async (): Promise<string[]> => {

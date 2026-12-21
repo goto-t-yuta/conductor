@@ -4,16 +4,33 @@ import {
   ArrowLeft,
   ArrowRight,
   Camera,
+  Check,
   Code2,
   Crosshair,
   ExternalLink,
   FolderOpen,
   Globe,
+  KeyRound,
   Link2,
+  Lock,
   RotateCw,
+  ShieldAlert,
+  User,
   X,
 } from "lucide-react";
-import type { BrowserTab } from "../../shared/types.js";
+import {
+  buildBrowserAutofillCandidates,
+  extractAutofillHost,
+  type BrowserAutofillCandidate,
+  type BrowserAutofillFillMode,
+} from "../../shared/browser-autofill.js";
+import type {
+  BrowserAutofillPageState,
+  BrowserAutofillRequest,
+  BrowserAutofillResult,
+  BrowserTab,
+  CredentialVaultSnapshot,
+} from "../../shared/types.js";
 import { t, type UiLocale } from "../../shared/i18n.js";
 import { hideBrowserBounds, syncBrowserBounds } from "../lib/browser-bounds-client.js";
 import { extractLocalFilePathFromFileUrl } from "../lib/markdown-utils.js";
@@ -38,6 +55,13 @@ export interface InAppBrowserPaneProps {
   onOpenExternal: () => void;
   onRevealInFinder?: (filePath: string) => void;
   platform?: string;
+  credentials?: CredentialVaultSnapshot | null;
+  autofillPageState?: BrowserAutofillPageState | null;
+  onAutofillCredential?: (
+    request: BrowserAutofillRequest,
+  ) => Promise<BrowserAutofillResult | void> | BrowserAutofillResult | void;
+  onOpenCredentialsSettings?: () => void;
+  defaultAutofillOpen?: boolean;
 }
 
 export function resolveBrowserToolbarRevealLabel(
@@ -71,13 +95,48 @@ export const InAppBrowserPane: React.FC<InAppBrowserPaneProps> = React.memo(({
   onOpenExternal,
   onRevealInFinder,
   platform,
+  credentials,
+  autofillPageState,
+  onAutofillCredential,
+  onOpenCredentialsSettings,
+  defaultAutofillOpen = false,
 }) => {
   const [urlInput, setUrlInput] = useState(activeTab?.url ?? "");
+  const [autofillOpen, setAutofillOpen] = useState(defaultAutofillOpen);
+  const [autofillBusyId, setAutofillBusyId] = useState<string | null>(null);
+  const [autofillFeedback, setAutofillFeedback] = useState<{
+    kind: "success" | "error";
+    text: string;
+  } | null>(null);
+  const autofillFeedbackTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const canvasRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     setUrlInput(activeTab?.url ?? "");
-  }, [activeTab?.id, activeTab?.url]);
+    setAutofillFeedback(null);
+    if (!defaultAutofillOpen) {
+      setAutofillOpen(false);
+    }
+  }, [activeTab?.id, activeTab?.url, defaultAutofillOpen]);
+
+  useEffect(() => {
+    return () => {
+      if (autofillFeedbackTimerRef.current) {
+        clearTimeout(autofillFeedbackTimerRef.current);
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!autofillOpen) return;
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setAutofillOpen(false);
+      }
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [autofillOpen]);
 
   // Synchronize native Chromium WebContentsView pixel bounds with this div
   useEffect(() => {
@@ -133,7 +192,7 @@ export const InAppBrowserPane: React.FC<InAppBrowserPaneProps> = React.memo(({
       ro?.disconnect();
       window.removeEventListener("resize", scheduleSync);
     };
-  }, [hideNativeView, activeTab?.id, activeTab?.url, isPickingElement, layoutSyncKey]);
+  }, [hideNativeView, activeTab?.id, activeTab?.url, isPickingElement, autofillOpen, autofillFeedback, layoutSyncKey]);
 
   useEffect(() => {
     return () => {
@@ -150,6 +209,100 @@ export const InAppBrowserPane: React.FC<InAppBrowserPaneProps> = React.memo(({
     () => resolveBrowserToolbarRevealLabel(locale, platform),
     [locale, platform],
   );
+
+  const activeAutofillHost = useMemo(
+    () => extractAutofillHost(activeTab?.url),
+    [activeTab?.url],
+  );
+
+  const activePageAutofillState = useMemo(() => {
+    if (!autofillPageState || !activeTab) return null;
+    return autofillPageState.tabId === activeTab.id ? autofillPageState : null;
+  }, [autofillPageState, activeTab]);
+
+  const isEncryptionAvailable = credentials ? credentials.status.encryptionAvailable : true;
+
+  const autofillCandidates = useMemo(() => {
+    if (!credentials || !isEncryptionAvailable || !activeTab?.url) return [];
+    return buildBrowserAutofillCandidates(credentials.credentials, activeTab.url, {
+      focusedFieldKind: activePageAutofillState?.focusedFieldKind ?? "none",
+    });
+  }, [credentials, isEncryptionAvailable, activeTab?.url, activePageAutofillState?.focusedFieldKind]);
+
+  const showAutofillSuccessOrError = (result: BrowserAutofillResult | null | undefined) => {
+    if (autofillFeedbackTimerRef.current) {
+      clearTimeout(autofillFeedbackTimerRef.current);
+      autofillFeedbackTimerRef.current = null;
+    }
+    if (!result) return;
+    if (result.ok) {
+      const hasUser = result.filledFields.includes("username");
+      const hasPass = result.filledFields.includes("password");
+      const text =
+        hasUser && hasPass
+          ? t(locale, "browser.autofillSuccessPair")
+          : hasUser
+            ? t(locale, "browser.autofillSuccessUsername")
+            : hasPass
+              ? t(locale, "browser.autofillSuccessPassword")
+              : t(locale, "browser.autofillSuccessSingle");
+      setAutofillFeedback({ kind: "success", text });
+      autofillFeedbackTimerRef.current = setTimeout(() => {
+        setAutofillFeedback(null);
+        setAutofillOpen(false);
+        autofillFeedbackTimerRef.current = null;
+      }, 1300);
+      return;
+    }
+
+    const errText =
+      result.code === "no_target_field"
+        ? t(locale, "browser.autofillErrNoField")
+        : result.code === "domain_not_allowed"
+          ? t(locale, "browser.autofillErrDomainBlocked")
+          : result.code === "encryption_unavailable"
+            ? t(locale, "browser.autofillEncryptionUnavailable")
+            : t(locale, "browser.autofillErrGeneric");
+    setAutofillFeedback({ kind: "error", text: errText });
+  };
+
+  const handleRunAutofill = async (
+    candidate: BrowserAutofillCandidate,
+    modeOverride?: BrowserAutofillFillMode,
+  ) => {
+    const mode: BrowserAutofillFillMode =
+      modeOverride ?? (candidate.kind === "pair" ? "pair" : "auto");
+    const request: BrowserAutofillRequest = {
+      usernameKey: candidate.usernameKey,
+      passwordKey: candidate.passwordKey,
+      credentialKey: candidate.singleKey,
+      mode,
+    };
+    const busyKey = `${candidate.id}:${mode}`;
+    setAutofillBusyId(busyKey);
+    setAutofillFeedback(null);
+    try {
+      const runner =
+        onAutofillCredential ??
+        (typeof window !== "undefined" && window.conductor?.browserAutofillCredential
+          ? (req: BrowserAutofillRequest) => window.conductor.browserAutofillCredential(req)
+          : null);
+      if (!runner) return;
+      const res = await runner(request);
+      if (res) {
+        showAutofillSuccessOrError(res);
+      }
+    } catch {
+      showAutofillSuccessOrError({
+        ok: false,
+        filledFields: [],
+        filledRefs: [],
+        code: "inject_failed",
+      });
+    } finally {
+      setAutofillBusyId(null);
+    }
+  };
 
   return (
     <div className="flex-1 flex flex-col min-h-0">
@@ -222,6 +375,49 @@ export const InAppBrowserPane: React.FC<InAppBrowserPaneProps> = React.memo(({
             <FolderOpen className="w-3.5 h-3.5" />
           </button>
         )}
+
+        <button
+          type="button"
+          data-testid="browser-toolbar-autofill-btn"
+          data-match-count={autofillCandidates.length}
+          disabled={!activeTab?.url}
+          onClick={() => setAutofillOpen((v) => !v)}
+          aria-expanded={autofillOpen}
+          aria-haspopup="true"
+          aria-label={t(locale, "browser.autofillBtnAria")}
+          title={
+            autofillCandidates.length > 0
+              ? t(locale, "browser.autofillBtnTitleWithCount", {
+                  count: autofillCandidates.length,
+                })
+              : t(locale, "browser.autofillBtnTitleEmpty")
+          }
+          className={`relative inline-flex items-center gap-1 px-1.5 py-1 rounded-md text-[11px] font-medium transition-colors shrink-0 disabled:opacity-35 disabled:cursor-not-allowed cursor-pointer ${
+            autofillOpen
+              ? "bg-indigo-600 text-white shadow-xs"
+              : autofillCandidates.length > 0
+                ? "bg-indigo-500/12 text-indigo-600 dark:text-indigo-400 border border-indigo-500/30 hover:bg-indigo-500/20"
+                : "text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-100 hover:bg-zinc-200/60 dark:hover:bg-zinc-800"
+          }`}
+        >
+          <KeyRound className="w-3.5 h-3.5 shrink-0" />
+          {autofillCandidates.length > 0 && (
+            <span
+              data-testid="browser-toolbar-autofill-count"
+              className="tabular-nums text-[10.5px] font-semibold leading-none"
+            >
+              {autofillCandidates.length}
+            </span>
+          )}
+          {activePageAutofillState?.hasLoginForm &&
+            autofillCandidates.length > 0 &&
+            !autofillOpen && (
+              <span
+                data-testid="browser-toolbar-autofill-form-dot"
+                className="w-1.5 h-1.5 rounded-full bg-emerald-500 absolute -top-0.5 -right-0.5 ring-1 ring-white dark:ring-[#13161c]"
+              />
+            )}
+        </button>
 
         <button
           type="button"
@@ -323,6 +519,193 @@ export const InAppBrowserPane: React.FC<InAppBrowserPaneProps> = React.memo(({
           )}
         </button>
       </div>
+
+      {/* Keychain Autofill Panel (in-flow above canvas so WebContentsView stays visible) */}
+      {autofillOpen && activeTab?.url && (
+        <div
+          data-testid="browser-autofill-panel"
+          className="shrink-0 border-b border-indigo-500/25 bg-white dark:bg-[#161a22] px-2.5 py-2 space-y-2 shadow-xs"
+        >
+          <div className="flex items-center justify-between gap-2 min-w-0">
+            <div className="flex items-center gap-1.5 min-w-0">
+              <KeyRound className="w-3.5 h-3.5 text-indigo-500 shrink-0" />
+              <span className="text-[11.5px] font-semibold text-zinc-900 dark:text-zinc-100 whitespace-nowrap">
+                {t(locale, "browser.autofillPanelTitle")}
+              </span>
+              {activeAutofillHost && (
+                <span
+                  data-testid="browser-autofill-host-badge"
+                  className="px-1.5 py-0.5 rounded-full text-[10px] font-mono bg-indigo-500/10 text-indigo-700 dark:text-indigo-300 border border-indigo-500/20 truncate max-w-[180px]"
+                >
+                  {activeAutofillHost}
+                </span>
+              )}
+            </div>
+            <div className="flex items-center gap-1 shrink-0">
+              {onOpenCredentialsSettings && (
+                <button
+                  type="button"
+                  data-testid="browser-autofill-manage-btn"
+                  onClick={() => {
+                    setAutofillOpen(false);
+                    onOpenCredentialsSettings();
+                  }}
+                  title={t(locale, "browser.autofillManageTitle")}
+                  className="px-2 py-0.5 rounded-md text-[10.5px] font-medium text-indigo-600 dark:text-indigo-400 hover:bg-indigo-500/10 transition-colors cursor-pointer whitespace-nowrap"
+                >
+                  {t(locale, "browser.autofillManageBtn")}
+                </button>
+              )}
+              <button
+                type="button"
+                data-testid="browser-autofill-close-btn"
+                onClick={() => setAutofillOpen(false)}
+                aria-label={t(locale, "common.close")}
+                className="p-1 rounded-md text-zinc-400 hover:text-zinc-700 dark:hover:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800 cursor-pointer"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          </div>
+
+          {!isEncryptionAvailable ? (
+            <div
+              data-testid="browser-autofill-unavailable"
+              className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-amber-500/10 border border-amber-500/30 text-[11px] text-amber-800 dark:text-amber-200"
+            >
+              <ShieldAlert className="w-3.5 h-3.5 text-amber-500 shrink-0" />
+              <span>{t(locale, "browser.autofillEncryptionUnavailable")}</span>
+            </div>
+          ) : autofillCandidates.length === 0 ? (
+            <div
+              data-testid="browser-autofill-empty"
+              className="px-2.5 py-2 rounded-lg bg-zinc-50 dark:bg-[#0f1115] border border-zinc-200/70 dark:border-zinc-800 text-[11px] text-zinc-500 dark:text-zinc-400"
+            >
+              {activeAutofillHost
+                ? t(locale, "browser.autofillEmptyForHost", { host: activeAutofillHost })
+                : t(locale, "browser.autofillEmptyNoHost")}
+            </div>
+          ) : (
+            <div
+              data-testid="browser-autofill-list"
+              className="max-h-[172px] overflow-y-auto space-y-1 pr-0.5"
+            >
+              {autofillCandidates.map((candidate) => {
+                const isPair = candidate.kind === "pair";
+                const isBusy = autofillBusyId !== null;
+                return (
+                  <div
+                    key={candidate.id}
+                    data-testid={`browser-autofill-item-${candidate.id}`}
+                    data-candidate-kind={candidate.kind}
+                    className="flex items-center gap-2 px-2 py-1.5 rounded-lg border border-zinc-200/80 dark:border-zinc-800 bg-zinc-50/80 dark:bg-[#0f1115]/90 hover:border-indigo-500/40 transition-colors"
+                  >
+                    <div className="w-6 h-6 rounded-md bg-indigo-500/12 text-indigo-600 dark:text-indigo-400 flex items-center justify-center shrink-0">
+                      {candidate.kind === "username" ? (
+                        <User className="w-3.5 h-3.5" />
+                      ) : candidate.kind === "single" ? (
+                        <Lock className="w-3.5 h-3.5" />
+                      ) : (
+                        <KeyRound className="w-3.5 h-3.5" />
+                      )}
+                    </div>
+
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        <span className="text-[11.5px] font-semibold text-zinc-900 dark:text-zinc-100 truncate">
+                          {candidate.title}
+                        </span>
+                        {isPair ? (
+                          <span className="px-1.5 py-0.25 rounded-full text-[9.5px] font-bold bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 shrink-0">
+                            {t(locale, "browser.autofillPairBadge")}
+                          </span>
+                        ) : candidate.kind === "username" ? (
+                          <span className="px-1.5 py-0.25 rounded-full text-[9.5px] font-bold bg-sky-500/15 text-sky-700 dark:text-sky-300 shrink-0">
+                            {t(locale, "browser.autofillIdOnlyBtn")}
+                          </span>
+                        ) : candidate.kind === "password" ? (
+                          <span className="px-1.5 py-0.25 rounded-full text-[9.5px] font-bold bg-indigo-500/15 text-indigo-700 dark:text-indigo-300 shrink-0">
+                            {t(locale, "browser.autofillPwOnlyBtn")}
+                          </span>
+                        ) : null}
+                      </div>
+                      <div className="text-[10.5px] font-mono text-zinc-500 dark:text-zinc-400 truncate">
+                        {candidate.subtitle}
+                      </div>
+                    </div>
+
+                    <div className="flex items-center gap-1 shrink-0">
+                      {isPair ? (
+                        <>
+                          <button
+                            type="button"
+                            data-testid={`browser-autofill-fill-pair-${candidate.id}`}
+                            disabled={isBusy}
+                            onClick={() => void handleRunAutofill(candidate, "pair")}
+                            title={t(locale, "browser.autofillPairBtnTitle")}
+                            className="px-2 py-1 rounded-md text-[10.5px] font-semibold bg-indigo-600 hover:bg-indigo-500 text-white transition-colors disabled:opacity-45 cursor-pointer whitespace-nowrap"
+                          >
+                            {t(locale, "browser.autofillPairBtn")}
+                          </button>
+                          <button
+                            type="button"
+                            data-testid={`browser-autofill-fill-id-${candidate.id}`}
+                            disabled={isBusy}
+                            onClick={() => void handleRunAutofill(candidate, "username")}
+                            title={t(locale, "browser.autofillIdOnlyTitle")}
+                            className="px-1.5 py-1 rounded-md text-[10px] font-medium bg-zinc-200/75 dark:bg-zinc-800 hover:bg-zinc-200 dark:hover:bg-zinc-700 text-zinc-700 dark:text-zinc-200 transition-colors disabled:opacity-45 cursor-pointer"
+                          >
+                            {t(locale, "browser.autofillIdOnlyBtn")}
+                          </button>
+                          <button
+                            type="button"
+                            data-testid={`browser-autofill-fill-pw-${candidate.id}`}
+                            disabled={isBusy}
+                            onClick={() => void handleRunAutofill(candidate, "password")}
+                            title={t(locale, "browser.autofillPwOnlyTitle")}
+                            className="px-1.5 py-1 rounded-md text-[10px] font-medium bg-zinc-200/75 dark:bg-zinc-800 hover:bg-zinc-200 dark:hover:bg-zinc-700 text-zinc-700 dark:text-zinc-200 transition-colors disabled:opacity-45 cursor-pointer"
+                          >
+                            {t(locale, "browser.autofillPwOnlyBtn")}
+                          </button>
+                        </>
+                      ) : (
+                        <button
+                          type="button"
+                          data-testid={`browser-autofill-fill-single-${candidate.id}`}
+                          disabled={isBusy}
+                          onClick={() => void handleRunAutofill(candidate, "auto")}
+                          className="px-2 py-1 rounded-md text-[10.5px] font-semibold bg-indigo-600 hover:bg-indigo-500 text-white transition-colors disabled:opacity-45 cursor-pointer whitespace-nowrap"
+                        >
+                          {t(locale, "browser.autofillFillBtn")}
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+
+          {autofillFeedback && (
+            <div
+              data-testid="browser-autofill-feedback"
+              data-feedback-kind={autofillFeedback.kind}
+              className={`flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] font-medium ${
+                autofillFeedback.kind === "success"
+                  ? "bg-emerald-500/12 text-emerald-700 dark:text-emerald-300 border border-emerald-500/25"
+                  : "bg-rose-500/12 text-rose-700 dark:text-rose-300 border border-rose-500/25"
+              }`}
+            >
+              {autofillFeedback.kind === "success" ? (
+                <Check className="w-3.5 h-3.5 shrink-0" />
+              ) : (
+                <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+              )}
+              <span>{autofillFeedback.text}</span>
+            </div>
+          )}
+        </div>
+      )}
 
       {/* Picker Active Banner */}
       {isPickingElement && (

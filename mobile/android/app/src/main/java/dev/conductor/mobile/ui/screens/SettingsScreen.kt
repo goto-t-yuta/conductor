@@ -33,10 +33,17 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInParent
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -86,10 +93,21 @@ fun SettingsScreen(
     onCheckAllNodesHealth: () -> Unit,
     onReconnect: () -> Unit,
     onDisconnect: () -> Unit,
+    focusAppUpdateNonce: Long = 0L,
 ) {
     val colors = ConductorTheme.colors
     val activeNode = activeNodeId?.let { id -> tailnetNodes.firstOrNull { it.id == id } }
     val onlineCount = tailnetNodes.count { nodeHealthById[it.id]?.state == TailnetNodeHealthState.ONLINE }
+    val scrollState = rememberScrollState()
+    val prioritizeAppUpdate = appUpdate.shouldPrioritizeInSettings
+    var appUpdateCardY by remember { mutableIntStateOf(0) }
+
+    LaunchedEffect(focusAppUpdateNonce, prioritizeAppUpdate) {
+        if (focusAppUpdateNonce > 0L) {
+            val targetY = if (prioritizeAppUpdate) 0 else appUpdateCardY
+            scrollState.animateScrollTo(targetY.coerceAtLeast(0))
+        }
+    }
 
     Column(
         modifier = Modifier
@@ -123,11 +141,27 @@ fun SettingsScreen(
 
         Column(
             modifier = Modifier
-                .fillMaxSize()
-                .verticalScroll(rememberScrollState())
+                .weight(1f)
+                .fillMaxWidth()
+                .verticalScroll(scrollState)
                 .padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
+            if (prioritizeAppUpdate) {
+                AppUpdateCard(
+                    appUpdate = appUpdate,
+                    onCheckForUpdates = onCheckForUpdates,
+                    onDownloadAndInstall = onDownloadAndInstallUpdate,
+                    onCancelDownload = onCancelUpdateDownload,
+                    onInstallDownloaded = onInstallDownloadedApk,
+                    onOpenUnknownSourcesSettings = onOpenUnknownSourcesSettings,
+                    onOpenReleasePage = onOpenReleasePage,
+                    modifier = Modifier.onGloballyPositioned { coords ->
+                        appUpdateCardY = coords.positionInParent().y.toInt()
+                    },
+                )
+            }
+
             // Active Connection Status Card
             ConductorCard(
                 modifier = Modifier.fillMaxWidth(),
@@ -436,15 +470,20 @@ fun SettingsScreen(
             }
 
             // App Update Card (GitHub Releases standalone check + in-app APK download/install)
-            AppUpdateCard(
-                appUpdate = appUpdate,
-                onCheckForUpdates = onCheckForUpdates,
-                onDownloadAndInstall = onDownloadAndInstallUpdate,
-                onCancelDownload = onCancelUpdateDownload,
-                onInstallDownloaded = onInstallDownloadedApk,
-                onOpenUnknownSourcesSettings = onOpenUnknownSourcesSettings,
-                onOpenReleasePage = onOpenReleasePage,
-            )
+            if (!prioritizeAppUpdate) {
+                AppUpdateCard(
+                    appUpdate = appUpdate,
+                    onCheckForUpdates = onCheckForUpdates,
+                    onDownloadAndInstall = onDownloadAndInstallUpdate,
+                    onCancelDownload = onCancelUpdateDownload,
+                    onInstallDownloaded = onInstallDownloadedApk,
+                    onOpenUnknownSourcesSettings = onOpenUnknownSourcesSettings,
+                    onOpenReleasePage = onOpenReleasePage,
+                    modifier = Modifier.onGloballyPositioned { coords ->
+                        appUpdateCardY = coords.positionInParent().y.toInt()
+                    },
+                )
+            }
         }
     }
 }

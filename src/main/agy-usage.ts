@@ -1,5 +1,6 @@
 import { execFile } from "node:child_process";
 import type { ProviderQuotaSnapshot, ProviderQuotaWindow } from "../shared/types.js";
+import { resolveFreshVerifiedExecutable } from "./cli-binary-watcher.js";
 import { prepareSpawnCommand } from "./platform.js";
 import { enrichedEnvironment, resolveAgyExecutable } from "./shell-env.js";
 
@@ -60,7 +61,10 @@ export function parseAgyUsageQuota(value: unknown): ProviderQuotaSnapshot {
 
 export async function readAgyUsageQuota(): Promise<ProviderQuotaSnapshot> {
   try {
-    const executable = resolveAgyExecutable();
+    const executable = resolveFreshVerifiedExecutable({
+      resolveCached: () => resolveAgyExecutable(),
+      resolveFresh: () => resolveAgyExecutable({ bypassCache: true }),
+    }).executablePath;
     if (!executable) return unavailableAgyQuota();
     const env = enrichedEnvironment();
     const prepared = prepareSpawnCommand(executable, ["usage", "--json"], { env });
