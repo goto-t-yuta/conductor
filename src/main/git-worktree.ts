@@ -1,8 +1,12 @@
 import { execFile, execFileSync } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
+import { normalizeProjectReviewConfigPatch } from "../shared/review.js";
 import type {
+  CodeReviewConfig,
   DefaultBranchSyncResult,
   IntegrationMode,
   LandTaskResult,
@@ -336,6 +340,22 @@ export function readProjectIntegrationModeConfig(projectPath: string | null | un
       return parsed.integrationMode;
     }
     return null;
+  } catch {
+    return null;
+  }
+}
+
+export function readProjectReviewConfig(
+  projectPath: string | null | undefined,
+): Partial<CodeReviewConfig> | null {
+  if (!projectPath) return null;
+  const configPath = path.join(projectPath, ".conductor.json");
+  try {
+    if (!fs.existsSync(configPath)) return null;
+    const raw = fs.readFileSync(configPath, "utf8");
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+    return normalizeProjectReviewConfigPatch(parsed.review);
   } catch {
     return null;
   }
@@ -3301,4 +3321,117 @@ export async function inspectTaskWorktreeAsync(options: {
     suggestedTargetBranch,
     ghAvailable,
   };
+}
+
+/**
+ * Creates a disposable detached verification worktree mirroring the source worktree's
+ * HEAD commit plus uncommitted tracked/untracked changes, so dynamic `verify-only`
+ * runs that need local build/test caches never touch the production task worktree.
+ */
+export function createEphemeralVerifyWorktree(options: {
+  sourceWorktreePath: string;
+  parentRepoPath?: string | null;
+}): { worktreePath: string; cleanup: () => void } | null {
+  const { sourceWorktreePath } = options;
+  if (!sourceWorktreePath || !fs.existsSync(sourceWorktreePath)) return null;
+
+  const headRes = runGit(sourceWorktreePath, ["rev-parse", "HEAD"]);
+  if (!headRes.ok || !headRes.stdout) return null;
+  const headCommit = headRes.stdout.trim();
+
+  const repoForWorktree =
+    options.parentRepoPath && fs.existsSync(options.parentRepoPath)
+      ? options.parentRepoPath
+      : sourceWorktreePath;
+
+  const ephemeralPath = path.join(
+    os.tmpdir(),
+    `conductor-verify-wt-${process.pid}-${Date.now()}-${crypto.randomBytes(4).toString("hex")}`,
+  );
+
+  const addRes = runGit(repoForWorktree, [
+    "worktree",
+    "add",
+    "--detach",
+    ephemeralPath,
+    headCommit,
+  ]);
+  if (!addRes.ok) {
+    try {
+      fs.rmSync(ephemeralPath, { recursive: true, force: true });
+    } catch {
+      // ignore
+    }
+    return null;
+  }
+
+  // Replicate uncommitted tracked diff (staged + unstaged) into the ephemeral worktree
+  try {
+    const diffRaw = execFileSync(
+      resolveGitExecutable(),
+      ["-C", sourceWorktreePath, "diff", "--binary", "HEAD"],
+      {
+        encoding: "buffer",
+        timeout: 20_000,
+        env: enrichedEnvironment({ GIT_TERMINAL_PROMPT: "0" }),
+        windowsHide: true,
+        maxBuffer: 25 * 1024 * 1024,
+      },
+    );
+    if (diffRaw.length > 0) {
+      const patchFile = path.join(
+        os.tmpdir(),
+        `conductor-verify-patch-${process.pid}-${crypto.randomBytes(4).toString("hex")}.patch`,
+      );
+      try {
+        fs.writeFileSync(patchFile, diffRaw);
+        runGit(ephemeralPath, ["apply", "--binary", "--whitespace=nowarn", patchFile]);
+      } finally {
+        try {
+          fs.rmSync(patchFile, { force: true });
+        } catch {
+          // ignore
+        }
+      }
+    }
+
+    // Copy untracked non-ignored files
+    const untrackedRes = runGit(sourceWorktreePath, [
+      "ls-files",
+      "--others",
+      "--exclude-standard",
+    ]);
+    if (untrackedRes.ok && untrackedRes.stdout) {
+      for (const rel of untrackedRes.stdout.split(/\r?\n/)) {
+        const trimmed = rel.trim();
+        if (!trimmed || trimmed.includes("..")) continue;
+        const src = path.join(sourceWorktreePath, trimmed);
+        const dst = path.join(ephemeralPath, trimmed);
+        try {
+          if (fs.existsSync(src) && fs.statSync(src).isFile()) {
+            fs.mkdirSync(path.dirname(dst), { recursive: true });
+            fs.copyFileSync(src, dst);
+          }
+        } catch {
+          // best-effort copy
+        }
+      }
+    }
+  } catch {
+    // best-effort dirty state replication
+  }
+
+  let removed = false;
+  const cleanup = () => {
+    if (removed) return;
+    removed = true;
+    runGit(repoForWorktree, ["worktree", "remove", "--force", ephemeralPath]);
+    try {
+      fs.rmSync(ephemeralPath, { recursive: true, force: true });
+    } catch {
+      // ignore
+    }
+  };
+
+  return { worktreePath: ephemeralPath, cleanup };
 }

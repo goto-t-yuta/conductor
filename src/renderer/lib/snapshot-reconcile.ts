@@ -471,7 +471,11 @@ export function areAgentTasksEqual(a: AgentTask, b: AgentTask): boolean {
     areActivitiesEqual(a.activities, b.activities) &&
     areSubagentsEqual(a.subagents, b.subagents) &&
     areSubagentSummaryEqual(a.subagentSummary, b.subagentSummary) &&
-    arePendingUserActionsEqual(a.pendingUserAction, b.pendingUserAction)
+    arePendingUserActionsEqual(a.pendingUserAction, b.pendingUserAction) &&
+    (a.reviewSummary === b.reviewSummary ||
+      JSON.stringify(a.reviewSummary) === JSON.stringify(b.reviewSummary)) &&
+    (a.reviewRounds === b.reviewRounds ||
+      JSON.stringify(a.reviewRounds) === JSON.stringify(b.reviewRounds))
   );
 }
 
@@ -484,6 +488,8 @@ export function areProjectsEqual(a: Project, b: Project): boolean {
     a.colorHex === b.colorHex &&
     a.gitBranch === b.gitBranch &&
     a.integrationMode === b.integrationMode &&
+    (a.reviewConfig === b.reviewConfig ||
+      JSON.stringify(a.reviewConfig) === JSON.stringify(b.reviewConfig)) &&
     a.addedAt === b.addedAt &&
     a.lastActiveAt === b.lastActiveAt &&
     a.source === b.source
@@ -992,6 +998,11 @@ export function reconcileAppSnapshot(
   )
     ? prev.subagentGuardrails
     : next.subagentGuardrails;
+  const codeReviewConfig =
+    prev.codeReviewConfig === next.codeReviewConfig ||
+    JSON.stringify(prev.codeReviewConfig) === JSON.stringify(next.codeReviewConfig)
+      ? prev.codeReviewConfig
+      : next.codeReviewConfig;
   const inboxItems =
     prev.inboxItems && next.inboxItems
       ? reconcileKeyedArray(prev.inboxItems, next.inboxItems, areInboxItemsEqual)
@@ -1048,6 +1059,7 @@ export function reconcileAppSnapshot(
     prev.quotaDisplayMode === next.quotaDisplayMode &&
     providerQuotas === prev.providerQuotas &&
     subagentGuardrails === prev.subagentGuardrails &&
+    codeReviewConfig === prev.codeReviewConfig &&
     inboxItems === prev.inboxItems &&
     scheduledJobs === prev.scheduledJobs &&
     prev.lastErrorBanner === next.lastErrorBanner;
@@ -1076,6 +1088,7 @@ export function reconcileAppSnapshot(
     usageBudgets,
     providerQuotas,
     subagentGuardrails,
+    codeReviewConfig,
     inboxItems,
     scheduledJobs,
   };

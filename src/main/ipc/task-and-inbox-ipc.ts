@@ -2,8 +2,10 @@ import { shell } from "electron";
 import { isSafeInboxExternalUrl } from "../../shared/inbox.js";
 import type {
   AgentTaskStatus,
+  ApplyReviewFixesOptions,
   ConvertInboxItemToTaskOptions,
   InboxFilterCriteria,
+  RunTaskReviewOptions,
   ScheduledJobUpsertInput,
   SyncTaskLandStatusOptions,
   TaskStatusUpdateOptions,
@@ -74,7 +76,7 @@ export function registerTaskAndInboxIpcHandlers(
   });
   ipcMain.handle(
     "conductor:landTask",
-    (_e, taskId: string, options?: { createPr?: boolean }) => {
+    (_e, taskId: string, options?: { createPr?: boolean; overrideReviewBlocker?: boolean }) => {
       const controller = getController();
       return controller?.isRemoteTailnetActive()
         ? controller.getTailnetManager().landTask(taskId, options)
@@ -85,6 +87,39 @@ export function registerTaskAndInboxIpcHandlers(
             message: "Controller not initialized",
           };
     },
+  );
+  ipcMain.handle(
+    "conductor:runTaskReview",
+    (_e, taskId: string, options?: RunTaskReviewOptions) =>
+      getController()?.runTaskReview(taskId, options) ?? {
+        ok: false,
+        error: "Controller not initialized",
+      },
+  );
+  ipcMain.handle("conductor:cancelTaskReview", (_e, taskId: string) =>
+    getController()?.cancelTaskReview(taskId) ?? {
+      ok: false,
+      error: "Controller not initialized",
+    },
+  );
+  ipcMain.handle("conductor:getTaskReviewDetail", (_e, taskId: string, round?: number) =>
+    getController()?.getTaskReviewDetail(taskId, round) ?? null,
+  );
+  ipcMain.handle(
+    "conductor:applyReviewFixes",
+    (_e, taskId: string, options?: ApplyReviewFixesOptions) =>
+      getController()?.applyReviewFixes(taskId, options) ?? {
+        ok: false,
+        error: "Controller not initialized",
+      },
+  );
+  ipcMain.handle(
+    "conductor:dismissReviewFinding",
+    (_e, taskId: string, findingId: string, reason?: string) =>
+      getController()?.dismissReviewFinding(taskId, findingId, reason) ?? {
+        ok: false,
+        error: "Controller not initialized",
+      },
   );
   ipcMain.handle(
     "conductor:syncTaskLandStatus",

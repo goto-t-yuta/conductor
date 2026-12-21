@@ -13,8 +13,10 @@ import {
   Loader2,
   MessageSquare,
   RotateCcw,
+  Search,
   Square,
   Trash2,
+  Wrench,
   XCircle,
   Zap,
 } from "lucide-react";
@@ -33,7 +35,20 @@ import { BranchTooltip } from "../BranchTooltip.js";
 import { getGlobalLinkContextMenu, handleLinkContextMenu } from "../LinkContextMenu.js";
 import { ProjectBranchBadge } from "../ProjectBranchBadge.js";
 
-function TaskStatusIcon({ status }: { status: AgentTask["status"] }) {
+function TaskStatusIcon({
+  status,
+  reviewStatus,
+}: {
+  status: AgentTask["status"];
+  reviewStatus?: AgentTask["reviewSummary"] extends infer R
+    ? R extends { status: infer S }
+      ? S | undefined
+      : undefined
+    : undefined;
+}) {
+  if (status === "running" && reviewStatus === "running") {
+    return <Search className="w-3.5 h-3.5 text-violet-500 animate-pulse shrink-0" />;
+  }
   switch (status) {
     case "running":
       return <Loader2 className="w-3.5 h-3.5 text-indigo-500 animate-spin shrink-0" />;
@@ -179,7 +194,7 @@ export const TaskCard: React.FC<TaskCardProps> = ({
       }`}
     >
       <div className="flex items-center gap-1.5 mb-1.5">
-        <TaskStatusIcon status={task.status} />
+        <TaskStatusIcon status={task.status} reviewStatus={task.reviewSummary?.status} />
         <span
           className="px-1.5 py-0.5 rounded font-mono text-[10px] font-semibold bg-indigo-500/12 text-indigo-600 dark:text-indigo-300 border border-indigo-500/20 shrink-0"
           title={`@${formatTaskCode(task.taskNumber)} / @${task.projectName}/${formatTaskCode(task.taskNumber)}`}
@@ -488,6 +503,69 @@ export const TaskCard: React.FC<TaskCardProps> = ({
           )}
         </div>
       )}
+
+      {task.reviewSummary &&
+        task.reviewSummary.status !== "idle" &&
+        task.reviewSummary.status !== "skipped" && (
+          <div className="mt-1 flex items-center min-w-0">
+            {task.reviewSummary.status === "running" ? (
+              <span
+                data-testid="task-review-pill"
+                className="inline-flex items-center gap-1.5 px-1.5 py-0.5 rounded-md text-[10px] font-medium bg-violet-500/12 text-violet-700 dark:text-violet-300 border border-violet-500/25 max-w-full truncate"
+              >
+                <span className="w-1.5 h-1.5 rounded-full bg-violet-500 animate-pulse shrink-0" />
+                <Search className="w-2.5 h-2.5 shrink-0" />
+                <span className="truncate">
+                  {t(locale, "review.badgeRunning", {
+                    round: Math.max(1, task.reviewSummary.latestRound),
+                  })}
+                </span>
+              </span>
+            ) : task.reviewSummary.status === "fixing" ? (
+              <span
+                data-testid="task-review-pill"
+                className="inline-flex items-center gap-1.5 px-1.5 py-0.5 rounded-md text-[10px] font-medium bg-amber-500/12 text-amber-700 dark:text-amber-300 border border-amber-500/25 max-w-full truncate"
+              >
+                <Wrench className="w-2.5 h-2.5 shrink-0" />
+                <span className="truncate tabular-nums">
+                  {t(locale, "review.badgeFixing", {
+                    used: Math.max(1, task.reviewSummary.fixIterationsUsed),
+                    max: Math.max(1, task.reviewSummary.maxFixIterations),
+                  })}
+                </span>
+              </span>
+            ) : task.reviewSummary.status === "approved" ? (
+              <span
+                data-testid="task-review-pill"
+                className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md text-[10px] font-medium bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 border border-emerald-500/20 max-w-full truncate"
+              >
+                <CheckCircle2 className="w-2.5 h-2.5 shrink-0" />
+                <span className="truncate">{t(locale, "review.badgeApproved")}</span>
+              </span>
+            ) : task.reviewSummary.status === "escalated" ||
+              task.reviewSummary.status === "changes_requested" ? (
+              <span
+                data-testid="task-review-pill"
+                className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md text-[10px] font-semibold bg-rose-500/12 text-rose-700 dark:text-rose-300 border border-rose-500/25 max-w-full truncate"
+              >
+                <AlertTriangle className="w-2.5 h-2.5 shrink-0" />
+                <span className="truncate tabular-nums">
+                  {t(locale, "review.badgeBlockers", {
+                    count: task.reviewSummary.activeBlockerCount,
+                  })}
+                </span>
+              </span>
+            ) : (
+              <span
+                data-testid="task-review-pill"
+                className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md text-[10px] font-medium bg-rose-500/12 text-rose-700 dark:text-rose-300 border border-rose-500/25 max-w-full truncate"
+              >
+                <XCircle className="w-2.5 h-2.5 shrink-0" />
+                <span className="truncate">{t(locale, "review.badgeError")}</span>
+              </span>
+            )}
+          </div>
+        )}
 
       {task.landError && (task.landStatus === "conflict" || task.landStatus === "error") && (
         <div

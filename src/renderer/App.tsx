@@ -1454,6 +1454,8 @@ export const App: React.FC = () => {
         switchToViewer?: boolean;
         activateTab?: boolean;
         fallbackProjectId?: string | null;
+        highlightLine?: number | null;
+        highlightEndLine?: number | null;
       },
     ) => {
       const shouldSwitch = options?.switchToViewer !== false;
@@ -1482,7 +1484,13 @@ export const App: React.FC = () => {
         const existingIdx = prev.findIndex((t) => t.filePath === filePath);
         if (existingIdx >= 0) {
           const copy = [...prev];
-          copy[existingIdx] = { ...copy[existingIdx], rootPath: options?.rootPath, isLoading: true };
+          copy[existingIdx] = {
+            ...copy[existingIdx],
+            rootPath: options?.rootPath,
+            isLoading: true,
+            highlightLine: options?.highlightLine ?? null,
+            highlightEndLine: options?.highlightEndLine ?? options?.highlightLine ?? null,
+          };
           return copy;
         }
         return [
@@ -1495,6 +1503,8 @@ export const App: React.FC = () => {
             error: null,
             isLoading: true,
             lastReloadedAt: null,
+            highlightLine: options?.highlightLine ?? null,
+            highlightEndLine: options?.highlightEndLine ?? options?.highlightLine ?? null,
           },
         ];
       });
@@ -2688,11 +2698,13 @@ export const App: React.FC = () => {
   );
 
   const handleInspectorOpenCodeFile = useCallback(
-    (filePath: string) => {
+    (filePath: string, line?: number | null, endLine?: number | null) => {
       void loadCodeFileIntoTab(filePath, {
         switchToViewer: true,
         activateTab: true,
         fallbackProjectId: selectedTaskProjectRef.current?.id ?? null,
+        highlightLine: line ?? null,
+        highlightEndLine: endLine ?? line ?? null,
       });
     },
     [loadCodeFileIntoTab],
@@ -2719,11 +2731,47 @@ export const App: React.FC = () => {
     void window.conductor.stopTaskWorker(task.id);
   }, []);
 
-  const handleInspectorLandTask = useCallback((opts?: { createPr?: boolean }) => {
+  const handleInspectorLandTask = useCallback(
+    (opts?: { createPr?: boolean; overrideReviewBlocker?: boolean }) => {
+      const task = selectedTaskRef.current;
+      if (!task) return;
+      return window.conductor.landTask(task.id, opts);
+    },
+    [],
+  );
+
+  const handleInspectorRunTaskReview = useCallback(
+    (opts?: Parameters<typeof window.conductor.runTaskReview>[1]) => {
+      const task = selectedTaskRef.current;
+      if (!task) return;
+      return window.conductor.runTaskReview(task.id, opts);
+    },
+    [],
+  );
+
+  const handleInspectorCancelTaskReview = useCallback(() => {
     const task = selectedTaskRef.current;
     if (!task) return;
-    return window.conductor.landTask(task.id, opts);
+    return window.conductor.cancelTaskReview(task.id);
   }, []);
+
+  const handleInspectorApplyReviewFixes = useCallback(
+    (opts?: Parameters<typeof window.conductor.applyReviewFixes>[1]) => {
+      const task = selectedTaskRef.current;
+      if (!task) return;
+      return window.conductor.applyReviewFixes(task.id, opts);
+    },
+    [],
+  );
+
+  const handleInspectorDismissReviewFinding = useCallback(
+    (findingId: string, reason?: string) => {
+      const task = selectedTaskRef.current;
+      if (!task) return;
+      return window.conductor.dismissReviewFinding(task.id, findingId, reason);
+    },
+    [],
+  );
 
   const handleInspectorSyncLandStatus = useCallback(() => {
     const task = selectedTaskRef.current;
@@ -2782,6 +2830,23 @@ export const App: React.FC = () => {
   const handleUpdateSubagentGuardrails = useCallback(
     (patch: Partial<SubagentGuardrailConfig>) => {
       void window.conductor.setSubagentGuardrails(patch);
+    },
+    [],
+  );
+
+  const handleUpdateCodeReviewConfig = useCallback(
+    (patch: Parameters<typeof window.conductor.setCodeReviewConfig>[0]) => {
+      void window.conductor.setCodeReviewConfig(patch);
+    },
+    [],
+  );
+
+  const handleSetProjectReviewConfig = useCallback(
+    (
+      projectId: string,
+      config: Parameters<typeof window.conductor.setProjectReviewConfig>[1],
+    ) => {
+      void window.conductor.setProjectReviewConfig(projectId, config);
     },
     [],
   );
@@ -3281,6 +3346,10 @@ export const App: React.FC = () => {
             onMentionInChat={handleInspectorMentionInChat}
             onStopWorker={handleInspectorStopWorker}
             onLandTask={handleInspectorLandTask}
+            onRunTaskReview={handleInspectorRunTaskReview}
+            onCancelTaskReview={handleInspectorCancelTaskReview}
+            onApplyReviewFixes={handleInspectorApplyReviewFixes}
+            onDismissReviewFinding={handleInspectorDismissReviewFinding}
             onSyncLandStatus={handleInspectorSyncLandStatus}
             onForceMarkDone={handleInspectorForceMarkDone}
             onResolveConflictWithAI={handleInspectorResolveConflictWithAI}
@@ -3312,10 +3381,13 @@ export const App: React.FC = () => {
             quotaDisplayMode={snapshot.quotaDisplayMode}
             providerQuotas={snapshot.providerQuotas}
             subagentGuardrails={snapshot.subagentGuardrails}
+            codeReviewConfig={snapshot.codeReviewConfig}
             onClearUsage={handleClearUsage}
             onUpdateUsageBudgets={handleUpdateUsageBudgets}
             onUpdateQuotaDisplayMode={handleUpdateQuotaDisplayMode}
             onUpdateSubagentGuardrails={handleUpdateSubagentGuardrails}
+            onUpdateCodeReviewConfig={handleUpdateCodeReviewConfig}
+            onSetProjectReviewConfig={handleSetProjectReviewConfig}
             onRefreshProviderQuotas={handleRefreshProviderQuotas}
             onClose={handleCloseSettingsModal}
             onSetDefaultIntegrationMode={handleSetDefaultIntegrationMode}

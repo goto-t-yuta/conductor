@@ -2,6 +2,7 @@ import { contextBridge, ipcRenderer, webUtils } from "electron";
 import { PROJECT_FILE_TREE_IPC_CHANNELS } from "../shared/file-tree.js";
 import type {
   AgentTaskStatus,
+  ApplyReviewFixesOptions,
   AppSnapshot,
   AppSnapshotDelta,
   AppUpdateState,
@@ -13,6 +14,7 @@ import type {
   ChatAttachment,
   ChromeCsvCommitInput,
   ChromeCsvPreviewInput,
+  CodeReviewConfig,
   ConductorAPI,
   ConvertInboxItemToTaskOptions,
   CredentialUpsertInput,
@@ -25,6 +27,7 @@ import type {
   MarkdownWatchEvent,
   PreferredLanguage,
   QuotaDisplayMode,
+  RunTaskReviewOptions,
   ScheduledJobUpsertInput,
   SendMessagePayload,
   SubagentGuardrailConfig,
@@ -133,6 +136,10 @@ const api: ConductorAPI = {
   refreshProviderQuotas: () => ipcRenderer.invoke("conductor:refreshProviderQuotas"),
   setSubagentGuardrails: (config: Partial<SubagentGuardrailConfig>) =>
     ipcRenderer.invoke("conductor:setSubagentGuardrails", config),
+  setCodeReviewConfig: (patch: Partial<CodeReviewConfig>) =>
+    ipcRenderer.invoke("conductor:setCodeReviewConfig", patch),
+  setProjectReviewConfig: (projectId: string, config: Partial<CodeReviewConfig> | null) =>
+    ipcRenderer.invoke("conductor:setProjectReviewConfig", projectId, config),
   getCredentials: () => ipcRenderer.invoke("conductor:getCredentials"),
   upsertCredential: (input: CredentialUpsertInput) =>
     ipcRenderer.invoke("conductor:upsertCredential", input),
@@ -163,6 +170,15 @@ const api: ConductorAPI = {
   getTaskGitStatus: (taskId) => ipcRenderer.invoke("conductor:getTaskGitStatus", taskId),
   getTaskWorktreeStatus: (taskId) => ipcRenderer.invoke("conductor:getTaskWorktreeStatus", taskId),
   landTask: (taskId, options) => ipcRenderer.invoke("conductor:landTask", taskId, options),
+  runTaskReview: (taskId, options?: RunTaskReviewOptions) =>
+    ipcRenderer.invoke("conductor:runTaskReview", taskId, options),
+  cancelTaskReview: (taskId) => ipcRenderer.invoke("conductor:cancelTaskReview", taskId),
+  getTaskReviewDetail: (taskId, round) =>
+    ipcRenderer.invoke("conductor:getTaskReviewDetail", taskId, round),
+  applyReviewFixes: (taskId, options?: ApplyReviewFixesOptions) =>
+    ipcRenderer.invoke("conductor:applyReviewFixes", taskId, options),
+  dismissReviewFinding: (taskId, findingId, reason) =>
+    ipcRenderer.invoke("conductor:dismissReviewFinding", taskId, findingId, reason),
   syncTaskLandStatus: (taskId, options) =>
     ipcRenderer.invoke("conductor:syncTaskLandStatus", taskId, options),
   resolveTaskConflictWithAI: (taskId) =>

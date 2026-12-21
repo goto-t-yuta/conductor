@@ -589,11 +589,12 @@ export class CodexAppServerClient {
     cwd: string;
     model?: string | null;
     developerInstructions?: string;
+    sandbox?: "read-only" | "workspace-write" | "danger-full-access";
   }): Promise<string> {
     const params: Record<string, unknown> = {
       cwd: options.cwd,
       approvalPolicy: "never",
-      sandbox: "danger-full-access",
+      sandbox: options.sandbox ?? "danger-full-access",
     };
     if (options.model) params.model = options.model;
     if (options.developerInstructions) params.developerInstructions = options.developerInstructions;
@@ -629,6 +630,7 @@ export class CodexAppServerClient {
     imagePaths?: string[];
     model?: string | null;
     effort?: string | null;
+    sandboxPolicy?: Record<string, unknown>;
   }): Promise<string> {
     const input: Array<Record<string, unknown>> = [];
     if (options.text) {
@@ -644,6 +646,7 @@ export class CodexAppServerClient {
     };
     if (options.model) params.model = options.model;
     if (options.effort) params.effort = options.effort;
+    if (options.sandboxPolicy) params.sandboxPolicy = options.sandboxPolicy;
     const res = asRecord(await this.request("turn/start", params));
     const turnId = asString(asRecord(res?.turn)?.id);
     if (!turnId) throw new Error("turn/start response missing turn.id");

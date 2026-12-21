@@ -47,6 +47,10 @@ import { DEFAULT_VOICE_AUTO_SEND, DEFAULT_VOICE_READBACK_ENABLED } from "../shar
 import { defaultIsProcessAlive } from "./instance-lock.js";
 import { normalizePathForCompare } from "./platform.js";
 import {
+  DEFAULT_CODE_REVIEW_CONFIG,
+  normalizeCodeReviewConfig,
+} from "../shared/review.js";
+import {
   DEFAULT_SUBAGENT_GUARDRAIL_CONFIG,
   MAX_SUBAGENT_OUTPUT_PREVIEW_CHARS,
   MAX_SUBAGENT_RECENT_ACTIVITIES,
@@ -109,6 +113,9 @@ function hasHeavyCompletedTaskDetails(task: AgentTask): boolean {
   ) {
     return true;
   }
+  if (Array.isArray(task.reviewRounds) && task.reviewRounds.length > 0) {
+    return true;
+  }
   return false;
 }
 
@@ -162,6 +169,7 @@ export function compactCompletedTaskForSnapshot(task: AgentTask): AgentTask {
   delete compacted.progressMessages;
   delete compacted.workerPrompt;
   delete compacted.lastWorkerPrompt;
+  delete compacted.reviewRounds;
   return compacted;
 }
 
@@ -269,6 +277,7 @@ const DEFAULT_STATE: PersistedState = {
   usageBudgets: DEFAULT_USAGE_BUDGETS,
   quotaDisplayMode: DEFAULT_QUOTA_DISPLAY_MODE,
   subagentGuardrails: DEFAULT_SUBAGENT_GUARDRAIL_CONFIG,
+  codeReviewConfig: DEFAULT_CODE_REVIEW_CONFIG,
   inboxItems: [],
   scheduledJobs: [],
 };
@@ -730,6 +739,9 @@ export function mergePersistedStates(
     subagentGuardrails: normalizeSubagentGuardrailConfig(
       scalarSource.subagentGuardrails ?? scalarFallback.subagentGuardrails,
     ),
+    codeReviewConfig: normalizeCodeReviewConfig(
+      scalarSource.codeReviewConfig ?? scalarFallback.codeReviewConfig,
+    ),
     inboxItems: mergeInboxItems(
       normalizePersistedInboxItems(disk.inboxItems),
       normalizePersistedInboxItems(incoming.inboxItems),
@@ -830,6 +842,13 @@ export class StateStore {
           ? existing.subagents
           : task.subagents;
 
+    const reviewRounds =
+      Array.isArray(task.reviewRounds) && task.reviewRounds.length > 0
+        ? task.reviewRounds
+        : existing?.reviewRounds && existing.reviewRounds.length > 0
+          ? existing.reviewRounds
+          : undefined;
+
     return {
       taskId: task.id,
       updatedAt: task.updatedAt,
@@ -840,11 +859,12 @@ export class StateStore {
       ...(finalReport !== undefined ? { finalReport } : {}),
       ...(latestOutput ? { latestOutput } : {}),
       ...(subagents && subagents.length > 0 ? { subagents } : {}),
+      ...(reviewRounds && reviewRounds.length > 0 ? { reviewRounds } : {}),
     };
   }
 
   private computeTaskArchiveVersionKey(task: AgentTask): string {
-    return `${task.updatedAt}:${task.activities.length}:${task.progressMessages?.length ?? 0}:${task.latestOutput?.length ?? 0}:${typeof task.finalReport === "string" ? task.finalReport.length : 0}`;
+    return `${task.updatedAt}:${task.activities.length}:${task.progressMessages?.length ?? 0}:${task.latestOutput?.length ?? 0}:${typeof task.finalReport === "string" ? task.finalReport.length : 0}:${task.reviewRounds?.length ?? 0}`;
   }
 
   public saveTaskArchiveSync(task: AgentTask): boolean {
@@ -898,6 +918,7 @@ export class StateStore {
               ? { latestOutput: parsed.latestOutput }
               : {}),
             ...(Array.isArray(parsed.subagents) ? { subagents: parsed.subagents } : {}),
+            ...(Array.isArray(parsed.reviewRounds) ? { reviewRounds: parsed.reviewRounds } : {}),
           };
         }
       } catch {
@@ -933,6 +954,7 @@ export class StateStore {
       ...(parsed.finalReport !== undefined ? { finalReport: parsed.finalReport } : {}),
       ...(typeof parsed.latestOutput === "string" ? { latestOutput: parsed.latestOutput } : {}),
       ...(Array.isArray(parsed.subagents) ? { subagents: parsed.subagents } : {}),
+      ...(Array.isArray(parsed.reviewRounds) ? { reviewRounds: parsed.reviewRounds } : {}),
     };
   }
 
@@ -993,6 +1015,11 @@ export class StateStore {
           ? { lastWorkerPrompt: archive.lastWorkerPrompt }
           : {}),
       ...(archive.subagents && archive.subagents.length > 0 ? { subagents: archive.subagents } : {}),
+      ...(task.reviewRounds && task.reviewRounds.length > 0
+        ? {}
+        : archive.reviewRounds && archive.reviewRounds.length > 0
+          ? { reviewRounds: archive.reviewRounds }
+          : {}),
     };
   }
 
@@ -1182,6 +1209,7 @@ export class StateStore {
       usageBudgets: normalizeUsageBudgetSettings(parsed.usageBudgets),
       quotaDisplayMode: normalizeQuotaDisplayMode(parsed.quotaDisplayMode),
       subagentGuardrails: normalizeSubagentGuardrailConfig(parsed.subagentGuardrails),
+      codeReviewConfig: normalizeCodeReviewConfig(parsed.codeReviewConfig),
       inboxItems: normalizePersistedInboxItems(parsed.inboxItems),
       scheduledJobs: normalizePersistedScheduledJobs(parsed.scheduledJobs),
     };

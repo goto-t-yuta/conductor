@@ -162,7 +162,7 @@ describe("Conductor core", () => {
     }
   });
 
-  it("serves authenticated Streamable HTTP MCP with all 45 tools", async () => {
+  it("serves authenticated Streamable HTTP MCP with all 49 tools", async () => {
     const server = new LocalMCPServer(conductorMCPTools(), async (name, args) => ({
       text: `ok:${name}:${String(args.target ?? args.title ?? "")}`,
     }));
@@ -199,8 +199,12 @@ describe("Conductor core", () => {
 
       const list = await postMcp({ jsonrpc: "2.0", id: 2, method: "tools/list" });
       const tools = (list.result as { tools: Array<{ name: string }> }).tools;
-      expect(tools.length).toBe(45);
+      expect(tools.length).toBe(49);
       expect(tools[0]?.name).toBe("send_to_main_chat");
+      expect(tools.some((t) => t.name === "review_task")).toBe(true);
+      expect(tools.some((t) => t.name === "get_task_review")).toBe(true);
+      expect(tools.some((t) => t.name === "apply_review_fixes")).toBe(true);
+      expect(tools.some((t) => t.name === "dismiss_review_finding")).toBe(true);
       expect(tools.some((t) => t.name === "send_to_main_chat")).toBe(true);
       expect(tools.some((t) => t.name === "list_credentials")).toBe(true);
       expect(tools.some((t) => t.name === "get_desktop_pet_status")).toBe(true);

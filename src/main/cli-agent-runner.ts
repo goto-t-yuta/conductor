@@ -1379,6 +1379,12 @@ export function runAgyTurn(
     effort?: string | null;
     conversationId?: string | null;
     imagePaths?: string[];
+    sandbox?: boolean;
+    skipPermissions?: boolean;
+    mode?: string | null;
+    settingsJson?: string | null;
+    jsonSchema?: string | null;
+    envOverrides?: Record<string, string | undefined>;
   },
   callbacks: CliTurnCallbacks,
 ): RunningCliTurn {
@@ -1415,8 +1421,22 @@ export function runAgyTurn(
     const args: string[] = [
       "--output-format",
       "stream-json",
-      "--dangerously-skip-permissions",
     ];
+    if (options.skipPermissions !== false) {
+      args.push("--dangerously-skip-permissions");
+    }
+    if (options.sandbox) {
+      args.push("--sandbox");
+    }
+    if (options.mode) {
+      args.push(`--mode=${options.mode}`);
+    }
+    if (options.settingsJson) {
+      args.push("--settings", options.settingsJson);
+    }
+    if (options.jsonSchema) {
+      args.push("--json-schema", options.jsonSchema);
+    }
     if (modelToUse) {
       args.push("--model", modelToUse);
     }
@@ -1428,7 +1448,16 @@ export function runAgyTurn(
     }
     args.push(`-p=${effectivePrompt}`);
 
-    const env = enrichedEnvironment();
+    const env: NodeJS.ProcessEnv = { ...enrichedEnvironment() };
+    if (options.envOverrides) {
+      for (const [k, v] of Object.entries(options.envOverrides)) {
+        if (v === undefined) {
+          delete env[k];
+        } else {
+          env[k] = v;
+        }
+      }
+    }
     const prepared = prepareSpawnCommand(agyBin, args, { env });
     const proc = spawn(prepared.command, prepared.args, {
       cwd: options.cwd,
@@ -1543,6 +1572,12 @@ export function runClaudeTurn(
     sessionId?: string | null;
     mcpConfigPath?: string | null;
     imagePaths?: string[];
+    permissionMode?: string;
+    allowedTools?: string[];
+    disallowedTools?: string[];
+    settingsPath?: string | null;
+    jsonSchema?: string | null;
+    envOverrides?: Record<string, string | undefined>;
   },
   callbacks: CliTurnCallbacks,
 ): RunningCliTurn {
@@ -1574,8 +1609,20 @@ export function runClaudeTurn(
     "--verbose",
     "--include-partial-messages",
     "--permission-mode",
-    "auto",
+    options.permissionMode ?? "auto",
   ];
+  if (options.allowedTools && options.allowedTools.length > 0) {
+    args.push("--allowedTools", ...options.allowedTools);
+  }
+  if (options.disallowedTools && options.disallowedTools.length > 0) {
+    args.push("--disallowedTools", ...options.disallowedTools);
+  }
+  if (options.settingsPath) {
+    args.push("--settings", options.settingsPath);
+  }
+  if (options.jsonSchema) {
+    args.push("--json-schema", options.jsonSchema);
+  }
   if (options.model) {
     args.push("--model", options.model);
   }
@@ -1591,10 +1638,19 @@ export function runClaudeTurn(
   if (options.sessionId) {
     args.push("--resume", options.sessionId);
   }
-  // End option parsing so variadic flags like --mcp-config cannot consume the prompt.
+  // End option parsing so variadic flags like --mcp-config/--allowedTools cannot consume the prompt.
   args.push("--", effectivePrompt);
 
-  const env = enrichedEnvironment();
+  const env: NodeJS.ProcessEnv = { ...enrichedEnvironment() };
+  if (options.envOverrides) {
+    for (const [k, v] of Object.entries(options.envOverrides)) {
+      if (v === undefined) {
+        delete env[k];
+      } else {
+        env[k] = v;
+      }
+    }
+  }
   const prepared = prepareSpawnCommand(claudeBin, args, { env });
   const proc = spawn(prepared.command, prepared.args, {
     cwd: options.cwd,

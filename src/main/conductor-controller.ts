@@ -7,6 +7,7 @@ import type {
   AgentProvider,
   AgentTask,
   AgentTaskStatus,
+  ApplyReviewFixesOptions,
   AppSnapshot,
   AppSnapshotDelta,
   ChatAttachment,
@@ -19,6 +20,7 @@ import type {
   ChromeCsvCommitResult,
   ChromeCsvPreviewInput,
   ChromeCsvPreviewResult,
+  CodeReviewConfig,
   ConvertInboxItemToTaskOptions,
   ConvertInboxItemToTaskResult,
   CredentialDeleteResult,
@@ -43,6 +45,7 @@ import type {
   ProviderStatus,
   QuotaDisplayMode,
   RemoteAccessStatus,
+  RunTaskReviewOptions,
   ScheduledJob,
   ScheduledJobMutationResult,
   ScheduledJobRunResult,
@@ -53,6 +56,8 @@ import type {
   SyncTaskLandStatusOptions,
   SyncTaskLandStatusResult,
   TaskPendingUserAction,
+  TaskReviewRound,
+  TaskReviewTrigger,
   TaskStatusUpdateOptions,
   TaskStatusUpdateResult,
   TaskSubagentDetail,
@@ -75,6 +80,14 @@ import type {
   WorkerActivityEntry,
   DefaultBranchSyncResult,
 } from "../shared/types.js";
+import {
+  DEFAULT_CODE_REVIEW_CONFIG,
+  buildReviewSummaryFromRound,
+  mergeEffectiveCodeReviewConfig,
+  normalizeCodeReviewConfig,
+  normalizeProjectReviewConfigPatch,
+  recomputeReviewRoundCounts,
+} from "../shared/review.js";
 import { evaluateCredentialDomainAccess } from "../shared/credentials.js";
 import { normalizePersistedTailnetNodes } from "../shared/tailnet.js";
 import { normalizeClientMessageId } from "../shared/remote-access.js";
@@ -191,6 +204,7 @@ import { CredentialStore, type SafeStorageAdapter } from "./credential-store.js"
 import { PasskeyStore } from "./passkey-store.js";
 import {
   captureParentRepoLandContextAsync,
+  createEphemeralVerifyWorktree,
   createTaskWorktree,
   evaluateWorktreeLandState,
   evaluateWorktreeLandStateAsync,
@@ -202,6 +216,7 @@ import {
   isValidIntegrationMode,
   landTaskWorktree,
   probeDirectoryReadableSync,
+  readProjectReviewConfig,
   removeTaskWorktree,
   resolveEffectiveIntegrationMode,
   type CreateWorktreeResult,
@@ -219,10 +234,29 @@ import { createWorktreeReportArtifactRewriter } from "./worktree-report-artifact
 import {
   LocalMCPServer,
   conductorMCPTools,
+  reviewerBrowserMCPTools,
   workerMCPTools,
   type MCPToolCallContext,
   type MCPToolResult,
+  type ReviewerSessionTokenInfo,
 } from "./local-mcp-server.js";
+import {
+  TaskReviewManager,
+  type ReviewerExecutionHandle,
+  type ReviewerExecutor,
+} from "./review/review-manager.js";
+import {
+  buildDeterministicGateFixPrompt,
+  buildReviewFixPrompt,
+} from "./review/review-prompt-builder.js";
+import {
+  buildAgyReviewerOptions,
+  buildClaudeReviewerOptions,
+} from "./review/reviewer-sandbox.js";
+import {
+  VerificationGate,
+  type VerifyCommandRunner,
+} from "./review/verification-gate.js";
 import { SubagentManager } from "./subagents/subagent-manager.js";
 import {
   DEFAULT_SUBAGENT_GUARDRAIL_CONFIG,
@@ -532,6 +566,21 @@ export class ConductorController {
   private quotaDisplayMode: QuotaDisplayMode = DEFAULT_QUOTA_DISPLAY_MODE;
   private readonly activeChatUsageMemo = new ActiveChatUsageMemo();
   private subagentGuardrails: SubagentGuardrailConfig = { ...DEFAULT_SUBAGENT_GUARDRAIL_CONFIG };
+  private codeReviewConfig: CodeReviewConfig = { ...DEFAULT_CODE_REVIEW_CONFIG };
+  private readonly verificationGate: VerificationGate;
+  private readonly reviewManager: TaskReviewManager;
+  private readonly activeReviewFixLoopState = new Map<
+    string,
+    {
+      fixIterationsUsed: number;
+      maxFixIterations: number;
+      autoFix: boolean;
+      autoLandAfterApprove: boolean;
+      wasConflictResolveTurn: boolean;
+      completionExcerpt: string;
+    }
+  >();
+  private readonly reviewerSessionTokens = new Map<string, ReviewerSessionTokenInfo>();
   private inboxItems: InboxItem[] = [];
   private scheduledJobs: ScheduledJob[] = [];
   private readonly scheduledJobScheduler: ScheduledJobScheduler;
@@ -709,6 +758,8 @@ export class ConductorController {
     subagentCodexClient?: CodexAppServerClient;
     agyWorkerClient?: AgyAcpClient;
     subagentExecutor?: SubagentExecutor;
+    reviewerExecutor?: ReviewerExecutor;
+    verifyCommandRunner?: VerifyCommandRunner;
     claudeOrchestratorRunner?: typeof runClaudeTurn;
     cliWorkerRunner?: {
       runAgyTurn?: typeof runAgyTurn;
@@ -874,6 +925,38 @@ export class ConductorController {
       this.subagentGuardrails,
     );
     this.subagentManager.hydrateFromTasks(this.tasks);
+
+    this.verificationGate = new VerificationGate({
+      ...(options.verifyCommandRunner ? { commandRunner: options.verifyCommandRunner } : {}),
+    });
+    this.reviewManager = new TaskReviewManager({
+      verificationGate: this.verificationGate,
+      executeReviewer:
+        options.reviewerExecutor ?? ((req, cb) => this.executeReviewerInternal(req, cb)),
+      getProviders: () => this.providers,
+      getProviderQuotas: () => this.providerQuotas,
+      getPreferredLanguage: () => this.preferredLanguage,
+      createEphemeralWorktree: async ({ sourceWorktreePath, parentRepoPath }) =>
+        createEphemeralVerifyWorktree({ sourceWorktreePath, parentRepoPath }),
+      onRecordUsage: (entry) => {
+        this.recordTurnUsage({
+          source: "reviewer",
+          provider: entry.provider,
+          model: entry.model,
+          projectName: entry.projectName,
+          taskId: entry.taskId,
+          tokens: entry.tokens,
+          exactCostUsd: entry.exactCostUsd,
+        });
+      },
+      onProgressStep: (taskId, step) => {
+        this.updateTask(taskId, (tTask) => {
+          tTask.currentStep = step;
+          tTask.updatedAt = new Date().toISOString();
+        });
+        this.scheduleDeltaBroadcast("task", taskId);
+      },
+    });
 
     this.scheduledJobScheduler = new ScheduledJobScheduler({
       getJobs: () => this.scheduledJobs,
@@ -1436,6 +1519,7 @@ export class ConductorController {
       quotaDisplayMode: this.quotaDisplayMode,
       providerQuotas: this.providerQuotas,
       subagentGuardrails: this.subagentGuardrails,
+      codeReviewConfig: this.codeReviewConfig,
       inboxItems: this.inboxItems,
       scheduledJobs: this.scheduledJobs,
       desktopPet: this.desktopPetManager.getState(),
@@ -1499,6 +1583,11 @@ export class ConductorController {
               handler: (name, args, auth) => this.handleWorkerMCPToolCall(name, args, auth),
               validateToken: (token, expected) =>
                 this.subagentManager.validateWorkerToken(token, expected),
+            },
+            reviewerEndpoint: {
+              tools: reviewerBrowserMCPTools(),
+              handler: (name, args, auth) => this.handleReviewerMCPToolCall(name, args, auth),
+              validateToken: (token, expected) => this.validateReviewerSessionToken(token, expected),
             },
           },
         );
@@ -2120,6 +2209,9 @@ export class ConductorController {
     }
     // Persist auto-resume flags (and flush any pending debounced persist) BEFORE terminating any child worker processes
     this.persist();
+    await this.reviewManager.cancelAll();
+    this.activeReviewFixLoopState.clear();
+    this.reviewerSessionTokens.clear();
     await this.subagentManager.cancelAll("Conductor の終了により中断されました");
     for (const [taskId] of [...this.workerClaudeMcpConfigPaths.entries()]) {
       this.cleanupWorkerClaudeMcpConfig(taskId);
@@ -2430,6 +2522,1116 @@ export class ConductorController {
     this.persist();
     this.broadcastSnapshot();
     return updated;
+  }
+
+  public getCodeReviewConfig(): CodeReviewConfig {
+    return normalizeCodeReviewConfig(this.codeReviewConfig);
+  }
+
+  public setCodeReviewConfig(patch: Partial<CodeReviewConfig>): CodeReviewConfig {
+    const updated = normalizeCodeReviewConfig(patch, this.codeReviewConfig);
+    this.codeReviewConfig = updated;
+    this.persist();
+    this.broadcastSnapshot();
+    return updated;
+  }
+
+  public setProjectReviewConfig(
+    projectId: string,
+    config: Partial<CodeReviewConfig> | null,
+  ): void {
+    const normalized = config ? normalizeProjectReviewConfigPatch(config) : null;
+    this.projects = this.projects.map((p) =>
+      p.id === projectId ? { ...p, reviewConfig: normalized } : p,
+    );
+    this.persist();
+    this.broadcastSnapshot();
+  }
+
+  public getEffectiveReviewConfigForTask(
+    task: Pick<AgentTask, "projectId" | "projectPath">,
+    runtimeOverride?: Partial<CodeReviewConfig> | null,
+  ): CodeReviewConfig {
+    const project =
+      (task.projectId ? this.projects.find((p) => p.id === task.projectId) : null) ??
+      (task.projectPath ? this.projects.find((p) => p.path === task.projectPath) : null) ??
+      null;
+    const fileConfig = readProjectReviewConfig(task.projectPath ?? project?.path ?? null);
+    return mergeEffectiveCodeReviewConfig({
+      globalConfig: this.codeReviewConfig,
+      fileConfig,
+      projectConfig: project?.reviewConfig ?? null,
+      runtimeOverride,
+    });
+  }
+
+  public async runTaskReview(
+    taskIdOrCode: string,
+    options?: RunTaskReviewOptions,
+  ): Promise<{ ok: boolean; round?: number; error?: string }> {
+    const task = this.resolveTaskByIdOrCode(taskIdOrCode);
+    if (!task) {
+      return { ok: false, error: "タスクが見つかりませんでした。" };
+    }
+    if (task.status === "running" && !this.reviewManager.isReviewRunning(task.id)) {
+      return {
+        ok: false,
+        error: "ワーカーが実行中のためレビューを開始できません。完了または停止後に実行してください。",
+      };
+    }
+
+    const hasLiveWorktree = Boolean(task.worktreePath && fs.existsSync(task.worktreePath));
+    const isPostLand = !hasLiveWorktree && Boolean(task.landedCommit && task.projectPath);
+    const targetDir = hasLiveWorktree ? task.worktreePath! : task.projectPath;
+    if (!targetDir || !fs.existsSync(targetDir)) {
+      return { ok: false, error: "レビュー対象の作業ディレクトリが存在しません。" };
+    }
+
+    const hydrated = this.store.hydrateTaskWithArchive(task);
+    const existingRounds = hydrated.reviewRounds ?? [];
+    const nextRound = existingRounds.length + 1;
+    const effectiveConfig = this.getEffectiveReviewConfigForTask(task);
+    const trigger: TaskReviewTrigger = options?.trigger ?? "manual_ui";
+    const autoFix = options?.autoFix === true;
+    const locale = this.getUiLocale();
+
+    this.activeReviewFixLoopState.set(task.id, {
+      fixIterationsUsed: 0,
+      maxFixIterations: autoFix ? effectiveConfig.maxFixIterations : 0,
+      autoFix,
+      autoLandAfterApprove: false,
+      wasConflictResolveTurn: false,
+      completionExcerpt: buildTaskCompletionExcerpt(resolveTaskFinalReport(hydrated)),
+    });
+
+    this.updateTask(task.id, (tTask) => {
+      tTask.status = "running";
+      tTask.currentStep = t(locale, "review.stepGate", { round: nextRound });
+      tTask.reviewSummary = {
+        status: "running",
+        latestRound: nextRound,
+        fixIterationsUsed: 0,
+        maxFixIterations: effectiveConfig.maxFixIterations,
+        activeBlockerCount: tTask.reviewSummary?.activeBlockerCount ?? 0,
+        warningCount: tTask.reviewSummary?.warningCount ?? 0,
+        nitCount: tTask.reviewSummary?.nitCount ?? 0,
+        lastVerdict: tTask.reviewSummary?.lastVerdict ?? null,
+        lastReviewerProvider: tTask.reviewSummary?.lastReviewerProvider ?? null,
+        lastReviewerModel: tTask.reviewSummary?.lastReviewerModel ?? null,
+        lastReviewedCommit: tTask.reviewSummary?.lastReviewedCommit ?? null,
+        escalationReason: null,
+        updatedAt: new Date().toISOString(),
+      };
+      tTask.updatedAt = new Date().toISOString();
+    });
+    this.persist();
+    this.broadcastSnapshot();
+
+    void this.executeReviewPipelineForTask({
+      taskId: task.id,
+      trigger,
+      roundNumber: nextRound,
+      targetDir,
+      isPostLand,
+      runtimeOptions: options,
+      previousRound: existingRounds[existingRounds.length - 1] ?? null,
+      effectiveConfig,
+    });
+
+    return { ok: true, round: nextRound };
+  }
+
+  public async cancelTaskReview(
+    taskIdOrCode: string,
+  ): Promise<{ ok: boolean; error?: string }> {
+    const task = this.resolveTaskByIdOrCode(taskIdOrCode);
+    if (!task) {
+      return { ok: false, error: "タスクが見つかりませんでした。" };
+    }
+    this.activeReviewFixLoopState.delete(task.id);
+    await this.reviewManager.cancelReview(task.id);
+    const now = new Date().toISOString();
+    this.updateTask(task.id, (tTask) => {
+      if (tTask.reviewSummary?.status === "running") {
+        tTask.reviewSummary = {
+          ...tTask.reviewSummary,
+          status:
+            tTask.reviewSummary.activeBlockerCount > 0 ? "changes_requested" : "idle",
+          updatedAt: now,
+        };
+      }
+      if (Array.isArray(tTask.reviewRounds)) {
+        tTask.reviewRounds = tTask.reviewRounds.map((r) =>
+          r.status === "running"
+            ? { ...r, status: "cancelled", finishedAt: now }
+            : r,
+        );
+      }
+      if (tTask.status === "running" && !this.hasActiveWorkerForTask(tTask)) {
+        tTask.status = "needs_review";
+        tTask.currentStep = "レビューがキャンセルされました";
+      }
+      tTask.updatedAt = now;
+    });
+    this.persist();
+    this.broadcastSnapshot();
+    return { ok: true };
+  }
+
+  public getTaskReviewDetail(taskIdOrCode: string, round?: number): TaskReviewRound | null {
+    const task = this.resolveTaskByIdOrCode(taskIdOrCode);
+    if (!task) return null;
+    const hydrated = this.store.hydrateTaskWithArchive(task);
+    const rounds = hydrated.reviewRounds ?? [];
+    if (rounds.length === 0) return null;
+    if (typeof round === "number" && Number.isInteger(round) && round >= 1) {
+      return rounds.find((r) => r.round === round) ?? null;
+    }
+    return rounds[rounds.length - 1] ?? null;
+  }
+
+  public async applyReviewFixes(
+    taskIdOrCode: string,
+    options?: ApplyReviewFixesOptions,
+  ): Promise<{ ok: boolean; error?: string }> {
+    const task = this.resolveTaskByIdOrCode(taskIdOrCode);
+    if (!task) {
+      return { ok: false, error: "タスクが見つかりませんでした。" };
+    }
+    const latestRound = this.getTaskReviewDetail(task.id);
+    if (!latestRound) {
+      return { ok: false, error: "レビュー結果がまだありません。" };
+    }
+    const requestedIds =
+      Array.isArray(options?.findingIds) && options.findingIds.length > 0
+        ? new Set(options.findingIds)
+        : null;
+    const targetFindings = latestRound.findings.filter((f) => {
+      if (f.dismissed) return false;
+      if (requestedIds) return requestedIds.has(f.id);
+      return f.severity === "blocker";
+    });
+    if (targetFindings.length === 0) {
+      return { ok: false, error: "修正対象の未却下指摘がありません。" };
+    }
+    const fixPrompt = buildReviewFixPrompt({
+      round: latestRound.round,
+      findings: targetFindings,
+      extraInstruction: options?.extraInstruction ?? null,
+      preferredLanguage: this.preferredLanguage,
+    });
+    const sendRes = await this.sendToTaskWorker(task.id, fixPrompt);
+    if (!sendRes.ok) {
+      return { ok: false, error: sendRes.error ?? "ワーカーへの修正指示に失敗しました。" };
+    }
+    const now = new Date().toISOString();
+    this.updateTask(task.id, (tTask) => {
+      if (tTask.reviewSummary) {
+        tTask.reviewSummary = {
+          ...tTask.reviewSummary,
+          status: "fixing",
+          updatedAt: now,
+        };
+      }
+      tTask.updatedAt = now;
+    });
+    this.persist();
+    this.broadcastSnapshot();
+    return { ok: true };
+  }
+
+  public dismissReviewFinding(
+    taskIdOrCode: string,
+    findingId: string,
+    reason?: string,
+  ): { ok: boolean; error?: string } {
+    const task = this.resolveTaskByIdOrCode(taskIdOrCode);
+    if (!task) {
+      return { ok: false, error: "タスクが見つかりませんでした。" };
+    }
+    const hydrated = this.store.hydrateTaskWithArchive(task);
+    const rounds = hydrated.reviewRounds ? [...hydrated.reviewRounds] : [];
+    if (rounds.length === 0) {
+      return { ok: false, error: "レビュー結果がありません。" };
+    }
+    const now = new Date().toISOString();
+    let found = false;
+    const updatedRounds = rounds.map((round) => {
+      let roundChanged = false;
+      const nextFindings = round.findings.map((f) => {
+        if (f.id === findingId) {
+          found = true;
+          roundChanged = true;
+          return {
+            ...f,
+            dismissed: true,
+            dismissReason: reason?.trim() || null,
+            dismissedAt: now,
+          };
+        }
+        return f;
+      });
+      if (!roundChanged) return round;
+      const counts = recomputeReviewRoundCounts(nextFindings);
+      return {
+        ...round,
+        findings: nextFindings,
+        counts,
+        verdict: counts.blocker > 0 ? ("request_changes" as const) : ("approve" as const),
+      };
+    });
+
+    if (!found) {
+      return { ok: false, error: `指摘 '${findingId}' が見つかりませんでした。` };
+    }
+
+    const latest = updatedRounds[updatedRounds.length - 1];
+    this.updateTask(task.id, (tTask) => {
+      tTask.reviewRounds = updatedRounds;
+      const nextStatus =
+        latest.counts.blocker === 0
+          ? "approved"
+          : (tTask.reviewSummary?.status ?? "changes_requested");
+      tTask.reviewSummary = buildReviewSummaryFromRound({
+        status: nextStatus,
+        round: latest,
+        fixIterationsUsed: tTask.reviewSummary?.fixIterationsUsed ?? 0,
+        maxFixIterations:
+          tTask.reviewSummary?.maxFixIterations ?? this.codeReviewConfig.maxFixIterations,
+        escalationReason: latest.counts.blocker === 0 ? null : tTask.reviewSummary?.escalationReason,
+        updatedAt: now,
+      });
+      tTask.updatedAt = now;
+    });
+    this.persist();
+    this.broadcastSnapshot();
+    return { ok: true };
+  }
+
+  private issueReviewerSessionToken(taskId: string, round: number): ReviewerSessionTokenInfo {
+    const token = crypto.randomBytes(24).toString("hex");
+    const info: ReviewerSessionTokenInfo = {
+      token,
+      taskId,
+      round,
+      issuedAt: Date.now(),
+    };
+    this.reviewerSessionTokens.set(token, info);
+    return info;
+  }
+
+  private revokeReviewerSessionToken(token: string): void {
+    this.reviewerSessionTokens.delete(token);
+  }
+
+  private validateReviewerSessionToken(
+    token: string | null | undefined,
+    expected?: { taskId?: string; round?: number },
+  ): ReviewerSessionTokenInfo | null {
+    if (!token) return null;
+    const info = this.reviewerSessionTokens.get(token);
+    if (!info) return null;
+    if (expected?.taskId && info.taskId !== expected.taskId) return null;
+    if (expected?.round !== undefined && info.round !== expected.round) return null;
+    return info;
+  }
+
+  private async handleReviewerMCPToolCall(
+    name: string,
+    args: Record<string, unknown>,
+    _auth: ReviewerSessionTokenInfo,
+  ): Promise<MCPToolResult> {
+    switch (name) {
+      case "browser_open": {
+        const url = asString(args.url);
+        if (!url) return { text: "Missing url", isError: true };
+        this.showBrowserPane = true;
+        const opened = await this.browser.navigate(url, args.new_tab === true);
+        this.scheduleBroadcast();
+        return { text: JSON.stringify({ ok: true, url: opened }) };
+      }
+      case "browser_snapshot": {
+        const snap = await this.browser.agentSnapshot();
+        return { text: JSON.stringify(snap, null, 2) };
+      }
+      case "browser_screenshot": {
+        const att = await this.browser.captureViewportAttachment();
+        if (!att) return { text: "Failed to capture screenshot", isError: true };
+        return {
+          text: JSON.stringify({
+            ok: true,
+            path: att.imagePath,
+            image_path: att.imagePath,
+            url: att.url,
+          }),
+        };
+      }
+      case "browser_console_errors": {
+        const diag = this.browser.getDiagnostics();
+        return { text: JSON.stringify(diag, null, 2) };
+      }
+      case "browser_click": {
+        const target = asString(args.target);
+        if (!target) return { text: "Missing target", isError: true };
+        const res = await this.browser.agentClick(target);
+        return { text: JSON.stringify(res), isError: !res.ok };
+      }
+      case "browser_type": {
+        const target = asString(args.target);
+        const text = typeof args.text === "string" ? args.text : null;
+        if (!target || text === null) return { text: "Missing target or text", isError: true };
+        const res = await this.browser.agentType(
+          target,
+          text,
+          args.clear !== false,
+          args.submit === true,
+        );
+        return { text: JSON.stringify(res), isError: !res.ok };
+      }
+      case "browser_press_key": {
+        const key = asString(args.key);
+        if (!key) return { text: "Missing key", isError: true };
+        const res = await this.browser.agentPressKey(key);
+        return { text: JSON.stringify(res), isError: !res.ok };
+      }
+      case "browser_scroll": {
+        const deltaY = typeof args.delta_y === "number" ? args.delta_y : 500;
+        const res = await this.browser.agentScroll(deltaY);
+        return { text: JSON.stringify(res), isError: !res.ok };
+      }
+      default:
+        return {
+          text: JSON.stringify({ ok: false, error: `Forbidden reviewer MCP tool: ${name}` }),
+          isError: true,
+        };
+    }
+  }
+
+  private async executeReviewerInternal(
+    request: Parameters<ReviewerExecutor>[0],
+    callbacks: Parameters<ReviewerExecutor>[1],
+  ): Promise<ReviewerExecutionHandle> {
+    let reviewerToken: ReviewerSessionTokenInfo | null = null;
+    let reviewerClaudeMcpPath: string | null = null;
+
+    if (request.browserVerificationEnabled && this.mcpServer?.getReviewerUrl()) {
+      reviewerToken = this.issueReviewerSessionToken(request.taskId, request.round);
+      const reviewerMcpUrl = this.mcpServer.getReviewerUrl({
+        taskId: request.taskId,
+        round: request.round,
+        token: reviewerToken.token,
+      });
+      if (reviewerMcpUrl && request.provider === "claude") {
+        reviewerClaudeMcpPath = path.join(
+          request.sandbox.scratchDir,
+          ".conductor-reviewer-mcp.json",
+        );
+        fs.writeFileSync(
+          reviewerClaudeMcpPath,
+          JSON.stringify(
+            {
+              mcpServers: {
+                conductor_reviewer: {
+                  type: "http",
+                  url: reviewerMcpUrl,
+                  headers: {
+                    Authorization: `Bearer ${reviewerToken.token}`,
+                  },
+                },
+              },
+            },
+            null,
+            2,
+          ),
+          "utf8",
+        );
+      }
+    }
+
+    const cleanupSessionResources = () => {
+      if (reviewerToken) {
+        this.revokeReviewerSessionToken(reviewerToken.token);
+        reviewerToken = null;
+      }
+      if (reviewerClaudeMcpPath) {
+        try {
+          fs.rmSync(reviewerClaudeMcpPath, { force: true });
+        } catch {
+          // ignore
+        }
+        reviewerClaudeMcpPath = null;
+      }
+    };
+
+    if (request.provider === "agy") {
+      const agyOpts = buildAgyReviewerOptions(request.sandbox);
+      const running = this.cliWorkerRunner.runAgyTurn(
+        {
+          cwd: request.sandbox.processCwd,
+          prompt: `${request.systemInstructions}\n\n${request.prompt}`,
+          model: request.model,
+          effort: request.effort,
+          conversationId: null,
+          ...agyOpts,
+        },
+        {
+          onTextDelta: () => callbacks.onProgress?.(`AIレビュー中 (R${request.round})...`),
+          onToolEvent: (ev) => {
+            callbacks.onProgress?.(
+              ev.completed ? `レビュー確認完了: ${ev.name}` : `レビュー確認中: ${ev.name}`,
+            );
+          },
+          onComplete: (outcome) => {
+            cleanupSessionResources();
+            callbacks.onComplete({
+              ok: outcome.ok,
+              finalText: outcome.finalText,
+              errorMessage: outcome.errorMessage,
+              interrupted: outcome.interrupted,
+              ...(outcome.usage
+                ? {
+                    usage: {
+                      tokens: outcome.usage,
+                      exactCostUsd: outcome.usage.costUsd,
+                      model: outcome.usage.model ?? request.model,
+                    },
+                  }
+                : {}),
+            });
+          },
+        },
+      );
+      return {
+        cancel: () => {
+          cleanupSessionResources();
+          running.cancel();
+        },
+      };
+    }
+
+    if (request.provider === "claude") {
+      this.refreshClaudeBinaryBeforeTurn();
+      const claudeOpts = buildClaudeReviewerOptions(request.sandbox, {
+        mcpConfigPath: reviewerClaudeMcpPath,
+      });
+      const running = this.cliWorkerRunner.runClaudeTurn(
+        {
+          cwd: request.sandbox.processCwd,
+          prompt: request.prompt,
+          systemPrompt: request.systemInstructions,
+          model: request.model,
+          effort: request.effort,
+          sessionId: null,
+          ...claudeOpts,
+        },
+        {
+          onTextDelta: () => callbacks.onProgress?.(`AIレビュー中 (R${request.round})...`),
+          onToolEvent: (ev) => {
+            callbacks.onProgress?.(
+              ev.completed ? `レビュー確認完了: ${ev.name}` : `レビュー確認中: ${ev.name}`,
+            );
+          },
+          onComplete: (outcome) => {
+            cleanupSessionResources();
+            callbacks.onComplete({
+              ok: outcome.ok,
+              finalText: outcome.finalText,
+              errorMessage: outcome.errorMessage,
+              interrupted: outcome.interrupted,
+              ...(outcome.usage
+                ? {
+                    usage: {
+                      tokens: outcome.usage,
+                      exactCostUsd: outcome.usage.costUsd,
+                      model: outcome.usage.model ?? request.model,
+                    },
+                  }
+                : {}),
+            });
+          },
+        },
+      );
+      return {
+        cancel: () => {
+          cleanupSessionResources();
+          running.cancel();
+        },
+      };
+    }
+
+    await this.cliBinaryCoordinator.prepareForTurn("codex-subagent");
+    let threadId: string;
+    let turnId: string;
+    this.codexSubagentStartingCount += 1;
+    try {
+      if (!this.subagentCodexClient.isConnected()) {
+        await this.subagentCodexClient.connect();
+      }
+      threadId = await this.subagentCodexClient.startThread({
+        cwd: request.sandbox.processCwd,
+        model: request.model,
+        developerInstructions: request.systemInstructions,
+        sandbox: request.sandbox.codexThreadSandbox,
+      });
+      turnId = await this.subagentCodexClient.startTurn({
+        threadId,
+        text: request.prompt,
+        model: request.model,
+        effort: request.effort,
+        sandboxPolicy: request.sandbox.codexTurnSandboxPolicy,
+      });
+
+      this.activeCodexSubagentTurns.set(threadId, {
+        threadId,
+        turnId,
+        finalText: "",
+        usage: null,
+        onTextDelta: () => callbacks.onProgress?.(`AIレビュー中 (R${request.round})...`),
+        onActivity: (act) => callbacks.onProgress?.(`レビュー確認: ${act.title}`),
+        onComplete: (outcome) => {
+          cleanupSessionResources();
+          callbacks.onComplete(outcome);
+        },
+      });
+    } catch (err) {
+      cleanupSessionResources();
+      throw err;
+    } finally {
+      this.codexSubagentStartingCount = Math.max(0, this.codexSubagentStartingCount - 1);
+    }
+
+    return {
+      cancel: async () => {
+        cleanupSessionResources();
+        const active = this.activeCodexSubagentTurns.get(threadId);
+        if (active) {
+          this.activeCodexSubagentTurns.delete(threadId);
+        }
+        await this.subagentCodexClient.interruptTurn(threadId, turnId).catch(() => {});
+        void this.cliBinaryCoordinator.notifyIdle("codex-subagent");
+      },
+    };
+  }
+
+  private finalizeSucceededWorkerTurn(
+    taskId: string,
+    options: {
+      completionExcerpt: string;
+      wasConflictResolveTurn: boolean;
+    },
+  ): void {
+    const task = this.tasks.find((t) => t.id === taskId);
+    if (!task) return;
+
+    const existingLoop = this.activeReviewFixLoopState.get(taskId);
+    const effectiveConfig = this.getEffectiveReviewConfigForTask(task);
+    const shouldAutoReview = Boolean(
+      existingLoop ||
+        (effectiveConfig.enabled &&
+          effectiveConfig.autoReviewOnComplete &&
+          (!options.wasConflictResolveTurn || effectiveConfig.reviewAfterConflictResolve)),
+    );
+
+    const hasLiveWorktree = Boolean(task.worktreePath && fs.existsSync(task.worktreePath));
+    const targetDir = hasLiveWorktree ? task.worktreePath! : task.projectPath;
+
+    if (shouldAutoReview && targetDir && fs.existsSync(targetDir)) {
+      const hydrated = this.store.hydrateTaskWithArchive(task);
+      const existingRounds = hydrated.reviewRounds ?? [];
+      const nextRound = existingRounds.length + 1;
+      const shouldAutoLand =
+        (this.autoLandOnComplete || options.wasConflictResolveTurn) &&
+        this.isTaskEligibleForAutoLand(task);
+
+      const loopState = existingLoop
+        ? {
+            ...existingLoop,
+            completionExcerpt: options.completionExcerpt || existingLoop.completionExcerpt,
+          }
+        : {
+            fixIterationsUsed: 0,
+            maxFixIterations: effectiveConfig.maxFixIterations,
+            autoFix: effectiveConfig.autoFixBlockers,
+            autoLandAfterApprove: shouldAutoLand,
+            wasConflictResolveTurn: options.wasConflictResolveTurn,
+            completionExcerpt: options.completionExcerpt,
+          };
+      this.activeReviewFixLoopState.set(taskId, loopState);
+
+      const trigger: TaskReviewTrigger = existingLoop
+        ? "auto_post_fix"
+        : options.wasConflictResolveTurn
+          ? "auto_post_conflict"
+          : "auto_post_worker";
+      const locale = this.getUiLocale();
+
+      this.updateTask(taskId, (tTask) => {
+        tTask.activeTurnId = null;
+        tTask.autoResumeOnStartup = false;
+        tTask.status = "running";
+        tTask.currentStep = t(locale, "review.stepGate", { round: nextRound });
+        tTask.reviewSummary = {
+          status: "running",
+          latestRound: nextRound,
+          fixIterationsUsed: loopState.fixIterationsUsed,
+          maxFixIterations: loopState.maxFixIterations,
+          activeBlockerCount: tTask.reviewSummary?.activeBlockerCount ?? 0,
+          warningCount: tTask.reviewSummary?.warningCount ?? 0,
+          nitCount: tTask.reviewSummary?.nitCount ?? 0,
+          lastVerdict: tTask.reviewSummary?.lastVerdict ?? null,
+          lastReviewerProvider: tTask.reviewSummary?.lastReviewerProvider ?? null,
+          lastReviewerModel: tTask.reviewSummary?.lastReviewerModel ?? null,
+          lastReviewedCommit: tTask.reviewSummary?.lastReviewedCommit ?? null,
+          escalationReason: null,
+          updatedAt: new Date().toISOString(),
+        };
+        tTask.updatedAt = new Date().toISOString();
+      });
+      this.persist();
+      this.broadcastSnapshot();
+
+      void this.executeReviewPipelineForTask({
+        taskId,
+        trigger,
+        roundNumber: nextRound,
+        targetDir,
+        isPostLand: false,
+        previousRound: existingRounds[existingRounds.length - 1] ?? null,
+        effectiveConfig,
+      });
+      return;
+    }
+
+    this.completePostReviewAutoLandOrIdle(taskId, {
+      completionExcerpt: options.completionExcerpt,
+      wasConflictResolveTurn: options.wasConflictResolveTurn,
+      autoLandAllowed: true,
+    });
+  }
+
+  private completePostReviewAutoLandOrIdle(
+    taskId: string,
+    options: {
+      completionExcerpt: string;
+      wasConflictResolveTurn: boolean;
+      autoLandAllowed: boolean;
+    },
+  ): void {
+    const task = this.tasks.find((t) => t.id === taskId);
+    if (!task) return;
+
+    const shouldAutoLand =
+      options.autoLandAllowed &&
+      (this.autoLandOnComplete || options.wasConflictResolveTurn) &&
+      this.isTaskEligibleForAutoLand(task);
+
+    if (shouldAutoLand) {
+      const locale = this.getUiLocale();
+      this.updateTask(taskId, (tTask) => {
+        tTask.activeTurnId = null;
+        tTask.autoResumeOnStartup = false;
+        tTask.status = "running";
+        tTask.landStatus = "landing";
+        tTask.currentStep = t(locale, "taskStep.autoLanding");
+        tTask.updatedAt = new Date().toISOString();
+      });
+      this.persist();
+      this.broadcastSnapshot();
+      void this.runAutoLandForCompletedTask(taskId, {
+        completionExcerpt: options.completionExcerpt,
+        wasConflictResolveTurn: options.wasConflictResolveTurn,
+      });
+      return;
+    }
+
+    const locale = this.getUiLocale();
+    let updatedTask: AgentTask | undefined;
+    this.updateTask(taskId, (tTask) => {
+      tTask.activeTurnId = null;
+      tTask.autoResumeOnStartup = false;
+      tTask.updatedAt = new Date().toISOString();
+      tTask.status = "needs_review";
+      tTask.currentStep = t(locale, "taskStep.completedReview");
+      updatedTask = tTask;
+    });
+
+    this.reconcileTaskLandStatusInternal(taskId, {
+      allowNoChanges: true,
+      allowMissingWorktree: true,
+      persistAndBroadcast: false,
+    });
+    updatedTask = this.tasks.find((tTask) => tTask.id === taskId) ?? updatedTask;
+
+    if (updatedTask) {
+      const excerpt =
+        options.completionExcerpt ||
+        buildTaskCompletionExcerpt(resolveTaskFinalReport(updatedTask));
+      this.appendTaskEventMessage(
+        updatedTask,
+        t(locale, "taskEvent.completedReview"),
+        excerpt || t(locale, "taskEvent.noOutput"),
+        "completed",
+      );
+    }
+    this.persist();
+    this.broadcastSnapshot();
+  }
+
+  private async executeReviewPipelineForTask(params: {
+    taskId: string;
+    trigger: TaskReviewTrigger;
+    roundNumber: number;
+    targetDir: string;
+    isPostLand: boolean;
+    previousRound: TaskReviewRound | null;
+    effectiveConfig: CodeReviewConfig;
+    runtimeOptions?: RunTaskReviewOptions;
+  }): Promise<void> {
+    if (this.isShuttingDown) return;
+    const task = this.tasks.find((t) => t.id === params.taskId);
+    if (!task) return;
+
+    const hydrated = this.store.hydrateTaskWithArchive(task);
+    const loopState = this.activeReviewFixLoopState.get(params.taskId) ?? {
+      fixIterationsUsed: 0,
+      maxFixIterations: params.effectiveConfig.maxFixIterations,
+      autoFix: false,
+      autoLandAfterApprove: false,
+      wasConflictResolveTurn: false,
+      completionExcerpt: buildTaskCompletionExcerpt(resolveTaskFinalReport(hydrated)),
+    };
+    const isAutoTrigger =
+      params.trigger === "auto_post_worker" ||
+      params.trigger === "auto_post_fix" ||
+      params.trigger === "auto_post_conflict";
+    const locale = this.getUiLocale();
+
+    const result = await this.reviewManager.runReviewRound({
+      task: hydrated,
+      config: params.effectiveConfig,
+      trigger: params.trigger,
+      roundNumber: params.roundNumber,
+      targetDir: params.targetDir,
+      isPostLand: params.isPostLand,
+      previousRound: params.previousRound,
+      runtimeOptions: params.runtimeOptions,
+      onRoundStarted: (runningRound) => {
+        this.updateTask(params.taskId, (tTask) => {
+          const prevRounds = (tTask.reviewRounds ?? []).filter(
+            (r) => r.round !== runningRound.round,
+          );
+          tTask.reviewRounds = [...prevRounds, runningRound];
+          tTask.reviewSummary = buildReviewSummaryFromRound({
+            status: "running",
+            round: runningRound,
+            fixIterationsUsed: loopState.fixIterationsUsed,
+            maxFixIterations: loopState.maxFixIterations,
+          });
+          tTask.currentStep = t(locale, "review.stepRunning", { round: runningRound.round });
+          tTask.updatedAt = new Date().toISOString();
+        });
+        this.scheduleDeltaBroadcast("task", params.taskId);
+      },
+    });
+
+    if (this.isShuttingDown || result.outcome === "cancelled") {
+      return;
+    }
+
+    const now = new Date().toISOString();
+
+    if (result.outcome === "skipped") {
+      this.activeReviewFixLoopState.delete(params.taskId);
+      this.updateTask(params.taskId, (tTask) => {
+        tTask.reviewSummary = {
+          status: "skipped",
+          latestRound: params.roundNumber - 1,
+          fixIterationsUsed: loopState.fixIterationsUsed,
+          maxFixIterations: loopState.maxFixIterations,
+          activeBlockerCount: 0,
+          warningCount: 0,
+          nitCount: 0,
+          lastVerdict: null,
+          updatedAt: now,
+        };
+        tTask.updatedAt = now;
+      });
+      if (isAutoTrigger) {
+        this.completePostReviewAutoLandOrIdle(params.taskId, {
+          completionExcerpt: loopState.completionExcerpt,
+          wasConflictResolveTurn: loopState.wasConflictResolveTurn,
+          autoLandAllowed: loopState.autoLandAfterApprove,
+        });
+      } else {
+        this.updateTask(params.taskId, (tTask) => {
+          tTask.status = "needs_review";
+          tTask.currentStep = t(locale, "review.badgeSkipped");
+          tTask.updatedAt = now;
+        });
+        this.persist();
+        this.broadcastSnapshot();
+      }
+      return;
+    }
+
+    if (result.round) {
+      const finalizedRound = result.round;
+      this.updateTask(params.taskId, (tTask) => {
+        const prevRounds = (tTask.reviewRounds ?? []).filter(
+          (r) => r.round !== finalizedRound.round,
+        );
+        tTask.reviewRounds = [...prevRounds, finalizedRound];
+        appendTaskActivity(tTask.activities, {
+          id: crypto.randomUUID(),
+          kind:
+            result.outcome === "error" || result.outcome === "gate_failed"
+              ? "error"
+              : "system",
+          title: `AI Code Review R${finalizedRound.round} (${finalizedRound.provider}${finalizedRound.model ? ` / ${finalizedRound.model}` : ""})`,
+          detail:
+            finalizedRound.errorMessage ||
+            `${finalizedRound.verdict ?? finalizedRound.status}: blocker=${finalizedRound.counts.blocker}, warning=${finalizedRound.counts.warning}, nit=${finalizedRound.counts.nit}`,
+          timestamp: now,
+        });
+        tTask.updatedAt = now;
+      });
+    }
+
+    if (result.outcome === "approved" && result.round) {
+      this.activeReviewFixLoopState.delete(params.taskId);
+      const approvedRound = result.round;
+      this.updateTask(params.taskId, (tTask) => {
+        tTask.reviewSummary = buildReviewSummaryFromRound({
+          status: "approved",
+          round: approvedRound,
+          fixIterationsUsed: loopState.fixIterationsUsed,
+          maxFixIterations: loopState.maxFixIterations,
+          escalationReason: null,
+          updatedAt: now,
+        });
+        tTask.updatedAt = now;
+      });
+
+      if (isAutoTrigger) {
+        this.completePostReviewAutoLandOrIdle(params.taskId, {
+          completionExcerpt: loopState.completionExcerpt,
+          wasConflictResolveTurn: loopState.wasConflictResolveTurn,
+          autoLandAllowed: loopState.autoLandAfterApprove,
+        });
+      } else {
+        this.updateTask(params.taskId, (tTask) => {
+          tTask.status = "needs_review";
+          tTask.currentStep = t(locale, "review.badgeApproved");
+          tTask.updatedAt = now;
+        });
+        this.persist();
+        this.broadcastSnapshot();
+      }
+      return;
+    }
+
+    if (result.outcome === "gate_failed" && result.round && result.receipt) {
+      const canAutoFix =
+        loopState.autoFix && loopState.fixIterationsUsed < loopState.maxFixIterations;
+      if (canAutoFix) {
+        const nextFixIter = loopState.fixIterationsUsed + 1;
+        this.activeReviewFixLoopState.set(params.taskId, {
+          ...loopState,
+          fixIterationsUsed: nextFixIter,
+        });
+        this.updateTask(params.taskId, (tTask) => {
+          tTask.reviewSummary = buildReviewSummaryFromRound({
+            status: "fixing",
+            round: result.round!,
+            fixIterationsUsed: nextFixIter,
+            maxFixIterations: loopState.maxFixIterations,
+            escalationReason: null,
+            updatedAt: now,
+          });
+          tTask.currentStep = t(locale, "review.stepFixing", {
+            used: nextFixIter,
+            max: loopState.maxFixIterations,
+          });
+          tTask.updatedAt = now;
+        });
+        this.persist();
+        this.broadcastSnapshot();
+        const fixPrompt = buildDeterministicGateFixPrompt({
+          round: result.round.round,
+          receipt: result.receipt,
+          preferredLanguage: this.preferredLanguage,
+        });
+        const sendRes = await this.sendToTaskWorker(params.taskId, fixPrompt, {
+          preserveReviewFixLoop: true,
+        });
+        if (sendRes.ok) return;
+      }
+
+      this.activeReviewFixLoopState.delete(params.taskId);
+      let escalatedTask: AgentTask | undefined;
+      this.updateTask(params.taskId, (tTask) => {
+        tTask.status = "needs_review";
+        tTask.currentStep = t(locale, "review.stepEscalated");
+        tTask.reviewSummary = buildReviewSummaryFromRound({
+          status: "escalated",
+          round: result.round!,
+          fixIterationsUsed: loopState.fixIterationsUsed,
+          maxFixIterations: loopState.maxFixIterations,
+          escalationReason: "gate_failed",
+          updatedAt: now,
+        });
+        tTask.updatedAt = now;
+        escalatedTask = tTask;
+      });
+      if (escalatedTask) {
+        this.appendTaskEventMessage(
+          escalatedTask,
+          "AIレビュー検証ゲート失敗（Auto-Land保留）",
+          result.round.summary,
+          "info",
+        );
+      }
+      this.persist();
+      this.broadcastSnapshot();
+      return;
+    }
+
+    if (result.outcome === "changes_requested" && result.round) {
+      const round = result.round;
+      const activeBlockers = round.findings.filter(
+        (f) => f.severity === "blocker" && !f.dismissed,
+      );
+      const canAutoFix =
+        loopState.autoFix &&
+        !result.stalled &&
+        !params.isPostLand &&
+        loopState.fixIterationsUsed < loopState.maxFixIterations &&
+        activeBlockers.length > 0;
+
+      if (canAutoFix) {
+        const nextFixIter = loopState.fixIterationsUsed + 1;
+        this.activeReviewFixLoopState.set(params.taskId, {
+          ...loopState,
+          fixIterationsUsed: nextFixIter,
+        });
+        this.updateTask(params.taskId, (tTask) => {
+          tTask.reviewSummary = buildReviewSummaryFromRound({
+            status: "fixing",
+            round,
+            fixIterationsUsed: nextFixIter,
+            maxFixIterations: loopState.maxFixIterations,
+            escalationReason: null,
+            updatedAt: now,
+          });
+          tTask.currentStep = t(locale, "review.stepFixing", {
+            used: nextFixIter,
+            max: loopState.maxFixIterations,
+          });
+          tTask.updatedAt = now;
+        });
+        this.persist();
+        this.broadcastSnapshot();
+        const fixPrompt = buildReviewFixPrompt({
+          round: round.round,
+          findings: activeBlockers,
+          preferredLanguage: this.preferredLanguage,
+        });
+        const sendRes = await this.sendToTaskWorker(params.taskId, fixPrompt, {
+          preserveReviewFixLoop: true,
+        });
+        if (sendRes.ok) return;
+      }
+
+      this.activeReviewFixLoopState.delete(params.taskId);
+      const escalationReason = result.stalled
+        ? "stalled"
+        : !loopState.autoFix
+          ? "auto_fix_disabled"
+          : "max_iterations";
+      const nextReviewStatus = loopState.autoFix ? "escalated" : "changes_requested";
+      let escalatedTask: AgentTask | undefined;
+      this.updateTask(params.taskId, (tTask) => {
+        tTask.status = "needs_review";
+        tTask.currentStep =
+          nextReviewStatus === "escalated"
+            ? t(locale, "review.stepEscalated")
+            : t(locale, "review.stepChangesRequested");
+        tTask.reviewSummary = buildReviewSummaryFromRound({
+          status: nextReviewStatus,
+          round,
+          fixIterationsUsed: loopState.fixIterationsUsed,
+          maxFixIterations: loopState.maxFixIterations,
+          escalationReason,
+          updatedAt: now,
+        });
+        tTask.updatedAt = now;
+        escalatedTask = tTask;
+      });
+      if (escalatedTask) {
+        const blockerLines = activeBlockers
+          .slice(0, 6)
+          .map((b) => `- \`${b.file}${b.startLine ? `:${b.startLine}` : ""}\`: ${b.title}`)
+          .join("\n");
+        this.appendTaskEventMessage(
+          escalatedTask,
+          `AIコードレビューで Blocker ${activeBlockers.length} 件検出（Land保留）`,
+          `${round.summary}\n${blockerLines}`,
+          "info",
+        );
+      }
+      this.persist();
+      this.broadcastSnapshot();
+      return;
+    }
+
+    this.activeReviewFixLoopState.delete(params.taskId);
+    const errorMsg = result.errorMessage ?? result.round?.errorMessage ?? "レビュー実行エラー";
+    let erroredTask: AgentTask | undefined;
+    this.updateTask(params.taskId, (tTask) => {
+      tTask.reviewSummary = {
+        status: "error",
+        latestRound: result.round?.round ?? params.roundNumber,
+        latestExecutionMode: result.round?.executionMode ?? null,
+        fixIterationsUsed: loopState.fixIterationsUsed,
+        maxFixIterations: loopState.maxFixIterations,
+        activeBlockerCount: tTask.reviewSummary?.activeBlockerCount ?? 0,
+        warningCount: tTask.reviewSummary?.warningCount ?? 0,
+        nitCount: tTask.reviewSummary?.nitCount ?? 0,
+        lastVerdict: null,
+        lastReviewerProvider: result.round?.provider ?? null,
+        lastReviewerModel: result.round?.model ?? null,
+        escalationReason: "error",
+        updatedAt: now,
+      };
+      tTask.updatedAt = now;
+      erroredTask = tTask;
+    });
+
+    if (isAutoTrigger && params.effectiveConfig.onReviewError === "warn_and_continue") {
+      this.completePostReviewAutoLandOrIdle(params.taskId, {
+        completionExcerpt: loopState.completionExcerpt,
+        wasConflictResolveTurn: loopState.wasConflictResolveTurn,
+        autoLandAllowed: loopState.autoLandAfterApprove,
+      });
+      return;
+    }
+
+    this.updateTask(params.taskId, (tTask) => {
+      tTask.status = "needs_review";
+      tTask.currentStep = t(locale, "review.stepError");
+      tTask.updatedAt = now;
+      erroredTask = tTask;
+    });
+    if (erroredTask) {
+      this.appendTaskEventMessage(
+        erroredTask,
+        "AIコードレビューエラー（Auto-Land保留）",
+        errorMsg,
+        "info",
+      );
+    }
+    this.persist();
+    this.broadcastSnapshot();
   }
 
   public getSubagentDetail(taskId: string, subagentId: string): TaskSubagentDetail | null {
@@ -6824,6 +8026,8 @@ export class ConductorController {
 
   public async stopTaskWorker(taskId: string): Promise<void> {
     this.pendingAutoResumeTaskIds = this.pendingAutoResumeTaskIds.filter((id) => id !== taskId);
+    this.activeReviewFixLoopState.delete(taskId);
+    await this.reviewManager.cancelReview(taskId);
     await this.subagentManager.cancelAllForTask(taskId, "親タスクがユーザーにより停止されました");
     const cliWorker = this.activeCliWorkers.get(taskId);
     if (cliWorker) {
@@ -7246,7 +8450,7 @@ export class ConductorController {
 
   public async landTask(
     taskId: string,
-    options?: { createPr?: boolean },
+    options?: { createPr?: boolean; overrideReviewBlocker?: boolean },
   ): Promise<LandTaskResult> {
     const initialTask = this.tasks.find((t) => t.id === taskId);
     if (!initialTask) {
@@ -7278,6 +8482,23 @@ export class ConductorController {
         mode,
         action: "error",
         message: "ワーカーが実行中のため Land できません。完了または停止後に実行してください。",
+      };
+    }
+
+    const effectiveReviewConfig = this.getEffectiveReviewConfigForTask(initialTask);
+    const activeBlockerCount = initialTask.reviewSummary?.activeBlockerCount ?? 0;
+    if (
+      effectiveReviewConfig.landGatePolicy === "block_on_blocker" &&
+      activeBlockerCount > 0 &&
+      !options?.overrideReviewBlocker
+    ) {
+      return {
+        ok: false,
+        mode,
+        action: "error",
+        errorCode: "review_blocker",
+        activeBlockerCount,
+        message: `AIコードレビューの未解消 Blocker が ${activeBlockerCount} 件残っているため Land がブロックされました。修正するか却下／Override Land を実行してください。`,
       };
     }
 
@@ -8536,67 +9757,18 @@ export class ConductorController {
           break;
         }
 
-        const shouldAutoLand =
-          (this.autoLandOnComplete || wasConflictResolveTurn) &&
-          this.isTaskEligibleForAutoLand(task);
-
-        if (shouldAutoLand) {
-          const locale = this.getUiLocale();
-          let excerpt = "";
-          this.updateTask(taskId, (tTask) => {
-            tTask.activeTurnId = null;
-            tTask.autoResumeOnStartup = false;
-            tTask.status = "running";
-            tTask.landStatus = "landing";
-            tTask.currentStep = t(locale, "taskStep.autoLanding");
-            tTask.updatedAt = new Date().toISOString();
-            const reportForExcerpt =
-              typeof tTask.finalReport === "string"
-                ? tTask.finalReport
-                : tTask.finalReport === null
-                  ? ""
-                  : tTask.latestOutput;
-            excerpt = buildTaskCompletionExcerpt(reportForExcerpt);
-          });
-          this.persist();
-          this.broadcastSnapshot();
-          void this.runAutoLandForCompletedTask(taskId, {
-            completionExcerpt: excerpt,
-            wasConflictResolveTurn,
-          });
-          void this.cliBinaryCoordinator.notifyIdle("codex-worker");
-          break;
-        }
-
-        const locale = this.getUiLocale();
-        let updatedTask: AgentTask | undefined;
-        this.updateTask(taskId, (tTask) => {
-          tTask.activeTurnId = null;
-          tTask.autoResumeOnStartup = false;
-          tTask.updatedAt = new Date().toISOString();
-          tTask.status = "needs_review";
-          tTask.currentStep = t(locale, "taskStep.completedReview");
-          updatedTask = tTask;
+        const latestForExcerpt = this.tasks.find((tTask) => tTask.id === taskId) ?? task;
+        const reportForExcerpt =
+          typeof latestForExcerpt.finalReport === "string"
+            ? latestForExcerpt.finalReport
+            : latestForExcerpt.finalReport === null
+              ? ""
+              : latestForExcerpt.latestOutput;
+        const excerpt = buildTaskCompletionExcerpt(reportForExcerpt);
+        this.finalizeSucceededWorkerTurn(taskId, {
+          completionExcerpt: excerpt,
+          wasConflictResolveTurn,
         });
-
-        this.reconcileTaskLandStatusInternal(taskId, {
-          allowNoChanges: true,
-          allowMissingWorktree: true,
-          persistAndBroadcast: false,
-        });
-        updatedTask = this.tasks.find((tTask) => tTask.id === taskId) ?? updatedTask;
-
-        if (updatedTask) {
-          const excerpt = buildTaskCompletionExcerpt(resolveTaskFinalReport(updatedTask));
-          this.appendTaskEventMessage(
-            updatedTask,
-            t(locale, "taskEvent.completedReview"),
-            excerpt || t(locale, "taskEvent.noOutput"),
-            "completed",
-          );
-        }
-        this.persist();
-        this.broadcastSnapshot();
         void this.cliBinaryCoordinator.notifyIdle("codex-worker");
         break;
       }
@@ -9016,6 +10188,7 @@ export class ConductorController {
         }
         const landRes = await this.landTask(targetTask.id, {
           createPr: args.create_pr === true,
+          overrideReviewBlocker: args.override_review_blocker === true,
         });
         const latest = this.tasks.find((t) => t.id === targetTask.id) ?? targetTask;
         this.recordMcpMentionAssociation(
@@ -9034,6 +10207,139 @@ export class ConductorController {
             2,
           ),
           isError: !landRes.ok,
+        };
+      }
+
+      case "review_task": {
+        const taskRef = asString(args.task_id);
+        const targetTask = this.resolveTaskByIdOrCode(taskRef);
+        if (!targetTask) {
+          return { text: "Task not found", isError: true };
+        }
+        const provArg = asString(args.provider);
+        const modeArg = asString(args.mode);
+        const res = await this.runTaskReview(targetTask.id, {
+          ...(provArg === "codex" || provArg === "agy" || provArg === "claude"
+            ? { provider: provArg }
+            : {}),
+          ...(asString(args.model) ? { model: asString(args.model) } : {}),
+          ...(asString(args.effort) ? { effort: asString(args.effort) } : {}),
+          ...(modeArg === "auto" || modeArg === "verify_only" || modeArg === "read_only"
+            ? { mode: modeArg }
+            : {}),
+          ...(typeof args.verify_ui === "boolean" ? { verifyUi: args.verify_ui } : {}),
+          ...(asString(args.focus) ? { focus: asString(args.focus) } : {}),
+          ...(typeof args.auto_fix === "boolean" ? { autoFix: args.auto_fix } : {}),
+          trigger: "manual_mcp",
+        });
+        this.recordMcpMentionAssociation(
+          "review_task",
+          args,
+          createTaskMentionRef(targetTask, this.projects),
+          context,
+        );
+        return {
+          text: JSON.stringify(
+            {
+              ...res,
+              task_id: targetTask.id,
+              task_code: formatTaskCode(targetTask.taskNumber),
+              status: res.ok ? "running" : "error",
+            },
+            null,
+            2,
+          ),
+          isError: !res.ok,
+        };
+      }
+
+      case "get_task_review": {
+        const taskRef = asString(args.task_id);
+        const targetTask = this.resolveTaskByIdOrCode(taskRef);
+        if (!targetTask) {
+          return { text: "Task not found", isError: true };
+        }
+        const roundArg =
+          typeof args.round === "number" && Number.isInteger(args.round) ? args.round : undefined;
+        const detail = this.getTaskReviewDetail(targetTask.id, roundArg);
+        this.recordMcpMentionAssociation(
+          "get_task_review",
+          args,
+          createTaskMentionRef(targetTask, this.projects),
+          context,
+        );
+        return {
+          text: JSON.stringify(
+            {
+              ok: true,
+              task_id: targetTask.id,
+              task_code: formatTaskCode(targetTask.taskNumber),
+              review_summary: targetTask.reviewSummary ?? null,
+              round: detail,
+            },
+            null,
+            2,
+          ),
+        };
+      }
+
+      case "apply_review_fixes": {
+        const taskRef = asString(args.task_id);
+        const targetTask = this.resolveTaskByIdOrCode(taskRef);
+        if (!targetTask) {
+          return { text: "Task not found", isError: true };
+        }
+        const findingIds = Array.isArray(args.finding_ids)
+          ? args.finding_ids.filter((id): id is string => typeof id === "string" && id.trim().length > 0)
+          : undefined;
+        const res = await this.applyReviewFixes(targetTask.id, {
+          findingIds,
+          extraInstruction: asString(args.extra_instruction) ?? null,
+        });
+        this.recordMcpMentionAssociation(
+          "apply_review_fixes",
+          args,
+          createTaskMentionRef(targetTask, this.projects),
+          context,
+        );
+        return {
+          text: JSON.stringify(
+            {
+              ...res,
+              task_id: targetTask.id,
+              task_code: formatTaskCode(targetTask.taskNumber),
+            },
+            null,
+            2,
+          ),
+          isError: !res.ok,
+        };
+      }
+
+      case "dismiss_review_finding": {
+        const taskRef = asString(args.task_id);
+        const findingId = asString(args.finding_id);
+        const targetTask = this.resolveTaskByIdOrCode(taskRef);
+        if (!targetTask || !findingId) {
+          return { text: "Task or finding_id not found", isError: true };
+        }
+        const res = this.dismissReviewFinding(
+          targetTask.id,
+          findingId,
+          asString(args.reason) ?? undefined,
+        );
+        const latest = this.tasks.find((t) => t.id === targetTask.id) ?? targetTask;
+        return {
+          text: JSON.stringify(
+            {
+              ...res,
+              task_id: targetTask.id,
+              review_summary: latest.reviewSummary ?? null,
+            },
+            null,
+            2,
+          ),
+          isError: !res.ok,
         };
       }
 
@@ -9360,6 +10666,7 @@ export class ConductorController {
               transcript_path: transcriptPath,
               recent_transcript_excerpt: recentTranscriptExcerpt,
               recent_activities: hydratedTask.activities.slice(-20),
+              review_summary: hydratedTask.reviewSummary ?? null,
               ...(hydratedTask.subagents && hydratedTask.subagents.length > 0
                 ? {
                     subagent_summary: hydratedTask.subagentSummary ?? null,
@@ -9627,6 +10934,10 @@ export class ConductorController {
         this.setProjectIntegrationMode(projectId, mode),
       getSubagentGuardrails: () => this.getSubagentGuardrails(),
       setSubagentGuardrails: (patch) => this.setSubagentGuardrails(patch),
+      getCodeReviewConfig: () => this.getCodeReviewConfig(),
+      setCodeReviewConfig: (patch) => this.setCodeReviewConfig(patch),
+      setProjectReviewConfig: (projectId, config) =>
+        this.setProjectReviewConfig(projectId, config),
       getUsageBudgets: () => this.usageBudgets,
       setUsageBudgets: (budgets) => this.setUsageBudgets(budgets),
       getQuotaDisplayMode: () => this.quotaDisplayMode,
@@ -10610,6 +11921,7 @@ export class ConductorController {
       land_error: t.landError ?? null,
       landed_branch: t.landedBranch ?? null,
       pr_url: t.prUrl ?? null,
+      review_summary: t.reviewSummary ?? null,
     };
   }
 
@@ -11238,6 +12550,7 @@ export class ConductorController {
   public async sendToTaskWorker(
     taskIdOrCode: string,
     prompt: string,
+    internalOptions?: { preserveReviewFixLoop?: boolean },
   ): Promise<{
     ok: boolean;
     status?: "steered" | "sent";
@@ -11251,6 +12564,13 @@ export class ConductorController {
     const task = this.resolveTaskByIdOrCode(taskIdOrCode);
     if (!task || !trimmedPrompt) {
       return { ok: false, error: "Task not found" };
+    }
+
+    if (!internalOptions?.preserveReviewFixLoop) {
+      this.activeReviewFixLoopState.delete(task.id);
+      if (this.reviewManager.isReviewRunning(task.id)) {
+        await this.reviewManager.cancelReview(task.id);
+      }
     }
 
     this.pendingAutoResumeTaskIds = this.pendingAutoResumeTaskIds.filter(
@@ -11876,58 +13196,11 @@ export class ConductorController {
           return;
         }
 
-        const shouldAutoLand =
-          Boolean(preparedTask) &&
-          (this.autoLandOnComplete || wasConflictResolveTurn) &&
-          this.isTaskEligibleForAutoLand(preparedTask!);
-
-        if (shouldAutoLand && preparedTask) {
-          const locale = this.getUiLocale();
-          const excerpt = buildTaskCompletionExcerpt(finalizedOutput.finalReport);
-          this.updateTask(args.taskId, (tTask) => {
-            tTask.status = "running";
-            tTask.landStatus = "landing";
-            tTask.currentStep = t(locale, "taskStep.autoLanding");
-            tTask.updatedAt = new Date().toISOString();
-          });
-          this.persist();
-          this.broadcastSnapshot();
-          void this.runAutoLandForCompletedTask(args.taskId, {
-            completionExcerpt: excerpt,
-            wasConflictResolveTurn,
-          });
-          return;
-        }
-
-        const locale = this.getUiLocale();
-        let finishedTask: AgentTask | undefined;
-        this.updateTask(args.taskId, (tTask) => {
-          tTask.status = "needs_review";
-          tTask.currentStep = t(locale, "taskStep.completedReview");
-          tTask.updatedAt = new Date().toISOString();
-          finishedTask = tTask;
+        const excerpt = buildTaskCompletionExcerpt(finalizedOutput.finalReport);
+        this.finalizeSucceededWorkerTurn(args.taskId, {
+          completionExcerpt: excerpt,
+          wasConflictResolveTurn,
         });
-
-        this.reconcileTaskLandStatusInternal(args.taskId, {
-          allowNoChanges: true,
-          allowMissingWorktree: true,
-          persistAndBroadcast: false,
-        });
-        finishedTask = this.tasks.find((tTask) => tTask.id === args.taskId) ?? finishedTask;
-
-        if (finishedTask) {
-          const excerpt = buildTaskCompletionExcerpt(
-            resolveTaskFinalReport(finishedTask) || outcome.errorMessage || "",
-          );
-          this.appendTaskEventMessage(
-            finishedTask,
-            t(locale, "taskEvent.completedReview"),
-            excerpt || t(locale, "taskEvent.noOutput"),
-            "completed",
-          );
-        }
-        this.persist();
-        this.broadcastSnapshot();
       },
     };
 
@@ -12903,6 +14176,7 @@ export class ConductorController {
     this.usageBudgets = normalizeUsageBudgetSettings(saved.usageBudgets);
     this.quotaDisplayMode = normalizeQuotaDisplayMode(saved.quotaDisplayMode);
     this.subagentGuardrails = normalizeSubagentGuardrailConfig(saved.subagentGuardrails);
+    this.codeReviewConfig = normalizeCodeReviewConfig(saved.codeReviewConfig);
     this.inboxItems = normalizePersistedInboxItems(saved.inboxItems);
     this.scheduledJobs = normalizePersistedScheduledJobs(saved.scheduledJobs, {
       resetRunningToIdle: true,
@@ -12964,6 +14238,7 @@ export class ConductorController {
       usageBudgets: this.usageBudgets,
       quotaDisplayMode: this.quotaDisplayMode,
       subagentGuardrails: this.subagentGuardrails,
+      codeReviewConfig: this.codeReviewConfig,
       inboxItems: this.inboxItems,
       scheduledJobs: this.scheduledJobs,
       desktopPetEnabled: this.desktopPetEnabled,
@@ -12997,6 +14272,7 @@ export class ConductorController {
     this.usageRecords = normalizeUsageRecords(merged.usageRecords);
     this.subagentGuardrails = normalizeSubagentGuardrailConfig(merged.subagentGuardrails);
     this.subagentManager?.updateConfig(this.subagentGuardrails);
+    this.codeReviewConfig = normalizeCodeReviewConfig(merged.codeReviewConfig);
     this.inboxItems = normalizePersistedInboxItems(merged.inboxItems);
     this.scheduledJobs = normalizePersistedScheduledJobs(merged.scheduledJobs);
   }

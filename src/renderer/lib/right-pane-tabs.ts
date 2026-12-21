@@ -45,6 +45,8 @@ export interface CodeViewerTab {
   isTooLarge?: boolean;
   isLoading: boolean;
   lastReloadedAt: number | null;
+  highlightLine?: number | null;
+  highlightEndLine?: number | null;
 }
 
 export interface TerminalTab {
