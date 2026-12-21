@@ -47,6 +47,44 @@ function formatPreviousSubagentProgressSection(
   return lines.join("\n");
 }
 
+function markActiveReviewInterrupted(
+  task: AgentTask,
+  nowIso: string,
+): {
+  reviewSummary: AgentTask["reviewSummary"];
+  reviewRounds: AgentTask["reviewRounds"];
+  changed: boolean;
+} {
+  let changed = false;
+  let nextRounds = task.reviewRounds;
+  if (Array.isArray(task.reviewRounds) && task.reviewRounds.some((r) => r.status === "running")) {
+    changed = true;
+    nextRounds = task.reviewRounds.map((r) =>
+      r.status === "running"
+        ? {
+            ...r,
+            status: "cancelled" as const,
+            errorMessage: r.errorMessage ?? "Conductor の終了によりレビューが中断されました。",
+            finishedAt: r.finishedAt ?? nowIso,
+          }
+        : r,
+    );
+  }
+  let nextSummary = task.reviewSummary;
+  if (
+    task.reviewSummary &&
+    (task.reviewSummary.status === "running" || task.reviewSummary.status === "fixing")
+  ) {
+    changed = true;
+    nextSummary = {
+      ...task.reviewSummary,
+      status: task.reviewSummary.activeBlockerCount > 0 ? "changes_requested" : "idle",
+      updatedAt: nowIso,
+    };
+  }
+  return { reviewSummary: nextSummary, reviewRounds: nextRounds, changed };
+}
+
 export function markTasksForAutoResumeOnShutdown(
   tasks: readonly AgentTask[],
   pendingResumeTaskIds: readonly string[] = [],
@@ -86,6 +124,7 @@ export function markTasksForAutoResumeOnShutdown(
       nextSubagents && nextSubagents.length > 0
         ? computeTaskSubagentSummary(nextSubagents)
         : task.subagentSummary;
+    const revMarked = markActiveReviewInterrupted(task, nowIso);
 
     return {
       ...task,
@@ -95,6 +134,12 @@ export function markTasksForAutoResumeOnShutdown(
       currentStep: SHUTDOWN_INTERRUPTED_STEP,
       activities,
       ...(nextSubagents ? { subagents: nextSubagents, subagentSummary: nextSubagentSummary } : {}),
+      ...(revMarked.changed
+        ? {
+            reviewSummary: revMarked.reviewSummary,
+            ...(revMarked.reviewRounds ? { reviewRounds: revMarked.reviewRounds } : {}),
+          }
+        : {}),
       updatedAt: nowIso,
     };
   });
@@ -129,6 +174,16 @@ export function prepareTasksForStartupAutoResume(
         ...next,
         subagents: subMarked.subagents,
         subagentSummary: computeTaskSubagentSummary(subMarked.subagents),
+      };
+      changed = true;
+    }
+
+    const revMarked = markActiveReviewInterrupted(next, nowIso);
+    if (revMarked.changed) {
+      next = {
+        ...next,
+        reviewSummary: revMarked.reviewSummary,
+        ...(revMarked.reviewRounds ? { reviewRounds: revMarked.reviewRounds } : {}),
       };
       changed = true;
     }

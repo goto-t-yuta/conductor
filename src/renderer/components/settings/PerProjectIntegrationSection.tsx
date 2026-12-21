@@ -1,7 +1,7 @@
 import React, { useMemo, useState } from "react";
 import { Search } from "lucide-react";
 import { t, type UiLocale } from "../../../shared/i18n.js";
-import type { IntegrationMode, Project } from "../../../shared/types.js";
+import type { CodeReviewConfig, IntegrationMode, Project } from "../../../shared/types.js";
 import type { IntegrationModeOption } from "../../lib/integration-mode.js";
 import { ProjectBranchBadge } from "../ProjectBranchBadge.js";
 
@@ -11,6 +11,10 @@ export interface PerProjectIntegrationSectionProps {
   globalOption: IntegrationModeOption;
   locale: UiLocale;
   onSetProjectIntegrationMode: (projectId: string, mode: IntegrationMode | null) => void;
+  onSetProjectReviewConfig?: (
+    projectId: string,
+    config: Partial<CodeReviewConfig> | null,
+  ) => void;
 }
 
 export const PerProjectIntegrationSection: React.FC<PerProjectIntegrationSectionProps> = ({
@@ -19,6 +23,7 @@ export const PerProjectIntegrationSection: React.FC<PerProjectIntegrationSection
   globalOption,
   locale,
   onSetProjectIntegrationMode,
+  onSetProjectReviewConfig,
 }) => {
   const [projectSearch, setProjectSearch] = useState("");
 
@@ -116,6 +121,41 @@ export const PerProjectIntegrationSection: React.FC<PerProjectIntegrationSection
                   </option>
                 ))}
               </select>
+              {onSetProjectReviewConfig && (
+                <select
+                  data-testid={`project-review-mode-${proj.id}`}
+                  aria-label={`Code review override for ${proj.name}`}
+                  value={
+                    proj.reviewConfig?.autoReviewOnComplete === true
+                      ? "auto_on"
+                      : proj.reviewConfig?.autoReviewOnComplete === false
+                        ? "auto_off"
+                        : ""
+                  }
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    if (val === "") {
+                      onSetProjectReviewConfig(proj.id, null);
+                    } else if (val === "auto_on") {
+                      onSetProjectReviewConfig(proj.id, {
+                        ...(proj.reviewConfig ?? {}),
+                        enabled: true,
+                        autoReviewOnComplete: true,
+                      });
+                    } else {
+                      onSetProjectReviewConfig(proj.id, {
+                        ...(proj.reviewConfig ?? {}),
+                        autoReviewOnComplete: false,
+                      });
+                    }
+                  }}
+                  className="text-[11px] rounded-lg px-2 py-1 bg-white dark:bg-zinc-800 border border-zinc-200 dark:border-zinc-700 text-zinc-700 dark:text-zinc-200 outline-none focus:border-indigo-500/60 shrink-0 cursor-pointer"
+                >
+                  <option value="">Review: Default</option>
+                  <option value="auto_on">Review: Auto ON</option>
+                  <option value="auto_off">Review: Auto OFF</option>
+                </select>
+              )}
             </div>
           ))}
         </div>

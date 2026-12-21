@@ -3,9 +3,11 @@ import { AlertTriangle, Folder, Globe, MessageSquare, Square, X } from "lucide-r
 import type {
   AgentTask,
   AgentTaskStatus,
+  ApplyReviewFixesOptions,
   IntegrationMode,
   LandTaskResult,
   Project,
+  RunTaskReviewOptions,
   SyncTaskLandStatusResult,
   TaskSubagentDetail,
 } from "../../shared/types.js";
@@ -31,6 +33,7 @@ import { ParallelSubagentsPanel } from "./ParallelSubagentsPanel.js";
 import { ProjectBranchBadge } from "./ProjectBranchBadge.js";
 import { InspectorActivitySection } from "./inspector/InspectorActivitySection.js";
 import { InspectorOutputSection } from "./inspector/InspectorOutputSection.js";
+import { InspectorReviewSection } from "./inspector/InspectorReviewSection.js";
 import { InspectorUserActionBanner } from "./inspector/InspectorUserActionBanner.js";
 import { InspectorWorktreeSection } from "./inspector/InspectorWorktreeSection.js";
 import { TaskInspectorFrame } from "./inspector/TaskInspectorFrame.js";
@@ -100,11 +103,25 @@ export interface TaskInspectorModalProps {
   onOpenPreviewUrl: (url: string) => void;
   onOpenPreviewUrlNewTab?: (url: string) => void;
   onOpenMarkdownFile?: (target: string, baseFilePath?: string) => void;
-  onOpenCodeFile?: (filePath: string) => void;
+  onOpenCodeFile?: (filePath: string, line?: number | null, endLine?: number | null) => void;
   onOpenImage?: (image: MarkdownOpenedImage) => void;
   onMentionInChat: () => void;
   onStopWorker: () => void;
-  onLandTask?: (options?: { createPr?: boolean }) => Promise<LandTaskResult | void> | void;
+  onLandTask?: (options?: {
+    createPr?: boolean;
+    overrideReviewBlocker?: boolean;
+  }) => Promise<LandTaskResult | void> | void;
+  onRunTaskReview?: (
+    options?: RunTaskReviewOptions,
+  ) => Promise<{ ok: boolean; error?: string } | void> | void;
+  onCancelTaskReview?: () => Promise<{ ok: boolean; error?: string } | void> | void;
+  onApplyReviewFixes?: (
+    options?: ApplyReviewFixesOptions,
+  ) => Promise<{ ok: boolean; error?: string } | void> | void;
+  onDismissReviewFinding?: (
+    findingId: string,
+    reason?: string,
+  ) => Promise<{ ok: boolean; error?: string } | void> | void;
   onSyncLandStatus?: () => Promise<SyncTaskLandStatusResult | void> | void;
   onForceMarkDone?: () => TaskInspectorStatusUpdateResult;
   onResolveConflictWithAI?: () => Promise<{ ok: boolean; error?: string } | void> | void;
@@ -134,6 +151,10 @@ export const TaskInspectorModal: React.FC<TaskInspectorModalProps> = React.memo(
     onMentionInChat,
     onStopWorker,
     onLandTask,
+    onRunTaskReview,
+    onCancelTaskReview,
+    onApplyReviewFixes,
+    onDismissReviewFinding,
     onSyncLandStatus,
     onForceMarkDone,
     onResolveConflictWithAI,
@@ -464,8 +485,8 @@ export const TaskInspectorModal: React.FC<TaskInspectorModalProps> = React.memo(
     const handleOpenLatestOutputCodeFile = useMemo(
       () =>
         onOpenCodeFile
-          ? (filePath: string) => {
-              onOpenCodeFile(filePath);
+          ? (filePath: string, line?: number | null, endLine?: number | null) => {
+              onOpenCodeFile(filePath, line, endLine);
               onClose();
             }
           : undefined,
@@ -651,6 +672,37 @@ export const TaskInspectorModal: React.FC<TaskInspectorModalProps> = React.memo(
                 onForceMarkDone={handleForceMarkDoneVoid}
                 onResolveConflictWithAI={onResolveConflictWithAI}
                 onCleanupWorktree={onCleanupWorktree}
+              />
+            )}
+
+            {/* Independent AI Code Review Section */}
+            {(effectiveTask.reviewSummary ||
+              (effectiveTask.reviewRounds && effectiveTask.reviewRounds.length > 0) ||
+              onRunTaskReview) && (
+              <InspectorReviewSection
+                task={effectiveTask}
+                locale={locale}
+                canRunReview={
+                  task.status !== "running" &&
+                  Boolean(task.worktreePath || task.projectPath)
+                }
+                onRunReview={onRunTaskReview}
+                onCancelReview={onCancelTaskReview}
+                onApplyReviewFixes={onApplyReviewFixes}
+                onDismissFinding={onDismissReviewFinding}
+                onOpenCodeFile={handleOpenLatestOutputCodeFile}
+                showOverrideLand={
+                  Boolean(onLandTask) &&
+                  canLand &&
+                  (effectiveTask.reviewSummary?.activeBlockerCount ?? 0) > 0
+                }
+                onOverrideLand={
+                  onLandTask
+                    ? () => {
+                        void onLandTask({ overrideReviewBlocker: true });
+                      }
+                    : undefined
+                }
               />
             )}
 

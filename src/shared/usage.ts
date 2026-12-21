@@ -1,6 +1,6 @@
 import type { AgentProvider } from "./types.js";
 
-export type UsageSource = "chat" | "worker" | "subagent";
+export type UsageSource = "chat" | "worker" | "subagent" | "reviewer";
 
 export type UsagePeriod = "today" | "week" | "month" | "all";
 
@@ -476,7 +476,12 @@ function isValidProvider(value: unknown): value is AgentProvider {
 }
 
 function isValidSource(value: unknown): value is UsageSource {
-  return value === "chat" || value === "worker" || value === "subagent";
+  return (
+    value === "chat" ||
+    value === "worker" ||
+    value === "subagent" ||
+    value === "reviewer"
+  );
 }
 
 export function resolveModelPricing(

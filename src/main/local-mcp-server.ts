@@ -44,6 +44,43 @@ export interface WorkerMCPEndpointConfig {
   ) => WorkerSessionTokenInfo | null;
 }
 
+export interface ReviewerSessionTokenInfo {
+  token: string;
+  taskId: string;
+  round: number;
+  issuedAt: number;
+}
+
+export type ReviewerMCPToolHandler = (
+  name: string,
+  args: Record<string, unknown>,
+  auth: ReviewerSessionTokenInfo,
+) => Promise<MCPToolResult>;
+
+export interface ReviewerMCPEndpointConfig {
+  tools: MCPToolDefinition[];
+  handler: ReviewerMCPToolHandler;
+  validateToken: (
+    token: string | null | undefined,
+    expected?: { taskId?: string; round?: number },
+  ) => ReviewerSessionTokenInfo | null;
+}
+
+export function isLocalhostReviewBrowserUrl(rawUrl: string): boolean {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return false;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return false;
+    }
+    const host = parsed.hostname.toLowerCase();
+    return host === "localhost" || host === "127.0.0.1" || host === "::1" || host === "[::1]";
+  } catch {
+    return false;
+  }
+}
+
 const EXTERNAL_MCP_CLIENT_INSTRUCTIONS =
   "For external assistants (such as Yui / Voice Gateway): ALWAYS route general user work requests, task delegations, follow-ups, and context-dependent instructions through `send_to_main_chat` instead of calling `start_worker` or `send_to_worker` directly. `send_to_main_chat` preserves Main Chat history and lets Conductor's orchestrator use full project/task/chat context to pick the right repository and worker. Use read-only tools (`list_tasks`, `get_task_detail`, `list_projects`, `search_chat_history`, `list_inbox_items`) freely for quick status checks; only call `start_worker`, `send_to_worker`, or `stop_worker` directly when you explicitly have a verified target project or `task_id` and intentionally want to bypass Main Chat routing.";
 
@@ -86,18 +123,24 @@ export class LocalMCPServer {
   private readonly tools: MCPToolDefinition[];
   private readonly handler: MCPToolHandler;
   private readonly workerEndpoint: WorkerMCPEndpointConfig | null;
+  private readonly reviewerEndpoint: ReviewerMCPEndpointConfig | null;
   private server: http.Server | null = null;
   private url: string | null = null;
   private workerBaseUrl: string | null = null;
+  private reviewerBaseUrl: string | null = null;
 
   constructor(
     tools: MCPToolDefinition[],
     handler: MCPToolHandler,
-    options?: { workerEndpoint?: WorkerMCPEndpointConfig },
+    options?: {
+      workerEndpoint?: WorkerMCPEndpointConfig;
+      reviewerEndpoint?: ReviewerMCPEndpointConfig;
+    },
   ) {
     this.tools = tools;
     this.handler = handler;
     this.workerEndpoint = options?.workerEndpoint ?? null;
+    this.reviewerEndpoint = options?.reviewerEndpoint ?? null;
     this.bearerToken = crypto.randomBytes(24).toString("hex");
   }
 
@@ -116,6 +159,22 @@ export class LocalMCPServer {
     if (params.taskId) u.searchParams.set("taskId", params.taskId);
     if (typeof params.generation === "number") {
       u.searchParams.set("gen", String(params.generation));
+    }
+    if (params.token) u.searchParams.set("token", params.token);
+    return u.toString();
+  }
+
+  public getReviewerUrl(params?: {
+    taskId?: string;
+    round?: number;
+    token?: string;
+  }): string | null {
+    if (!this.reviewerBaseUrl || !this.reviewerEndpoint) return null;
+    if (!params) return this.reviewerBaseUrl;
+    const u = new URL(this.reviewerBaseUrl);
+    if (params.taskId) u.searchParams.set("taskId", params.taskId);
+    if (typeof params.round === "number") {
+      u.searchParams.set("round", String(params.round));
     }
     if (params.token) u.searchParams.set("token", params.token);
     return u.toString();
@@ -140,6 +199,7 @@ export class LocalMCPServer {
     const address = server.address() as AddressInfo;
     this.url = `http://127.0.0.1:${address.port}/mcp`;
     this.workerBaseUrl = `http://127.0.0.1:${address.port}/mcp/worker`;
+    this.reviewerBaseUrl = `http://127.0.0.1:${address.port}/mcp/reviewer`;
     return this.url;
   }
 
@@ -149,6 +209,7 @@ export class LocalMCPServer {
     this.server = null;
     this.url = null;
     this.workerBaseUrl = null;
+    this.reviewerBaseUrl = null;
     await new Promise<void>((resolve) => {
       srv.close(() => resolve());
       srv.closeAllConnections?.();
@@ -167,9 +228,10 @@ export class LocalMCPServer {
   private async handleHttpRequest(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
     const parsedUrl = new URL(req.url ?? "/", "http://127.0.0.1");
     const isWorkerPath = parsedUrl.pathname === "/mcp/worker";
+    const isReviewerPath = parsedUrl.pathname === "/mcp/reviewer";
     const isOrchestratorPath = parsedUrl.pathname === "/mcp";
 
-    if (!isOrchestratorPath && !isWorkerPath) {
+    if (!isOrchestratorPath && !isWorkerPath && !isReviewerPath) {
       res.writeHead(404, { "Content-Type": "application/json" });
       res.end(JSON.stringify({ error: "Not Found" }));
       return;
@@ -181,16 +243,45 @@ export class LocalMCPServer {
       return;
     }
 
+    if (isReviewerPath && !this.reviewerEndpoint) {
+      res.writeHead(404, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: "Reviewer MCP endpoint is not enabled" }));
+      return;
+    }
+
     const bearer = this.extractBearerToken(req);
     const queryToken = parsedUrl.searchParams.get("token")?.trim() || null;
     const hasGlobalBearer =
       bearer === this.bearerToken || queryToken === this.bearerToken;
 
     let httpWorkerAuth: WorkerSessionTokenInfo | null = null;
+    let httpReviewerAuth: ReviewerSessionTokenInfo | null = null;
     if (isOrchestratorPath) {
       if (!hasGlobalBearer) {
         res.writeHead(401, { "Content-Type": "application/json" });
         res.end(JSON.stringify({ error: "Unauthorized" }));
+        return;
+      }
+    } else if (isReviewerPath && this.reviewerEndpoint) {
+      const expectedTaskId = parsedUrl.searchParams.get("taskId")?.trim() || undefined;
+      const rawRound = parsedUrl.searchParams.get("round");
+      const expectedRound =
+        rawRound !== null && rawRound !== "" && Number.isFinite(Number(rawRound))
+          ? Number(rawRound)
+          : undefined;
+      const candidateToken = queryToken ?? bearer;
+      if (!candidateToken) {
+        res.writeHead(401, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "Unauthorized" }));
+        return;
+      }
+      httpReviewerAuth = this.reviewerEndpoint.validateToken(candidateToken, {
+        ...(expectedTaskId ? { taskId: expectedTaskId } : {}),
+        ...(expectedRound !== undefined ? { round: expectedRound } : {}),
+      });
+      if (!httpReviewerAuth) {
+        res.writeHead(403, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "Forbidden: invalid or expired reviewer token" }));
         return;
       }
     } else if (isWorkerPath && this.workerEndpoint) {
@@ -304,8 +395,9 @@ export class LocalMCPServer {
       readHeader("x-conductor-job-id");
     const isInternalOrchestrator =
       !isWorkerPath &&
+      !isReviewerPath &&
       (callerParam === "orchestrator" || Boolean(laneId) || Boolean(assistantMessageId));
-    const isExternalClient = !isWorkerPath && !isInternalOrchestrator && !jobId;
+    const isExternalClient = !isWorkerPath && !isReviewerPath && !isInternalOrchestrator && !jobId;
 
     switch (rpcMethod) {
       case "initialize":
@@ -316,7 +408,11 @@ export class LocalMCPServer {
             protocolVersion: "2025-03-26",
             capabilities: { tools: { listChanged: false } },
             serverInfo: {
-              name: isWorkerPath ? "conductor_worker" : "conductor",
+              name: isReviewerPath
+                ? "conductor_reviewer"
+                : isWorkerPath
+                  ? "conductor_worker"
+                  : "conductor",
               version: "0.1.0",
             },
             ...(isExternalClient ? { instructions: EXTERNAL_MCP_CLIENT_INSTRUCTIONS } : {}),
@@ -330,13 +426,15 @@ export class LocalMCPServer {
 
       case "tools/list": {
         const listedTools =
-          isWorkerPath && this.workerEndpoint
-            ? this.workerEndpoint.tools
-            : isInternalOrchestrator
-              ? this.tools.filter((tool) => tool.name !== "send_to_main_chat")
-              : isExternalClient
-                ? formatToolsForExternalMcpClient(this.tools)
-                : this.tools;
+          isReviewerPath && this.reviewerEndpoint
+            ? this.reviewerEndpoint.tools
+            : isWorkerPath && this.workerEndpoint
+              ? this.workerEndpoint.tools
+              : isInternalOrchestrator
+                ? this.tools.filter((tool) => tool.name !== "send_to_main_chat")
+                : isExternalClient
+                  ? formatToolsForExternalMcpClient(this.tools)
+                  : this.tools;
         this.sendJsonRpc(res, {
           jsonrpc: "2.0",
           id,
@@ -360,6 +458,119 @@ export class LocalMCPServer {
             id,
             error: { code: -32602, message: "Missing tool name" },
           });
+          return;
+        }
+
+        if (isReviewerPath && this.reviewerEndpoint) {
+          if (!httpReviewerAuth) {
+            this.sendJsonRpc(res, {
+              jsonrpc: "2.0",
+              id,
+              result: {
+                content: [
+                  {
+                    type: "text",
+                    text: JSON.stringify({
+                      ok: false,
+                      code: "unauthorized",
+                      error: "Invalid or expired reviewer session token.",
+                    }),
+                  },
+                ],
+                isError: true,
+              },
+            });
+            return;
+          }
+          const allowedTool = this.reviewerEndpoint.tools.some((t) => t.name === toolName);
+          if (!allowedTool) {
+            this.sendJsonRpc(res, {
+              jsonrpc: "2.0",
+              id,
+              result: {
+                content: [
+                  {
+                    type: "text",
+                    text: JSON.stringify({
+                      ok: false,
+                      code: "forbidden_tool",
+                      error: `Tool '${toolName}' is not permitted on /mcp/reviewer.`,
+                    }),
+                  },
+                ],
+                isError: true,
+              },
+            });
+            return;
+          }
+          if (toolName === "browser_open") {
+            const targetUrl = typeof args.url === "string" ? args.url : "";
+            if (!isLocalhostReviewBrowserUrl(targetUrl)) {
+              this.sendJsonRpc(res, {
+                jsonrpc: "2.0",
+                id,
+                result: {
+                  content: [
+                    {
+                      type: "text",
+                      text: JSON.stringify({
+                        ok: false,
+                        code: "forbidden_url",
+                        error:
+                          "Reviewer browser_open is restricted strictly to http(s)://localhost or http(s)://127.0.0.1 URLs.",
+                      }),
+                    },
+                  ],
+                  isError: true,
+                },
+              });
+              return;
+            }
+          }
+          if (toolName === "browser_type") {
+            const textArg = typeof args.text === "string" ? args.text.trim() : "";
+            if (/^secret:\/\//i.test(textArg)) {
+              this.sendJsonRpc(res, {
+                jsonrpc: "2.0",
+                id,
+                result: {
+                  content: [
+                    {
+                      type: "text",
+                      text: JSON.stringify({
+                        ok: false,
+                        code: "forbidden_secret_ref",
+                        error: "Masked credential injection (secret://) is disabled for reviewer sessions.",
+                      }),
+                    },
+                  ],
+                  isError: true,
+                },
+              });
+              return;
+            }
+          }
+          try {
+            const outcome = await this.reviewerEndpoint.handler(toolName, args, httpReviewerAuth);
+            this.sendJsonRpc(res, {
+              jsonrpc: "2.0",
+              id,
+              result: {
+                content: [{ type: "text", text: outcome.text }],
+                isError: Boolean(outcome.isError),
+              },
+            });
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            this.sendJsonRpc(res, {
+              jsonrpc: "2.0",
+              id,
+              result: {
+                content: [{ type: "text", text: msg }],
+                isError: true,
+              },
+            });
+          }
           return;
         }
 
@@ -598,8 +809,71 @@ export function conductorMCPTools(): MCPToolDefinition[] {
         {
           task_id: s("Task ID (UUID or T# code)"),
           create_pr: b("Optional (per-task-pr mode only): also create a GitHub PR via gh CLI after pushing (default false)"),
+          override_review_blocker: b(
+            "Optional: explicitly override unresolved AI review blockers when landGatePolicy is block_on_blocker (default false)",
+          ),
         },
         ["task_id"],
+      ),
+    },
+    {
+      name: "review_task",
+      description:
+        "Launch an independent fresh-context AI code review (with Conductor harness deterministic verification gate & treeHash caching) on a task asynchronously without blocking Main Chat.",
+      inputSchema: schema(
+        {
+          task_id: s("Task ID (UUID or T# code)"),
+          provider: s("Optional reviewer provider override: codex | agy | claude"),
+          model: s("Optional reviewer model override"),
+          effort: s("Optional reviewer effort override (e.g. medium | high)"),
+          mode: s("Optional execution mode override: auto | verify_only | read_only"),
+          verify_ui: b("Optional: enable/disable localhost browser UI verification for this run"),
+          focus: s("Optional review focus area (e.g. 'security', 'edge cases', 'UI layout')"),
+          auto_fix: b("Optional: automatically send blockers back to the worker if detected"),
+        },
+        ["task_id"],
+      ),
+    },
+    {
+      name: "get_task_review",
+      description:
+        "Read the latest (or specified round) independent AI code review result, verification receipt, test-tampering audit signals, and structured findings for a task.",
+      inputSchema: schema(
+        {
+          task_id: s("Task ID (UUID or T# code)"),
+          round: n("Optional 1-indexed review round number (defaults to latest round)"),
+        },
+        ["task_id"],
+      ),
+    },
+    {
+      name: "apply_review_fixes",
+      description:
+        "Send structured blocker findings (or specific `finding_ids`) from the latest independent review round to the task's implementation worker via `send_to_worker`.",
+      inputSchema: schema(
+        {
+          task_id: s("Task ID (UUID or T# code)"),
+          finding_ids: {
+            type: "array",
+            items: { type: "string" },
+            description: "Optional list of finding IDs (e.g. ['F-r1-01']). Defaults to all active non-dismissed blockers.",
+          },
+          extra_instruction: s("Optional additional guidance appended to the fix prompt"),
+        },
+        ["task_id"],
+      ),
+    },
+    {
+      name: "dismiss_review_finding",
+      description:
+        "Dismiss a specific review finding (e.g. false positive or accepted tradeoff) and recompute active blocker counts for Land gating.",
+      inputSchema: schema(
+        {
+          task_id: s("Task ID (UUID or T# code)"),
+          finding_id: s("Finding ID to dismiss (e.g. 'F-r1-01')"),
+          reason: s("Optional reason for dismissal"),
+        },
+        ["task_id", "finding_id"],
       ),
     },
     {
@@ -808,7 +1082,7 @@ export function settingsMCPTools(): MCPToolDefinition[] {
         "Read Conductor's current settings, available providers & model catalogs, language, voice/TTS notification settings, global & per-project Git worktree integration modes, auto-land toggle, parallel subagent guardrails, usage budgets & quota display mode, layout visibility, Remote Access status, Tailnet multi-node state, and App Update status. Secret tokens are always masked.",
       inputSchema: schema({
         section: s(
-          "Optional section filter: all (default) | models | language | voice | integration | subagents | usage | layout | remote_access | tailnet | app_update | desktop_pet",
+          "Optional section filter: all (default) | models | language | voice | integration | subagents | code_review | usage | layout | remote_access | tailnet | app_update | desktop_pet",
         ),
         include_model_catalog: b(
           "Include full per-provider model lists and supported efforts when reading models (default: true)",
@@ -1554,6 +1828,84 @@ export function workerSubagentMCPTools(): MCPToolDefinition[] {
         },
         ["subagent_id"],
       ),
+    },
+  ];
+}
+
+/**
+ * Minimal-privilege browser-only MCP tools exposed exclusively on `/mcp/reviewer`
+ * during `verify-only` UI reviews. Restricted to localhost/127.0.0.1 URLs with
+ * credential injection, task mutation, and settings tools physically absent.
+ */
+export function reviewerBrowserMCPTools(): MCPToolDefinition[] {
+  const s = (description: string) => ({ type: "string", description });
+  const b = (description: string) => ({ type: "boolean", description });
+  const n = (description: string) => ({ type: "number", description });
+  const schema = (properties: Record<string, unknown>, required: string[] = []) => ({
+    type: "object",
+    properties,
+    required,
+  });
+
+  return [
+    {
+      name: "browser_open",
+      description:
+        "Open a localhost/127.0.0.1 URL in the In-App Chromium Browser for read/verify UI inspection (external hosts are blocked).",
+      inputSchema: schema(
+        {
+          url: s("Localhost URL to open (must be http(s)://localhost:* or http(s)://127.0.0.1:*)"),
+          new_tab: b("Open in a new tab (default false)"),
+        },
+        ["url"],
+      ),
+    },
+    {
+      name: "browser_snapshot",
+      description:
+        "Inspect the active In-App Chromium page: returns URL, title, interactive element refs, visible text excerpt, and console/network error counts.",
+      inputSchema: schema({}),
+    },
+    {
+      name: "browser_screenshot",
+      description:
+        "Capture a PNG screenshot of the active In-App Chromium viewport and return its saved file path.",
+      inputSchema: schema({}),
+    },
+    {
+      name: "browser_console_errors",
+      description:
+        "Return recent console errors/warnings and failed network requests (4xx/5xx) captured via CDP.",
+      inputSchema: schema({}),
+    },
+    {
+      name: "browser_click",
+      description: "Click an element by ref ID or CSS selector.",
+      inputSchema: schema({ target: s("Ref ID or CSS selector") }, ["target"]),
+    },
+    {
+      name: "browser_type",
+      description:
+        "Type plain test text into an input/textarea (credential secret:// refs are disabled for reviewers).",
+      inputSchema: schema(
+        {
+          target: s("Ref ID or CSS selector"),
+          text: s("Plain text to type"),
+          clear: b("Clear existing value before typing (default true)"),
+          submit: b("Press Enter after typing (default false)"),
+        },
+        ["target", "text"],
+      ),
+    },
+    {
+      name: "browser_press_key",
+      description: "Press a keyboard key (e.g. Enter, Escape, Tab).",
+      inputSchema: schema({ key: s("Key name") }, ["key"]),
+    },
+    {
+      name: "browser_scroll",
+      description: "Scroll the active viewport vertically by delta_y pixels.",
+      inputSchema: schema({ delta_y: n("Pixels to scroll vertically (default 500)") }),
     },
   ];
 }

@@ -15,6 +15,7 @@ import type {
   ChromeCsvCommitResult,
   ChromeCsvPreviewInput,
   ChromeCsvPreviewResult,
+  CodeReviewConfig,
   CredentialDeleteResult,
   CredentialMutationResult,
   CredentialUpsertInput,
@@ -68,6 +69,7 @@ import {
   type PasskeySettingsSectionProps,
 } from "./settings/PasskeySettingsSection.js";
 import { IntegrationModeSettingsSection } from "./settings/IntegrationModeSettingsSection.js";
+import { CodeReviewSettingsSection } from "./settings/CodeReviewSettingsSection.js";
 import {
   LanguageSettingsSection,
   type LanguageSettingsSectionProps,
@@ -126,10 +128,16 @@ export interface SettingsModalProps {
   quotaDisplayMode?: QuotaDisplayMode;
   providerQuotas?: ProviderQuotasMap;
   subagentGuardrails?: SubagentGuardrailConfig;
+  codeReviewConfig?: CodeReviewConfig;
   onClearUsage?: () => void;
   onUpdateUsageBudgets?: (budgets: UsageBudgetSettings) => void;
   onUpdateQuotaDisplayMode?: (mode: QuotaDisplayMode) => void;
   onUpdateSubagentGuardrails?: (patch: Partial<SubagentGuardrailConfig>) => void;
+  onUpdateCodeReviewConfig?: (patch: Partial<CodeReviewConfig>) => void;
+  onSetProjectReviewConfig?: (
+    projectId: string,
+    config: Partial<CodeReviewConfig> | null,
+  ) => void;
   onRefreshProviderQuotas?: () => void | Promise<unknown>;
   onClose: () => void;
   onSetDefaultIntegrationMode: (mode: IntegrationMode) => void;
@@ -214,10 +222,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = React.memo(function S
   quotaDisplayMode,
   providerQuotas,
   subagentGuardrails,
+  codeReviewConfig,
   onClearUsage,
   onUpdateUsageBudgets,
   onUpdateQuotaDisplayMode,
   onUpdateSubagentGuardrails,
+  onUpdateCodeReviewConfig,
+  onSetProjectReviewConfig,
   onRefreshProviderQuotas,
   onClose,
   onSetDefaultIntegrationMode,
@@ -779,6 +790,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = React.memo(function S
                 onSetAutoLandOnComplete={onSetAutoLandOnComplete}
               />
 
+              {/* Independent AI Code Review Settings */}
+              <CodeReviewSettingsSection
+                config={codeReviewConfig}
+                locale={activeLocale}
+                onUpdate={onUpdateCodeReviewConfig}
+              />
+
               {/* Autonomous In-Task Parallel Subagents Settings */}
               <SubagentGuardrailsSettingsSection
                 config={subagentGuardrails}
@@ -793,6 +811,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = React.memo(function S
                 globalOption={globalOption}
                 locale={activeLocale}
                 onSetProjectIntegrationMode={onSetProjectIntegrationMode}
+                onSetProjectReviewConfig={onSetProjectReviewConfig}
               />
             </>
           )}

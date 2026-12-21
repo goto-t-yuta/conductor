@@ -4,6 +4,7 @@ import type {
   AgentProvider,
   ChromeCsvCommitInput,
   ChromeCsvPreviewInput,
+  CodeReviewConfig,
   CredentialUpsertInput,
   IntegrationMode,
   PreferredLanguage,
@@ -198,6 +199,16 @@ export function registerConductorCoreIpcHandlers(
     "conductor:setSubagentGuardrails",
     (_e, config: Partial<SubagentGuardrailConfig>) =>
       getController()?.setSubagentGuardrails(config),
+  );
+  ipcMain.handle(
+    "conductor:setCodeReviewConfig",
+    (_e, patch: Partial<CodeReviewConfig>) =>
+      getController()?.setCodeReviewConfig(patch),
+  );
+  ipcMain.handle(
+    "conductor:setProjectReviewConfig",
+    (_e, projectId: string, config: Partial<CodeReviewConfig> | null) =>
+      getController()?.setProjectReviewConfig(projectId, config),
   );
   ipcMain.handle("conductor:getCredentials", () => getController()?.getCredentials());
   ipcMain.handle("conductor:upsertCredential", (_e, input: CredentialUpsertInput) =>

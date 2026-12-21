@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { csvParseRows } from "d3-dsv";
 import {
   AlertTriangle,
@@ -39,6 +39,16 @@ export const CodeViewerPane: React.FC<CodeViewerPaneProps> = React.memo(({
   const [wrapLines, setWrapLines] = useState(false);
   const [copiedPath, setCopiedPath] = useState(false);
   const [copiedContent, setCopiedContent] = useState(false);
+  const highlightRowRef = useRef<HTMLDivElement | null>(null);
+
+  const highlightLine = activeTab?.highlightLine ?? null;
+  const highlightEndLine = activeTab?.highlightEndLine ?? highlightLine;
+
+  useEffect(() => {
+    if (highlightLine && highlightRowRef.current) {
+      highlightRowRef.current.scrollIntoView({ block: "center", behavior: "smooth" });
+    }
+  }, [activeTab?.filePath, highlightLine, activeTab?.lastReloadedAt]);
 
   const filePath = activeTab?.document?.filePath ?? activeTab?.filePath ?? "";
   const isCsv = extractFileExtension(filePath) === ".csv";
@@ -251,26 +261,40 @@ export const CodeViewerPane: React.FC<CodeViewerPaneProps> = React.memo(({
               <CsvTable key={filePath} rows={csvRows} fileName={activeTab.fileName} locale={locale} />
             ) : (
               <div className={wrapLines ? "w-full" : "w-max min-w-full"}>
-                {lines.map((line, idx) => (
-                  <div
-                    key={idx}
-                    className="flex hover:bg-zinc-100/70 dark:hover:bg-zinc-800/40 px-2"
-                  >
-                    <span
-                      style={{ minWidth: `${lineNumberWidth + 1}ch` }}
-                      className="pr-3 text-right text-zinc-400/70 dark:text-zinc-600 select-none shrink-0 tabular-nums"
-                    >
-                      {idx + 1}
-                    </span>
-                    <span
-                      className={`flex-1 text-zinc-800 dark:text-zinc-200 ${
-                        wrapLines ? "whitespace-pre-wrap break-all" : "whitespace-pre"
+                {lines.map((line, idx) => {
+                  const lineNo = idx + 1;
+                  const isHighlighted =
+                    highlightLine !== null &&
+                    highlightEndLine !== null &&
+                    lineNo >= highlightLine &&
+                    lineNo <= highlightEndLine;
+                  return (
+                    <div
+                      key={idx}
+                      ref={lineNo === highlightLine ? highlightRowRef : undefined}
+                      data-highlighted={isHighlighted ? "true" : undefined}
+                      className={`flex px-2 ${
+                        isHighlighted
+                          ? "bg-amber-500/18 dark:bg-amber-500/20"
+                          : "hover:bg-zinc-100/70 dark:hover:bg-zinc-800/40"
                       }`}
                     >
-                      {line.length > 0 ? line : " "}
-                    </span>
-                  </div>
-                ))}
+                      <span
+                        style={{ minWidth: `${lineNumberWidth + 1}ch` }}
+                        className="pr-3 text-right text-zinc-400/70 dark:text-zinc-600 select-none shrink-0 tabular-nums"
+                      >
+                        {lineNo}
+                      </span>
+                      <span
+                        className={`flex-1 text-zinc-800 dark:text-zinc-200 ${
+                          wrapLines ? "whitespace-pre-wrap break-all" : "whitespace-pre"
+                        }`}
+                      >
+                        {line.length > 0 ? line : " "}
+                      </span>
+                    </div>
+                  );
+                })}
               </div>
             )}
           </div>

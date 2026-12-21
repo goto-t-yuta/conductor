@@ -9,6 +9,7 @@ import {
 import type {
   AgentProvider,
   AppUpdateState,
+  CodeReviewConfig,
   IntegrationMode,
   ModelOption,
   PreferredLanguage,
@@ -28,6 +29,10 @@ import type {
   UsageBudgetSettings,
   UsageBudgetUnit,
 } from "../../shared/types.js";
+import {
+  DEFAULT_CODE_REVIEW_CONFIG,
+  normalizeProjectReviewConfigPatch,
+} from "../../shared/review.js";
 import { isValidPreferredLanguage } from "../../shared/language.js";
 import { LOCAL_TAILNET_NODE_ID } from "../../shared/tailnet.js";
 import {
@@ -53,6 +58,7 @@ export type SettingsSection =
   | "voice"
   | "integration"
   | "subagents"
+  | "code_review"
   | "usage"
   | "layout"
   | "remote_access"
@@ -67,6 +73,7 @@ const VALID_SETTINGS_SECTIONS: ReadonlySet<SettingsSection> = new Set([
   "voice",
   "integration",
   "subagents",
+  "code_review",
   "usage",
   "layout",
   "remote_access",
@@ -211,6 +218,10 @@ export interface SettingsOpsContext {
   getSubagentGuardrails(): SubagentGuardrailConfig;
   setSubagentGuardrails(patch: Partial<SubagentGuardrailConfig>): SubagentGuardrailConfig;
 
+  getCodeReviewConfig?(): CodeReviewConfig;
+  setCodeReviewConfig?(patch: Partial<CodeReviewConfig>): CodeReviewConfig;
+  setProjectReviewConfig?(projectId: string, config: Partial<CodeReviewConfig> | null): void;
+
   getUsageBudgets(): UsageBudgetSettings;
   setUsageBudgets(budgets: UsageBudgetSettings): void;
   getQuotaDisplayMode(): QuotaDisplayMode;
@@ -338,6 +349,31 @@ export function buildSettingsMcpPayload(
       task_budget_hard_cap_usd: g.taskBudgetHardCapUsd,
       task_token_hard_cap: g.taskTokenHardCap,
       default_model_tier: g.defaultModelTier,
+    };
+  }
+
+  if (include("code_review")) {
+    const r = ctx.getCodeReviewConfig?.() ?? DEFAULT_CODE_REVIEW_CONFIG;
+    out.code_review = {
+      enabled: r.enabled,
+      auto_review_on_complete: r.autoReviewOnComplete,
+      execution_mode: r.executionMode,
+      enable_browser_verification: r.enableBrowserVerification,
+      use_ephemeral_verify_worktree: r.useEphemeralVerifyWorktree,
+      verify_commands: r.verifyCommands,
+      review_after_conflict_resolve: r.reviewAfterConflictResolve,
+      skip_docs_only: r.skipDocsOnly,
+      model_strategy: r.modelStrategy,
+      cross_provider_priority: r.crossProviderPriority,
+      reviewer_provider: r.reviewerProvider,
+      reviewer_model: r.reviewerModel,
+      reviewer_effort: r.reviewerEffort,
+      auto_fix_blockers: r.autoFixBlockers,
+      max_fix_iterations: r.maxFixIterations,
+      land_gate_policy: r.landGatePolicy,
+      on_review_error: r.onReviewError,
+      inactivity_timeout_ms: r.inactivityTimeoutMs,
+      custom_instructions: r.customInstructions ?? null,
     };
   }
 
@@ -506,6 +542,9 @@ const KEY_ALIASES: Record<string, string> = {
   projectIntegrationModes: "project_integration_modes",
   subagent_guardrails: "subagent_guardrails",
   subagentGuardrails: "subagent_guardrails",
+  code_review: "code_review",
+  codeReview: "code_review",
+  codeReviewConfig: "code_review",
   usage_budgets: "usage_budgets",
   usageBudgets: "usage_budgets",
   quota_display_mode: "quota_display_mode",
@@ -1137,6 +1176,45 @@ export async function applyUpdateSettingsOp(
     }
   }
 
+  // --- 5b. Code Review Config ---
+  let nextCodeReviewPatch: Partial<CodeReviewConfig> | undefined;
+  if ("code_review" in normalized) {
+    const raw = normalized.code_review;
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+      errors.push("`code_review` must be an object.");
+    } else {
+      const rec = raw as Record<string, unknown>;
+      const camelRec: Record<string, unknown> = {
+        enabled: rec.enabled,
+        autoReviewOnComplete: rec.auto_review_on_complete ?? rec.autoReviewOnComplete,
+        executionMode: rec.execution_mode ?? rec.executionMode,
+        enableBrowserVerification:
+          rec.enable_browser_verification ?? rec.enableBrowserVerification,
+        useEphemeralVerifyWorktree:
+          rec.use_ephemeral_verify_worktree ?? rec.useEphemeralVerifyWorktree,
+        verifyCommands: rec.verify_commands ?? rec.verifyCommands,
+        reviewAfterConflictResolve:
+          rec.review_after_conflict_resolve ?? rec.reviewAfterConflictResolve,
+        skipDocsOnly: rec.skip_docs_only ?? rec.skipDocsOnly,
+        modelStrategy: rec.model_strategy ?? rec.modelStrategy,
+        crossProviderPriority: rec.cross_provider_priority ?? rec.crossProviderPriority,
+        reviewerProvider: rec.reviewer_provider ?? rec.reviewerProvider,
+        reviewerModel: rec.reviewer_model ?? rec.reviewerModel,
+        reviewerEffort: rec.reviewer_effort ?? rec.reviewerEffort,
+        autoFixBlockers: rec.auto_fix_blockers ?? rec.autoFixBlockers,
+        maxFixIterations: rec.max_fix_iterations ?? rec.maxFixIterations,
+        landGatePolicy: rec.land_gate_policy ?? rec.landGatePolicy,
+        onReviewError: rec.on_review_error ?? rec.onReviewError,
+        inactivityTimeoutMs: rec.inactivity_timeout_ms ?? rec.inactivityTimeoutMs,
+        customInstructions: rec.custom_instructions ?? rec.customInstructions,
+      };
+      const patch = normalizeProjectReviewConfigPatch(camelRec);
+      if (patch) {
+        nextCodeReviewPatch = patch;
+      }
+    }
+  }
+
   // --- 6. Usage Budgets, Quota Display Mode & Usage Actions ---
   let nextUsageBudgets: UsageBudgetSettings | undefined;
   if ("usage_budgets" in normalized) {
@@ -1468,6 +1546,11 @@ export async function applyUpdateSettingsOp(
   if (nextSubagentPatch !== undefined) {
     ctx.setSubagentGuardrails(nextSubagentPatch);
     updatedFields.push("subagent_guardrails");
+  }
+
+  if (nextCodeReviewPatch !== undefined && ctx.setCodeReviewConfig) {
+    ctx.setCodeReviewConfig(nextCodeReviewPatch);
+    updatedFields.push("code_review");
   }
 
   if (nextUsageBudgets !== undefined) {

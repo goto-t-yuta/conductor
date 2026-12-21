@@ -225,6 +225,14 @@ export type {
 export * from "./desktop-pet.js";
 export * from "./credentials.js";
 export * from "./passkeys.js";
+export * from "./review.js";
+import type {
+  ApplyReviewFixesOptions,
+  CodeReviewConfig,
+  RunTaskReviewOptions,
+  TaskReviewRound,
+  TaskReviewSummary,
+} from "./review.js";
 import type {
   ChromeCsvCommitInput,
   ChromeCsvCommitResult,
@@ -308,6 +316,7 @@ export interface Project {
   colorHex: string;
   gitBranch: string | null;
   integrationMode?: IntegrationMode;
+  reviewConfig?: Partial<CodeReviewConfig> | null;
   addedAt: string;
   lastActiveAt?: string;
   source?: ProjectSource;
@@ -525,6 +534,8 @@ export interface AgentTask {
   archivedActivityCount?: number;
   subagents?: TaskSubagentRun[];
   subagentSummary?: TaskSubagentSummaryCounts;
+  reviewSummary?: TaskReviewSummary | null;
+  reviewRounds?: TaskReviewRound[];
   worktreePath?: string | null;
   worktreeBranch?: string | null;
   baseBranch?: string | null;
@@ -563,13 +574,14 @@ export interface LandTaskResult {
   ok: boolean;
   mode: IntegrationMode;
   action: "landed" | "noop" | "pushed" | "pr_created" | "conflict" | "error";
-  errorCode?: "permission_denied" | "not_git_repo";
+  errorCode?: "permission_denied" | "not_git_repo" | "review_blocker";
   targetBranch?: string | null;
   parentHead?: string | null;
   commitHash?: string | null;
   prUrl?: string | null;
   message: string;
   conflictFiles?: string[];
+  activeBlockerCount?: number;
 }
 
 export interface TaskStatusUpdateOptions {
@@ -895,6 +907,7 @@ export interface AppSnapshot {
   quotaDisplayMode?: QuotaDisplayMode;
   providerQuotas?: ProviderQuotasMap;
   subagentGuardrails?: SubagentGuardrailConfig;
+  codeReviewConfig?: CodeReviewConfig;
   inboxItems?: InboxItem[];
   scheduledJobs?: ScheduledJob[];
   desktopPet?: DesktopPetState;
@@ -913,6 +926,7 @@ export interface TaskArchivedDetails {
   finalReport?: string | null;
   latestOutput?: string;
   subagents?: TaskSubagentRun[];
+  reviewRounds?: TaskReviewRound[];
 }
 
 export interface AppSnapshotDelta {
@@ -959,6 +973,7 @@ export interface PersistedState {
   usageBudgets?: UsageBudgetSettings;
   quotaDisplayMode?: QuotaDisplayMode;
   subagentGuardrails?: SubagentGuardrailConfig;
+  codeReviewConfig?: CodeReviewConfig;
   inboxItems?: InboxItem[];
   scheduledJobs?: ScheduledJob[];
   desktopPetEnabled?: boolean;
@@ -1060,6 +1075,13 @@ export interface ConductorAPI {
   setSubagentGuardrails(
     config: Partial<SubagentGuardrailConfig>,
   ): Promise<SubagentGuardrailConfig>;
+  setCodeReviewConfig(
+    patch: Partial<CodeReviewConfig>,
+  ): Promise<CodeReviewConfig>;
+  setProjectReviewConfig(
+    projectId: string,
+    config: Partial<CodeReviewConfig> | null,
+  ): Promise<void>;
 
   // Masked Credentials (macOS Keychain / Electron safeStorage)
   getCredentials(): Promise<CredentialVaultSnapshot>;
@@ -1091,7 +1113,25 @@ export interface ConductorAPI {
   getTaskDetail?(taskId: string): Promise<AgentTask | null>;
   getTaskGitStatus(taskId: string): Promise<string | null>;
   getTaskWorktreeStatus(taskId: string): Promise<TaskWorktreeStatus | null>;
-  landTask(taskId: string, options?: { createPr?: boolean }): Promise<LandTaskResult>;
+  landTask(
+    taskId: string,
+    options?: { createPr?: boolean; overrideReviewBlocker?: boolean },
+  ): Promise<LandTaskResult>;
+  runTaskReview(
+    taskId: string,
+    options?: RunTaskReviewOptions,
+  ): Promise<{ ok: boolean; round?: number; error?: string }>;
+  cancelTaskReview(taskId: string): Promise<{ ok: boolean; error?: string }>;
+  getTaskReviewDetail(taskId: string, round?: number): Promise<TaskReviewRound | null>;
+  applyReviewFixes(
+    taskId: string,
+    options?: ApplyReviewFixesOptions,
+  ): Promise<{ ok: boolean; error?: string }>;
+  dismissReviewFinding(
+    taskId: string,
+    findingId: string,
+    reason?: string,
+  ): Promise<{ ok: boolean; error?: string }>;
   syncTaskLandStatus(
     taskId: string,
     options?: SyncTaskLandStatusOptions,
