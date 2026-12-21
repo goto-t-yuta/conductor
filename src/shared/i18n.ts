@@ -416,7 +416,7 @@ export function getLocalizedIntegrationModeMeta(
           shortLabel: "Feature Branch",
           badgeText: "Branch",
           description:
-            "Creates a conductor/<slug> branch automatically when the parent repo is on main/master, rebasing subsequent tasks onto the same branch.",
+            "Keeps the parent repo on its default branch (main/master) and integrates task worktrees into a dedicated conductor/land worktree, resetting cleanly once merged.",
         };
       case "per-task-pr":
         return {
@@ -444,7 +444,7 @@ export function getLocalizedIntegrationModeMeta(
         shortLabel: "Feature Branch",
         badgeText: "Branch",
         description:
-          "親リポジトリが main / master の場合は自動で conductor/<slug> ブランチを作成し、後続タスクも同じブランチへリベースして順次統合します。",
+          "親リポジトリは main / master に留めたまま、専用の land 用 worktree（conductor/land）へタスク成果を順次統合し、マージ済み後に最新 main から自動リセットします。",
       };
     case "per-task-pr":
       return {

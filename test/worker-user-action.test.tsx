@@ -489,7 +489,10 @@ describe("ConductorController needs_input lifecycle & proactive worker messaging
       liveTask = snap.tasks.find((t) => t.id === taskId)!;
       expect(liveTask.status).toBe("needs_review");
       expect(liveTask.landStatus).toBe("landed");
-      expect(fs.existsSync(path.join(repoDir, "partial.txt"))).toBe(true);
+      expect(liveTask.landedBranch).toBe("conductor/land");
+      expect(liveTask.landWorktreePath).toBeTruthy();
+      expect(fs.existsSync(path.join(liveTask.landWorktreePath!, "partial.txt"))).toBe(true);
+      expect(fs.existsSync(path.join(repoDir, "partial.txt"))).toBe(false);
       expect(snap.messages.some((m) => m.taskEventKind === "completed")).toBe(true);
     } finally {
       await mcpServer.stop();

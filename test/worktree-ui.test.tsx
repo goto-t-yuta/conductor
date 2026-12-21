@@ -361,4 +361,44 @@ describe("Worktree & Settings UI", () => {
       /data-testid="mention-popover-branch-proj-1"[^>]*data-branch="conductor\/add-worktree"[^>]*data-non-default-branch="true"/,
     );
   });
+
+  it("renders conductor/land target branch and land worktree path in 3-layer feature-branch mode when parent is on main", () => {
+    const threeLayerProject: Project = {
+      ...sampleProject,
+      gitBranch: "main",
+    };
+    const threeLayerTask: AgentTask = {
+      ...sampleWorktreeTask,
+      landBranch: "conductor/land",
+      landWorktreePath: "/tmp/conductor-data/worktrees/agent-terminal-2/land",
+      defaultBranchSync: {
+        status: "skipped",
+        reason: "land_has_unmerged_changes",
+        branch: "main",
+        syncedAt: "2026-12-21T06:00:00.000Z",
+      },
+    };
+
+    const html = renderToStaticMarkup(
+      <TaskInspectorModal
+        task={threeLayerTask}
+        project={threeLayerProject}
+        projectColorHex="#3B82F6"
+        defaultIntegrationMode="feature-branch"
+        locale="ja"
+        onClose={vi.fn()}
+        onUpdateStatus={vi.fn()}
+        onOpenPreviewUrl={vi.fn()}
+        onMentionInChat={vi.fn()}
+        onStopWorker={vi.fn()}
+        onLandTask={vi.fn()}
+      />,
+    );
+
+    expect(html).toContain("Target: conductor/land");
+    expect(html).toContain("Land → conductor/land");
+    expect(html).toContain('data-testid="inspector-land-worktree-path"');
+    expect(html).toContain("Land Worktree: /tmp/conductor-data/worktrees/agent-terminal-2/land");
+    expect(html).toContain("自動同期スキップ (land ブランチに未マージ変更あり)");
+  });
 });

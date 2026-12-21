@@ -170,9 +170,9 @@ describe("landTaskWorktree fast-forward compatibility & conflict parentHead", ()
       mode: "feature-branch",
     });
     expect(landA.ok).toBe(true);
-    const parentHeadAfterA = git(repo, ["rev-parse", "HEAD"]);
+    const landHeadAfterA = landA.commitHash!;
 
-    // First attempt to land B conflicts and returns exact parentHead SHA
+    // First attempt to land B conflicts and returns exact land target HEAD SHA
     const conflictRes = landTaskWorktree({
       parentPath: repo,
       worktreePath: wtB.worktreePath!,
@@ -186,7 +186,7 @@ describe("landTaskWorktree fast-forward compatibility & conflict parentHead", ()
     });
     expect(conflictRes.ok).toBe(false);
     expect(conflictRes.action).toBe("conflict");
-    expect(conflictRes.parentHead).toBe(parentHeadAfterA);
+    expect(conflictRes.parentHead).toBe(landHeadAfterA);
     expect(conflictRes.conflictFiles).toContain("shared.txt");
 
     // Simulate worker resolving conflict via git rebase <parentHead> inside the worktree
@@ -206,7 +206,7 @@ describe("landTaskWorktree fast-forward compatibility & conflict parentHead", ()
       stdio: ["ignore", "pipe", "pipe"],
     });
 
-    // Re-running landTaskWorktree skips Step 5 rebase and fast-forwards directly
+    // Re-running landTaskWorktree skips Step 5 rebase and fast-forwards directly into Layer-2 land worktree
     const landB = landTaskWorktree({
       parentPath: repo,
       worktreePath: wtB.worktreePath!,
@@ -220,9 +220,11 @@ describe("landTaskWorktree fast-forward compatibility & conflict parentHead", ()
     });
     expect(landB.ok).toBe(true);
     expect(landB.action).toBe("landed");
-    expect(fs.readFileSync(path.join(repo, "shared.txt"), "utf8")).toBe(
+    expect(landB.targetBranch).toBe("conductor/land");
+    expect(fs.readFileSync(path.join(landB.targetWorktreePath!, "shared.txt"), "utf8")).toBe(
       "change from A\nchange from B\n",
     );
+    expect(git(repo, ["rev-parse", "--abbrev-ref", "HEAD"])).toBe("main");
     expect(fs.existsSync(wtB.worktreePath!)).toBe(false);
   });
 
@@ -389,15 +391,16 @@ describe("Auto-Land on worker completion & AI conflict self-resolution", () => {
     const afterCli = ctrl2.getSnapshot().tasks.find((t) => t.id === cliTask.id)!;
     expect(afterCli.status).toBe("needs_review");
     expect(afterCli.landStatus).toBe("landed");
-    expect(afterCli.landedBranch).toBe("conductor/add-login-form");
+    expect(afterCli.landedBranch).toBe("conductor/land");
     expect(afterCli.autoResolveConflictAttempts).toBeUndefined();
-    expect(fs.readFileSync(path.join(repo, "login.ts"), "utf8")).toBe(
+    expect(git(repo, ["rev-parse", "--abbrev-ref", "HEAD"])).toBe("main");
+    expect(fs.readFileSync(path.join(afterCli.landWorktreePath!, "login.ts"), "utf8")).toBe(
       "export const login = true;\n",
     );
     const cliEvent = ctrl2
       .getSnapshot()
       .messages.find((m) => m.role === "taskEvent" && m.relatedTaskId === cliTask.id);
-    expect(cliEvent?.text).toContain("✅ 自動 Land 完了: conductor/add-login-form");
+    expect(cliEvent?.text).toContain("✅ 自動 Land 完了: conductor/land");
 
     // 2. Codex worker completion in direct mode also triggers Auto-Land
     ctrl2.setDefaultIntegrationMode("direct");
@@ -586,10 +589,12 @@ describe("Auto-Land on worker completion & AI conflict self-resolution", () => {
     fs.writeFileSync(path.join(provA.worktreePath!, "shared.txt"), "from A\n", "utf8");
     fs.writeFileSync(path.join(provB.worktreePath!, "shared.txt"), "from B\n", "utf8");
 
-    // Land Task A first via manual landTask
+    // Land Task A first via manual landTask (lands into Layer-2 conductor/land; parent stays on main)
     const landARes = await ctrl.landTask(taskA.id);
     expect(landARes.ok).toBe(true);
-    const parentHeadAfterA = git(repo, ["rev-parse", "HEAD"]);
+    expect(landARes.targetBranch).toBe("conductor/land");
+    const landHeadAfterA = landARes.commitHash!;
+    const landWtPath = landARes.targetWorktreePath!;
 
     // Run Task B and complete -> triggers auto-land -> conflict -> auto-launches self-resolution turn 1/2!
     await ctrl.sendToTaskWorker(taskB.id, "Implement Task B");
@@ -601,8 +606,8 @@ describe("Auto-Land on worker completion & AI conflict self-resolution", () => {
     const resolveRun = agyRuns[1]!;
     expect(resolveRun.opts.cwd).toBe(provB.worktreePath);
     expect(resolveRun.opts.conversationId).toBe("sess-b");
-    expect(resolveRun.opts.prompt).toContain("conductor/task-a");
-    expect(resolveRun.opts.prompt).toContain(parentHeadAfterA);
+    expect(resolveRun.opts.prompt).toContain("conductor/land");
+    expect(resolveRun.opts.prompt).toContain(landHeadAfterA);
     expect(resolveRun.opts.prompt).toContain("shared.txt");
     expect(resolveRun.opts.prompt).toContain("日本語");
 
@@ -618,7 +623,7 @@ describe("Auto-Land on worker completion & AI conflict self-resolution", () => {
 
     // Simulate worker resolving the conflict via merge inside its isolated worktree
     try {
-      git(provB.worktreePath!, ["merge", parentHeadAfterA]);
+      git(provB.worktreePath!, ["merge", landHeadAfterA]);
     } catch {
       // expected conflict
     }
@@ -636,14 +641,16 @@ describe("Auto-Land on worker completion & AI conflict self-resolution", () => {
     const finalTaskB = ctrl.getSnapshot().tasks.find((t) => t.id === taskB.id)!;
     expect(finalTaskB.status).toBe("needs_review");
     expect(finalTaskB.landStatus).toBe("landed");
+    expect(finalTaskB.landedBranch).toBe("conductor/land");
     expect(finalTaskB.autoResolveConflictAttempts).toBeUndefined();
-    expect(fs.readFileSync(path.join(repo, "shared.txt"), "utf8")).toBe("from A\nfrom B\n");
+    expect(fs.readFileSync(path.join(landWtPath, "shared.txt"), "utf8")).toBe("from A\nfrom B\n");
+    expect(git(repo, ["rev-parse", "--abbrev-ref", "HEAD"])).toBe("main");
     expect(fs.existsSync(provB.worktreePath!)).toBe(false);
 
     const eventMsg = ctrl
       .getSnapshot()
       .messages.find((m) => m.role === "taskEvent" && m.relatedTaskId === taskB.id);
-    expect(eventMsg?.text).toContain("✅ 自動 Land 完了: conductor/task-a");
+    expect(eventMsg?.text).toContain("✅ 自動 Land 完了: conductor/land");
   });
 
   it("caps auto conflict self-resolution at max 2 attempts without infinite looping, and supports manual resolveTaskConflictWithAI retry", async () => {
@@ -696,8 +703,9 @@ describe("Auto-Land on worker completion & AI conflict self-resolution", () => {
     const provB = ctrl.provisionWorktreeForTask(taskB.id, project);
     fs.writeFileSync(path.join(provA.worktreePath!, "shared.txt"), "alpha\n", "utf8");
     fs.writeFileSync(path.join(provB.worktreePath!, "shared.txt"), "beta\n", "utf8");
-    await ctrl.landTask(taskA.id);
-    const parentHeadAfterA = git(repo, ["rev-parse", "HEAD"]);
+    const landARes = await ctrl.landTask(taskA.id);
+    const landHeadAfterA = landARes.commitHash!;
+    const landWtPath = landARes.targetWorktreePath!;
 
     // Initial worker finishes -> conflict -> triggers attempt 1/2
     await ctrl.sendToTaskWorker(taskB.id, "Implement Cap B");
@@ -749,7 +757,7 @@ describe("Auto-Land on worker completion & AI conflict self-resolution", () => {
 
     // Now resolve the conflict cleanly and complete the manually triggered run -> auto re-lands!
     try {
-      git(provB.worktreePath!, ["merge", parentHeadAfterA]);
+      git(provB.worktreePath!, ["merge", landHeadAfterA]);
     } catch {
       // expected conflict
     }
@@ -761,7 +769,8 @@ describe("Auto-Land on worker completion & AI conflict self-resolution", () => {
     await waitFor(
       () => ctrl.getSnapshot().tasks.find((t) => t.id === taskB.id)?.landStatus === "landed",
     );
-    expect(fs.readFileSync(path.join(repo, "shared.txt"), "utf8")).toBe("alpha\nbeta\n");
+    expect(fs.readFileSync(path.join(landWtPath, "shared.txt"), "utf8")).toBe("alpha\nbeta\n");
+    expect(git(repo, ["rev-parse", "--abbrev-ref", "HEAD"])).toBe("main");
   });
 
   it("stops cleanly and preserves conflict state when the self-resolution worker turn fails", async () => {
@@ -835,7 +844,7 @@ describe("Auto-Land on worker completion & AI conflict self-resolution", () => {
     expect(failEvent?.text).toContain("Worker CLI crashed");
   });
 
-  it("does NOT trigger AI conflict self-resolution and blocks when parent repo has overlapping uncommitted/untracked changes", async () => {
+  it("does NOT trigger AI conflict self-resolution and blocks when land worktree has overlapping uncommitted/untracked changes", async () => {
     const repo = initGitRepo();
     const storeDir = makeTempDir("conductor-store-dirty-");
     const store = new StateStore(storeDir);
@@ -871,8 +880,8 @@ describe("Auto-Land on worker completion & AI conflict self-resolution", () => {
     const prov = ctrl.provisionWorktreeForTask(task.id, project);
     fs.writeFileSync(path.join(prov.worktreePath!, "feature.ts"), "export const ok = 1;\n");
 
-    // User has an OVERLAPPING untracked WIP file in the parent repo at the exact same path
-    const userDirtyFile = path.join(repo, "feature.ts");
+    // User has an OVERLAPPING untracked WIP file in the Layer-2 land worktree at the exact same path
+    const userDirtyFile = path.join(prov.landWorktreePath!, "feature.ts");
     fs.writeFileSync(userDirtyFile, "// do not touch my local wip\n", "utf8");
 
     await ctrl.sendToTaskWorker(task.id, "Add feature");
@@ -892,7 +901,7 @@ describe("Auto-Land on worker completion & AI conflict self-resolution", () => {
     expect(finalTask.landStatus).toBe("error");
     expect(finalTask.landError).toContain("未コミット");
     expect(finalTask.landError).toContain("feature.ts");
-    // Parent repo and user's overlapping file remain 100% untouched
+    // Land worktree and user's overlapping file remain 100% untouched
     expect(fs.readFileSync(userDirtyFile, "utf8")).toBe("// do not touch my local wip\n");
     expect(fs.existsSync(prov.worktreePath!)).toBe(true);
 
@@ -902,7 +911,7 @@ describe("Auto-Land on worker completion & AI conflict self-resolution", () => {
     expect(errEvent?.text).toContain("feature.ts");
   });
 
-  it("auto-lands cleanly when parent repo has non-overlapping untracked and modified files, preserving both intact", async () => {
+  it("auto-lands cleanly when parent repo and land worktree have non-overlapping untracked and modified files, preserving both intact", async () => {
     const repo = initGitRepo();
     const storeDir = makeTempDir("conductor-store-disjoint-auto-");
     const store = new StateStore(storeDir);
@@ -938,11 +947,13 @@ describe("Auto-Land on worker completion & AI conflict self-resolution", () => {
     const prov = ctrl.provisionWorktreeForTask(task.id, project);
     fs.writeFileSync(path.join(prov.worktreePath!, "feature.ts"), "export const ok = 1;\n");
 
-    // Parent has BOTH a non-overlapping untracked file and a non-overlapping modified tracked file
+    // Both parent repo AND land worktree have non-overlapping untracked and modified files
     const untrackedWip = path.join(repo, "user-wip.txt");
     fs.writeFileSync(untrackedWip, "do not touch my untracked wip\n", "utf8");
     const modifiedTracked = path.join(repo, "shared.txt");
     fs.writeFileSync(modifiedTracked, "local uncommitted edit to shared.txt\n", "utf8");
+    const landUntrackedWip = path.join(prov.landWorktreePath!, "land-wip.txt");
+    fs.writeFileSync(landUntrackedWip, "keep land wip\n", "utf8");
 
     await ctrl.sendToTaskWorker(task.id, "Add feature");
     expect(agyRuns).toHaveLength(1);
@@ -955,11 +966,15 @@ describe("Auto-Land on worker completion & AI conflict self-resolution", () => {
     const finalTask = ctrl.getSnapshot().tasks.find((t) => t.id === task.id)!;
     expect(finalTask.status).toBe("needs_review");
     expect(finalTask.landStatus).toBe("landed");
-    expect(finalTask.landedBranch).toBe("conductor/add-disjoint-feature");
+    expect(finalTask.landedBranch).toBe("conductor/land");
     expect(fs.existsSync(prov.worktreePath!)).toBe(false);
 
-    // Worker's change landed while parent's non-overlapping untracked & modified files stayed 100% intact
-    expect(fs.readFileSync(path.join(repo, "feature.ts"), "utf8")).toBe("export const ok = 1;\n");
+    // Worker's change landed into land worktree while parent repo stays on main with WIP intact
+    expect(git(repo, ["rev-parse", "--abbrev-ref", "HEAD"])).toBe("main");
+    expect(fs.readFileSync(path.join(prov.landWorktreePath!, "feature.ts"), "utf8")).toBe(
+      "export const ok = 1;\n",
+    );
+    expect(fs.readFileSync(landUntrackedWip, "utf8")).toBe("keep land wip\n");
     expect(fs.readFileSync(untrackedWip, "utf8")).toBe("do not touch my untracked wip\n");
     expect(fs.readFileSync(modifiedTracked, "utf8")).toBe("local uncommitted edit to shared.txt\n");
   });

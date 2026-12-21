@@ -653,6 +653,7 @@ function formatOverlapPathList(paths: string[], maxDisplay = 10): string {
 function checkParentDirtyOverlap(
   repoRoot: string,
   incomingFiles: string[],
+  targetLabel = "親リポジトリ",
 ): ParentOverlapCheckResult {
   const dirtyRes = getParentDirtyEntries(repoRoot);
   if (!dirtyRes.ok) {
@@ -660,7 +661,7 @@ function checkParentDirtyOverlap(
       ok: false,
       overlappingPaths: [],
       unmergedPaths: [],
-      error: `親リポジトリの状態確認に失敗しました: ${dirtyRes.error}`,
+      error: `${targetLabel}の状態確認に失敗しました: ${dirtyRes.error}`,
     };
   }
   if (dirtyRes.entries.length === 0) {
@@ -679,7 +680,7 @@ function checkParentDirtyOverlap(
       ok: false,
       overlappingPaths,
       unmergedPaths,
-      error: `親リポジトリに未解決のコンフリクト（${unmergedPaths.length}件: ${formatOverlapPathList(unmergedPaths)}）があります。先に解消してから Land してください。`,
+      error: `${targetLabel}に未解決のコンフリクト（${unmergedPaths.length}件: ${formatOverlapPathList(unmergedPaths)}）があります。先に解消してから Land してください。`,
     };
   }
 
@@ -688,7 +689,7 @@ function checkParentDirtyOverlap(
       ok: false,
       overlappingPaths,
       unmergedPaths: [],
-      error: `親リポジトリに取り込み対象と重複する未コミット／未追跡の変更（${overlappingPaths.length}件: ${formatOverlapPathList(overlappingPaths)}）があります。先にコミット・スタッシュまたは退避してから Land してください。`,
+      error: `${targetLabel}に取り込み対象と重複する未コミット／未追跡の変更（${overlappingPaths.length}件: ${formatOverlapPathList(overlappingPaths)}）があります。先にコミット・スタッシュまたは退避してから Land してください。`,
     };
   }
 
@@ -815,6 +816,408 @@ function pickUniqueWorktreePath(worktreesBaseDir: string, projectName: string, s
   return `${base}-${Date.now().toString(36)}`;
 }
 
+export const DEFAULT_LAND_BRANCH = "conductor/land";
+const LAND_BRANCH_PATTERN = /^conductor\/land(?:-\d+)?$/;
+const LAND_WORKTREE_DIR_PATTERN = /^land(?:-[0-9a-f]{8})?$/i;
+
+export interface GitWorktreeEntry {
+  worktreePath: string;
+  head: string | null;
+  branch: string | null;
+  bare: boolean;
+  prunable: boolean;
+}
+
+export function parseWorktreeListPorcelain(stdout: string): GitWorktreeEntry[] {
+  if (!stdout.trim()) return [];
+  const blocks = stdout.split(/\r?\n\r?\n+/);
+  const entries: GitWorktreeEntry[] = [];
+
+  for (const block of blocks) {
+    const lines = block
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter(Boolean);
+    if (lines.length === 0) continue;
+
+    let rawPath: string | null = null;
+    let head: string | null = null;
+    let branch: string | null = null;
+    let bare = false;
+    let prunable = false;
+
+    for (const line of lines) {
+      if (line.startsWith("worktree ")) {
+        rawPath = line.slice("worktree ".length).trim();
+      } else if (line.startsWith("HEAD ")) {
+        const sha = line.slice("HEAD ".length).trim();
+        head = sha && !/^0+$/.test(sha) ? sha : null;
+      } else if (line.startsWith("branch ")) {
+        const ref = line.slice("branch ".length).trim();
+        branch = ref.startsWith("refs/heads/") ? ref.slice("refs/heads/".length) : ref || null;
+      } else if (line === "bare") {
+        bare = true;
+      } else if (line === "prunable" || line.startsWith("prunable ")) {
+        prunable = true;
+      }
+    }
+
+    if (rawPath) {
+      entries.push({
+        worktreePath: canonicalDirectory(rawPath) ?? path.resolve(rawPath),
+        head,
+        branch,
+        bare,
+        prunable,
+      });
+    }
+  }
+
+  return entries;
+}
+
+export function listGitWorktrees(repoRoot: string): GitWorktreeEntry[] {
+  const res = runGit(repoRoot, ["worktree", "list", "--porcelain"], 10_000);
+  if (!res.ok) return [];
+  return parseWorktreeListPorcelain(res.stdout);
+}
+
+function sameDirPath(a: string, b: string): boolean {
+  const ca = canonicalDirectory(a) ?? path.resolve(a);
+  const cb = canonicalDirectory(b) ?? path.resolve(b);
+  return process.platform === "win32" ? ca.toLowerCase() === cb.toLowerCase() : ca === cb;
+}
+
+function isWithinDirectory(candidate: string, baseDir: string): boolean {
+  const ca = canonicalDirectory(candidate) ?? path.resolve(candidate);
+  const cb = canonicalDirectory(baseDir) ?? path.resolve(baseDir);
+  const rel = path.relative(cb, ca);
+  return rel !== "" && !rel.startsWith("..") && !path.isAbsolute(rel);
+}
+
+export function isLegacyConductorBranch(
+  branchName: string | null | undefined,
+  landBranch?: string | null,
+): boolean {
+  if (!branchName) return false;
+  if (!branchName.startsWith("conductor/")) return false;
+  if (branchName.startsWith("conductor/task-")) return false;
+  if (LAND_BRANCH_PATTERN.test(branchName)) return false;
+  if (landBranch && branchName === landBranch) return false;
+  return true;
+}
+
+function selectLandWorktreeFromList(
+  repoRoot: string,
+  entries: GitWorktreeEntry[],
+  options?: { worktreesBaseDir?: string; preferredPath?: string | null; checkExists?: (p: string) => boolean },
+): GitWorktreeEntry | null {
+  const existsFn = options?.checkExists ?? fs.existsSync;
+  const linked = entries.filter((entry) => !sameDirPath(entry.worktreePath, repoRoot));
+  if (linked.length === 0) return null;
+
+  const isLive = (entry: GitWorktreeEntry): boolean =>
+    !entry.prunable && existsFn(entry.worktreePath);
+
+  if (options?.preferredPath) {
+    const preferred = linked.find(
+      (entry) => sameDirPath(entry.worktreePath, options.preferredPath!) && isLive(entry),
+    );
+    if (preferred) return preferred;
+  }
+
+  const byBranchLive = linked.find(
+    (entry) => Boolean(entry.branch && LAND_BRANCH_PATTERN.test(entry.branch)) && isLive(entry),
+  );
+  if (byBranchLive) return byBranchLive;
+
+  const byDirLive = linked.find((entry) => {
+    const baseName = path.basename(entry.worktreePath);
+    if (!LAND_WORKTREE_DIR_PATTERN.test(baseName)) return false;
+    if (options?.worktreesBaseDir && !isWithinDirectory(entry.worktreePath, options.worktreesBaseDir)) {
+      return false;
+    }
+    return isLive(entry);
+  });
+  if (byDirLive) return byDirLive;
+
+  const byBranchAny = linked.find((entry) =>
+    Boolean(entry.branch && LAND_BRANCH_PATTERN.test(entry.branch)),
+  );
+  if (byBranchAny) return byBranchAny;
+
+  const byDirAny = linked.find((entry) => {
+    const baseName = path.basename(entry.worktreePath);
+    if (!LAND_WORKTREE_DIR_PATTERN.test(baseName)) return false;
+    if (options?.worktreesBaseDir && !isWithinDirectory(entry.worktreePath, options.worktreesBaseDir)) {
+      return false;
+    }
+    return true;
+  });
+  return byDirAny ?? null;
+}
+
+export function findLandWorktree(
+  repoRoot: string,
+  options?: { worktreesBaseDir?: string; preferredPath?: string | null },
+): GitWorktreeEntry | null {
+  const entries = listGitWorktrees(repoRoot);
+  return selectLandWorktreeFromList(repoRoot, entries, options);
+}
+
+function getGitCommonDir(dir: string): string | null {
+  const res = runGit(dir, ["rev-parse", "--git-common-dir"], 5_000);
+  if (!res.ok || !res.stdout.trim()) return null;
+  const raw = res.stdout.trim();
+  const abs = path.isAbsolute(raw) ? raw : path.resolve(dir, raw);
+  return canonicalDirectory(abs) ?? abs;
+}
+
+function pickLandWorktreePath(
+  repoRoot: string,
+  worktreesBaseDir: string,
+  projectName?: string,
+): string {
+  const projectSlug = slugifyForBranch(projectName || path.basename(repoRoot), "project");
+  const projectDir = path.join(worktreesBaseDir, projectSlug);
+  fs.mkdirSync(projectDir, { recursive: true });
+  const base = path.join(projectDir, "land");
+  if (!fs.existsSync(base)) {
+    return base;
+  }
+  const repoCommonDir = getGitCommonDir(repoRoot);
+  const existingCommonDir = getGitCommonDir(base);
+  if (repoCommonDir && existingCommonDir && sameDirPath(repoCommonDir, existingCommonDir)) {
+    return base;
+  }
+  const canonicalRepo = canonicalDirectory(repoRoot) ?? path.resolve(repoRoot);
+  const shortHash = crypto.createHash("sha256").update(canonicalRepo).digest("hex").slice(0, 8);
+  return path.join(projectDir, `land-${shortHash}`);
+}
+
+function pickLandBranchName(repoRoot: string, worktrees?: GitWorktreeEntry[]): string {
+  const entries = worktrees ?? listGitWorktrees(repoRoot);
+  const checkedOut = new Set<string>();
+  for (const entry of entries) {
+    if (entry.branch && !entry.prunable) {
+      checkedOut.add(entry.branch);
+    }
+  }
+  if (!checkedOut.has(DEFAULT_LAND_BRANCH)) {
+    return DEFAULT_LAND_BRANCH;
+  }
+  for (let i = 2; i < 100; i += 1) {
+    const candidate = `${DEFAULT_LAND_BRANCH}-${i}`;
+    if (!checkedOut.has(candidate)) {
+      return candidate;
+    }
+  }
+  return `${DEFAULT_LAND_BRANCH}-${Date.now().toString(36)}`;
+}
+
+export function resolveDefaultBranch(repoRoot: string): string | null {
+  const remotes = getGitRemotes(repoRoot);
+  if (remotes.length > 0) {
+    const preferredRemote = remotes.includes("origin") ? "origin" : remotes[0]!;
+    const remoteDefault = resolveRemoteHeadBranch(repoRoot, preferredRemote);
+    if (remoteDefault) {
+      return remoteDefault;
+    }
+  }
+  if (branchExists(repoRoot, "main")) return "main";
+  if (branchExists(repoRoot, "master")) return "master";
+  const current = getCurrentBranch(repoRoot);
+  if (current && isProtectedDefaultBranch(repoRoot, current)) {
+    return current;
+  }
+  return null;
+}
+
+export interface BranchUpstreamSnapshot {
+  remote: string;
+  upstreamBranch: string;
+  remoteRefFull: string;
+  commitBeforeFetch: string | null;
+}
+
+export type BranchResetSafetyReason =
+  | "empty"
+  | "merged_ancestor"
+  | "merged_incorporated"
+  | "remote_gone"
+  | "unmerged_commits"
+  | "branch_missing";
+
+export interface BranchResetSafetyResult {
+  safeToReset: boolean;
+  reason: BranchResetSafetyReason;
+  branchHead: string | null;
+  matchedDefaultTarget: "local" | "remote" | null;
+}
+
+function captureBranchUpstreamSnapshot(
+  repoRoot: string,
+  branchName: string,
+): BranchUpstreamSnapshot | null {
+  const remoteRes = runGit(repoRoot, ["config", "--get", `branch.${branchName}.remote`], 5_000);
+  const remote = remoteRes.ok ? remoteRes.stdout.trim() : "";
+  if (!remote || remote === ".") return null;
+
+  const mergeRes = runGit(repoRoot, ["config", "--get", `branch.${branchName}.merge`], 5_000);
+  const rawMerge = mergeRes.ok ? mergeRes.stdout.trim() : "";
+  const upstreamBranch = rawMerge.startsWith("refs/heads/")
+    ? rawMerge.slice("refs/heads/".length).trim()
+    : rawMerge;
+  if (!upstreamBranch) return null;
+
+  const remoteRefFull = `refs/remotes/${remote}/${upstreamBranch}`;
+  const commitBeforeFetch = resolveRefCommit(repoRoot, remoteRefFull);
+  return {
+    remote,
+    upstreamBranch,
+    remoteRefFull,
+    commitBeforeFetch,
+  };
+}
+
+function evaluateBranchSafeToReset(
+  repoRoot: string,
+  branchName: string,
+  options: {
+    localDefaultCommit: string | null;
+    remoteDefaultCommit: string | null;
+    upstreamBeforeFetch: BranchUpstreamSnapshot | null;
+    fetchSucceeded: boolean;
+  },
+): BranchResetSafetyResult {
+  const branchHead = resolveRefCommit(repoRoot, `refs/heads/${branchName}`);
+  if (!branchHead) {
+    return {
+      safeToReset: true,
+      reason: "branch_missing",
+      branchHead: null,
+      matchedDefaultTarget: null,
+    };
+  }
+
+  const { localDefaultCommit, remoteDefaultCommit, upstreamBeforeFetch, fetchSucceeded } = options;
+
+  // 1. Exact equality (no commits ahead of default branch)
+  if (remoteDefaultCommit && branchHead === remoteDefaultCommit) {
+    return {
+      safeToReset: true,
+      reason: "empty",
+      branchHead,
+      matchedDefaultTarget: "remote",
+    };
+  }
+  if (localDefaultCommit && branchHead === localDefaultCommit) {
+    return {
+      safeToReset: true,
+      reason: "empty",
+      branchHead,
+      matchedDefaultTarget: "local",
+    };
+  }
+
+  // 2. Commit ancestry (fast-forward merge or regular merge commit into default branch)
+  if (remoteDefaultCommit && isCommitAncestor(repoRoot, branchHead, remoteDefaultCommit)) {
+    return {
+      safeToReset: true,
+      reason: "merged_ancestor",
+      branchHead,
+      matchedDefaultTarget: "remote",
+    };
+  }
+  if (localDefaultCommit && isCommitAncestor(repoRoot, branchHead, localDefaultCommit)) {
+    return {
+      safeToReset: true,
+      reason: "merged_ancestor",
+      branchHead,
+      matchedDefaultTarget: "local",
+    };
+  }
+
+  // 3. Patch/tree incorporation (squash merge, rebase merge, cherry-pick, or identical touched files)
+  if (
+    remoteDefaultCommit &&
+    isBranchIncorporatedIntoTarget(repoRoot, branchHead, remoteDefaultCommit)
+  ) {
+    return {
+      safeToReset: true,
+      reason: "merged_incorporated",
+      branchHead,
+      matchedDefaultTarget: "remote",
+    };
+  }
+  if (
+    localDefaultCommit &&
+    localDefaultCommit !== remoteDefaultCommit &&
+    isBranchIncorporatedIntoTarget(repoRoot, branchHead, localDefaultCommit)
+  ) {
+    return {
+      safeToReset: true,
+      reason: "merged_incorporated",
+      branchHead,
+      matchedDefaultTarget: "local",
+    };
+  }
+
+  // 4. Remote branch deleted ([gone]) with proof that ZERO unpushed local commits exist
+  //    (the local HEAD exactly matched the remote tracking ref right before fetch --prune deleted it).
+  if (
+    fetchSucceeded &&
+    upstreamBeforeFetch &&
+    upstreamBeforeFetch.commitBeforeFetch &&
+    upstreamBeforeFetch.commitBeforeFetch === branchHead
+  ) {
+    const commitAfterFetch = resolveRefCommit(repoRoot, upstreamBeforeFetch.remoteRefFull);
+    if (!commitAfterFetch) {
+      return {
+        safeToReset: true,
+        reason: "remote_gone",
+        branchHead,
+        matchedDefaultTarget: remoteDefaultCommit
+          ? "remote"
+          : localDefaultCommit
+            ? "local"
+            : null,
+      };
+    }
+  }
+
+  return {
+    safeToReset: false,
+    reason: "unmerged_commits",
+    branchHead,
+    matchedDefaultTarget: null,
+  };
+}
+
+function fetchRemoteForSync(
+  repoRoot: string,
+  remote: string,
+  upstreamDefaultBranch: string,
+  fetchTimeoutMs: number,
+  prune: boolean,
+): ExecResult {
+  const remoteRefFull = `refs/remotes/${remote}/${upstreamDefaultBranch}`;
+  if (prune) {
+    const pruneRes = runGit(repoRoot, ["fetch", "--no-tags", "--prune", remote], fetchTimeoutMs);
+    if (!pruneRes.ok) {
+      return pruneRes;
+    }
+    if (resolveRefCommit(repoRoot, remoteRefFull)) {
+      return pruneRes;
+    }
+  }
+  return runGit(
+    repoRoot,
+    ["fetch", "--no-tags", remote, `+refs/heads/${upstreamDefaultBranch}:${remoteRefFull}`],
+    fetchTimeoutMs,
+  );
+}
+
 export const DEFAULT_BRANCH_SYNC_FETCH_TIMEOUT_MS = 4_000;
 
 function getGitRemotes(repoRoot: string): string[] {
@@ -907,7 +1310,14 @@ function resolveUpstreamBranchName(repoRoot: string, currentBranch: string): str
  */
 export function syncDefaultBranchBeforeWorktree(
   repoRoot: string,
-  options?: { fetchTimeoutMs?: number },
+  options?: {
+    fetchTimeoutMs?: number;
+    prefetchedRemote?: {
+      remote: string;
+      upstreamBranch: string;
+      fetchRes: ExecResult;
+    };
+  },
 ): DefaultBranchSyncResult {
   const syncedAt = new Date().toISOString();
   const beforeCommit = getHeadCommit(repoRoot);
@@ -994,16 +1404,22 @@ export function syncDefaultBranchBeforeWorktree(
     options?.fetchTimeoutMs ?? DEFAULT_BRANCH_SYNC_FETCH_TIMEOUT_MS,
   );
 
-  const fetchRes = runGit(
-    repoRoot,
-    [
-      "fetch",
-      "--no-tags",
-      remote,
-      `+refs/heads/${upstreamBranch}:${remoteRefFull}`,
-    ],
-    fetchTimeoutMs,
-  );
+  const canReusePrefetch =
+    options?.prefetchedRemote &&
+    options.prefetchedRemote.remote === remote &&
+    options.prefetchedRemote.upstreamBranch === upstreamBranch;
+  const fetchRes = canReusePrefetch
+    ? options!.prefetchedRemote!.fetchRes
+    : runGit(
+        repoRoot,
+        [
+          "fetch",
+          "--no-tags",
+          remote,
+          `+refs/heads/${upstreamBranch}:${remoteRefFull}`,
+        ],
+        fetchTimeoutMs,
+      );
   if (!fetchRes.ok) {
     return {
       status: "skipped",
@@ -1109,9 +1525,646 @@ export interface CreateWorktreeResult {
   repoRoot?: string;
   worktreePath?: string;
   worktreeBranch?: string;
+  parentBranch?: string | null;
   baseBranch?: string | null;
   baseCommit?: string;
+  landWorktreePath?: string | null;
+  landBranch?: string | null;
+  landWorktreeAction?: "created" | "reset" | "reused";
+  landWorktreeReason?: string;
   defaultBranchSync?: DefaultBranchSyncResult;
+}
+
+interface PrepareLandWorktreeResult {
+  ok: boolean;
+  permissionDenied?: boolean;
+  error?: string;
+  landWorktreePath?: string;
+  landBranch?: string;
+  landHead?: string;
+  action?: "created" | "reset" | "reused";
+  reason?: string;
+  parentBranch: string | null;
+  defaultBranchSync?: DefaultBranchSyncResult;
+}
+
+function unsetBranchUpstreamIfConfigured(dir: string, branchName: string): void {
+  const hasRemote = runGit(dir, ["config", "--get", `branch.${branchName}.remote`], 5_000);
+  if (hasRemote.ok && hasRemote.stdout.trim()) {
+    runGit(dir, ["branch", "--unset-upstream", branchName], 5_000);
+  }
+}
+
+/**
+ * Prepares Layer 2 (the dedicated `land` integration worktree & branch) for a new
+ * `feature-branch` task in the 3-layer worktree model:
+ *
+ * - Layer 1 (parent repo): stays on default branch (`main`/`master`); never switched via `checkout -b`.
+ *   If a legacy parent repo is sitting cleanly on an already-merged `conductor/*` branch, safely
+ *   returns parent to the default branch before syncing.
+ * - Layer 2 (`land` worktree): reset to the ff-synced default branch ONLY when it is clean, has no
+ *   in-progress git op, has no unmerged commits (empty / merged / safely remote `[gone]`), and no
+ *   other tasks are active; otherwise reused so sequential/parallel tasks stack cleanly.
+ */
+function prepareLandWorktreeForNewTask(options: {
+  repoRoot: string;
+  projectName?: string;
+  worktreesBaseDir: string;
+  hasActiveTasks?: boolean;
+  syncFetchTimeoutMs?: number;
+}): PrepareLandWorktreeResult {
+  const { repoRoot, projectName, worktreesBaseDir, hasActiveTasks = false } = options;
+  const syncedAt = new Date().toISOString();
+  const fetchTimeoutMs = Math.max(
+    100,
+    options.syncFetchTimeoutMs ?? DEFAULT_BRANCH_SYNC_FETCH_TIMEOUT_MS,
+  );
+
+  const defaultBranch = resolveDefaultBranch(repoRoot);
+  let parentBranch = getCurrentBranch(repoRoot);
+  let worktrees = listGitWorktrees(repoRoot);
+  let existingLandWt = findLandWorktree(repoRoot, { worktreesBaseDir });
+
+  // Prune stale/deleted land worktree registration if its directory is gone
+  if (existingLandWt && (existingLandWt.prunable || !fs.existsSync(existingLandWt.worktreePath))) {
+    runGit(repoRoot, ["worktree", "prune"], 10_000);
+    worktrees = listGitWorktrees(repoRoot);
+    existingLandWt = null;
+  }
+
+  const checkedOutElsewhere = new Set<string>();
+  for (const wt of worktrees) {
+    if (!wt.prunable && wt.branch) {
+      checkedOutElsewhere.add(wt.branch);
+    }
+  }
+
+  const existingLandBranch =
+    existingLandWt?.branch ??
+    (branchExists(repoRoot, DEFAULT_LAND_BRANCH) && !checkedOutElsewhere.has(DEFAULT_LAND_BRANCH)
+      ? DEFAULT_LAND_BRANCH
+      : null);
+
+  // Guard 1: If other tasks are actively running/landing and a usable land worktree exists,
+  // reuse it directly without resetting or mutating the default branch.
+  if (
+    hasActiveTasks &&
+    existingLandWt &&
+    existingLandWt.branch &&
+    !isProtectedDefaultBranch(repoRoot, existingLandWt.branch)
+  ) {
+    const landHead = getHeadCommit(existingLandWt.worktreePath) ?? existingLandWt.head;
+    if (landHead) {
+      return {
+        ok: true,
+        landWorktreePath: existingLandWt.worktreePath,
+        landBranch: existingLandWt.branch,
+        landHead,
+        action: "reused",
+        reason: "active_tasks_running",
+        parentBranch,
+        defaultBranchSync: {
+          status: "skipped",
+          reason: "active_tasks_running",
+          branch: parentBranch,
+          remote: null,
+          remoteRef: null,
+          beforeCommit: landHead,
+          afterCommit: landHead,
+          detail: `Reusing ${existingLandWt.branch} while another task is active`,
+          syncedAt,
+        },
+      };
+    }
+  }
+
+  // Guard 2: If existing land worktree has an in-progress operation or uncommitted changes,
+  // NEVER force-reset or force-checkout; reuse it as-is.
+  if (existingLandWt) {
+    const landHead = getHeadCommit(existingLandWt.worktreePath) ?? existingLandWt.head;
+    const landOp = isRepoInProgressOperation(existingLandWt.worktreePath);
+    if (landOp && landHead) {
+      return {
+        ok: true,
+        landWorktreePath: existingLandWt.worktreePath,
+        landBranch: existingLandWt.branch ?? DEFAULT_LAND_BRANCH,
+        landHead,
+        action: "reused",
+        reason: "land_operation_in_progress",
+        parentBranch,
+        defaultBranchSync: {
+          status: "skipped",
+          reason: "land_operation_in_progress",
+          branch: existingLandWt.branch ?? parentBranch,
+          remote: null,
+          remoteRef: null,
+          beforeCommit: landHead,
+          afterCommit: landHead,
+          detail: landOp,
+          syncedAt,
+        },
+      };
+    }
+
+    const landDirty = getParentDirtyEntries(existingLandWt.worktreePath);
+    if ((!landDirty.ok || landDirty.entries.length > 0) && landHead) {
+      return {
+        ok: true,
+        landWorktreePath: existingLandWt.worktreePath,
+        landBranch: existingLandWt.branch ?? DEFAULT_LAND_BRANCH,
+        landHead,
+        action: "reused",
+        reason: "land_dirty",
+        parentBranch,
+        defaultBranchSync: {
+          status: "skipped",
+          reason: "land_dirty",
+          branch: existingLandWt.branch ?? parentBranch,
+          remote: null,
+          remoteRef: null,
+          beforeCommit: landHead,
+          afterCommit: landHead,
+          detail: landDirty.ok
+            ? `${landDirty.entries.length} uncommitted change(s) in land worktree`
+            : landDirty.error ?? "git status failed",
+          syncedAt,
+        },
+      };
+    }
+  }
+
+  // Capture upstream tracking refs BEFORE fetch --prune so we can safely distinguish
+  // zero-unpushed-commit `[gone]` from local unpushed commits added after a remote deletion.
+  const landUpstreamBeforeFetch = existingLandBranch
+    ? captureBranchUpstreamSnapshot(repoRoot, existingLandBranch)
+    : null;
+  const legacyParentCandidate =
+    parentBranch &&
+    defaultBranch &&
+    parentBranch !== defaultBranch &&
+    isLegacyConductorBranch(parentBranch, existingLandBranch) &&
+    branchExists(repoRoot, defaultBranch);
+  const parentUpstreamBeforeFetch =
+    legacyParentCandidate && parentBranch
+      ? captureBranchUpstreamSnapshot(repoRoot, parentBranch)
+      : null;
+
+  // Fetch remote (with --prune when checking existing land or legacy parent branch)
+  const remotes = getGitRemotes(repoRoot);
+  let prefetchedRemote:
+    | { remote: string; upstreamBranch: string; fetchRes: ExecResult }
+    | undefined;
+  let remoteDefaultCommit: string | null = null;
+  let fetchSucceeded = false;
+
+  const shouldPrefetch =
+    remotes.length > 0 &&
+    Boolean(defaultBranch) &&
+    (Boolean(existingLandBranch) || Boolean(legacyParentCandidate));
+
+  if (shouldPrefetch && defaultBranch) {
+    const syncRemote = resolveSyncRemote(repoRoot, defaultBranch, remotes);
+    const upstreamDefault = resolveUpstreamBranchName(repoRoot, defaultBranch);
+    const fetchRes = fetchRemoteForSync(
+      repoRoot,
+      syncRemote,
+      upstreamDefault,
+      fetchTimeoutMs,
+      true,
+    );
+    prefetchedRemote = { remote: syncRemote, upstreamBranch: upstreamDefault, fetchRes };
+    fetchSucceeded = fetchRes.ok;
+    if (fetchRes.ok) {
+      remoteDefaultCommit = resolveRefCommit(
+        repoRoot,
+        `refs/remotes/${syncRemote}/${upstreamDefault}`,
+      );
+    }
+  }
+
+  // Legacy migration: if parent repo was left on an old `conductor/*` branch from the
+  // pre-3-layer model, AND parent is completely clean with no in-progress op, AND that
+  // branch has NO unmerged work relative to defaultBranch / remoteDefaultCommit, safely
+  // switch parent back to defaultBranch so Layer 1 returns to main cleanly.
+  if (legacyParentCandidate && parentBranch && defaultBranch) {
+    const parentOp = isRepoInProgressOperation(repoRoot);
+    const parentDirty = getParentDirtyEntries(repoRoot);
+    if (!parentOp && parentDirty.ok && parentDirty.entries.length === 0) {
+      const localDefaultCommit = resolveRefCommit(repoRoot, `refs/heads/${defaultBranch}`);
+      const parentSafety = evaluateBranchSafeToReset(repoRoot, parentBranch, {
+        localDefaultCommit,
+        remoteDefaultCommit,
+        upstreamBeforeFetch: parentUpstreamBeforeFetch,
+        fetchSucceeded,
+      });
+      if (parentSafety.safeToReset) {
+        const checkoutRes = runGit(repoRoot, ["checkout", "--quiet", defaultBranch], 10_000);
+        if (checkoutRes.ok) {
+          parentBranch = defaultBranch;
+          worktrees = listGitWorktrees(repoRoot);
+        }
+      }
+    }
+  }
+
+  // Case 1: An existing land worktree or land branch already exists
+  if (existingLandWt || existingLandBranch) {
+    const localDefaultCommit =
+      defaultBranch && branchExists(repoRoot, defaultBranch)
+        ? resolveRefCommit(repoRoot, `refs/heads/${defaultBranch}`)
+        : getHeadCommit(repoRoot);
+
+    // Also respect hasActiveTasks when only the branch existed (no worktree dir yet)
+    const landSafety: BranchResetSafetyResult = hasActiveTasks
+      ? {
+          safeToReset: false,
+          reason: "unmerged_commits",
+          branchHead: existingLandBranch
+            ? resolveRefCommit(repoRoot, `refs/heads/${existingLandBranch}`)
+            : null,
+          matchedDefaultTarget: null,
+        }
+      : existingLandBranch
+        ? evaluateBranchSafeToReset(repoRoot, existingLandBranch, {
+            localDefaultCommit,
+            remoteDefaultCommit,
+            upstreamBeforeFetch: landUpstreamBeforeFetch,
+            fetchSucceeded,
+          })
+        : {
+            safeToReset: true,
+            reason: "branch_missing",
+            branchHead: null,
+            matchedDefaultTarget: null,
+          };
+
+    // Subcase 1A: Unmerged work remains (or active tasks) -> keep existing land branch & stack!
+    if (!landSafety.safeToReset && existingLandBranch) {
+      let landPath = existingLandWt?.worktreePath;
+      if (!landPath) {
+        const targetPath = pickLandWorktreePath(repoRoot, worktreesBaseDir, projectName);
+        const reattachRes = runGit(repoRoot, ["worktree", "add", targetPath, existingLandBranch]);
+        if (!reattachRes.ok) {
+          return {
+            ok: false,
+            permissionDenied: isPermissionDeniedError(reattachRes),
+            error: reattachRes.stderr || "Land 用 Worktree の復元に失敗しました。",
+            parentBranch,
+          };
+        }
+        landPath = canonicalDirectory(targetPath) ?? targetPath;
+      }
+      const landHead = getHeadCommit(landPath) ?? landSafety.branchHead;
+      if (!landHead) {
+        return {
+          ok: false,
+          error: "Land 用 Worktree の HEAD コミットを取得できませんでした。",
+          parentBranch,
+        };
+      }
+      return {
+        ok: true,
+        landWorktreePath: landPath,
+        landBranch: existingLandBranch,
+        landHead,
+        action: "reused",
+        reason: hasActiveTasks ? "active_tasks_running" : "unmerged_commits",
+        parentBranch,
+        defaultBranchSync: {
+          status: "skipped",
+          reason: hasActiveTasks ? "active_tasks_running" : "land_has_unmerged_changes",
+          branch: defaultBranch ?? parentBranch,
+          remote: prefetchedRemote?.remote ?? null,
+          remoteRef: prefetchedRemote
+            ? `${prefetchedRemote.remote}/${prefetchedRemote.upstreamBranch}`
+            : null,
+          beforeCommit: landHead,
+          afterCommit: landHead,
+          detail: hasActiveTasks
+            ? `Reusing ${existingLandBranch} while another task is active`
+            : `Preserving unmerged changes on ${existingLandBranch}`,
+          syncedAt,
+        },
+      };
+    }
+
+    // Subcase 1B: Safe to reset! Sync Layer 1 default branch (ff-only), then reset Layer 2 land.
+    const defaultBranchSync = syncDefaultBranchBeforeWorktree(repoRoot, {
+      fetchTimeoutMs,
+      prefetchedRemote,
+    });
+    parentBranch = getCurrentBranch(repoRoot);
+
+    const updatedLocalDefault =
+      defaultBranch && branchExists(repoRoot, defaultBranch)
+        ? resolveRefCommit(repoRoot, `refs/heads/${defaultBranch}`)
+        : getHeadCommit(repoRoot);
+
+    // If land was merged into remoteDefaultCommit but local default branch could not ff-only
+    // (e.g. parent repo had dirty WIP), advance land to remoteDefaultCommit rather than regressing
+    // backward to the older local default commit.
+    const resetTargetCommit =
+      landSafety.matchedDefaultTarget === "remote" &&
+      remoteDefaultCommit &&
+      (!updatedLocalDefault || !isCommitAncestor(repoRoot, remoteDefaultCommit, updatedLocalDefault))
+        ? remoteDefaultCommit
+        : (updatedLocalDefault ?? getHeadCommit(repoRoot));
+
+    if (!resetTargetCommit) {
+      return {
+        ok: false,
+        error: "Land 用ブランチのリセット先コミットを解決できませんでした。",
+        parentBranch,
+        defaultBranchSync,
+      };
+    }
+
+    const targetLandBranch =
+      existingLandBranch && LAND_BRANCH_PATTERN.test(existingLandBranch)
+        ? existingLandBranch
+        : pickLandBranchName(repoRoot, worktrees);
+
+    if (existingLandWt) {
+      const needsBranchSwitch = existingLandWt.branch !== targetLandBranch;
+      const currentLandHead = getHeadCommit(existingLandWt.worktreePath) ?? existingLandWt.head;
+      if (needsBranchSwitch) {
+        const swRes = runGit(existingLandWt.worktreePath, [
+          "checkout",
+          "--quiet",
+          "-B",
+          targetLandBranch,
+          resetTargetCommit,
+        ]);
+        if (!swRes.ok) {
+          return {
+            ok: false,
+            permissionDenied: isPermissionDeniedError(swRes),
+            error: swRes.stderr || `Land 用ブランチ ${targetLandBranch} の切り替えに失敗しました。`,
+            parentBranch,
+            defaultBranchSync,
+          };
+        }
+      } else if (currentLandHead !== resetTargetCommit) {
+        const resetRes = runGit(existingLandWt.worktreePath, [
+          "reset",
+          "--hard",
+          "--quiet",
+          resetTargetCommit,
+        ]);
+        if (!resetRes.ok) {
+          return {
+            ok: false,
+            permissionDenied: isPermissionDeniedError(resetRes),
+            error: resetRes.stderr || `Land 用ブランチ ${targetLandBranch} のリセットに失敗しました。`,
+            parentBranch,
+            defaultBranchSync,
+          };
+        }
+      }
+      unsetBranchUpstreamIfConfigured(existingLandWt.worktreePath, targetLandBranch);
+
+      return {
+        ok: true,
+        landWorktreePath: existingLandWt.worktreePath,
+        landBranch: targetLandBranch,
+        landHead: getHeadCommit(existingLandWt.worktreePath) ?? resetTargetCommit,
+        action: "reset",
+        reason: landSafety.reason,
+        parentBranch,
+        defaultBranchSync,
+      };
+    }
+
+    // Only branch existed (no worktree dir on disk) -> create land worktree at resetTargetCommit
+    const landPath = pickLandWorktreePath(repoRoot, worktreesBaseDir, projectName);
+    const addRes = runGit(repoRoot, [
+      "worktree",
+      "add",
+      "-B",
+      targetLandBranch,
+      landPath,
+      resetTargetCommit,
+    ]);
+    if (!addRes.ok) {
+      return {
+        ok: false,
+        permissionDenied: isPermissionDeniedError(addRes),
+        error: addRes.stderr || "Land 用 Worktree の作成に失敗しました。",
+        parentBranch,
+        defaultBranchSync,
+      };
+    }
+    const canonicalLand = canonicalDirectory(landPath) ?? landPath;
+    unsetBranchUpstreamIfConfigured(canonicalLand, targetLandBranch);
+
+    return {
+      ok: true,
+      landWorktreePath: canonicalLand,
+      landBranch: targetLandBranch,
+      landHead: getHeadCommit(canonicalLand) ?? resetTargetCommit,
+      action: "reset",
+      reason: landSafety.reason,
+      parentBranch,
+      defaultBranchSync,
+    };
+  }
+
+  // Case 2: First time creating Layer 2 land worktree for this repository
+  const defaultBranchSync = syncDefaultBranchBeforeWorktree(repoRoot, {
+    fetchTimeoutMs,
+    prefetchedRemote,
+  });
+  parentBranch = getCurrentBranch(repoRoot);
+  const initialCommit = getHeadCommit(repoRoot);
+  if (!initialCommit) {
+    return {
+      ok: false,
+      error: "親リポジトリに HEAD コミットがありません。",
+      parentBranch,
+      defaultBranchSync,
+    };
+  }
+
+  const landBranchName = pickLandBranchName(repoRoot, worktrees);
+  const landPath = pickLandWorktreePath(repoRoot, worktreesBaseDir, projectName);
+  const addLandRes = runGit(repoRoot, [
+    "worktree",
+    "add",
+    "-B",
+    landBranchName,
+    landPath,
+    initialCommit,
+  ]);
+  if (!addLandRes.ok) {
+    return {
+      ok: false,
+      permissionDenied: isPermissionDeniedError(addLandRes),
+      error: addLandRes.stderr || "Land 用 Worktree の作成に失敗しました。",
+      parentBranch,
+      defaultBranchSync,
+    };
+  }
+  const canonicalLand = canonicalDirectory(landPath) ?? landPath;
+
+  return {
+    ok: true,
+    landWorktreePath: canonicalLand,
+    landBranch: landBranchName,
+    landHead: getHeadCommit(canonicalLand) ?? initialCommit,
+    action: "created",
+    reason: "initial_setup",
+    parentBranch,
+    defaultBranchSync,
+  };
+}
+
+function ensureLandWorktreeForLand(options: {
+  repoRoot: string;
+  worktreePath?: string | null;
+  worktreesBaseDir?: string | null;
+  preferredLandWorktreePath?: string | null;
+  projectName?: string;
+}): {
+  ok: boolean;
+  permissionDenied?: boolean;
+  error?: string;
+  landWorktreePath?: string;
+  landBranch?: string;
+  landHead?: string;
+} {
+  const { repoRoot, worktreePath, worktreesBaseDir, preferredLandWorktreePath, projectName } =
+    options;
+  const inferredBaseDir =
+    worktreesBaseDir ||
+    (worktreePath ? path.dirname(path.dirname(worktreePath)) : null);
+
+  let existing = findLandWorktree(repoRoot, {
+    worktreesBaseDir: inferredBaseDir ?? undefined,
+    preferredPath: preferredLandWorktreePath,
+  });
+  if (existing && (existing.prunable || !fs.existsSync(existing.worktreePath))) {
+    runGit(repoRoot, ["worktree", "prune"], 10_000);
+    existing = null;
+  }
+
+  if (existing) {
+    const liveBranch = getCurrentBranch(existing.worktreePath);
+    const liveHead = getHeadCommit(existing.worktreePath);
+    return {
+      ok: true,
+      landWorktreePath: existing.worktreePath,
+      landBranch: liveBranch ?? undefined,
+      landHead: liveHead ?? undefined,
+    };
+  }
+
+  if (!inferredBaseDir) {
+    return {
+      ok: false,
+      error: "Land 用 Worktree の配置先ディレクトリを特定できませんでした。",
+    };
+  }
+
+  const worktrees = listGitWorktrees(repoRoot);
+  const checkedOut = new Set(
+    worktrees.filter((w) => !w.prunable && w.branch).map((w) => w.branch!),
+  );
+  const landPath = pickLandWorktreePath(repoRoot, inferredBaseDir, projectName);
+
+  // If `conductor/land` branch already exists locally (and isn't checked out elsewhere), attach to it
+  if (branchExists(repoRoot, DEFAULT_LAND_BRANCH) && !checkedOut.has(DEFAULT_LAND_BRANCH)) {
+    const attachRes = runGit(repoRoot, ["worktree", "add", landPath, DEFAULT_LAND_BRANCH]);
+    if (!attachRes.ok) {
+      return {
+        ok: false,
+        permissionDenied: isPermissionDeniedError(attachRes),
+        error: attachRes.stderr || "既存の Land 用ブランチの Worktree 復元に失敗しました。",
+      };
+    }
+    const canonicalLand = canonicalDirectory(landPath) ?? landPath;
+    return {
+      ok: true,
+      landWorktreePath: canonicalLand,
+      landBranch: DEFAULT_LAND_BRANCH,
+      landHead: getHeadCommit(canonicalLand) ?? undefined,
+    };
+  }
+
+  const parentHead = getHeadCommit(repoRoot);
+  if (!parentHead) {
+    return {
+      ok: false,
+      error: "親リポジトリに HEAD コミットがありません。",
+    };
+  }
+
+  const landBranchName = pickLandBranchName(repoRoot, worktrees);
+  const addRes = runGit(repoRoot, [
+    "worktree",
+    "add",
+    "-B",
+    landBranchName,
+    landPath,
+    parentHead,
+  ]);
+  if (!addRes.ok) {
+    return {
+      ok: false,
+      permissionDenied: isPermissionDeniedError(addRes),
+      error: addRes.stderr || "Land 用 Worktree の作成に失敗しました。",
+    };
+  }
+  const canonicalLand = canonicalDirectory(landPath) ?? landPath;
+  return {
+    ok: true,
+    landWorktreePath: canonicalLand,
+    landBranch: landBranchName,
+    landHead: getHeadCommit(canonicalLand) ?? parentHead,
+  };
+}
+
+export function getLandTargetInfo(options: {
+  parentPath: string | null | undefined;
+  mode: IntegrationMode;
+  landWorktreePath?: string | null;
+}): {
+  repoRoot: string | null;
+  targetWorktreePath: string | null;
+  targetBranch: string | null;
+  targetHead: string | null;
+} {
+  if (!options.parentPath) {
+    return { repoRoot: null, targetWorktreePath: null, targetBranch: null, targetHead: null };
+  }
+  const repoRoot = getRepoRoot(options.parentPath);
+  if (!repoRoot) {
+    return { repoRoot: null, targetWorktreePath: null, targetBranch: null, targetHead: null };
+  }
+
+  if (options.mode === "feature-branch") {
+    const landWt = findLandWorktree(repoRoot, { preferredPath: options.landWorktreePath });
+    if (landWt && !landWt.prunable && fs.existsSync(landWt.worktreePath)) {
+      return {
+        repoRoot,
+        targetWorktreePath: landWt.worktreePath,
+        targetBranch: getCurrentBranch(landWt.worktreePath) ?? landWt.branch,
+        targetHead: getHeadCommit(landWt.worktreePath) ?? landWt.head,
+      };
+    }
+    return {
+      repoRoot,
+      targetWorktreePath: null,
+      targetBranch: pickLandBranchName(repoRoot),
+      targetHead: getHeadCommit(repoRoot),
+    };
+  }
+
+  return {
+    repoRoot,
+    targetWorktreePath: repoRoot,
+    targetBranch: getCurrentBranch(repoRoot),
+    targetHead: getHeadCommit(repoRoot),
+  };
 }
 
 export function createTaskWorktree(options: {
@@ -1120,10 +2173,13 @@ export function createTaskWorktree(options: {
   worktreesBaseDir: string;
   taskId: string;
   taskNumber?: number;
+  mode?: IntegrationMode;
+  hasActiveTasks?: boolean;
   syncFetchTimeoutMs?: number;
   gitDeps?: GitProbeDeps;
 }): CreateWorktreeResult {
   const runGitFn = options.gitDeps?.runGit ?? runGit;
+  const effectiveMode: IntegrationMode = options.mode ?? "feature-branch";
   const canonicalProject = canonicalDirectory(options.projectPath) ?? options.projectPath;
   const repoProbe = inspectGitRepoRoot(canonicalProject, options.gitDeps);
   if (!repoProbe.ok) {
@@ -1157,21 +2213,69 @@ export function createTaskWorktree(options: {
     return { created: false, reason: "no_commits", cwd: canonicalProject, repoRoot };
   }
 
-  const defaultBranchSync = options.gitDeps
-    ? undefined
-    : syncDefaultBranchBeforeWorktree(repoRoot, {
-        fetchTimeoutMs: options.syncFetchTimeoutMs,
-      });
+  let defaultBranchSync: DefaultBranchSyncResult | undefined;
+  let baseCommit: string;
+  let parentBranch: string | null;
+  let baseBranch: string | null;
+  let landWorktreePath: string | null = null;
+  let landBranch: string | null = null;
+  let landWorktreeAction: "created" | "reset" | "reused" | undefined;
+  let landWorktreeReason: string | undefined;
 
-  const baseCommit = (options.gitDeps ? initialHead : getHeadCommit(repoRoot)) ?? initialHead;
-  const baseBranch = options.gitDeps
-    ? (() => {
-        const res = runGitFn(repoRoot, ["rev-parse", "--abbrev-ref", "HEAD"]);
-        if (!res.ok) return null;
-        const name = res.stdout.trim();
-        return name && name !== "HEAD" ? name : null;
-      })()
-    : getCurrentBranch(repoRoot);
+  if (options.gitDeps) {
+    baseCommit = initialHead;
+    parentBranch = (() => {
+      const res = runGitFn(repoRoot, ["rev-parse", "--abbrev-ref", "HEAD"]);
+      if (!res.ok) return null;
+      const name = res.stdout.trim();
+      return name && name !== "HEAD" ? name : null;
+    })();
+    baseBranch = parentBranch;
+  } else if (effectiveMode === "feature-branch") {
+    const landPrep = prepareLandWorktreeForNewTask({
+      repoRoot,
+      projectName: options.projectName,
+      worktreesBaseDir: options.worktreesBaseDir,
+      hasActiveTasks: options.hasActiveTasks,
+      syncFetchTimeoutMs: options.syncFetchTimeoutMs,
+    });
+    defaultBranchSync = landPrep.defaultBranchSync;
+    if (!landPrep.ok || !landPrep.landWorktreePath || !landPrep.landBranch || !landPrep.landHead) {
+      if (landPrep.permissionDenied) {
+        return {
+          created: false,
+          reason: "permission_denied",
+          error: formatPermissionDeniedWorktreeMessage(repoRoot, landPrep.error),
+          cwd: canonicalProject,
+          repoRoot,
+          defaultBranchSync,
+        };
+      }
+      return {
+        created: false,
+        reason: "worktree_add_failed",
+        error: landPrep.error || "Land 用 Worktree の準備に失敗しました。",
+        cwd: canonicalProject,
+        repoRoot,
+        defaultBranchSync,
+      };
+    }
+    landWorktreePath = landPrep.landWorktreePath;
+    landBranch = landPrep.landBranch;
+    landWorktreeAction = landPrep.action;
+    landWorktreeReason = landPrep.reason;
+    baseCommit = landPrep.landHead;
+    parentBranch = landPrep.parentBranch;
+    baseBranch = parentBranch;
+  } else {
+    defaultBranchSync = syncDefaultBranchBeforeWorktree(repoRoot, {
+      fetchTimeoutMs: options.syncFetchTimeoutMs,
+    });
+    baseCommit = getHeadCommit(repoRoot) ?? initialHead;
+    parentBranch = getCurrentBranch(repoRoot);
+    baseBranch = parentBranch;
+  }
+
   const shortId = options.taskId.replace(/[^a-zA-Z0-9]/g, "").slice(0, 8).toLowerCase() || "wt";
   const worktreeBranch = options.gitDeps
     ? `conductor/task-${shortId}`
@@ -1214,8 +2318,13 @@ export function createTaskWorktree(options: {
     repoRoot,
     worktreePath: canonicalWt,
     worktreeBranch,
+    parentBranch,
     baseBranch,
     baseCommit,
+    ...(landWorktreePath ? { landWorktreePath } : {}),
+    ...(landBranch ? { landBranch } : {}),
+    ...(landWorktreeAction ? { landWorktreeAction } : {}),
+    ...(landWorktreeReason ? { landWorktreeReason } : {}),
     defaultBranchSync,
   };
 }
@@ -1453,7 +2562,7 @@ function isBranchIncorporatedIntoTarget(
   }
   const targetLog = runGitRaw(
     repoRoot,
-    ["log", "-n", "50", "-p", "--no-merges", `${mergeBase}..${targetHead}`],
+    ["log", "-n", "100", "-p", "--no-merges", `${mergeBase}..${targetHead}`],
     15_000,
   );
   if (!targetLog.ok || !targetLog.stdout.trim()) {
@@ -1558,17 +2667,18 @@ export interface WorktreeLandEvaluation {
   worktreeMissingAndBranchGone: boolean;
   reason: WorktreeLandReconcileReason | null;
   targetBranch: string | null;
+  targetWorktreePath?: string | null;
   commitHash: string | null;
 }
 
 /**
  * Inspects a task worktree/branch in a read-only manner to determine whether
- * its changes are already merged/incorporated into `baseBranch` or the parent
- * repo's current branch (including fast-forward, merge commit, rebase,
- * cherry-pick, identical tree/files, or squash-merge), whether the worktree
- * has no commit or uncommitted diff at all, whether both worktree directory
- * and branch are already gone, and whether the parent repository is currently
- * clean/ready for a local Land retry.
+ * its changes are already merged/incorporated into the Layer-2 `land` branch,
+ * `baseBranch`, or the parent repo's current branch (including fast-forward,
+ * merge commit, rebase, cherry-pick, identical tree/files, or squash-merge),
+ * whether the worktree has no commit or uncommitted diff at all, whether both
+ * worktree directory and branch are already gone, and whether the target
+ * repository/worktree is currently clean/ready for a local Land retry.
  */
 export function evaluateWorktreeLandState(options: {
   parentPath: string | null | undefined;
@@ -1576,6 +2686,8 @@ export function evaluateWorktreeLandState(options: {
   worktreeBranch: string | null | undefined;
   baseBranch?: string | null;
   baseCommit?: string | null;
+  mode?: IntegrationMode;
+  landWorktreePath?: string | null;
   skipParentReadinessCheck?: boolean;
   skipPatchIdCheck?: boolean;
 }): WorktreeLandEvaluation {
@@ -1593,6 +2705,7 @@ export function evaluateWorktreeLandState(options: {
     worktreeMissingAndBranchGone: false,
     reason: null,
     targetBranch: null,
+    targetWorktreePath: null,
     commitHash: null,
   };
 
@@ -1618,12 +2731,35 @@ export function evaluateWorktreeLandState(options: {
   const parentBranch = getCurrentBranch(repoRoot);
   const parentHead = getHeadCommit(repoRoot);
   const skipParentReadiness = Boolean(options.skipParentReadinessCheck);
-  const parentInProgressOperation = skipParentReadiness
-    ? null
-    : isRepoInProgressOperation(repoRoot);
-  const parentDirtyRes = skipParentReadiness
-    ? { ok: true, entries: [] as ParentDirtyEntry[] }
-    : getParentDirtyEntries(repoRoot);
+
+  // Discover Layer 2 land worktree (if any) so alreadyMerged checks recognize commits
+  // landed into `conductor/land` as well as `main`, and readiness in `feature-branch`
+  // mode evaluates the `land` worktree rather than Layer 1 parent repo.
+  const landWt = findLandWorktree(repoRoot, { preferredPath: options.landWorktreePath });
+  const liveLandWt =
+    landWt && !landWt.prunable && fs.existsSync(landWt.worktreePath) ? landWt : null;
+  const landWorktreePath = liveLandWt?.worktreePath ?? null;
+  const landBranch = liveLandWt
+    ? (getCurrentBranch(liveLandWt.worktreePath) ?? liveLandWt.branch)
+    : null;
+  const landHead = liveLandWt
+    ? (getHeadCommit(liveLandWt.worktreePath) ?? liveLandWt.head)
+    : null;
+
+  const isThreeLayerTarget = options.mode === "feature-branch";
+  const readinessDir = isThreeLayerTarget ? landWorktreePath : repoRoot;
+  const readinessHead = isThreeLayerTarget ? (landHead ?? parentHead) : parentHead;
+  const defaultTargetBranch = isThreeLayerTarget
+    ? (landBranch ?? pickLandBranchName(repoRoot))
+    : (parentBranch ?? options.baseBranch ?? null);
+  const defaultTargetWorktreePath = isThreeLayerTarget ? landWorktreePath : repoRoot;
+
+  const parentInProgressOperation =
+    skipParentReadiness || !readinessDir ? null : isRepoInProgressOperation(readinessDir);
+  const parentDirtyRes =
+    skipParentReadiness || !readinessDir
+      ? { ok: true, entries: [] as ParentDirtyEntry[] }
+      : getParentDirtyEntries(readinessDir);
   const parentDirty = parentDirtyRes.ok && parentDirtyRes.entries.length > 0;
 
   let worktreeDirty = false;
@@ -1636,17 +2772,19 @@ export function evaluateWorktreeLandState(options: {
     if (inProgressOperation || worktreeDirty) {
       const parentCanLandCleanly = skipParentReadiness
         ? false
-        : evaluateParentCanLandCleanly({
-            repoRoot,
-            parentHead,
-            parentInProgressOperation,
-            parentDirtyRes,
-            worktreePath: options.worktreePath,
-            worktreeExists,
-            worktreeDirty,
-            inProgressOperation,
-            baseCommit: options.baseCommit,
-          });
+        : readinessDir
+          ? evaluateParentCanLandCleanly({
+              repoRoot: readinessDir,
+              parentHead: readinessHead,
+              parentInProgressOperation,
+              parentDirtyRes,
+              worktreePath: options.worktreePath,
+              worktreeExists,
+              worktreeDirty,
+              inProgressOperation,
+              baseCommit: options.baseCommit,
+            })
+          : Boolean(readinessHead && worktreeExists && !inProgressOperation);
       return {
         repoRoot,
         worktreeExists,
@@ -1660,8 +2798,9 @@ export function evaluateWorktreeLandState(options: {
         noChanges: false,
         worktreeMissingAndBranchGone: false,
         reason: null,
-        targetBranch: parentBranch ?? options.baseBranch ?? null,
-        commitHash: parentHead,
+        targetBranch: defaultTargetBranch,
+        targetWorktreePath: defaultTargetWorktreePath,
+        commitHash: readinessHead,
       };
     }
     worktreeHead =
@@ -1685,8 +2824,9 @@ export function evaluateWorktreeLandState(options: {
       noChanges: false,
       worktreeMissingAndBranchGone: true,
       reason: "worktree_removed",
-      targetBranch: parentBranch ?? options.baseBranch ?? null,
-      commitHash: parentHead,
+      targetBranch: defaultTargetBranch,
+      targetWorktreePath: defaultTargetWorktreePath,
+      commitHash: readinessHead,
     };
   }
 
@@ -1704,8 +2844,9 @@ export function evaluateWorktreeLandState(options: {
       noChanges: false,
       worktreeMissingAndBranchGone: false,
       reason: null,
-      targetBranch: parentBranch ?? options.baseBranch ?? null,
-      commitHash: parentHead,
+      targetBranch: defaultTargetBranch,
+      targetWorktreePath: defaultTargetWorktreePath,
+      commitHash: readinessHead,
     };
   }
 
@@ -1734,8 +2875,35 @@ export function evaluateWorktreeLandState(options: {
       noChanges: true,
       worktreeMissingAndBranchGone: false,
       reason: "no_changes",
-      targetBranch: parentBranch ?? options.baseBranch ?? null,
-      commitHash: parentHead ?? baseBranchHead ?? baseCommitResolved,
+      targetBranch: defaultTargetBranch,
+      targetWorktreePath: defaultTargetWorktreePath,
+      commitHash: readinessHead ?? baseBranchHead ?? baseCommitResolved,
+    };
+  }
+
+  if (
+    landHead &&
+    landHead !== parentHead &&
+    isBranchIncorporatedIntoTarget(repoRoot, worktreeHead, landHead, baseCommitResolved, {
+      skipPatchIdCheck: options.skipPatchIdCheck,
+    })
+  ) {
+    return {
+      repoRoot,
+      worktreeExists,
+      branchExists: hasBranch,
+      worktreeDirty: false,
+      inProgressOperation: null,
+      parentDirty,
+      parentInProgressOperation,
+      parentCanLandCleanly: true,
+      alreadyMerged: true,
+      noChanges: false,
+      worktreeMissingAndBranchGone: false,
+      reason: "merged_into_parent",
+      targetBranch: landBranch ?? defaultTargetBranch,
+      targetWorktreePath: landWorktreePath,
+      commitHash: landHead,
     };
   }
 
@@ -1759,6 +2927,7 @@ export function evaluateWorktreeLandState(options: {
       worktreeMissingAndBranchGone: false,
       reason: "merged_into_parent",
       targetBranch: parentBranch ?? options.baseBranch ?? null,
+      targetWorktreePath: repoRoot,
       commitHash: parentHead,
     };
   }
@@ -1785,23 +2954,26 @@ export function evaluateWorktreeLandState(options: {
       worktreeMissingAndBranchGone: false,
       reason: "merged_into_base",
       targetBranch: options.baseBranch ?? null,
+      targetWorktreePath: repoRoot,
       commitHash: baseBranchHead,
     };
   }
 
   const parentCanLandCleanly = skipParentReadiness
     ? false
-    : evaluateParentCanLandCleanly({
-        repoRoot,
-        parentHead,
-        parentInProgressOperation,
-        parentDirtyRes,
-        worktreePath: options.worktreePath,
-        worktreeExists,
-        worktreeDirty: false,
-        inProgressOperation: null,
-        baseCommit: options.baseCommit,
-      });
+    : readinessDir
+      ? evaluateParentCanLandCleanly({
+          repoRoot: readinessDir,
+          parentHead: readinessHead,
+          parentInProgressOperation,
+          parentDirtyRes,
+          worktreePath: options.worktreePath,
+          worktreeExists,
+          worktreeDirty: false,
+          inProgressOperation: null,
+          baseCommit: options.baseCommit,
+        })
+      : Boolean(readinessHead && worktreeExists);
 
   return {
     repoRoot,
@@ -1816,8 +2988,9 @@ export function evaluateWorktreeLandState(options: {
     noChanges: false,
     worktreeMissingAndBranchGone: false,
     reason: null,
-    targetBranch: parentBranch ?? options.baseBranch ?? null,
-    commitHash: parentHead,
+    targetBranch: defaultTargetBranch,
+    targetWorktreePath: defaultTargetWorktreePath,
+    commitHash: readinessHead,
   };
 }
 
@@ -1841,13 +3014,35 @@ export function inspectTaskWorktree(options: {
   taskNumber: number;
   taskId: string;
   effectiveMode: IntegrationMode;
+  worktreesBaseDir?: string;
+  landWorktreePath?: string | null;
 }): TaskWorktreeStatus {
   const hasWorktree = Boolean(options.worktreePath && options.worktreeBranch);
   const worktreeExists = Boolean(options.worktreePath && fs.existsSync(options.worktreePath));
   const repoRoot = options.parentPath ? getRepoRoot(options.parentPath) : null;
   const parentBranch = repoRoot ? getCurrentBranch(repoRoot) : null;
-  const parentDirty = repoRoot ? getPorcelainStatus(repoRoot).length > 0 : false;
   const ghAvailable = Boolean(resolveGhExecutable());
+
+  const landWt =
+    repoRoot && options.effectiveMode === "feature-branch"
+      ? findLandWorktree(repoRoot, {
+          worktreesBaseDir: options.worktreesBaseDir,
+          preferredPath: options.landWorktreePath,
+        })
+      : null;
+  const liveLandWt =
+    landWt && !landWt.prunable && fs.existsSync(landWt.worktreePath) ? landWt : null;
+  const landWorktreePath = liveLandWt?.worktreePath ?? null;
+  const landBranch = liveLandWt
+    ? (getCurrentBranch(liveLandWt.worktreePath) ?? liveLandWt.branch)
+    : null;
+
+  const parentDirty =
+    options.effectiveMode === "feature-branch"
+      ? Boolean(landWorktreePath && getPorcelainStatus(landWorktreePath).length > 0)
+      : repoRoot
+        ? getPorcelainStatus(repoRoot).length > 0
+        : false;
 
   let suggestedTargetBranch: string | null = null;
   if (options.effectiveMode === "per-task-pr") {
@@ -1855,15 +3050,10 @@ export function inspectTaskWorktree(options: {
   } else if (options.effectiveMode === "direct") {
     suggestedTargetBranch = parentBranch;
   } else if (repoRoot) {
-    if (isProtectedDefaultBranch(repoRoot, parentBranch)) {
-      suggestedTargetBranch = computeFeatureBranchName(
-        repoRoot,
-        options.taskTitle,
-        options.taskNumber,
-        options.taskId,
-      );
+    if (landBranch && !isProtectedDefaultBranch(repoRoot, landBranch)) {
+      suggestedTargetBranch = landBranch;
     } else {
-      suggestedTargetBranch = parentBranch;
+      suggestedTargetBranch = pickLandBranchName(repoRoot);
     }
   }
 
@@ -1881,13 +3071,18 @@ export function inspectTaskWorktree(options: {
       diffSummary: null,
       effectiveMode: options.effectiveMode,
       suggestedTargetBranch,
+      landBranch: landBranch ?? (options.effectiveMode === "feature-branch" ? suggestedTargetBranch : null),
+      landWorktreePath,
       ghAvailable,
     };
   }
 
   const statusLines = getPorcelainStatus(options.worktreePath);
   const worktreeDirty = statusLines.length > 0;
-  const baseRef = options.baseCommit || (repoRoot ? getHeadCommit(repoRoot) : null);
+  const baseRef =
+    options.baseCommit ||
+    (landWorktreePath ? getHeadCommit(landWorktreePath) : null) ||
+    (repoRoot ? getHeadCommit(repoRoot) : null);
   const aheadCommits = countCommitsAhead(options.worktreePath, baseRef);
 
   const summaryParts: string[] = [];
@@ -1917,6 +3112,8 @@ export function inspectTaskWorktree(options: {
     diffSummary: summaryParts.join("\n\n"),
     effectiveMode: options.effectiveMode,
     suggestedTargetBranch,
+    landBranch: landBranch ?? (options.effectiveMode === "feature-branch" ? suggestedTargetBranch : null),
+    landWorktreePath,
     ghAvailable,
   };
 }
@@ -1927,6 +3124,9 @@ export interface LandTaskWorktreeOptions {
   worktreeBranch: string;
   baseBranch?: string | null;
   baseCommit?: string | null;
+  worktreesBaseDir?: string | null;
+  landWorktreePath?: string | null;
+  projectName?: string;
   taskTitle: string;
   taskSummary?: string;
   taskNumber: number;
@@ -2017,13 +3217,15 @@ export function landTaskWorktree(options: LandTaskWorktreeOptions): LandTaskResu
   }
 
   // 2. Reconcile already-merged / no-diff / already-removed worktrees BEFORE touching
-  //    or gating on parent repo dirtiness or remote push.
+  //    or gating on target repo dirtiness or remote push.
   const landEval = evaluateWorktreeLandState({
     parentPath: repoRoot,
     worktreePath,
     worktreeBranch,
     baseBranch,
     baseCommit,
+    mode,
+    landWorktreePath: options.landWorktreePath,
     skipParentReadinessCheck: true,
     skipPatchIdCheck: true,
   });
@@ -2036,6 +3238,7 @@ export function landTaskWorktree(options: LandTaskWorktreeOptions): LandTaskResu
       mode,
       action: "landed",
       targetBranch: landEval.targetBranch,
+      targetWorktreePath: landEval.targetWorktreePath ?? null,
       commitHash: landEval.commitHash,
       message: landEval.targetBranch
         ? `${worktreeBranch} は既に ${landEval.targetBranch} にマージ済みのため Land 完了として Worktree をクリーンアップしました。`
@@ -2051,6 +3254,7 @@ export function landTaskWorktree(options: LandTaskWorktreeOptions): LandTaskResu
       mode,
       action: "noop",
       targetBranch: landEval.targetBranch,
+      targetWorktreePath: landEval.targetWorktreePath ?? null,
       commitHash: landEval.commitHash,
       message: "取り込む新しい変更がありませんでした。Worktree をクリーンアップしました。",
     };
@@ -2064,6 +3268,7 @@ export function landTaskWorktree(options: LandTaskWorktreeOptions): LandTaskResu
       mode,
       action: "noop",
       targetBranch: landEval.targetBranch,
+      targetWorktreePath: landEval.targetWorktreePath ?? null,
       commitHash: landEval.commitHash,
       message: "Worktree と一時ブランチはすでに存在しないため、Land 済みとして状態を同期しました。",
     };
@@ -2178,64 +3383,152 @@ export function landTaskWorktree(options: LandTaskWorktreeOptions): LandTaskResu
     };
   }
 
-  // 3. feature-branch / direct modes: guard parent repo state before touching anything
-  const parentOp = isRepoInProgressOperation(repoRoot);
-  if (parentOp) {
-    return {
-      ok: false,
-      mode,
-      action: "error",
-      message: `親リポジトリが ${parentOp} の途中状態です。先に解消してから Land してください。`,
-    };
+  // 3. feature-branch (3-layer model) vs direct mode:
+  //    - feature-branch: NEVER mutates parent repo (Layer 1). Integrates into the dedicated
+  //      Layer 2 `land` worktree & non-protected `conductor/land` branch.
+  //    - direct: integrates directly onto the active parent repo branch (Layer 1).
+  let targetDir = repoRoot;
+  let targetLabel = "親リポジトリ";
+  let targetBranch: string;
+  let targetHead: string;
+
+  if (mode === "feature-branch") {
+    const ensured = ensureLandWorktreeForLand({
+      repoRoot,
+      worktreePath,
+      worktreesBaseDir: options.worktreesBaseDir,
+      preferredLandWorktreePath: options.landWorktreePath,
+      projectName: options.projectName,
+    });
+    if (!ensured.ok || !ensured.landWorktreePath) {
+      return {
+        ok: false,
+        mode,
+        action: "error",
+        ...(ensured.permissionDenied ? { errorCode: "permission_denied" as const } : {}),
+        message: ensured.permissionDenied
+          ? formatPermissionDeniedLandMessage(parentPath, ensured.error)
+          : (ensured.error ?? "Land 用 Worktree の準備に失敗しました。"),
+      };
+    }
+
+    if (sameDirPath(ensured.landWorktreePath, repoRoot)) {
+      return {
+        ok: false,
+        mode,
+        action: "error",
+        message:
+          "Land 用 Worktree が親リポジトリと同一パスになっているため、安全のため Land を中止しました。",
+      };
+    }
+
+    const landOp = isRepoInProgressOperation(ensured.landWorktreePath);
+    if (landOp) {
+      return {
+        ok: false,
+        mode,
+        action: "error",
+        targetWorktreePath: ensured.landWorktreePath,
+        message: `Land 用 Worktree が ${landOp} の途中状態です。先に解消してから Land してください。`,
+      };
+    }
+
+    const liveLandBranch = getCurrentBranch(ensured.landWorktreePath);
+    const liveLandHead = getHeadCommit(ensured.landWorktreePath);
+    if (!liveLandHead) {
+      return {
+        ok: false,
+        mode,
+        action: "error",
+        targetWorktreePath: ensured.landWorktreePath,
+        message: "Land 用 Worktree に HEAD コミットがありません。",
+      };
+    }
+    if (!liveLandBranch) {
+      return {
+        ok: false,
+        mode,
+        action: "error",
+        targetWorktreePath: ensured.landWorktreePath,
+        message:
+          "Land 用 Worktree が detached HEAD 状態のため Land できません。Land 用ブランチをチェックアウトしてから再試行してください。",
+      };
+    }
+    if (isProtectedDefaultBranch(repoRoot, liveLandBranch)) {
+      return {
+        ok: false,
+        mode,
+        action: "error",
+        targetBranch: liveLandBranch,
+        targetWorktreePath: ensured.landWorktreePath,
+        message: `保護されたデフォルトブランチ（${liveLandBranch}）へは feature-branch モードで直接 Land できません。`,
+      };
+    }
+
+    targetDir = ensured.landWorktreePath;
+    targetLabel = "Land 用 Worktree";
+    targetBranch = liveLandBranch;
+    targetHead = liveLandHead;
+  } else {
+    const parentOp = isRepoInProgressOperation(repoRoot);
+    if (parentOp) {
+      return {
+        ok: false,
+        mode,
+        action: "error",
+        message: `親リポジトリが ${parentOp} の途中状態です。先に解消してから Land してください。`,
+      };
+    }
+
+    const parentBranch = getCurrentBranch(repoRoot);
+    const parentHead = getHeadCommit(repoRoot);
+    if (!parentHead) {
+      return {
+        ok: false,
+        mode,
+        action: "error",
+        message: "親リポジトリに HEAD コミットがありません。",
+      };
+    }
+
+    if (!parentBranch) {
+      return {
+        ok: false,
+        mode,
+        action: "error",
+        message:
+          "親リポジトリが detached HEAD 状態です。direct モードで Land する前にブランチをチェックアウトしてください。",
+      };
+    }
+
+    targetDir = repoRoot;
+    targetLabel = "親リポジトリ";
+    targetBranch = parentBranch;
+    targetHead = parentHead;
   }
 
-  const parentBranch = getCurrentBranch(repoRoot);
-  const parentHead = getHeadCommit(repoRoot);
-  if (!parentHead) {
-    return {
-      ok: false,
-      mode,
-      action: "error",
-      message: "親リポジトリに HEAD コミットがありません。",
-    };
-  }
-
-  if (mode === "direct" && !parentBranch) {
-    return {
-      ok: false,
-      mode,
-      action: "error",
-      message: "親リポジトリが detached HEAD 状態です。direct モードで Land する前にブランチをチェックアウトしてください。",
-    };
-  }
-
-  const needsCreateFeatureBranch =
-    mode === "feature-branch" && isProtectedDefaultBranch(repoRoot, parentBranch);
-  const targetBranch = needsCreateFeatureBranch
-    ? computeFeatureBranchName(repoRoot, taskTitle, taskNumber, taskId)
-    : parentBranch!;
-
-  // 4. Detect no-op (no commits on task branch compared to baseCommit or parentHead)
+  // 4. Detect no-op (no commits on task branch compared to baseCommit or targetHead)
   const aheadOfBase = baseCommit ? countCommitsAhead(worktreePath, baseCommit) : 1;
-  const aheadOfParent = countCommitsAhead(worktreePath, parentHead);
-  if (aheadOfBase === 0 || aheadOfParent === 0) {
+  const aheadOfTarget = countCommitsAhead(worktreePath, targetHead);
+  if (aheadOfBase === 0 || aheadOfTarget === 0) {
     const error = cleanup(true);
     if (error) return error;
     return {
       ok: true,
       mode,
       action: "noop",
-      targetBranch: parentBranch,
-      commitHash: parentHead,
+      targetBranch,
+      targetWorktreePath: targetDir,
+      commitHash: targetHead,
       message: "取り込む新しい変更がありませんでした。Worktree をクリーンアップしました。",
     };
   }
 
-  // 4.5. Check parent repo dirty/untracked files ONLY for overlap with incoming branch changes.
-  //      Disjoint untracked or uncommitted files in the parent repo are safely preserved.
+  // 4.5. Check target worktree/repo dirty/untracked files ONLY for overlap with incoming branch changes.
+  //      Disjoint untracked or uncommitted files are safely preserved.
   const preRebaseIncoming = getIncomingChangedFilesBeforeRebase(
     worktreePath,
-    parentHead,
+    targetHead,
     baseCommit,
   );
   if (!preRebaseIncoming.ok) {
@@ -2244,43 +3537,52 @@ export function landTaskWorktree(options: LandTaskWorktreeOptions): LandTaskResu
       mode,
       action: "error",
       targetBranch,
+      targetWorktreePath: targetDir,
       message: preRebaseIncoming.error ?? "取り込みブランチの変更ファイル一覧の取得に失敗しました。",
     };
   }
 
-  const preRebaseOverlap = checkParentDirtyOverlap(repoRoot, preRebaseIncoming.files);
+  const preRebaseOverlap = checkParentDirtyOverlap(targetDir, preRebaseIncoming.files, targetLabel);
   if (!preRebaseOverlap.ok) {
     return {
       ok: false,
       mode,
       action: "error",
       targetBranch,
+      targetWorktreePath: targetDir,
       message:
         preRebaseOverlap.error ??
-        "親リポジトリに取り込み対象と重複する未コミット／未追跡の変更があります。",
+        `${targetLabel}に取り込み対象と重複する未コミット／未追跡の変更があります。`,
     };
   }
 
-  // 5. Rebase task branch inside the isolated worktree onto parentHead BEFORE modifying parent repo.
-  //    If parentHead is ALREADY an ancestor of worktree HEAD (e.g. after AI/manual rebase or merge resolution),
+  // 5. Rebase task branch inside the isolated worktree onto targetHead BEFORE modifying targetDir.
+  //    If targetHead is ALREADY an ancestor of worktree HEAD (e.g. after AI/manual rebase or merge resolution),
   //    skip rebase and proceed straight to fast-forward in Step 6.
   const { isParentAlreadyAncestor, hasBaseAncestor } = preRebaseIncoming;
 
   if (!isParentAlreadyAncestor) {
-    // 親側で同じパスの追跡が始まると、リベースが ignored ファイルを置き換えることがある。
+    // 取り込み先側で同じパスの追跡が始まると、リベースが ignored ファイルを置き換えることがある。
     try {
       preserveReportArtifacts();
     } catch (err) {
-      return { ok: false, mode, action: "error", targetBranch, message: String(err) };
+      return {
+        ok: false,
+        mode,
+        action: "error",
+        targetBranch,
+        targetWorktreePath: targetDir,
+        message: String(err),
+      };
     }
     const rebaseArgs = hasBaseAncestor
-      ? ["rebase", "--onto", parentHead, baseCommit!]
-      : ["rebase", parentHead];
+      ? ["rebase", "--onto", targetHead, baseCommit!]
+      : ["rebase", targetHead];
 
     const rebaseRes = runGit(worktreePath, rebaseArgs);
     if (!rebaseRes.ok) {
       const conflictFiles = getConflictedFiles(worktreePath);
-      // Abort cleanly so neither worktree nor parent repo is left in a broken state
+      // Abort cleanly so neither worktree nor target worktree/repo is left in a broken state
       runGit(worktreePath, ["rebase", "--abort"]);
       const fileList = conflictFiles.length > 0 ? ` (${conflictFiles.join(", ")})` : "";
       return {
@@ -2288,85 +3590,77 @@ export function landTaskWorktree(options: LandTaskWorktreeOptions): LandTaskResu
         mode,
         action: "conflict",
         targetBranch,
-        parentHead,
+        targetWorktreePath: targetDir,
+        parentHead: targetHead,
         conflictFiles,
-        message: `${targetBranch} へのリベースでコンフリクトが発生したため安全に中断しました${fileList}。親リポジトリは変更されていません。`,
+        message: `${targetBranch} へのリベースでコンフリクトが発生したため安全に中断しました${fileList}。${targetLabel}は変更されていません。`,
       };
     }
   }
 
-  // 5.5. Re-verify exact fast-forward file overlap right before touching the parent repo.
+  // 5.5. Re-verify exact fast-forward file overlap right before touching targetDir.
   const ffTarget = getHeadCommit(worktreePath) ?? worktreeBranch;
-  const postRebaseIncoming = getChangedFilesBetween(repoRoot, parentHead, ffTarget);
+  const postRebaseIncoming = getChangedFilesBetween(repoRoot, targetHead, ffTarget);
   if (!postRebaseIncoming.ok) {
     return {
       ok: false,
       mode,
       action: "error",
       targetBranch,
+      targetWorktreePath: targetDir,
       message:
         postRebaseIncoming.error ?? "マージ対象の変更ファイル一覧の取得に失敗しました。",
     };
   }
 
-  const postRebaseOverlap = checkParentDirtyOverlap(repoRoot, postRebaseIncoming.files);
+  const postRebaseOverlap = checkParentDirtyOverlap(targetDir, postRebaseIncoming.files, targetLabel);
   if (!postRebaseOverlap.ok) {
     return {
       ok: false,
       mode,
       action: "error",
       targetBranch,
+      targetWorktreePath: targetDir,
       message:
         postRebaseOverlap.error ??
-        "親リポジトリに取り込み対象と重複する未コミット／未追跡の変更があります。",
+        `${targetLabel}に取り込み対象と重複する未コミット／未追跡の変更があります。`,
     };
   }
 
-  // 6. Now parent repo can cleanly switch/create feature branch and fast-forward
-  if (needsCreateFeatureBranch) {
-    const checkoutRes = runGit(repoRoot, ["checkout", "-b", targetBranch]);
-    if (!checkoutRes.ok) {
-      return {
-        ok: false,
-        mode,
-        action: "error",
-        targetBranch,
-        message: `作業ブランチ ${targetBranch} の作成に失敗しました: ${checkoutRes.stderr}`,
-      };
-    }
-  }
-
-  const ffRes = runGit(repoRoot, ["merge", "--ff-only", ffTarget]);
+  // 6. Fast-forward targetDir (Layer 2 land worktree in feature-branch mode, or Layer 1 repo in direct mode)
+  const ffRes = runGit(targetDir, ["merge", "--ff-only", ffTarget]);
   if (!ffRes.ok) {
-    // Roll back newly created feature branch if ff somehow failed
-    if (needsCreateFeatureBranch && parentBranch) {
-      runGit(repoRoot, ["checkout", parentBranch]);
-      runGit(repoRoot, ["branch", "-D", targetBranch]);
-    }
     return {
       ok: false,
       mode,
       action: "error",
       targetBranch,
-      message: `親リポジトリへのマージ (fast-forward) に失敗しました: ${ffRes.stderr || ffRes.stdout}`,
+      targetWorktreePath: targetDir,
+      message: `${targetLabel}へのマージ (fast-forward) に失敗しました: ${ffRes.stderr || ffRes.stdout}`,
     };
   }
 
-  const landedCommit = getHeadCommit(repoRoot);
+  const landedCommit = getHeadCommit(targetDir);
 
   // 7. Clean up the task's worktree and temporary task branch
   const cleanupError = cleanup(true);
-  if (cleanupError) return { ...cleanupError, targetBranch, commitHash: landedCommit };
+  if (cleanupError) {
+    return {
+      ...cleanupError,
+      targetBranch,
+      targetWorktreePath: targetDir,
+      commitHash: landedCommit,
+    };
+  }
 
   return {
     ok: true,
     mode,
     action: "landed",
     targetBranch,
+    targetWorktreePath: targetDir,
     commitHash: landedCommit,
-    message: needsCreateFeatureBranch
-      ? `新しい作業ブランチ ${targetBranch} を作成し、変更を取り込みました。`
-      : `${targetBranch} へ変更を取り込みました。`,
+    message: `${targetBranch} へ変更を取り込みました。`,
   };
 }
 
@@ -2691,7 +3985,7 @@ async function isBranchIncorporatedIntoTargetAsync(
   }
   const targetLog = await runGitRawAsync(
     repoRoot,
-    ["log", "-n", "50", "-p", "--no-merges", `${mergeBase}..${targetHead}`],
+    ["log", "-n", "100", "-p", "--no-merges", `${mergeBase}..${targetHead}`],
     15_000,
   );
   if (!targetLog.ok || !targetLog.stdout.trim()) {
@@ -2774,6 +4068,25 @@ async function evaluateParentCanLandCleanlyAsync(params: {
   return unmergedPaths.length === 0 && overlappingPaths.length === 0;
 }
 
+async function listGitWorktreesAsync(repoRoot: string): Promise<GitWorktreeEntry[]> {
+  const res = await runGitAsync(repoRoot, ["worktree", "list", "--porcelain"], 10_000);
+  if (!res.ok) return [];
+  return parseWorktreeListPorcelain(res.stdout);
+}
+
+async function findLandWorktreeAsync(
+  repoRoot: string,
+  options?: { worktreesBaseDir?: string; preferredPath?: string | null },
+): Promise<GitWorktreeEntry | null> {
+  const entries = await listGitWorktreesAsync(repoRoot);
+  return selectLandWorktreeFromList(repoRoot, entries, options);
+}
+
+async function pickLandBranchNameAsync(repoRoot: string): Promise<string> {
+  const entries = await listGitWorktreesAsync(repoRoot);
+  return pickLandBranchName(repoRoot, entries);
+}
+
 /**
  * Reusable snapshot of a parent repository's current Git state so evaluating
  * N unlanded tasks in the same repository executes `git status --porcelain -z -uall`,
@@ -2787,35 +4100,80 @@ export interface ParentRepoLandContext {
   parentDirtyRes: { ok: boolean; entries: ParentDirtyEntry[]; error?: string };
   parentDirty: boolean;
   caseInsensitive: boolean;
-  /** Compact signature representing parent HEAD + dirty paths (used to skip redundant re-checks) */
+  landWorktreePath: string | null;
+  landBranch: string | null;
+  landHead: string | null;
+  landInProgressOperation: string | null;
+  landDirtyRes: { ok: boolean; entries: ParentDirtyEntry[]; error?: string };
+  landDirty: boolean;
+  /** Compact signature representing parent + land HEAD + dirty paths (used to skip redundant re-checks) */
   stateSignature: string;
 }
 
 export async function captureParentRepoLandContextAsync(
   parentPath: string,
-  options?: { skipParentReadinessCheck?: boolean; knownRepoRoot?: string },
+  options?: {
+    skipParentReadinessCheck?: boolean;
+    knownRepoRoot?: string;
+    landWorktreePath?: string | null;
+  },
 ): Promise<ParentRepoLandContext | null> {
   if (!parentPath) return null;
   const repoRoot = options?.knownRepoRoot ?? (await getRepoRootAsync(parentPath));
   if (!repoRoot) return null;
 
   const skipParentReadiness = Boolean(options?.skipParentReadinessCheck);
-  const [parentBranch, parentHead, parentInProgressOperation, parentDirtyRes, caseInsensitive] =
-    await Promise.all([
-      getCurrentBranchAsync(repoRoot),
-      getHeadCommitAsync(repoRoot),
-      skipParentReadiness ? Promise.resolve(null) : isRepoInProgressOperationAsync(repoRoot),
-      skipParentReadiness
-        ? Promise.resolve({ ok: true, entries: [] as ParentDirtyEntry[] })
-        : getParentDirtyEntriesAsync(repoRoot),
-      skipParentReadiness ? Promise.resolve(false) : isRepoCaseInsensitiveAsync(repoRoot),
-    ]);
+  const [
+    parentBranch,
+    parentHead,
+    parentInProgressOperation,
+    parentDirtyRes,
+    caseInsensitive,
+    rawLandWt,
+  ] = await Promise.all([
+    getCurrentBranchAsync(repoRoot),
+    getHeadCommitAsync(repoRoot),
+    skipParentReadiness ? Promise.resolve(null) : isRepoInProgressOperationAsync(repoRoot),
+    skipParentReadiness
+      ? Promise.resolve({ ok: true, entries: [] as ParentDirtyEntry[] })
+      : getParentDirtyEntriesAsync(repoRoot),
+    skipParentReadiness ? Promise.resolve(false) : isRepoCaseInsensitiveAsync(repoRoot),
+    findLandWorktreeAsync(repoRoot, { preferredPath: options?.landWorktreePath }),
+  ]);
+
+  const liveLandWt =
+    rawLandWt && !rawLandWt.prunable && (await pathExistsAsync(rawLandWt.worktreePath))
+      ? rawLandWt
+      : null;
+  const landWorktreePath = liveLandWt?.worktreePath ?? null;
+
+  const [landBranch, landHead, landInProgressOperation, landDirtyRes] = liveLandWt
+    ? await Promise.all([
+        getCurrentBranchAsync(liveLandWt.worktreePath).then((b) => b ?? liveLandWt.branch),
+        getHeadCommitAsync(liveLandWt.worktreePath).then((h) => h ?? liveLandWt.head),
+        skipParentReadiness
+          ? Promise.resolve(null)
+          : isRepoInProgressOperationAsync(liveLandWt.worktreePath),
+        skipParentReadiness
+          ? Promise.resolve({ ok: true, entries: [] as ParentDirtyEntry[] })
+          : getParentDirtyEntriesAsync(liveLandWt.worktreePath),
+      ])
+    : [
+        null,
+        null,
+        null,
+        { ok: true, entries: [] as ParentDirtyEntry[] },
+      ];
 
   const parentDirty = parentDirtyRes.ok && parentDirtyRes.entries.length > 0;
+  const landDirty = landDirtyRes.ok && landDirtyRes.entries.length > 0;
   const dirtySig = parentDirtyRes.ok
     ? parentDirtyRes.entries.map((e) => `${e.statusCode}:${e.path}`).join("\0")
     : "err";
-  const stateSignature = `${parentBranch ?? ""}|${parentHead ?? ""}|${parentInProgressOperation ?? ""}|${dirtySig}`;
+  const landDirtySig = landDirtyRes.ok
+    ? landDirtyRes.entries.map((e) => `${e.statusCode}:${e.path}`).join("\0")
+    : "err";
+  const stateSignature = `${parentBranch ?? ""}|${parentHead ?? ""}|${parentInProgressOperation ?? ""}|${dirtySig}||${landBranch ?? ""}|${landHead ?? ""}|${landInProgressOperation ?? ""}|${landDirtySig}`;
 
   return {
     repoRoot,
@@ -2825,6 +4183,12 @@ export async function captureParentRepoLandContextAsync(
     parentDirtyRes,
     parentDirty,
     caseInsensitive,
+    landWorktreePath,
+    landBranch,
+    landHead,
+    landInProgressOperation,
+    landDirtyRes,
+    landDirty,
     stateSignature,
   };
 }
@@ -2840,6 +4204,8 @@ export async function evaluateWorktreeLandStateAsync(options: {
   worktreeBranch: string | null | undefined;
   baseBranch?: string | null;
   baseCommit?: string | null;
+  mode?: IntegrationMode;
+  landWorktreePath?: string | null;
   skipParentReadinessCheck?: boolean;
   skipPatchIdCheck?: boolean;
   parentContext?: ParentRepoLandContext | null;
@@ -2858,6 +4224,7 @@ export async function evaluateWorktreeLandStateAsync(options: {
     worktreeMissingAndBranchGone: false,
     reason: null,
     targetBranch: null,
+    targetWorktreePath: null,
     commitHash: null,
   };
 
@@ -2882,6 +4249,7 @@ export async function evaluateWorktreeLandStateAsync(options: {
     parentCtx = await captureParentRepoLandContextAsync(repoProbe.repoRoot, {
       skipParentReadinessCheck: skipParentReadiness,
       knownRepoRoot: repoProbe.repoRoot,
+      landWorktreePath: options.landWorktreePath,
     });
   }
   if (!parentCtx) {
@@ -2892,11 +4260,32 @@ export async function evaluateWorktreeLandStateAsync(options: {
     repoRoot,
     parentBranch,
     parentHead,
-    parentInProgressOperation,
-    parentDirtyRes,
-    parentDirty,
+    parentInProgressOperation: repoInProgressOperation,
+    parentDirtyRes: repoDirtyRes,
+    parentDirty: repoDirty,
     caseInsensitive,
+    landWorktreePath,
+    landBranch,
+    landHead,
+    landInProgressOperation,
+    landDirtyRes,
+    landDirty,
   } = parentCtx;
+
+  const isThreeLayerTarget = options.mode === "feature-branch";
+  const readinessDir = isThreeLayerTarget ? landWorktreePath : repoRoot;
+  const readinessHead = isThreeLayerTarget ? (landHead ?? parentHead) : parentHead;
+  const parentInProgressOperation = isThreeLayerTarget
+    ? (landWorktreePath ? landInProgressOperation : null)
+    : repoInProgressOperation;
+  const parentDirtyRes = isThreeLayerTarget
+    ? (landWorktreePath ? landDirtyRes : { ok: true, entries: [] as ParentDirtyEntry[] })
+    : repoDirtyRes;
+  const parentDirty = isThreeLayerTarget ? (landWorktreePath ? landDirty : false) : repoDirty;
+  const defaultTargetBranch = isThreeLayerTarget
+    ? (landBranch ?? DEFAULT_LAND_BRANCH)
+    : (parentBranch ?? options.baseBranch ?? null);
+  const defaultTargetWorktreePath = isThreeLayerTarget ? landWorktreePath : repoRoot;
 
   const [worktreeExists, hasBranch] = await Promise.all([
     options.worktreePath ? pathExistsAsync(options.worktreePath) : Promise.resolve(false),
@@ -2917,18 +4306,20 @@ export async function evaluateWorktreeLandStateAsync(options: {
     if (inProgressOperation || worktreeDirty) {
       const parentCanLandCleanly = skipParentReadiness
         ? false
-        : await evaluateParentCanLandCleanlyAsync({
-            repoRoot,
-            parentHead,
-            parentInProgressOperation,
-            parentDirtyRes,
-            caseInsensitive,
-            worktreePath: options.worktreePath,
-            worktreeExists,
-            worktreeDirty,
-            inProgressOperation,
-            baseCommit: options.baseCommit,
-          });
+        : readinessDir
+          ? await evaluateParentCanLandCleanlyAsync({
+              repoRoot: readinessDir,
+              parentHead: readinessHead,
+              parentInProgressOperation,
+              parentDirtyRes,
+              caseInsensitive,
+              worktreePath: options.worktreePath,
+              worktreeExists,
+              worktreeDirty,
+              inProgressOperation,
+              baseCommit: options.baseCommit,
+            })
+          : Boolean(readinessHead && worktreeExists && !inProgressOperation);
       return {
         repoRoot,
         worktreeExists,
@@ -2942,8 +4333,9 @@ export async function evaluateWorktreeLandStateAsync(options: {
         noChanges: false,
         worktreeMissingAndBranchGone: false,
         reason: null,
-        targetBranch: parentBranch ?? options.baseBranch ?? null,
-        commitHash: parentHead,
+        targetBranch: defaultTargetBranch,
+        targetWorktreePath: defaultTargetWorktreePath,
+        commitHash: readinessHead,
       };
     }
     worktreeHead =
@@ -2967,8 +4359,9 @@ export async function evaluateWorktreeLandStateAsync(options: {
       noChanges: false,
       worktreeMissingAndBranchGone: true,
       reason: "worktree_removed",
-      targetBranch: parentBranch ?? options.baseBranch ?? null,
-      commitHash: parentHead,
+      targetBranch: defaultTargetBranch,
+      targetWorktreePath: defaultTargetWorktreePath,
+      commitHash: readinessHead,
     };
   }
 
@@ -2986,8 +4379,9 @@ export async function evaluateWorktreeLandStateAsync(options: {
       noChanges: false,
       worktreeMissingAndBranchGone: false,
       reason: null,
-      targetBranch: parentBranch ?? options.baseBranch ?? null,
-      commitHash: parentHead,
+      targetBranch: defaultTargetBranch,
+      targetWorktreePath: defaultTargetWorktreePath,
+      commitHash: readinessHead,
     };
   }
 
@@ -3018,8 +4412,35 @@ export async function evaluateWorktreeLandStateAsync(options: {
       noChanges: true,
       worktreeMissingAndBranchGone: false,
       reason: "no_changes",
-      targetBranch: parentBranch ?? options.baseBranch ?? null,
-      commitHash: parentHead ?? baseBranchHead ?? baseCommitResolved,
+      targetBranch: defaultTargetBranch,
+      targetWorktreePath: defaultTargetWorktreePath,
+      commitHash: readinessHead ?? baseBranchHead ?? baseCommitResolved,
+    };
+  }
+
+  if (
+    landHead &&
+    landHead !== parentHead &&
+    (await isBranchIncorporatedIntoTargetAsync(repoRoot, worktreeHead, landHead, baseCommitResolved, {
+      skipPatchIdCheck: options.skipPatchIdCheck,
+    }))
+  ) {
+    return {
+      repoRoot,
+      worktreeExists,
+      branchExists: hasBranch,
+      worktreeDirty: false,
+      inProgressOperation: null,
+      parentDirty,
+      parentInProgressOperation,
+      parentCanLandCleanly: true,
+      alreadyMerged: true,
+      noChanges: false,
+      worktreeMissingAndBranchGone: false,
+      reason: "merged_into_parent",
+      targetBranch: landBranch ?? defaultTargetBranch,
+      targetWorktreePath: landWorktreePath,
+      commitHash: landHead,
     };
   }
 
@@ -3043,6 +4464,7 @@ export async function evaluateWorktreeLandStateAsync(options: {
       worktreeMissingAndBranchGone: false,
       reason: "merged_into_parent",
       targetBranch: parentBranch ?? options.baseBranch ?? null,
+      targetWorktreePath: repoRoot,
       commitHash: parentHead,
     };
   }
@@ -3073,24 +4495,27 @@ export async function evaluateWorktreeLandStateAsync(options: {
       worktreeMissingAndBranchGone: false,
       reason: "merged_into_base",
       targetBranch: options.baseBranch ?? null,
+      targetWorktreePath: repoRoot,
       commitHash: baseBranchHead,
     };
   }
 
   const parentCanLandCleanly = skipParentReadiness
     ? false
-    : await evaluateParentCanLandCleanlyAsync({
-        repoRoot,
-        parentHead,
-        parentInProgressOperation,
-        parentDirtyRes,
-        caseInsensitive,
-        worktreePath: options.worktreePath,
-        worktreeExists,
-        worktreeDirty: false,
-        inProgressOperation: null,
-        baseCommit: options.baseCommit,
-      });
+    : readinessDir
+      ? await evaluateParentCanLandCleanlyAsync({
+          repoRoot: readinessDir,
+          parentHead: readinessHead,
+          parentInProgressOperation,
+          parentDirtyRes,
+          caseInsensitive,
+          worktreePath: options.worktreePath,
+          worktreeExists,
+          worktreeDirty: false,
+          inProgressOperation: null,
+          baseCommit: options.baseCommit,
+        })
+      : Boolean(readinessHead && worktreeExists);
 
   return {
     repoRoot,
@@ -3105,8 +4530,9 @@ export async function evaluateWorktreeLandStateAsync(options: {
     noChanges: false,
     worktreeMissingAndBranchGone: false,
     reason: null,
-    targetBranch: parentBranch ?? options.baseBranch ?? null,
-    commitHash: parentHead,
+    targetBranch: defaultTargetBranch,
+    targetWorktreePath: defaultTargetWorktreePath,
+    commitHash: readinessHead,
   };
 }
 
@@ -3174,6 +4600,8 @@ export async function inspectTaskWorktreeAsync(options: {
   taskNumber: number;
   taskId: string;
   effectiveMode: IntegrationMode;
+  worktreesBaseDir?: string;
+  landWorktreePath?: string | null;
   skipTargetBranchSuggestion?: boolean;
 }): Promise<TaskWorktreeStatus> {
   const hasWorktree = Boolean(options.worktreePath && options.worktreeBranch);
@@ -3181,7 +4609,7 @@ export async function inspectTaskWorktreeAsync(options: {
   const ghAvailable = Boolean(resolveGhExecutable());
 
   // Wave 1: inspect worktree existence (+ worktree status/log immediately when baseCommit is known)
-  // in parallel with parent repo root/branch/status lookup.
+  // in parallel with parent repo root/branch/status + Layer 2 land worktree lookup.
   const worktreeInspectionPromise = worktreePath
     ? pathExistsAsync(worktreePath).then(async (exists) => {
         if (!exists) {
@@ -3213,22 +4641,64 @@ export async function inspectTaskWorktreeAsync(options: {
             parentBranch: null as string | null,
             parentPorcelain: [] as string[],
             parentHead: null as string | null,
+            landWorktreePath: null as string | null,
+            landBranch: null as string | null,
+            landPorcelain: [] as string[],
+            landHead: null as string | null,
           };
         }
         const needFallbackHead = Boolean(worktreePath && !options.baseCommit);
-        const [rawBranch, parentPorcelain, parentHead] = await Promise.all([
+        const isThreeLayer = options.effectiveMode === "feature-branch";
+        const [rawBranch, parentPorcelain, parentHead, rawLandWt] = await Promise.all([
           getGitBranchFastAsync(repoRoot),
-          getPorcelainStatusAsync(repoRoot),
+          isThreeLayer ? Promise.resolve([] as string[]) : getPorcelainStatusAsync(repoRoot),
           needFallbackHead ? getHeadCommitAsync(repoRoot) : Promise.resolve(null),
+          isThreeLayer
+            ? findLandWorktreeAsync(repoRoot, {
+                worktreesBaseDir: options.worktreesBaseDir,
+                preferredPath: options.landWorktreePath,
+              })
+            : Promise.resolve(null),
         ]);
         const parentBranch = rawBranch && rawBranch !== "HEAD" ? rawBranch : null;
-        return { repoRoot, parentBranch, parentPorcelain, parentHead };
+
+        let landWorktreePath: string | null = null;
+        let landBranch: string | null = null;
+        let landPorcelain: string[] = [];
+        let landHead: string | null = null;
+        if (rawLandWt && !rawLandWt.prunable && (await pathExistsAsync(rawLandWt.worktreePath))) {
+          landWorktreePath = rawLandWt.worktreePath;
+          const [liveBranch, livePorcelain, liveHead] = await Promise.all([
+            getGitBranchFastAsync(landWorktreePath),
+            getPorcelainStatusAsync(landWorktreePath),
+            needFallbackHead ? getHeadCommitAsync(landWorktreePath) : Promise.resolve(null),
+          ]);
+          landBranch =
+            liveBranch && liveBranch !== "HEAD" ? liveBranch : rawLandWt.branch;
+          landPorcelain = livePorcelain;
+          landHead = liveHead ?? rawLandWt.head;
+        }
+
+        return {
+          repoRoot,
+          parentBranch,
+          parentPorcelain,
+          parentHead,
+          landWorktreePath,
+          landBranch,
+          landPorcelain,
+          landHead,
+        };
       })
     : Promise.resolve({
         repoRoot: null as string | null,
         parentBranch: null as string | null,
         parentPorcelain: [] as string[],
         parentHead: null as string | null,
+        landWorktreePath: null as string | null,
+        landBranch: null as string | null,
+        landPorcelain: [] as string[],
+        landHead: null as string | null,
       });
 
   const [wtInfo, parentInfo] = await Promise.all([
@@ -3236,8 +4706,20 @@ export async function inspectTaskWorktreeAsync(options: {
     parentInspectionPromise,
   ]);
 
-  const { repoRoot, parentBranch, parentPorcelain, parentHead } = parentInfo;
-  const parentDirty = parentPorcelain.length > 0;
+  const {
+    repoRoot,
+    parentBranch,
+    parentPorcelain,
+    parentHead,
+    landWorktreePath,
+    landBranch,
+    landPorcelain,
+    landHead,
+  } = parentInfo;
+  const parentDirty =
+    options.effectiveMode === "feature-branch"
+      ? landPorcelain.length > 0
+      : parentPorcelain.length > 0;
 
   // Wave 2 (parallel if needed): target branch suggestion + fallback ahead-log (when baseCommit was absent)
   const suggestedTargetBranchPromise = (async (): Promise<string | null> => {
@@ -3253,22 +4735,17 @@ export async function inspectTaskWorktreeAsync(options: {
     if (!repoRoot) {
       return null;
     }
-    if (await isProtectedDefaultBranchAsync(repoRoot, parentBranch)) {
-      return computeFeatureBranchNameAsync(
-        repoRoot,
-        options.taskTitle,
-        options.taskNumber,
-        options.taskId,
-      );
+    if (landBranch && !(await isProtectedDefaultBranchAsync(repoRoot, landBranch))) {
+      return landBranch;
     }
-    return parentBranch;
+    return pickLandBranchNameAsync(repoRoot);
   })();
 
   const aheadPromise =
     wtInfo.exists && worktreePath
       ? wtInfo.prefetchedAhead !== null
         ? Promise.resolve(wtInfo.prefetchedAhead)
-        : getCommitsAheadLogAsync(worktreePath, options.baseCommit || parentHead)
+        : getCommitsAheadLogAsync(worktreePath, options.baseCommit || landHead || parentHead)
       : Promise.resolve({ count: 0, logText: "" });
 
   const [suggestedTargetBranch, ahead] = await Promise.all([
@@ -3290,6 +4767,8 @@ export async function inspectTaskWorktreeAsync(options: {
       diffSummary: null,
       effectiveMode: options.effectiveMode,
       suggestedTargetBranch,
+      landBranch: landBranch ?? (options.effectiveMode === "feature-branch" ? suggestedTargetBranch : null),
+      landWorktreePath,
       ghAvailable,
     };
   }
@@ -3319,6 +4798,8 @@ export async function inspectTaskWorktreeAsync(options: {
     diffSummary: summaryParts.join("\n\n"),
     effectiveMode: options.effectiveMode,
     suggestedTargetBranch,
+    landBranch: landBranch ?? (options.effectiveMode === "feature-branch" ? suggestedTargetBranch : null),
+    landWorktreePath,
     ghAvailable,
   };
 }

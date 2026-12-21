@@ -67,12 +67,12 @@ afterEach(() => {
 });
 
 describe("Git Worktree Parallel Execution & Incremental Landing", () => {
-  it("runs parallel worktrees A and B from main, auto-creates conductor/<slug> on A land, and rebases & lands B cleanly", () => {
+  it("runs parallel worktrees A and B in 3-layer mode, keeps parent on main, and stacks A & B onto conductor/land cleanly", () => {
     const repo = initGitRepo();
     const worktreesDir = makeTempDir("conductor-wt-");
     const m0 = git(repo, ["rev-parse", "HEAD"]);
 
-    // Start Task A & Task B in parallel from main (M0)
+    // Start Task A & Task B in parallel from main (M0) via Layer-2 conductor/land
     const wtA = createTaskWorktree({
       projectPath: repo,
       projectName: "demo-app",
@@ -86,6 +86,7 @@ describe("Git Worktree Parallel Execution & Incremental Landing", () => {
       worktreesBaseDir: worktreesDir,
       taskId: "bbbb2222-0000-0000-0000-000000000002",
       taskNumber: 2,
+      hasActiveTasks: true,
     });
 
     expect(wtA.created).toBe(true);
@@ -94,10 +95,14 @@ describe("Git Worktree Parallel Execution & Incremental Landing", () => {
     expect(wtA.worktreeBranch).toBe("conductor/task-aaaa1111");
     expect(wtB.worktreeBranch).toBe("conductor/task-bbbb2222");
     expect(wtA.baseBranch).toBe("main");
+    expect(wtA.landBranch).toBe("conductor/land");
+    expect(wtA.landWorktreePath).toBeTruthy();
+    expect(wtB.landWorktreePath).toBe(wtA.landWorktreePath);
     expect(wtA.baseCommit).toBe(m0);
     expect(wtB.baseCommit).toBe(m0);
 
-    // Parent repo must stay completely clean (no untracked worktree files)
+    // Parent repo must stay completely clean on main (no untracked worktree files)
+    expect(git(repo, ["rev-parse", "--abbrev-ref", "HEAD"])).toBe("main");
     expect(git(repo, ["status", "--porcelain"])).toBe("");
 
     // Worker A writes fileA.txt (leave uncommitted to verify auto-stage & commit on land!)
@@ -108,7 +113,7 @@ describe("Git Worktree Parallel Execution & Incremental Landing", () => {
     git(wtB.worktreePath!, ["add", "fileB.txt"]);
     git(wtB.worktreePath!, ["commit", "-m", "Add fileB"]);
 
-    // Verify inspectTaskWorktree reports dirty A and ahead B
+    // Verify inspectTaskWorktree reports dirty A and conductor/land target
     const statusA = inspectTaskWorktree({
       parentPath: repo,
       worktreePath: wtA.worktreePath,
@@ -121,9 +126,10 @@ describe("Git Worktree Parallel Execution & Incremental Landing", () => {
     });
     expect(statusA.worktreeDirty).toBe(true);
     expect(statusA.changedFilesCount).toBe(1);
-    expect(statusA.suggestedTargetBranch).toBe("conductor/add-auth-flow");
+    expect(statusA.suggestedTargetBranch).toBe("conductor/land");
+    expect(statusA.landWorktreePath).toBe(wtA.landWorktreePath);
 
-    // Land Task A in feature-branch mode -> auto-creates conductor/add-auth-flow from main
+    // Land Task A in feature-branch mode -> lands into Layer-2 conductor/land; parent stays on main!
     const landA = landTaskWorktree({
       parentPath: repo,
       worktreePath: wtA.worktreePath!,
@@ -138,17 +144,23 @@ describe("Git Worktree Parallel Execution & Incremental Landing", () => {
 
     expect(landA.ok).toBe(true);
     expect(landA.action).toBe("landed");
-    expect(landA.targetBranch).toBe("conductor/add-auth-flow");
-    expect(git(repo, ["rev-parse", "--abbrev-ref", "HEAD"])).toBe("conductor/add-auth-flow");
-    expect(fs.readFileSync(path.join(repo, "fileA.txt"), "utf8")).toBe("hello from A\n");
-    expect(fs.existsSync(path.join(repo, "fileB.txt"))).toBe(false);
-    // main remains untouched at M0
+    expect(landA.targetBranch).toBe("conductor/land");
+    expect(landA.targetWorktreePath).toBe(wtA.landWorktreePath);
+    // Layer 1 parent repo remains untouched on main at M0
+    expect(git(repo, ["rev-parse", "--abbrev-ref", "HEAD"])).toBe("main");
     expect(git(repo, ["rev-parse", "main"])).toBe(m0);
+    expect(fs.existsSync(path.join(repo, "fileA.txt"))).toBe(false);
+    // Layer 2 land worktree contains Task A's changes
+    expect(git(wtA.landWorktreePath!, ["rev-parse", "--abbrev-ref", "HEAD"])).toBe("conductor/land");
+    expect(fs.readFileSync(path.join(wtA.landWorktreePath!, "fileA.txt"), "utf8")).toBe(
+      "hello from A\n",
+    );
+    expect(fs.existsSync(path.join(wtA.landWorktreePath!, "fileB.txt"))).toBe(false);
     // Worktree A and temporary task branch cleaned up
     expect(fs.existsSync(wtA.worktreePath!)).toBe(false);
     expect(git(repo, ["branch", "--list", wtA.worktreeBranch!])).toBe("");
 
-    // Now Land Task B -> should rebase onto A1 and advance conductor/add-auth-flow
+    // Now Land Task B -> should rebase onto A1 and advance conductor/land while parent stays on main
     const landB = landTaskWorktree({
       parentPath: repo,
       worktreePath: wtB.worktreePath!,
@@ -163,18 +175,24 @@ describe("Git Worktree Parallel Execution & Incremental Landing", () => {
 
     expect(landB.ok).toBe(true);
     expect(landB.action).toBe("landed");
-    expect(landB.targetBranch).toBe("conductor/add-auth-flow");
-    expect(git(repo, ["rev-parse", "--abbrev-ref", "HEAD"])).toBe("conductor/add-auth-flow");
-    expect(fs.readFileSync(path.join(repo, "fileA.txt"), "utf8")).toBe("hello from A\n");
-    expect(fs.readFileSync(path.join(repo, "fileB.txt"), "utf8")).toBe("hello from B\n");
+    expect(landB.targetBranch).toBe("conductor/land");
+    expect(git(repo, ["rev-parse", "--abbrev-ref", "HEAD"])).toBe("main");
+    expect(git(repo, ["rev-parse", "main"])).toBe(m0);
+    expect(fs.readFileSync(path.join(wtA.landWorktreePath!, "fileA.txt"), "utf8")).toBe(
+      "hello from A\n",
+    );
+    expect(fs.readFileSync(path.join(wtA.landWorktreePath!, "fileB.txt"), "utf8")).toBe(
+      "hello from B\n",
+    );
     // Linear history: M0 -> A1 -> B1'
-    expect(git(repo, ["rev-list", "--count", `main..conductor/add-auth-flow`])).toBe("2");
+    expect(git(repo, ["rev-list", "--count", `main..conductor/land`])).toBe("2");
     expect(fs.existsSync(wtB.worktreePath!)).toBe(false);
     expect(git(repo, ["branch", "--list", wtB.worktreeBranch!])).toBe("");
     expect(git(repo, ["status", "--porcelain"])).toBe("");
+    expect(git(wtA.landWorktreePath!, ["status", "--porcelain"])).toBe("");
   });
 
-  it("detects rebase conflict, aborts cleanly without breaking parent repo or worktree, and guards dirty parent", () => {
+  it("detects rebase conflict, aborts cleanly without breaking land/parent repo or worktree, and guards dirty land worktree", () => {
     const repo = initGitRepo();
     const worktreesDir = makeTempDir("conductor-wt-");
     fs.writeFileSync(path.join(repo, "shared.txt"), "line 1\n", "utf8");
@@ -192,14 +210,16 @@ describe("Git Worktree Parallel Execution & Incremental Landing", () => {
       worktreesBaseDir: worktreesDir,
       taskId: "conf2222",
       taskNumber: 2,
+      hasActiveTasks: true,
     });
+    const landWt = wtA.landWorktreePath!;
 
     // Both A and B edit shared.txt conflictingly
     fs.writeFileSync(path.join(wtA.worktreePath!, "shared.txt"), "from task A\n", "utf8");
     fs.writeFileSync(path.join(wtB.worktreePath!, "shared.txt"), "from task B\n", "utf8");
 
-    // Guard against overlapping dirty file in parent working tree first
-    fs.writeFileSync(path.join(repo, "shared.txt"), "local parent uncommitted edit\n", "utf8");
+    // Guard against overlapping dirty file in Layer-2 land worktree first
+    fs.writeFileSync(path.join(landWt, "shared.txt"), "local land uncommitted edit\n", "utf8");
     const dirtyRes = landTaskWorktree({
       parentPath: repo,
       worktreePath: wtA.worktreePath!,
@@ -215,15 +235,15 @@ describe("Git Worktree Parallel Execution & Incremental Landing", () => {
     expect(dirtyRes.action).toBe("error");
     expect(dirtyRes.message).toContain("未コミット");
     expect(dirtyRes.message).toContain("shared.txt");
-    // Parent stays on main, local edit is preserved, and worktree A still exists
+    // Parent stays on main, land worktree edit is preserved, and worktree A still exists
     expect(git(repo, ["rev-parse", "--abbrev-ref", "HEAD"])).toBe("main");
-    expect(fs.readFileSync(path.join(repo, "shared.txt"), "utf8")).toBe(
-      "local parent uncommitted edit\n",
+    expect(fs.readFileSync(path.join(landWt, "shared.txt"), "utf8")).toBe(
+      "local land uncommitted edit\n",
     );
     expect(fs.existsSync(wtA.worktreePath!)).toBe(true);
 
-    // Restore overlapping parent edit and land A successfully
-    git(repo, ["checkout", "--", "shared.txt"]);
+    // Restore overlapping land edit and land A successfully
+    git(landWt, ["checkout", "--", "shared.txt"]);
     const landA = landTaskWorktree({
       parentPath: repo,
       worktreePath: wtA.worktreePath!,
@@ -236,7 +256,7 @@ describe("Git Worktree Parallel Execution & Incremental Landing", () => {
       mode: "feature-branch",
     });
     expect(landA.ok).toBe(true);
-    const parentHeadAfterA = git(repo, ["rev-parse", "HEAD"]);
+    const landHeadAfterA = git(landWt, ["rev-parse", "HEAD"]);
 
     // Land B -> must conflict and abort cleanly
     const landB = landTaskWorktree({
@@ -254,9 +274,12 @@ describe("Git Worktree Parallel Execution & Incremental Landing", () => {
     expect(landB.ok).toBe(false);
     expect(landB.action).toBe("conflict");
     expect(landB.conflictFiles).toContain("shared.txt");
-    // Parent repo is completely untouched and clean
-    expect(git(repo, ["rev-parse", "HEAD"])).toBe(parentHeadAfterA);
-    expect(git(repo, ["rev-parse", "--abbrev-ref", "HEAD"])).toBe("conductor/task-a");
+    expect(landB.parentHead).toBe(landHeadAfterA);
+    // Land worktree and parent repo are completely untouched and clean
+    expect(git(landWt, ["rev-parse", "HEAD"])).toBe(landHeadAfterA);
+    expect(git(landWt, ["rev-parse", "--abbrev-ref", "HEAD"])).toBe("conductor/land");
+    expect(git(landWt, ["status", "--porcelain"])).toBe("");
+    expect(git(repo, ["rev-parse", "--abbrev-ref", "HEAD"])).toBe("main");
     expect(git(repo, ["status", "--porcelain"])).toBe("");
     // Worktree B is also cleanly restored (not stuck mid-rebase)
     expect(fs.existsSync(wtB.worktreePath!)).toBe(true);
@@ -748,7 +771,7 @@ describe("Git Worktree Parallel Execution & Incremental Landing", () => {
     git(repo, ["add", "tracked-local.txt", "staged-local.txt"]);
     git(repo, ["commit", "-m", "add tracked files"]);
 
-    // Case 1 (feature-branch mode): disjoint untracked (top-level + nested dir), modified, and staged changes
+    // Case 1 (feature-branch mode): disjoint untracked (top-level + nested dir), modified, and staged changes in BOTH land worktree and parent repo
     const wt1 = createTaskWorktree({
       projectPath: repo,
       worktreesBaseDir: worktreesDir,
@@ -756,20 +779,27 @@ describe("Git Worktree Parallel Execution & Incremental Landing", () => {
       taskNumber: 1,
     });
     expect(wt1.created).toBe(true);
+    const landWt = wt1.landWorktreePath!;
 
     // Worker adds a new file under shared directory `nested/` and modifies README.md (left uncommitted in wt1 to verify worktree auto-commit still works)
     fs.mkdirSync(path.join(wt1.worktreePath!, "nested"), { recursive: true });
     fs.writeFileSync(path.join(wt1.worktreePath!, "nested", "from-task1.txt"), "task1\n", "utf8");
     fs.writeFileSync(path.join(wt1.worktreePath!, "README.md"), "# Updated by Task 1\n", "utf8");
 
-    // Parent has disjoint untracked (top-level + sibling inside `nested/`), unstaged modified, staged modified, and staged new file
+    // Land worktree has disjoint untracked (top-level + sibling inside `nested/`), unstaged modified, staged modified, and staged new file
+    fs.writeFileSync(path.join(landWt, "untracked-wip.txt"), "keep untracked\n", "utf8");
+    fs.mkdirSync(path.join(landWt, "nested"), { recursive: true });
+    fs.writeFileSync(path.join(landWt, "nested", "local-only.txt"), "keep nested untracked\n", "utf8");
+    fs.writeFileSync(path.join(landWt, "tracked-local.txt"), "unstaged edit in land\n", "utf8");
+    fs.writeFileSync(path.join(landWt, "staged-local.txt"), "staged edit in land\n", "utf8");
+    fs.writeFileSync(path.join(landWt, "staged-new.txt"), "brand new staged file\n", "utf8");
+    git(landWt, ["add", "staged-local.txt", "staged-new.txt"]);
+
+    // Parent repo also has local WIP that must stay completely untouched on main
     fs.writeFileSync(path.join(repo, "untracked-wip.txt"), "keep untracked\n", "utf8");
-    fs.mkdirSync(path.join(repo, "nested"), { recursive: true });
-    fs.writeFileSync(path.join(repo, "nested", "local-only.txt"), "keep nested untracked\n", "utf8");
     fs.writeFileSync(path.join(repo, "tracked-local.txt"), "unstaged edit in parent\n", "utf8");
     fs.writeFileSync(path.join(repo, "staged-local.txt"), "staged edit in parent\n", "utf8");
-    fs.writeFileSync(path.join(repo, "staged-new.txt"), "brand new staged file\n", "utf8");
-    git(repo, ["add", "staged-local.txt", "staged-new.txt"]);
+    git(repo, ["add", "staged-local.txt"]);
 
     const land1 = landTaskWorktree({
       parentPath: repo,
@@ -785,41 +815,43 @@ describe("Git Worktree Parallel Execution & Incremental Landing", () => {
 
     expect(land1.ok).toBe(true);
     expect(land1.action).toBe("landed");
-    expect(land1.targetBranch).toBe("conductor/disjoint-feature-branch");
-    expect(git(repo, ["rev-parse", "--abbrev-ref", "HEAD"])).toBe("conductor/disjoint-feature-branch");
+    expect(land1.targetBranch).toBe("conductor/land");
+    expect(git(repo, ["rev-parse", "--abbrev-ref", "HEAD"])).toBe("main");
+    expect(git(landWt, ["rev-parse", "--abbrev-ref", "HEAD"])).toBe("conductor/land");
     expect(fs.existsSync(wt1.worktreePath!)).toBe(false);
 
-    // Incoming changes landed cleanly
-    expect(fs.readFileSync(path.join(repo, "nested", "from-task1.txt"), "utf8")).toBe("task1\n");
-    expect(fs.readFileSync(path.join(repo, "README.md"), "utf8")).toBe("# Updated by Task 1\n");
+    // Incoming changes landed cleanly into land worktree
+    expect(fs.readFileSync(path.join(landWt, "nested", "from-task1.txt"), "utf8")).toBe("task1\n");
+    expect(fs.readFileSync(path.join(landWt, "README.md"), "utf8")).toBe("# Updated by Task 1\n");
 
-    // All parent disjoint untracked / modified / staged changes remain 100% intact
-    expect(fs.readFileSync(path.join(repo, "untracked-wip.txt"), "utf8")).toBe("keep untracked\n");
-    expect(fs.readFileSync(path.join(repo, "nested", "local-only.txt"), "utf8")).toBe(
+    // All land worktree disjoint untracked / modified / staged changes remain 100% intact
+    expect(fs.readFileSync(path.join(landWt, "untracked-wip.txt"), "utf8")).toBe("keep untracked\n");
+    expect(fs.readFileSync(path.join(landWt, "nested", "local-only.txt"), "utf8")).toBe(
       "keep nested untracked\n",
     );
-    expect(fs.readFileSync(path.join(repo, "tracked-local.txt"), "utf8")).toBe(
-      "unstaged edit in parent\n",
+    expect(fs.readFileSync(path.join(landWt, "tracked-local.txt"), "utf8")).toBe(
+      "unstaged edit in land\n",
     );
-    expect(fs.readFileSync(path.join(repo, "staged-local.txt"), "utf8")).toBe(
-      "staged edit in parent\n",
+    expect(fs.readFileSync(path.join(landWt, "staged-local.txt"), "utf8")).toBe(
+      "staged edit in land\n",
     );
-    expect(fs.readFileSync(path.join(repo, "staged-new.txt"), "utf8")).toBe(
+    expect(fs.readFileSync(path.join(landWt, "staged-new.txt"), "utf8")).toBe(
       "brand new staged file\n",
     );
-    const parentStatusAfter1 = git(repo, ["status", "--porcelain=v1", "-uall"]);
-    expect(parentStatusAfter1).toContain("?? untracked-wip.txt");
-    expect(parentStatusAfter1).toContain("?? nested/local-only.txt");
-    expect(parentStatusAfter1).toContain(" M tracked-local.txt");
-    expect(parentStatusAfter1).toContain("M  staged-local.txt");
-    expect(parentStatusAfter1).toContain("A  staged-new.txt");
+    const landStatusAfter1 = git(landWt, ["status", "--porcelain=v1", "-uall"]);
+    expect(landStatusAfter1).toContain("?? untracked-wip.txt");
+    expect(landStatusAfter1).toContain("?? nested/local-only.txt");
+    expect(landStatusAfter1).toContain(" M tracked-local.txt");
+    expect(landStatusAfter1).toContain("M  staged-local.txt");
+    expect(landStatusAfter1).toContain("A  staged-new.txt");
 
-    // Case 2 (direct mode + rebase onto advanced parent HEAD): still lands cleanly preserving parent WIP
+    // Case 2 (direct mode): still lands cleanly onto parent repo preserving parent WIP
     const wt2 = createTaskWorktree({
       projectPath: repo,
       worktreesBaseDir: worktreesDir,
       taskId: "disj2222",
       taskNumber: 2,
+      mode: "direct",
     });
     fs.writeFileSync(path.join(wt2.worktreePath!, "from-task2.txt"), "task2 direct\n", "utf8");
 
@@ -846,7 +878,7 @@ describe("Git Worktree Parallel Execution & Incremental Landing", () => {
     );
   });
 
-  it("blocks landing and reports conflicting paths when parent repo has overlapping untracked, modified, staged, or D/F files", () => {
+  it("blocks landing and reports conflicting paths when target worktree/repo has overlapping untracked, modified, staged, or D/F files", () => {
     const repo = initGitRepo();
     const worktreesDir = makeTempDir("conductor-wt-overlap-");
 
@@ -855,18 +887,19 @@ describe("Git Worktree Parallel Execution & Incremental Landing", () => {
     git(repo, ["commit", "-m", "add existing.txt"]);
     const initialHead = git(repo, ["rev-parse", "HEAD"]);
 
-    // Case 1: Overlapping untracked file (including nested inside an untracked directory)
+    // Case 1 (feature-branch): Overlapping untracked file inside Layer-2 land worktree
     const wtUntracked = createTaskWorktree({
       projectPath: repo,
       worktreesBaseDir: worktreesDir,
       taskId: "ovuntr01",
       taskNumber: 1,
     });
+    const landWt = wtUntracked.landWorktreePath!;
     fs.mkdirSync(path.join(wtUntracked.worktreePath!, "sub"), { recursive: true });
     fs.writeFileSync(path.join(wtUntracked.worktreePath!, "sub", "collide.txt"), "from wt\n", "utf8");
 
-    fs.mkdirSync(path.join(repo, "sub"), { recursive: true });
-    fs.writeFileSync(path.join(repo, "sub", "collide.txt"), "parent untracked\n", "utf8");
+    fs.mkdirSync(path.join(landWt, "sub"), { recursive: true });
+    fs.writeFileSync(path.join(landWt, "sub", "collide.txt"), "land untracked\n", "utf8");
 
     const resUntracked = landTaskWorktree({
       parentPath: repo,
@@ -884,12 +917,13 @@ describe("Git Worktree Parallel Execution & Incremental Landing", () => {
     expect(resUntracked.message).toContain("sub/collide.txt");
     expect(git(repo, ["rev-parse", "HEAD"])).toBe(initialHead);
     expect(git(repo, ["rev-parse", "--abbrev-ref", "HEAD"])).toBe("main");
-    expect(fs.readFileSync(path.join(repo, "sub", "collide.txt"), "utf8")).toBe("parent untracked\n");
+    expect(git(landWt, ["rev-parse", "HEAD"])).toBe(initialHead);
+    expect(fs.readFileSync(path.join(landWt, "sub", "collide.txt"), "utf8")).toBe("land untracked\n");
     expect(fs.existsSync(wtUntracked.worktreePath!)).toBe(true);
-    fs.rmSync(path.join(repo, "sub"), { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+    fs.rmSync(path.join(landWt, "sub"), { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
 
-    // Case 2: Directory/file conflict (parent has untracked file `sub`, incoming adds `sub/collide.txt`)
-    fs.writeFileSync(path.join(repo, "sub"), "parent file blocking dir\n", "utf8");
+    // Case 2: Directory/file conflict (land worktree has untracked file `sub`, incoming adds `sub/collide.txt`)
+    fs.writeFileSync(path.join(landWt, "sub"), "land file blocking dir\n", "utf8");
     const resDf = landTaskWorktree({
       parentPath: repo,
       worktreePath: wtUntracked.worktreePath!,
@@ -904,8 +938,8 @@ describe("Git Worktree Parallel Execution & Incremental Landing", () => {
     expect(resDf.ok).toBe(false);
     expect(resDf.action).toBe("error");
     expect(resDf.message).toContain("sub");
-    expect(fs.readFileSync(path.join(repo, "sub"), "utf8")).toBe("parent file blocking dir\n");
-    fs.rmSync(path.join(repo, "sub"));
+    expect(fs.readFileSync(path.join(landWt, "sub"), "utf8")).toBe("land file blocking dir\n");
+    fs.rmSync(path.join(landWt, "sub"));
     removeTaskWorktree({
       parentPath: repo,
       worktreePath: wtUntracked.worktreePath,
@@ -913,12 +947,13 @@ describe("Git Worktree Parallel Execution & Incremental Landing", () => {
       deleteBranch: true,
     });
 
-    // Case 3: Overlapping modified (unstaged) and staged tracked file
+    // Case 3 (direct mode): Overlapping modified (unstaged) and staged tracked file in parent repo
     const wtMod = createTaskWorktree({
       projectPath: repo,
       worktreesBaseDir: worktreesDir,
       taskId: "ovmod002",
       taskNumber: 2,
+      mode: "direct",
     });
     fs.writeFileSync(path.join(wtMod.worktreePath!, "existing.txt"), "wt edit\n", "utf8");
 
