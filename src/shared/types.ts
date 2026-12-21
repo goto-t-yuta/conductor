@@ -9,6 +9,15 @@ import type {
   BrowserAutofillResult,
 } from "./browser-autofill.js";
 import type {
+  BrowserCredentialNeverSaveResult,
+  BrowserCredentialRevealPasswordResult,
+  BrowserCredentialSaveErrorCode,
+  BrowserCredentialSaveInput,
+  BrowserCredentialSavePrompt,
+  BrowserCredentialSavePromptMode,
+  BrowserCredentialSaveResult,
+} from "./browser-credential-save.js";
+import type {
   ListDirectoryResult,
   ProjectFileEntry,
   ProjectFileKind,
@@ -154,6 +163,16 @@ export type {
   BrowserAutofillRequest,
   BrowserAutofillResult,
 } from "./browser-autofill.js";
+
+export type {
+  BrowserCredentialNeverSaveResult,
+  BrowserCredentialRevealPasswordResult,
+  BrowserCredentialSaveErrorCode,
+  BrowserCredentialSaveInput,
+  BrowserCredentialSavePrompt,
+  BrowserCredentialSavePromptMode,
+  BrowserCredentialSaveResult,
+} from "./browser-credential-save.js";
 
 export type {
   ListDirectoryResult,
@@ -1121,6 +1140,18 @@ export interface ConductorAPI {
   browserAutofillCredential(request: BrowserAutofillRequest): Promise<BrowserAutofillResult>;
   browserGetAutofillState(): Promise<BrowserAutofillPageState | null>;
   onBrowserAutofillState(listener: (state: BrowserAutofillPageState | null) => void): () => void;
+  browserGetCredentialSavePrompt(): Promise<BrowserCredentialSavePrompt | null>;
+  browserSaveCredentialPrompt(
+    input: BrowserCredentialSaveInput,
+  ): Promise<BrowserCredentialSaveResult>;
+  browserDismissCredentialSavePrompt(promptId?: string): Promise<{ ok: boolean }>;
+  browserNeverSaveCredentialSite(promptId: string): Promise<BrowserCredentialNeverSaveResult>;
+  browserRevealPendingSavePassword(
+    promptId: string,
+  ): Promise<BrowserCredentialRevealPasswordResult>;
+  onBrowserCredentialSavePrompt(
+    listener: (prompt: BrowserCredentialSavePrompt | null) => void,
+  ): () => void;
 
   // Local Markdown Viewer
   markdownOpenDialog(): Promise<string[]>;

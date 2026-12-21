@@ -5,6 +5,7 @@ import {
   MASKED_CREDENTIAL_VALUE,
   evaluateCredentialDomainAccess,
   formatCredentialRef,
+  normalizeAllowedDomainPattern,
   normalizeCredentialKey,
   normalizeCredentialLabel,
   normalizeCredentialMemo,
@@ -53,6 +54,7 @@ interface PersistedMetadataFile {
   version: 1;
   updatedAt: string;
   items: CredentialMetadata[];
+  neverSaveDomains?: string[];
 }
 
 interface PersistedVaultEntry {
@@ -244,6 +246,7 @@ export class CredentialStore {
 
   private metadataItems: CredentialMetadata[] = [];
   private vaultEntries: Record<string, PersistedVaultEntry> = {};
+  private neverSaveDomains: string[] = [];
 
   constructor(options: CredentialStoreOptions) {
     this.credentialsDir = path.join(options.baseDir, "credentials");
@@ -304,7 +307,80 @@ export class CredentialStore {
         storageBackend: backend,
       };
     });
-    return { status, credentials };
+    return {
+      status,
+      credentials,
+      ...(this.neverSaveDomains.length > 0
+        ? { neverSaveDomains: [...this.neverSaveDomains] }
+        : {}),
+    };
+  }
+
+  public getNeverSaveDomains(): string[] {
+    return [...this.neverSaveDomains];
+  }
+
+  public isDomainNeverSave(urlOrDomain: string | null | undefined): boolean {
+    if (typeof urlOrDomain !== "string" || !urlOrDomain.trim()) return false;
+    const normalized = normalizeAllowedDomainPattern(urlOrDomain);
+    if (!normalized) return false;
+    return this.neverSaveDomains.includes(normalized);
+  }
+
+  public addNeverSaveDomain(
+    urlOrDomain: string,
+  ): { ok: boolean; domain?: string; error?: string } {
+    const normalized = normalizeAllowedDomainPattern(urlOrDomain);
+    if (!normalized) {
+      return { ok: false, error: "Invalid domain for never-save list." };
+    }
+    if (!this.neverSaveDomains.includes(normalized)) {
+      const nextDomains = [...this.neverSaveDomains, normalized];
+      const nowIso = this.now().toISOString();
+      try {
+        this.persistMetadata(this.metadataItems, nowIso, nextDomains);
+        this.neverSaveDomains = nextDomains;
+      } catch (err) {
+        return {
+          ok: false,
+          error: `Failed to persist never-save domain: ${err instanceof Error ? err.message : String(err)}`,
+        };
+      }
+      this.recordAudit({
+        action: "never_save_add",
+        targetHost: normalized,
+        allowed: true,
+      });
+    }
+    return { ok: true, domain: normalized };
+  }
+
+  public removeNeverSaveDomain(
+    urlOrDomain: string,
+  ): { ok: boolean; domain?: string; error?: string } {
+    const normalized = normalizeAllowedDomainPattern(urlOrDomain);
+    if (!normalized) {
+      return { ok: false, error: "Invalid domain for never-save list." };
+    }
+    if (this.neverSaveDomains.includes(normalized)) {
+      const nextDomains = this.neverSaveDomains.filter((d) => d !== normalized);
+      const nowIso = this.now().toISOString();
+      try {
+        this.persistMetadata(this.metadataItems, nowIso, nextDomains);
+        this.neverSaveDomains = nextDomains;
+      } catch (err) {
+        return {
+          ok: false,
+          error: `Failed to persist never-save domain removal: ${err instanceof Error ? err.message : String(err)}`,
+        };
+      }
+      this.recordAudit({
+        action: "never_save_remove",
+        targetHost: normalized,
+        allowed: true,
+      });
+    }
+    return { ok: true, domain: normalized };
   }
 
   /**
@@ -1041,6 +1117,7 @@ export class CredentialStore {
 
   private loadFromDisk(): void {
     let loadedItems: CredentialMetadata[] = [];
+    let loadedNeverSaveDomains: string[] = [];
     try {
       if (fs.existsSync(this.metadataFile)) {
         const parsed = JSON.parse(fs.readFileSync(this.metadataFile, "utf8")) as Partial<PersistedMetadataFile>;
@@ -1056,9 +1133,20 @@ export class CredentialStore {
             loadedItems.push(norm);
           }
         }
+        if (Array.isArray(parsed?.neverSaveDomains)) {
+          const seenDomains = new Set<string>();
+          for (const rawDomain of parsed.neverSaveDomains) {
+            if (typeof rawDomain !== "string") continue;
+            const normDomain = normalizeAllowedDomainPattern(rawDomain);
+            if (!normDomain || seenDomains.has(normDomain)) continue;
+            seenDomains.add(normDomain);
+            loadedNeverSaveDomains.push(normDomain);
+          }
+        }
       }
     } catch {
       loadedItems = [];
+      loadedNeverSaveDomains = [];
     }
 
     let loadedVault: Record<string, PersistedVaultEntry> = {};
@@ -1092,9 +1180,14 @@ export class CredentialStore {
 
     this.metadataItems = loadedItems;
     this.vaultEntries = loadedVault;
+    this.neverSaveDomains = loadedNeverSaveDomains;
   }
 
-  private persistMetadata(items: readonly CredentialMetadata[], updatedAt: string): void {
+  private persistMetadata(
+    items: readonly CredentialMetadata[],
+    updatedAt: string,
+    neverSaveDomains: readonly string[] = this.neverSaveDomains,
+  ): void {
     const payload: PersistedMetadataFile = {
       version: 1,
       updatedAt,
@@ -1107,6 +1200,7 @@ export class CredentialStore {
         createdAt: item.createdAt,
         updatedAt: item.updatedAt,
       })),
+      ...(neverSaveDomains.length > 0 ? { neverSaveDomains: [...neverSaveDomains] } : {}),
     };
     writeFileAtomicallyRestricted(this.metadataFile, `${JSON.stringify(payload, null, 2)}\n`);
   }

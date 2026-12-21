@@ -28,6 +28,11 @@ import type {
   BrowserAutofillPageState,
   BrowserAutofillRequest,
   BrowserAutofillResult,
+  BrowserCredentialNeverSaveResult,
+  BrowserCredentialRevealPasswordResult,
+  BrowserCredentialSaveInput,
+  BrowserCredentialSavePrompt,
+  BrowserCredentialSaveResult,
   BrowserTab,
   CredentialVaultSnapshot,
 } from "../../shared/types.js";
@@ -35,6 +40,7 @@ import { t, type UiLocale } from "../../shared/i18n.js";
 import { hideBrowserBounds, syncBrowserBounds } from "../lib/browser-bounds-client.js";
 import { extractLocalFilePathFromFileUrl } from "../lib/markdown-utils.js";
 import { getDesktopPlatform } from "../lib/platform.js";
+import { BrowserCredentialSaveBanner } from "./BrowserCredentialSaveBanner.js";
 
 export interface InAppBrowserPaneProps {
   activeTab: BrowserTab | null;
@@ -60,6 +66,20 @@ export interface InAppBrowserPaneProps {
   onAutofillCredential?: (
     request: BrowserAutofillRequest,
   ) => Promise<BrowserAutofillResult | void> | BrowserAutofillResult | void;
+  credentialSavePrompt?: BrowserCredentialSavePrompt | null;
+  onSaveCredentialPrompt?: (
+    input: BrowserCredentialSaveInput,
+  ) => Promise<BrowserCredentialSaveResult | void> | BrowserCredentialSaveResult | void;
+  onDismissCredentialSavePrompt?: (promptId?: string) => Promise<unknown> | void;
+  onNeverSaveCredentialSite?: (
+    promptId: string,
+  ) => Promise<BrowserCredentialNeverSaveResult | void> | BrowserCredentialNeverSaveResult | void;
+  onRevealPendingSavePassword?: (
+    promptId: string,
+  ) =>
+    | Promise<BrowserCredentialRevealPasswordResult | void>
+    | BrowserCredentialRevealPasswordResult
+    | void;
   onOpenCredentialsSettings?: () => void;
   defaultAutofillOpen?: boolean;
 }
@@ -98,6 +118,11 @@ export const InAppBrowserPane: React.FC<InAppBrowserPaneProps> = React.memo(({
   credentials,
   autofillPageState,
   onAutofillCredential,
+  credentialSavePrompt,
+  onSaveCredentialPrompt,
+  onDismissCredentialSavePrompt,
+  onNeverSaveCredentialSite,
+  onRevealPendingSavePassword,
   onOpenCredentialsSettings,
   defaultAutofillOpen = false,
 }) => {
@@ -108,8 +133,15 @@ export const InAppBrowserPane: React.FC<InAppBrowserPaneProps> = React.memo(({
     kind: "success" | "error";
     text: string;
   } | null>(null);
+  const [saveFeedbackText, setSaveFeedbackText] = useState<string | null>(null);
   const autofillFeedbackTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const saveFeedbackTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const canvasRef = useRef<HTMLDivElement>(null);
+
+  const activeSavePrompt = useMemo(() => {
+    if (!credentialSavePrompt || !activeTab) return null;
+    return credentialSavePrompt.tabId === activeTab.id ? credentialSavePrompt : null;
+  }, [credentialSavePrompt, activeTab]);
 
   useEffect(() => {
     setUrlInput(activeTab?.url ?? "");
@@ -123,6 +155,9 @@ export const InAppBrowserPane: React.FC<InAppBrowserPaneProps> = React.memo(({
     return () => {
       if (autofillFeedbackTimerRef.current) {
         clearTimeout(autofillFeedbackTimerRef.current);
+      }
+      if (saveFeedbackTimerRef.current) {
+        clearTimeout(saveFeedbackTimerRef.current);
       }
     };
   }, []);
@@ -192,7 +227,17 @@ export const InAppBrowserPane: React.FC<InAppBrowserPaneProps> = React.memo(({
       ro?.disconnect();
       window.removeEventListener("resize", scheduleSync);
     };
-  }, [hideNativeView, activeTab?.id, activeTab?.url, isPickingElement, autofillOpen, autofillFeedback, layoutSyncKey]);
+  }, [
+    hideNativeView,
+    activeTab?.id,
+    activeTab?.url,
+    isPickingElement,
+    autofillOpen,
+    autofillFeedback,
+    activeSavePrompt?.promptId,
+    saveFeedbackText,
+    layoutSyncKey,
+  ]);
 
   useEffect(() => {
     return () => {
@@ -519,6 +564,70 @@ export const InAppBrowserPane: React.FC<InAppBrowserPaneProps> = React.memo(({
           )}
         </button>
       </div>
+
+      {/* Credential Save / Update Confirmation Banner (in-flow above canvas) */}
+      {activeSavePrompt && (
+        <BrowserCredentialSaveBanner
+          prompt={activeSavePrompt}
+          locale={locale}
+          onSave={(input) => {
+            if (onSaveCredentialPrompt) return onSaveCredentialPrompt(input);
+            if (typeof window !== "undefined" && window.conductor?.browserSaveCredentialPrompt) {
+              return window.conductor.browserSaveCredentialPrompt(input);
+            }
+            return { ok: false, code: "storage_error" as const };
+          }}
+          onDismiss={(promptId) => {
+            if (onDismissCredentialSavePrompt) return onDismissCredentialSavePrompt(promptId);
+            if (
+              typeof window !== "undefined" &&
+              window.conductor?.browserDismissCredentialSavePrompt
+            ) {
+              return window.conductor.browserDismissCredentialSavePrompt(promptId);
+            }
+          }}
+          onNeverSaveSite={(promptId) => {
+            if (onNeverSaveCredentialSite) return onNeverSaveCredentialSite(promptId);
+            if (
+              typeof window !== "undefined" &&
+              window.conductor?.browserNeverSaveCredentialSite
+            ) {
+              return window.conductor.browserNeverSaveCredentialSite(promptId);
+            }
+            return { ok: false };
+          }}
+          onRevealPassword={
+            onRevealPendingSavePassword ??
+            (typeof window !== "undefined" && window.conductor?.browserRevealPendingSavePassword
+              ? (promptId: string) => window.conductor.browserRevealPendingSavePassword(promptId)
+              : undefined)
+          }
+          onSavedFeedback={(mode) => {
+            if (saveFeedbackTimerRef.current) {
+              clearTimeout(saveFeedbackTimerRef.current);
+            }
+            setSaveFeedbackText(
+              mode === "update"
+                ? t(locale, "browser.savePromptSuccessUpdate")
+                : t(locale, "browser.savePromptSuccessCreate"),
+            );
+            saveFeedbackTimerRef.current = setTimeout(() => {
+              setSaveFeedbackText(null);
+              saveFeedbackTimerRef.current = null;
+            }, 1800);
+          }}
+        />
+      )}
+
+      {saveFeedbackText && !activeSavePrompt && (
+        <div
+          data-testid="browser-credential-save-feedback"
+          className="flex items-center gap-1.5 px-3 py-1.5 border-b border-emerald-500/25 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 text-[11px] font-medium shrink-0"
+        >
+          <Check className="w-3.5 h-3.5 shrink-0" />
+          <span>{saveFeedbackText}</span>
+        </div>
+      )}
 
       {/* Keychain Autofill Panel (in-flow above canvas so WebContentsView stays visible) */}
       {autofillOpen && activeTab?.url && (

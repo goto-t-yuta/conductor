@@ -210,6 +210,11 @@ describe("IPC handler registration & preload channel parity", () => {
     expect(allMainHandles).toContain("conductor:deletePasskey");
     expect(allMainHandles).toContain("browser:autofillCredential");
     expect(allMainHandles).toContain("browser:getAutofillState");
+    expect(allMainHandles).toContain("browser:getCredentialSavePrompt");
+    expect(allMainHandles).toContain("browser:saveCredentialPrompt");
+    expect(allMainHandles).toContain("browser:dismissCredentialSavePrompt");
+    expect(allMainHandles).toContain("browser:neverSaveCredentialSite");
+    expect(allMainHandles).toContain("browser:revealPendingSavePassword");
     expect(allMainHandles).toContain("conductor:openExternalUrl");
     expect(allMainHandles).toContain("conductor:listInboxItems");
     expect(allMainHandles).toContain("conductor:upsertInboxItem");
@@ -261,6 +266,7 @@ describe("IPC handler registration & preload channel parity", () => {
     expect(mainEvents.has("terminal:exit")).toBe(true);
     expect(mainEvents.has("updater:stateChanged")).toBe(true);
     expect(mainEvents.has("browser:autofillState")).toBe(true);
+    expect(mainEvents.has("browser:credentialSavePrompt")).toBe(true);
   });
 
   it("formats stale main-process IPC handler errors with a restart guidance message", () => {
