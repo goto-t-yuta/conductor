@@ -18,6 +18,11 @@ import type {
   BrowserAutofillPageState,
   BrowserAutofillRequest,
   BrowserAutofillResult,
+  BrowserCredentialNeverSaveResult,
+  BrowserCredentialRevealPasswordResult,
+  BrowserCredentialSaveInput,
+  BrowserCredentialSavePrompt,
+  BrowserCredentialSaveResult,
   CredentialVaultSnapshot,
   ProjectFileEntry,
 } from "../../shared/types.js";
@@ -89,6 +94,20 @@ export interface UnifiedRightPaneProps {
   onBrowserAutofillCredential?: (
     request: BrowserAutofillRequest,
   ) => Promise<BrowserAutofillResult | void> | BrowserAutofillResult | void;
+  browserCredentialSavePrompt?: BrowserCredentialSavePrompt | null;
+  onBrowserSaveCredentialPrompt?: (
+    input: BrowserCredentialSaveInput,
+  ) => Promise<BrowserCredentialSaveResult | void> | BrowserCredentialSaveResult | void;
+  onBrowserDismissCredentialSavePrompt?: (promptId?: string) => Promise<unknown> | void;
+  onBrowserNeverSaveCredentialSite?: (
+    promptId: string,
+  ) => Promise<BrowserCredentialNeverSaveResult | void> | BrowserCredentialNeverSaveResult | void;
+  onBrowserRevealPendingSavePassword?: (
+    promptId: string,
+  ) =>
+    | Promise<BrowserCredentialRevealPasswordResult | void>
+    | BrowserCredentialRevealPasswordResult
+    | void;
   onOpenCredentialsSettings?: () => void;
   // Markdown props
   mdAutoReload: boolean;
@@ -156,6 +175,11 @@ export const UnifiedRightPane: React.FC<UnifiedRightPaneProps> = React.memo(({
   credentials,
   browserAutofillPageState,
   onBrowserAutofillCredential,
+  browserCredentialSavePrompt,
+  onBrowserSaveCredentialPrompt,
+  onBrowserDismissCredentialSavePrompt,
+  onBrowserNeverSaveCredentialSite,
+  onBrowserRevealPendingSavePassword,
   onOpenCredentialsSettings,
   mdAutoReload,
   mdIsWatching,
@@ -710,6 +734,11 @@ export const UnifiedRightPane: React.FC<UnifiedRightPaneProps> = React.memo(({
               credentials={credentials}
               autofillPageState={browserAutofillPageState}
               onAutofillCredential={onBrowserAutofillCredential}
+              credentialSavePrompt={browserCredentialSavePrompt}
+              onSaveCredentialPrompt={onBrowserSaveCredentialPrompt}
+              onDismissCredentialSavePrompt={onBrowserDismissCredentialSavePrompt}
+              onNeverSaveCredentialSite={onBrowserNeverSaveCredentialSite}
+              onRevealPendingSavePassword={onBrowserRevealPendingSavePassword}
               onOpenCredentialsSettings={onOpenCredentialsSettings}
             />
           ) : activeTab.kind === "markdown" ? (

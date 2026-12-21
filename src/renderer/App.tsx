@@ -6,6 +6,8 @@ import type {
   AppUpdateState,
   BrowserAutofillPageState,
   BrowserAutofillRequest,
+  BrowserCredentialSaveInput,
+  BrowserCredentialSavePrompt,
   BrowserTab,
   ChatAttachment,
   ChatMessage,
@@ -233,6 +235,8 @@ export const App: React.FC = () => {
   const [settingsModalSubView, setSettingsModalSubView] = useState<SettingsModalSubView>(null);
   const [browserAutofillPageState, setBrowserAutofillPageState] =
     useState<BrowserAutofillPageState | null>(null);
+  const [browserCredentialSavePrompt, setBrowserCredentialSavePrompt] =
+    useState<BrowserCredentialSavePrompt | null>(null);
   const [inboxModalTab, setInboxModalTab] = useState<InboxModalTab | null>(null);
   const [appUpdate, setAppUpdate] = useState<AppUpdateState | null>(null);
   const [dismissedUpdateTag, setDismissedUpdateTag] = useState<string | null>(null);
@@ -580,6 +584,12 @@ export const App: React.FC = () => {
     const unsubAutofillState = window.conductor.onBrowserAutofillState?.((state) => {
       setBrowserAutofillPageState(state ?? null);
     });
+    void window.conductor.browserGetCredentialSavePrompt?.().then((prompt) => {
+      setBrowserCredentialSavePrompt(prompt ?? null);
+    });
+    const unsubCredentialSavePrompt = window.conductor.onBrowserCredentialSavePrompt?.((prompt) => {
+      setBrowserCredentialSavePrompt(prompt ?? null);
+    });
     const unsubTermData = window.conductor.onTerminalData?.((event) => {
       terminalOutputStore.append(event.sessionId, event.data);
     });
@@ -613,6 +623,7 @@ export const App: React.FC = () => {
       unsubSnapDelta?.();
       unsubAtt();
       unsubAutofillState?.();
+      unsubCredentialSavePrompt?.();
       unsubTermData?.();
       unsubTermExit?.();
       unsubUpdater?.();
@@ -2487,6 +2498,25 @@ export const App: React.FC = () => {
     return window.conductor.browserAutofillCredential(request);
   }, []);
 
+  const handleBrowserSaveCredentialPrompt = useCallback((input: BrowserCredentialSaveInput) => {
+    return window.conductor.browserSaveCredentialPrompt(input);
+  }, []);
+
+  const handleBrowserDismissCredentialSavePrompt = useCallback((promptId?: string) => {
+    setBrowserCredentialSavePrompt((prev) =>
+      !promptId || prev?.promptId === promptId ? null : prev,
+    );
+    return window.conductor.browserDismissCredentialSavePrompt(promptId);
+  }, []);
+
+  const handleBrowserNeverSaveCredentialSite = useCallback((promptId: string) => {
+    return window.conductor.browserNeverSaveCredentialSite(promptId);
+  }, []);
+
+  const handleBrowserRevealPendingSavePassword = useCallback((promptId: string) => {
+    return window.conductor.browserRevealPendingSavePassword(promptId);
+  }, []);
+
   const handleOpenCredentialsSettings = useCallback(() => {
     setSettingsModalSubView("credentials");
     setSettingsModalTab("general");
@@ -3187,6 +3217,11 @@ export const App: React.FC = () => {
               credentials={snapshot.credentials}
               browserAutofillPageState={browserAutofillPageState}
               onBrowserAutofillCredential={handleBrowserAutofillCredential}
+              browserCredentialSavePrompt={browserCredentialSavePrompt}
+              onBrowserSaveCredentialPrompt={handleBrowserSaveCredentialPrompt}
+              onBrowserDismissCredentialSavePrompt={handleBrowserDismissCredentialSavePrompt}
+              onBrowserNeverSaveCredentialSite={handleBrowserNeverSaveCredentialSite}
+              onBrowserRevealPendingSavePassword={handleBrowserRevealPendingSavePassword}
               onOpenCredentialsSettings={handleOpenCredentialsSettings}
               mdAutoReload={mdAutoReload}
               mdIsWatching={mdIsWatching}

@@ -8,6 +8,8 @@ import type {
   BrowserAutofillPageState,
   BrowserAutofillRequest,
   BrowserBounds,
+  BrowserCredentialSaveInput,
+  BrowserCredentialSavePrompt,
   ChatAttachment,
   ChromeCsvCommitInput,
   ChromeCsvPreviewInput,
@@ -220,6 +222,23 @@ const api: ConductorAPI = {
     ) => listener(state);
     ipcRenderer.on("browser:autofillState", handler);
     return () => ipcRenderer.off("browser:autofillState", handler);
+  },
+  browserGetCredentialSavePrompt: () => ipcRenderer.invoke("browser:getCredentialSavePrompt"),
+  browserSaveCredentialPrompt: (input: BrowserCredentialSaveInput) =>
+    ipcRenderer.invoke("browser:saveCredentialPrompt", input),
+  browserDismissCredentialSavePrompt: (promptId?: string) =>
+    ipcRenderer.invoke("browser:dismissCredentialSavePrompt", promptId),
+  browserNeverSaveCredentialSite: (promptId: string) =>
+    ipcRenderer.invoke("browser:neverSaveCredentialSite", promptId),
+  browserRevealPendingSavePassword: (promptId: string) =>
+    ipcRenderer.invoke("browser:revealPendingSavePassword", promptId),
+  onBrowserCredentialSavePrompt: (listener) => {
+    const handler = (
+      _event: Electron.IpcRendererEvent,
+      prompt: BrowserCredentialSavePrompt | null,
+    ) => listener(prompt);
+    ipcRenderer.on("browser:credentialSavePrompt", handler);
+    return () => ipcRenderer.off("browser:credentialSavePrompt", handler);
   },
 
   markdownOpenDialog: () => ipcRenderer.invoke("markdown:openDialog"),

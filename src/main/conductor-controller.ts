@@ -794,7 +794,11 @@ export class ConductorController {
         baseDir: this.store.baseDir,
         safeStorage: options.safeStorage,
       });
-    this.browser.setCredentialStore?.(this.credentialStore);
+    this.browser.setCredentialStore?.(this.credentialStore, () => {
+      if (!this.isShuttingDown) {
+        this.broadcastSnapshot();
+      }
+    });
 
     this.passkeyStore =
       options.passkeyStore ??

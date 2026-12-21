@@ -12,6 +12,11 @@ import type {
   BrowserAutofillResult,
   BrowserBounds,
   BrowserConsoleEntry,
+  BrowserCredentialNeverSaveResult,
+  BrowserCredentialRevealPasswordResult,
+  BrowserCredentialSaveInput,
+  BrowserCredentialSavePrompt,
+  BrowserCredentialSaveResult,
   BrowserNetworkError,
   BrowserTab,
   ChatAttachment,
@@ -26,6 +31,11 @@ import {
   type AutofillSlotName,
   type BrowserAutofillTargetSlots,
 } from "./browser-autofill-manager.js";
+import {
+  BrowserCredentialSaveManager,
+  CREDENTIAL_SAVE_CONSOLE_PREFIX,
+  CREDENTIAL_SAVE_ISOLATED_WORLD_ID,
+} from "./browser-credential-save-manager.js";
 import {
   buildBrowserViewContextMenuTemplate,
   extractNormalizedLocalPathFromBrowserUrl,
@@ -165,6 +175,7 @@ export class BrowserManager {
   private credentialStore: CredentialStore | null = null;
   private readonly webAuthnManager: BrowserWebAuthnManager;
   private readonly autofillManager: BrowserAutofillManager;
+  private readonly credentialSaveManager: BrowserCredentialSaveManager;
 
   private tabs = new Map<string, ManagedTab>();
   private tabOrder: string[] = [];
@@ -186,6 +197,7 @@ export class BrowserManager {
     passkeyStore?: PasskeyStore | null;
     onPasskeysChanged?: () => void;
     onAutofillStateChanged?: (state: BrowserAutofillPageState | null) => void;
+    onCredentialSavePromptChanged?: (prompt: BrowserCredentialSavePrompt | null) => void;
   }) {
     this.win = options.window;
     this.store = options.store;
@@ -203,11 +215,45 @@ export class BrowserManager {
       getLocale: () => resolveUiLocale(this.getPreferredLanguage?.()),
       onStateChanged: options.onAutofillStateChanged,
     });
+    this.credentialSaveManager = new BrowserCredentialSaveManager({
+      credentialStore: options.credentialStore ?? null,
+      onPromptChanged: options.onCredentialSavePromptChanged,
+      onCredentialsChanged: () => {
+        void this.autofillManager.syncAllTabs();
+      },
+    });
   }
 
-  public setCredentialStore(credentialStore: CredentialStore | null): void {
+  public setCredentialStore(
+    credentialStore: CredentialStore | null,
+    onCredentialsChanged?: () => void,
+  ): void {
     this.credentialStore = credentialStore;
     this.autofillManager.setCredentialStore(credentialStore);
+    this.credentialSaveManager.setCredentialStore(credentialStore, () => {
+      onCredentialsChanged?.();
+      void this.autofillManager.syncAllTabs();
+    });
+  }
+
+  public getActiveCredentialSavePrompt(): BrowserCredentialSavePrompt | null {
+    return this.credentialSaveManager.getActivePrompt();
+  }
+
+  public saveCredentialPrompt(input: BrowserCredentialSaveInput): BrowserCredentialSaveResult {
+    return this.credentialSaveManager.savePrompt(input);
+  }
+
+  public dismissCredentialSavePrompt(promptId?: string): { ok: boolean } {
+    return this.credentialSaveManager.dismissPrompt(promptId);
+  }
+
+  public neverSaveCredentialSite(promptId: string): BrowserCredentialNeverSaveResult {
+    return this.credentialSaveManager.neverSaveSite(promptId);
+  }
+
+  public revealPendingSavePassword(promptId: string): BrowserCredentialRevealPasswordResult {
+    return this.credentialSaveManager.revealPendingPassword(promptId);
   }
 
   public async syncAutofillAllTabs(): Promise<void> {
@@ -365,6 +411,21 @@ export class BrowserManager {
         ) as Promise<T>,
       performAutofill: (req) => this.autofillManagedTab(managed, req),
     });
+    this.credentialSaveManager.registerTab({
+      tabId: id,
+      getUrl: () => {
+        try {
+          return managed.view.webContents.getURL() || managed.meta.url;
+        } catch {
+          return managed.meta.url;
+        }
+      },
+      executeInIsolatedWorld: <T = unknown>(code: string) =>
+        managed.view.webContents.executeJavaScriptInIsolatedWorld(
+          CREDENTIAL_SAVE_ISOLATED_WORLD_ID,
+          [{ code }],
+        ) as Promise<T>,
+    });
 
     if (url) {
       void view.webContents.loadURL(url).catch(() => {
@@ -390,6 +451,8 @@ export class BrowserManager {
     this.syncAttachedView();
     this.autofillManager.setActiveTab(tabId);
     void this.autofillManager.syncTab(tabId);
+    this.credentialSaveManager.setActiveTab(tabId);
+    void this.credentialSaveManager.syncTab(tabId);
     if (changed) {
       this.onTabsChanged("persistent");
     }
@@ -410,6 +473,7 @@ export class BrowserManager {
     this.tabs.delete(tabId);
     this.webAuthnManager.onTabClosed(tabId);
     this.autofillManager.onTabClosed(tabId);
+    this.credentialSaveManager.onTabClosed(tabId);
 
     if (this.attachedView === managed.view) {
       this.detachCurrentView();
@@ -437,6 +501,7 @@ export class BrowserManager {
     }
     this.syncAttachedView();
     this.autofillManager.setActiveTab(this.activeTabId);
+    this.credentialSaveManager.setActiveTab(this.activeTabId);
     this.onTabsChanged();
   }
 
@@ -490,6 +555,7 @@ export class BrowserManager {
       return url;
     }
 
+    this.credentialSaveManager.markManualNavigation(targetManaged.meta.id);
     targetManaged.meta.url = url;
     targetManaged.meta.title = shortTitleFromUrl(url);
     targetManaged.consoleEntries = [];
@@ -507,25 +573,31 @@ export class BrowserManager {
   }
 
   public goBack(): void {
-    const wc = this.activeManaged()?.view.webContents;
-    if (wc?.navigationHistory.canGoBack()) {
+    const managed = this.activeManaged();
+    const wc = managed?.view.webContents;
+    if (managed && wc?.navigationHistory.canGoBack()) {
+      this.credentialSaveManager.markManualNavigation(managed.meta.id);
       wc.navigationHistory.goBack();
     }
   }
 
   public goForward(): void {
-    const wc = this.activeManaged()?.view.webContents;
-    if (wc?.navigationHistory.canGoForward()) {
+    const managed = this.activeManaged();
+    const wc = managed?.view.webContents;
+    if (managed && wc?.navigationHistory.canGoForward()) {
+      this.credentialSaveManager.markManualNavigation(managed.meta.id);
       wc.navigationHistory.goForward();
     }
   }
 
   public reloadOrStop(): void {
-    const wc = this.activeManaged()?.view.webContents;
-    if (!wc) return;
+    const managed = this.activeManaged();
+    const wc = managed?.view.webContents;
+    if (!managed || !wc) return;
     if (wc.isLoading()) {
       wc.stop();
     } else {
+      this.credentialSaveManager.markManualNavigation(managed.meta.id);
       wc.reload();
     }
   }
@@ -873,6 +945,7 @@ export class BrowserManager {
 
   public destroyAll(): void {
     this.detachCurrentView();
+    this.credentialSaveManager.destroyAll();
     for (const managed of this.tabs.values()) {
       this.webAuthnManager.onTabClosed(managed.meta.id);
       this.autofillManager.onTabClosed(managed.meta.id);
@@ -1002,14 +1075,18 @@ export class BrowserManager {
     wc.on("did-start-navigation", (_event, url, isInPlace, isMainFrame) => {
       if (isMainFrame && !isInPlace && url) {
         this.autofillManager.onTabWillNavigate(managed.meta.id);
+        this.credentialSaveManager.onTabWillNavigate(managed.meta.id, url);
         void this.webAuthnManager.onTabWillNavigate(managed.meta.id, url);
       }
     });
     wc.on("dom-ready", () => {
       void this.autofillManager.syncTab(managed.meta.id);
+      void this.credentialSaveManager.syncTab(managed.meta.id);
     });
     wc.on("did-finish-load", () => {
       void this.autofillManager.syncTab(managed.meta.id);
+      void this.credentialSaveManager.syncTab(managed.meta.id);
+      this.credentialSaveManager.onTabDidFinishLoad(managed.meta.id);
     });
     wc.on("did-stop-loading", syncMeta);
     wc.on("did-navigate", () => {
@@ -1029,10 +1106,16 @@ export class BrowserManager {
         wc.getURL() || managed.meta.url,
       );
       void this.autofillManager.syncTab(managed.meta.id);
+      void this.credentialSaveManager.syncTab(managed.meta.id);
     });
     wc.on("did-navigate-in-page", () => {
       syncMeta();
       void this.autofillManager.syncTab(managed.meta.id);
+      this.credentialSaveManager.onTabDidNavigateInPage(
+        managed.meta.id,
+        wc.getURL() || managed.meta.url,
+      );
+      void this.credentialSaveManager.syncTab(managed.meta.id);
     });
     wc.on("page-title-updated", syncMeta);
 
@@ -1097,6 +1180,9 @@ export class BrowserManager {
       const rawMessage = typeof event?.message === "string" ? event.message : "";
       if (!rawMessage) return;
       if (this.autofillManager.handleConsoleMessage(managed.meta.id, rawMessage)) {
+        return;
+      }
+      if (this.credentialSaveManager.handleConsoleMessage(managed.meta.id, rawMessage)) {
         return;
       }
       if (!rawMessage.startsWith(PICKER_PREFIX)) return;
@@ -1247,7 +1333,13 @@ export class BrowserManager {
         })
         .join(" ")
         .slice(0, 600);
-      if (text.startsWith(PICKER_PREFIX) || text.startsWith(AUTOFILL_CONSOLE_PREFIX)) return;
+      if (
+        text.startsWith(PICKER_PREFIX) ||
+        text.startsWith(AUTOFILL_CONSOLE_PREFIX) ||
+        text.startsWith(CREDENTIAL_SAVE_CONSOLE_PREFIX)
+      ) {
+        return;
+      }
 
       managed.consoleEntries.push({
         id: crypto.randomUUID(),
@@ -1313,9 +1405,13 @@ export class BrowserManager {
       if (status >= 400) {
         const reqId = String(params.requestId ?? "");
         const reqInfo = managed.requestMeta.get(reqId);
+        const respUrl = String(response.url ?? reqInfo?.url ?? "");
+        if (status === 401 || status === 403) {
+          this.credentialSaveManager.onHttpAuthError(managed.meta.id, status, respUrl);
+        }
         managed.networkErrors.push({
           id: crypto.randomUUID(),
-          url: String(response.url ?? reqInfo?.url ?? ""),
+          url: respUrl,
           method: reqInfo?.method ?? "GET",
           status,
           errorText: String(response.statusText ?? `HTTP ${status}`),

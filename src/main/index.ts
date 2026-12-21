@@ -237,6 +237,10 @@ async function createWindow(): Promise<void> {
         if (browserManager !== nextBrowserManager) return;
         sendToRenderer("browser:autofillState", state);
       },
+      onCredentialSavePromptChanged: (prompt) => {
+        if (browserManager !== nextBrowserManager) return;
+        sendToRenderer("browser:credentialSavePrompt", prompt);
+      },
     });
     browserManager = nextBrowserManager;
 

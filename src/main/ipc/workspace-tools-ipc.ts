@@ -2,6 +2,7 @@ import { app, clipboard, dialog, nativeImage, shell, type BrowserWindow } from "
 import type {
   BrowserAutofillRequest,
   BrowserBounds,
+  BrowserCredentialSaveInput,
   DesktopPetControlInput,
   DesktopPetCustomizeInput,
   DesktopPetRoomTheme,
@@ -102,6 +103,31 @@ export function registerWorkspaceToolsIpcHandlers(
   );
   ipcMain.handle("browser:getAutofillState", () =>
     getBrowserManager()?.getActiveAutofillState() ?? null,
+  );
+  ipcMain.handle("browser:getCredentialSavePrompt", () =>
+    getBrowserManager()?.getActiveCredentialSavePrompt() ?? null,
+  );
+  ipcMain.handle("browser:saveCredentialPrompt", (_e, input: BrowserCredentialSaveInput) =>
+    getBrowserManager()?.saveCredentialPrompt(input) ?? {
+      ok: false,
+      code: "storage_error",
+      error: "Browser manager is not initialized.",
+    },
+  );
+  ipcMain.handle("browser:dismissCredentialSavePrompt", (_e, promptId?: string) =>
+    getBrowserManager()?.dismissCredentialSavePrompt(promptId) ?? { ok: true },
+  );
+  ipcMain.handle("browser:neverSaveCredentialSite", (_e, promptId: string) =>
+    getBrowserManager()?.neverSaveCredentialSite(promptId) ?? {
+      ok: false,
+      error: "Browser manager is not initialized.",
+    },
+  );
+  ipcMain.handle("browser:revealPendingSavePassword", (_e, promptId: string) =>
+    getBrowserManager()?.revealPendingSavePassword(promptId) ?? {
+      ok: false,
+      error: "Browser manager is not initialized.",
+    },
   );
 
   // Local Markdown Viewer IPC

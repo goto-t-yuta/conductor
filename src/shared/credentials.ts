@@ -40,6 +40,8 @@ export interface CredentialVaultStatus {
 export interface CredentialVaultSnapshot {
   status: CredentialVaultStatus;
   credentials: CredentialView[];
+  /** Normalized domains where the user chose "Never save passwords for this site". */
+  neverSaveDomains?: string[];
 }
 
 export interface CredentialUpsertInput {
@@ -94,7 +96,9 @@ export type CredentialAuditAction =
   | "passkey_load_for_origin"
   | "passkey_delete"
   | "passkey_list"
-  | "passkey_auto_respond_toggle";
+  | "passkey_auto_respond_toggle"
+  | "never_save_add"
+  | "never_save_remove";
 
 export interface CredentialAuditEntry {
   timestamp: string;
