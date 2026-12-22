@@ -2,12 +2,22 @@ import React, { useMemo } from "react";
 import { Check, ChevronDown, Network, RefreshCw, Server, Zap } from "lucide-react";
 import type {
   AgentProvider,
+  CodeReviewConfig,
   ProviderStatus,
+  ReviewModelStrategy,
   TailnetStateSnapshot,
 } from "../../../shared/types.js";
 import { formatAgentProviderLabel } from "../../../shared/provider-labels.js";
 import { t, type UiLocale } from "../../../shared/i18n.js";
-import { ALL_PROVIDERS } from "./chat-helpers.js";
+import { DEFAULT_CODE_REVIEW_CONFIG } from "../../../shared/review.js";
+import {
+  buildFixedReviewerModelPatch,
+  buildFixedReviewerProviderPatch,
+  buildSwitchReviewStrategyPatch,
+  pickDefaultModelForProvider,
+  resolveEffortForModel,
+} from "../../lib/reviewer-model-selection.js";
+import { ProviderModelSelector } from "../ProviderModelSelector.js";
 
 export interface TailnetNodeSwitcherProps {
   tailnet: TailnetStateSnapshot;
@@ -203,6 +213,7 @@ export interface ProviderModelMenuProps {
   chatEffort: string | null;
   workerModel: string | null;
   workerEffort: string | null;
+  codeReviewConfig?: CodeReviewConfig;
   locale: UiLocale;
   isOpen: boolean;
   onToggle: () => void;
@@ -211,6 +222,7 @@ export interface ProviderModelMenuProps {
   onSetWorkerProvider: (provider: AgentProvider) => void;
   onSetChatModel: (model: string, effort?: string) => void;
   onSetWorkerModel: (model: string, effort?: string) => void;
+  onUpdateCodeReviewConfig?: (patch: Partial<CodeReviewConfig>) => void;
 }
 
 export const ProviderModelMenu: React.FC<ProviderModelMenuProps> = React.memo(({
@@ -221,6 +233,7 @@ export const ProviderModelMenu: React.FC<ProviderModelMenuProps> = React.memo(({
   chatEffort,
   workerModel,
   workerEffort,
+  codeReviewConfig,
   locale,
   isOpen,
   onToggle,
@@ -229,18 +242,41 @@ export const ProviderModelMenu: React.FC<ProviderModelMenuProps> = React.memo(({
   onSetWorkerProvider,
   onSetChatModel,
   onSetWorkerModel,
+  onUpdateCodeReviewConfig,
 }) => {
   const chatProviderInfo = providers[chatProvider];
-  const workerProviderInfo = providers[workerProvider];
 
   const activeChatModel = useMemo(
     () => chatProviderInfo?.models.find((m) => m.model === chatModel),
     [chatProviderInfo?.models, chatModel],
   );
-  const activeWorkerModel = useMemo(
-    () => workerProviderInfo?.models.find((m) => m.model === workerModel),
-    [workerProviderInfo?.models, workerModel],
-  );
+
+  const effectiveReviewConfig = codeReviewConfig ?? DEFAULT_CODE_REVIEW_CONFIG;
+  const fixedReviewModel = useMemo(() => {
+    const prov = effectiveReviewConfig.reviewerProvider;
+    if (!prov) {
+      return {
+        provider: null as AgentProvider | null,
+        model: effectiveReviewConfig.reviewerModel,
+        effort: effectiveReviewConfig.reviewerEffort,
+      };
+    }
+    const models = providers[prov]?.models ?? [];
+    const fallbackPicked = pickDefaultModelForProvider(
+      prov,
+      providers,
+      effectiveReviewConfig.reviewerEffort,
+    );
+    const model = effectiveReviewConfig.reviewerModel ?? fallbackPicked.model;
+    const matched = model ? models.find((m) => m.model === model) ?? null : null;
+    const effort = resolveEffortForModel(prov, matched, effectiveReviewConfig.reviewerEffort);
+    return { provider: prov, model, effort };
+  }, [
+    effectiveReviewConfig.reviewerProvider,
+    effectiveReviewConfig.reviewerModel,
+    effectiveReviewConfig.reviewerEffort,
+    providers,
+  ]);
 
   const chatProviderLabel = chatProviderInfo?.label ?? formatAgentProviderLabel(chatProvider);
   const chatModelDisplayName = activeChatModel?.displayName ?? chatModel ?? "Default";
@@ -276,130 +312,100 @@ export const ProviderModelMenu: React.FC<ProviderModelMenuProps> = React.memo(({
       {isOpen && (
         <>
           <div className="fixed inset-0 z-30" onClick={onClose} />
-          <div className="absolute left-0 @[840px]:left-auto @[840px]:right-0 mt-1.5 z-40 w-[min(20rem,calc(100vw-24px))] rounded-xl bg-white dark:bg-[#191d26] border border-zinc-200 dark:border-zinc-700 shadow-xl p-3 space-y-3">
+          <div
+            data-testid="chat-model-selector-menu"
+            className="absolute left-0 @[840px]:left-auto @[840px]:right-0 mt-1.5 z-40 w-[min(20rem,calc(100vw-24px))] max-h-[min(80vh,640px)] overflow-y-auto rounded-xl bg-white dark:bg-[#191d26] border border-zinc-200 dark:border-zinc-700 shadow-xl p-3 space-y-3"
+          >
             {/* Front-Desk Chat Provider & Model */}
-            <div className="space-y-1.5">
-              <div className="text-[10.5px] font-semibold text-zinc-400 uppercase tracking-wider">
-                {t(locale, "chat.frontDeskProvider")}
-              </div>
-              <div className="grid grid-cols-3 gap-1">
-                {ALL_PROVIDERS.map((pId) => {
-                  const info = providers[pId];
-                  const active = chatProvider === pId;
-                  return (
-                    <button
-                      key={pId}
-                      type="button"
-                      disabled={!info?.available}
-                      onClick={() => onSetChatProvider(pId)}
-                      title={info?.detail}
-                      className={`px-2 py-1 rounded-lg text-[11.5px] font-medium border transition-colors whitespace-nowrap ${
-                        active
-                          ? "bg-indigo-600 text-white border-indigo-600 cursor-pointer"
-                          : info?.available
-                            ? "bg-zinc-100 dark:bg-zinc-800 border-transparent hover:border-zinc-300 dark:hover:border-zinc-600 cursor-pointer"
-                            : "bg-zinc-100/50 dark:bg-zinc-900/50 border-transparent text-zinc-400 opacity-50 cursor-not-allowed"
-                      }`}
-                    >
-                      {info?.label ?? formatAgentProviderLabel(pId)}
-                    </button>
-                  );
-                })}
-              </div>
-              {chatProviderInfo && chatProviderInfo.models.length > 0 && (
-                <select
-                  value={chatModel ?? ""}
-                  onChange={(e) => onSetChatModel(e.target.value)}
-                  className="w-full text-[12px] rounded-lg px-2 py-1.5 bg-zinc-100 dark:bg-zinc-800 border border-zinc-200 dark:border-zinc-700"
-                >
-                  {chatProviderInfo.models.map((m) => (
-                    <option key={m.id} value={m.model}>
-                      {m.displayName}
-                    </option>
-                  ))}
-                </select>
-              )}
-              {activeChatModel && activeChatModel.supportedEfforts.length > 0 && (
-                <div className="flex flex-wrap gap-1">
-                  {activeChatModel.supportedEfforts.map((eff) => (
-                    <button
-                      key={eff}
-                      type="button"
-                      onClick={() => onSetChatModel(activeChatModel.model, eff)}
-                      className={`px-2 py-0.5 rounded text-[11px] cursor-pointer whitespace-nowrap ${
-                        chatEffort === eff
-                          ? "bg-indigo-500 text-white"
-                          : "bg-zinc-100 dark:bg-zinc-800 text-zinc-600 dark:text-zinc-300"
-                      }`}
-                    >
-                      {eff}
-                    </button>
-                  ))}
-                </div>
-              )}
-            </div>
+            <ProviderModelSelector
+              label={t(locale, "chat.frontDeskProvider")}
+              providers={providers}
+              selectedProvider={chatProvider}
+              selectedModel={chatModel}
+              selectedEffort={chatEffort}
+              testIdPrefix="header-chat"
+              onSelectProvider={onSetChatProvider}
+              onSelectModel={onSetChatModel}
+            />
 
             {/* Background Worker Provider & Model */}
-            <div className="border-t border-zinc-200 dark:border-zinc-800 pt-2.5 space-y-1.5">
-              <div className="text-[10.5px] font-semibold text-zinc-400 uppercase tracking-wider">
-                {t(locale, "chat.workerProvider")}
-              </div>
-              <div className="grid grid-cols-3 gap-1">
-                {ALL_PROVIDERS.map((pId) => {
-                  const info = providers[pId];
-                  const active = workerProvider === pId;
-                  return (
-                    <button
-                      key={pId}
-                      type="button"
-                      disabled={!info?.available}
-                      onClick={() => onSetWorkerProvider(pId)}
-                      title={info?.detail}
-                      className={`px-2 py-1 rounded-lg text-[11.5px] font-medium border transition-colors whitespace-nowrap ${
-                        active
-                          ? "bg-indigo-600 text-white border-indigo-600 cursor-pointer"
-                          : info?.available
-                            ? "bg-zinc-100 dark:bg-zinc-800 border-transparent hover:border-zinc-300 dark:hover:border-zinc-600 cursor-pointer"
-                            : "bg-zinc-100/50 dark:bg-zinc-900/50 border-transparent text-zinc-400 opacity-50 cursor-not-allowed"
-                      }`}
-                    >
-                      {info?.label ?? formatAgentProviderLabel(pId)}
-                    </button>
-                  );
-                })}
-              </div>
-              {workerProviderInfo && workerProviderInfo.models.length > 0 && (
-                <select
-                  value={workerModel ?? ""}
-                  onChange={(e) => onSetWorkerModel(e.target.value)}
-                  className="w-full text-[12px] rounded-lg px-2 py-1.5 bg-zinc-100 dark:bg-zinc-800 border border-zinc-200 dark:border-zinc-700"
-                >
-                  {workerProviderInfo.models.map((m) => (
-                    <option key={m.id} value={m.model}>
-                      {m.displayName}
-                    </option>
-                  ))}
-                </select>
-              )}
-              {activeWorkerModel && activeWorkerModel.supportedEfforts.length > 0 && (
-                <div className="flex flex-wrap gap-1">
-                  {activeWorkerModel.supportedEfforts.map((eff) => (
-                    <button
-                      key={eff}
-                      type="button"
-                      onClick={() => onSetWorkerModel(activeWorkerModel.model, eff)}
-                      className={`px-2 py-0.5 rounded text-[11px] cursor-pointer whitespace-nowrap ${
-                        workerEffort === eff
-                          ? "bg-indigo-500 text-white"
-                          : "bg-zinc-100 dark:bg-zinc-800 text-zinc-600 dark:text-zinc-300"
-                      }`}
-                    >
-                      {eff}
-                    </button>
-                  ))}
-                </div>
-              )}
+            <div className="border-t border-zinc-200 dark:border-zinc-800 pt-2.5">
+              <ProviderModelSelector
+                label={t(locale, "chat.workerProvider")}
+                providers={providers}
+                selectedProvider={workerProvider}
+                selectedModel={workerModel}
+                selectedEffort={workerEffort}
+                testIdPrefix="header-worker"
+                onSelectProvider={onSetWorkerProvider}
+                onSelectModel={onSetWorkerModel}
+              />
             </div>
+
+            {/* Independent Code Reviewer Model Strategy & Model */}
+            {onUpdateCodeReviewConfig && (
+              <div
+                data-testid="header-review-model-section"
+                className="border-t border-zinc-200 dark:border-zinc-800 pt-2.5 space-y-1.5"
+              >
+                <div className="text-[10.5px] font-semibold text-zinc-400 uppercase tracking-wider">
+                  {t(locale, "review.headerModelSection")}
+                </div>
+                <select
+                  aria-label={t(locale, "review.settingsModelStrategy")}
+                  data-testid="header-review-model-strategy"
+                  value={effectiveReviewConfig.modelStrategy}
+                  onChange={(e) =>
+                    onUpdateCodeReviewConfig(
+                      buildSwitchReviewStrategyPatch(
+                        e.target.value as ReviewModelStrategy,
+                        effectiveReviewConfig,
+                        providers,
+                      ),
+                    )
+                  }
+                  className="w-full text-[12px] rounded-lg px-2 py-1.5 bg-zinc-100 dark:bg-zinc-800 border border-zinc-200 dark:border-zinc-700 text-zinc-800 dark:text-zinc-200"
+                >
+                  <option value="cross_provider_auto">
+                    {t(locale, "review.settingsStrategyCross")}
+                  </option>
+                  <option value="fixed">{t(locale, "review.settingsStrategyFixed")}</option>
+                  <option value="same_provider_fresh">
+                    {t(locale, "review.settingsStrategySame")}
+                  </option>
+                </select>
+
+                {effectiveReviewConfig.modelStrategy === "fixed" && (
+                  <ProviderModelSelector
+                    providers={providers}
+                    selectedProvider={fixedReviewModel.provider}
+                    selectedModel={fixedReviewModel.model}
+                    selectedEffort={fixedReviewModel.effort}
+                    emptyModelsLabel={t(locale, "review.settingsNoModelsAvailable")}
+                    testIdPrefix="header-review-fixed"
+                    providerGroupAriaLabel={t(locale, "review.settingsFixedProviderAria")}
+                    modelSelectAriaLabel={t(locale, "review.settingsFixedModelAria")}
+                    effortGroupAriaLabel={t(locale, "review.settingsFixedEffortAria")}
+                    onSelectProvider={(pId) =>
+                      onUpdateCodeReviewConfig(
+                        buildFixedReviewerProviderPatch(pId, effectiveReviewConfig, providers),
+                      )
+                    }
+                    onSelectModel={(model, effort) =>
+                      onUpdateCodeReviewConfig(
+                        buildFixedReviewerModelPatch(
+                          fixedReviewModel.provider,
+                          model,
+                          effort,
+                          effectiveReviewConfig,
+                          providers,
+                        ),
+                      )
+                    }
+                  />
+                )}
+              </div>
+            )}
           </div>
         </>
       )}

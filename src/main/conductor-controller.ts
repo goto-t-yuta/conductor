@@ -2530,10 +2530,26 @@ export class ConductorController {
   }
 
   public setCodeReviewConfig(patch: Partial<CodeReviewConfig>): CodeReviewConfig {
-    const updated = normalizeCodeReviewConfig(patch, this.codeReviewConfig);
+    const effectivePatch: Partial<CodeReviewConfig> = { ...patch };
+    if (
+      "reviewerProvider" in effectivePatch &&
+      effectivePatch.reviewerProvider !== this.codeReviewConfig.reviewerProvider &&
+      !("reviewerModel" in effectivePatch)
+    ) {
+      effectivePatch.reviewerModel = null;
+    }
+    const updated = normalizeCodeReviewConfig(effectivePatch, this.codeReviewConfig);
     this.codeReviewConfig = updated;
     this.persist();
     this.broadcastSnapshot();
+    if (
+      updated.modelStrategy === "fixed" &&
+      updated.reviewerProvider === "agy" &&
+      this.providers.agy.available &&
+      this.agyModelsNeedsRefresh
+    ) {
+      void this.refreshAgyModelsInBackground();
+    }
     return updated;
   }
 

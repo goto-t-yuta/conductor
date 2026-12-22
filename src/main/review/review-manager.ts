@@ -130,6 +130,31 @@ function isProviderQuotaExhausted(
   );
 }
 
+function resolveEffortForModelOption(
+  provider: AgentProvider,
+  modelOption: ModelOption | null | undefined,
+  preferredEffort: string | null | undefined,
+): string | null {
+  if (provider === "agy") return null;
+  const trimmed = preferredEffort?.trim() || null;
+  if (modelOption) {
+    if (modelOption.supportedEfforts.length === 0) {
+      return null;
+    }
+    if (trimmed && modelOption.supportedEfforts.includes(trimmed)) {
+      return trimmed;
+    }
+    if (
+      modelOption.defaultEffort &&
+      modelOption.supportedEfforts.includes(modelOption.defaultEffort)
+    ) {
+      return modelOption.defaultEffort;
+    }
+    return modelOption.supportedEfforts[0] ?? null;
+  }
+  return trimmed ?? "high";
+}
+
 function pickStrongModelForProvider(
   provider: AgentProvider,
   models: readonly ModelOption[],
@@ -141,7 +166,7 @@ function pickStrongModelForProvider(
     const chosen = opus ?? sonnet ?? models.find((m) => m.isDefault) ?? models[0] ?? null;
     return {
       model: chosen?.model ?? "sonnet",
-      effort: preferredEffort ?? chosen?.defaultEffort ?? "high",
+      effort: resolveEffortForModelOption(provider, chosen, preferredEffort),
     };
   }
   if (provider === "agy") {
@@ -153,7 +178,7 @@ function pickStrongModelForProvider(
   const def = models.find((m) => m.isDefault) ?? models[0] ?? null;
   return {
     model: def?.model ?? null,
-    effort: preferredEffort ?? def?.defaultEffort ?? "high",
+    effort: resolveEffortForModelOption(provider, def, preferredEffort),
   };
 }
 
@@ -170,13 +195,19 @@ export function resolveReviewerModelSelection(options: {
   // 1. Explicit runtime override (manual UI dialog / MCP argument)
   if (runtimeOverride?.provider) {
     const prov = runtimeOverride.provider;
+    const models = providers[prov]?.models ?? [];
     const picked = pickStrongModelForProvider(
       prov,
-      providers[prov]?.models ?? [],
+      models,
       runtimeOverride.effort ?? config.reviewerEffort,
     );
     const model = runtimeOverride.model ?? picked.model;
-    const effort = prov === "agy" ? null : (runtimeOverride.effort ?? picked.effort);
+    const matched = model ? models.find((m) => m.model === model) ?? null : null;
+    const effort = resolveEffortForModelOption(
+      prov,
+      matched,
+      runtimeOverride.effort ?? picked.effort,
+    );
     return {
       provider: prov,
       model,
@@ -190,13 +221,15 @@ export function resolveReviewerModelSelection(options: {
   if (config.modelStrategy === "fixed" && config.reviewerProvider) {
     const prov = config.reviewerProvider;
     if (providers[prov]?.available) {
-      const picked = pickStrongModelForProvider(
-        prov,
-        providers[prov].models ?? [],
-        config.reviewerEffort,
-      );
+      const models = providers[prov].models ?? [];
+      const picked = pickStrongModelForProvider(prov, models, config.reviewerEffort);
       const model = config.reviewerModel ?? picked.model;
-      const effort = prov === "agy" ? null : (config.reviewerEffort ?? picked.effort);
+      const matched = model ? models.find((m) => m.model === model) ?? null : null;
+      const effort = resolveEffortForModelOption(
+        prov,
+        matched,
+        config.reviewerEffort ?? picked.effort,
+      );
       return {
         provider: prov,
         model,
@@ -206,15 +239,24 @@ export function resolveReviewerModelSelection(options: {
       };
     }
     // Fall back to taskProvider if fixed provider is unavailable
+    const taskModels = providers[taskProvider]?.models ?? [];
     const picked = pickStrongModelForProvider(
       taskProvider,
-      providers[taskProvider]?.models ?? [],
+      taskModels,
       config.reviewerEffort,
     );
+    const fallbackModel = taskModel ?? picked.model;
+    const matchedFallback = fallbackModel
+      ? taskModels.find((m) => m.model === fallbackModel) ?? null
+      : null;
     return {
       provider: taskProvider,
-      model: taskModel ?? picked.model,
-      effort: taskProvider === "agy" ? null : (config.reviewerEffort ?? picked.effort),
+      model: fallbackModel,
+      effort: resolveEffortForModelOption(
+        taskProvider,
+        matchedFallback,
+        config.reviewerEffort ?? picked.effort,
+      ),
       crossModel: false,
       fallbackReason: `fixed_provider_unavailable:${prov}`,
     };
@@ -242,30 +284,46 @@ export function resolveReviewerModelSelection(options: {
     }
 
     // Graceful fallback: same provider, fresh context
+    const taskModels = providers[taskProvider]?.models ?? [];
     const picked = pickStrongModelForProvider(
       taskProvider,
-      providers[taskProvider]?.models ?? [],
+      taskModels,
       config.reviewerEffort,
     );
+    const fallbackModel = taskModel ?? picked.model;
+    const matchedFallback = fallbackModel
+      ? taskModels.find((m) => m.model === fallbackModel) ?? null
+      : null;
     return {
       provider: taskProvider,
-      model: taskModel ?? picked.model,
-      effort: taskProvider === "agy" ? null : (config.reviewerEffort ?? picked.effort),
+      model: fallbackModel,
+      effort: resolveEffortForModelOption(
+        taskProvider,
+        matchedFallback,
+        config.reviewerEffort ?? picked.effort,
+      ),
       crossModel: false,
       fallbackReason: "no_alternate_provider",
     };
   }
 
   // 4. Same-provider fresh context
+  const taskModels = providers[taskProvider]?.models ?? [];
   const picked = pickStrongModelForProvider(
     taskProvider,
-    providers[taskProvider]?.models ?? [],
+    taskModels,
     config.reviewerEffort,
   );
+  const sameModel = taskModel ?? picked.model;
+  const matchedSame = sameModel ? taskModels.find((m) => m.model === sameModel) ?? null : null;
   return {
     provider: taskProvider,
-    model: taskModel ?? picked.model,
-    effort: taskProvider === "agy" ? null : (config.reviewerEffort ?? picked.effort),
+    model: sameModel,
+    effort: resolveEffortForModelOption(
+      taskProvider,
+      matchedSame,
+      config.reviewerEffort ?? picked.effort,
+    ),
     crossModel: false,
     fallbackReason: null,
   };
