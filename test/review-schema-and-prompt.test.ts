@@ -420,4 +420,103 @@ describe("resolveReviewerModelSelection", () => {
     expect(resolved.crossModel).toBe(false);
     expect(resolved.fallbackReason).toBe("no_alternate_provider");
   });
+
+  it("honors fixed reviewer provider/model/effort and sanitizes unsupported efforts across providers", () => {
+    const richProviders: Record<AgentProvider, ProviderStatus> = {
+      ...providers,
+      codex: {
+        ...providers.codex,
+        models: [
+          {
+            id: "gpt-5.4",
+            model: "gpt-5.4",
+            displayName: "GPT-5.4",
+            description: "",
+            supportedEfforts: ["low", "medium", "high", "xhigh"],
+            defaultEffort: "high",
+            isDefault: true,
+          },
+        ],
+      },
+      claude: {
+        ...providers.claude,
+        models: [
+          {
+            id: "opus",
+            model: "claude-opus-4-6",
+            displayName: "Opus",
+            description: "",
+            supportedEfforts: ["low", "medium", "high", "max"],
+            defaultEffort: "high",
+            isDefault: true,
+          },
+          {
+            id: "haiku",
+            model: "claude-haiku-4-5",
+            displayName: "Haiku",
+            description: "",
+            supportedEfforts: ["low", "medium", "high"],
+            defaultEffort: "low",
+            isDefault: false,
+          },
+        ],
+      },
+    };
+
+    const fixedOpus = resolveReviewerModelSelection({
+      taskProvider: "codex",
+      taskModel: "gpt-5.4",
+      config: {
+        ...DEFAULT_CODE_REVIEW_CONFIG,
+        modelStrategy: "fixed",
+        reviewerProvider: "claude",
+        reviewerModel: "claude-opus-4-6",
+        reviewerEffort: "max",
+      },
+      providers: richProviders,
+    });
+    expect(fixedOpus).toEqual({
+      provider: "claude",
+      model: "claude-opus-4-6",
+      effort: "max",
+      crossModel: true,
+      fallbackReason: null,
+    });
+
+    // Unsupported effort ("max" on Codex GPT-5.4) falls back to model defaultEffort ("high")
+    const sanitizedCodex = resolveReviewerModelSelection({
+      taskProvider: "claude",
+      taskModel: "claude-opus-4-6",
+      config: {
+        ...DEFAULT_CODE_REVIEW_CONFIG,
+        modelStrategy: "cross_provider_auto",
+        reviewerEffort: "max",
+      },
+      providers: richProviders,
+    });
+    expect(sanitizedCodex.provider).toBe("codex");
+    expect(sanitizedCodex.model).toBe("gpt-5.4");
+    expect(sanitizedCodex.effort).toBe("high");
+
+    // AGY always resolves effort=null
+    const fixedAgy = resolveReviewerModelSelection({
+      taskProvider: "codex",
+      taskModel: "gpt-5.4",
+      config: {
+        ...DEFAULT_CODE_REVIEW_CONFIG,
+        modelStrategy: "fixed",
+        reviewerProvider: "agy",
+        reviewerModel: "gemini-pro",
+        reviewerEffort: "high",
+      },
+      providers: richProviders,
+    });
+    expect(fixedAgy).toEqual({
+      provider: "agy",
+      model: "gemini-pro",
+      effort: null,
+      crossModel: true,
+      fallbackReason: null,
+    });
+  });
 });

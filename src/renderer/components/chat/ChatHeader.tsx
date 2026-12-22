@@ -13,6 +13,7 @@ import type {
   AgentProvider,
   AppUpdateState,
   ChatSessionSummary,
+  CodeReviewConfig,
   ProviderStatus,
   TailnetStateSnapshot,
 } from "../../../shared/types.js";
@@ -33,6 +34,7 @@ export interface UnifiedChatHeaderProps {
   chatEffort: string | null;
   workerModel: string | null;
   workerEffort: string | null;
+  codeReviewConfig?: CodeReviewConfig;
   chatSessions: ChatSessionSummary[];
   activeChatSessionId: string;
   activeMessageCount: number;
@@ -53,6 +55,7 @@ export interface UnifiedChatHeaderProps {
   onSetWorkerProvider: (provider: AgentProvider) => void;
   onSetChatModel: (model: string, effort?: string) => void;
   onSetWorkerModel: (model: string, effort?: string) => void;
+  onUpdateCodeReviewConfig?: (patch: Partial<CodeReviewConfig>) => void;
   onOpenInbox?: () => void;
   onOpenSettings?: () => void;
   onOpenTailnetSettings?: () => void;
@@ -76,6 +79,7 @@ export const UnifiedChatHeader: React.FC<UnifiedChatHeaderProps> = React.memo(({
   chatEffort,
   workerModel,
   workerEffort,
+  codeReviewConfig,
   chatSessions,
   activeChatSessionId,
   activeMessageCount,
@@ -96,6 +100,7 @@ export const UnifiedChatHeader: React.FC<UnifiedChatHeaderProps> = React.memo(({
   onSetWorkerProvider,
   onSetChatModel,
   onSetWorkerModel,
+  onUpdateCodeReviewConfig,
   onOpenInbox,
   onOpenSettings,
   onOpenTailnetSettings,
@@ -241,6 +246,7 @@ export const UnifiedChatHeader: React.FC<UnifiedChatHeaderProps> = React.memo(({
             chatEffort={chatEffort}
             workerModel={workerModel}
             workerEffort={workerEffort}
+            codeReviewConfig={codeReviewConfig}
             locale={locale}
             isOpen={showModelMenu}
             onToggle={handleToggleModelMenu}
@@ -249,6 +255,7 @@ export const UnifiedChatHeader: React.FC<UnifiedChatHeaderProps> = React.memo(({
             onSetWorkerProvider={onSetWorkerProvider}
             onSetChatModel={onSetChatModel}
             onSetWorkerModel={onSetWorkerModel}
+            onUpdateCodeReviewConfig={onUpdateCodeReviewConfig}
           />
 
           {onOpenInbox && (

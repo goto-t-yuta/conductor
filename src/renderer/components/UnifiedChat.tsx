@@ -8,6 +8,7 @@ import type {
   AppUpdateState,
   ChatAttachment,
   ChatMessage,
+  CodeReviewConfig,
   ExplicitMentionTarget,
 } from "../../shared/types.js";
 import type { MentionChipRemovalTarget } from "../../shared/mentions.js";
@@ -99,6 +100,7 @@ interface UnifiedChatProps {
   onSetWorkerProvider: (provider: AgentProvider) => void;
   onSetChatModel: (model: string, effort?: string) => void;
   onSetWorkerModel: (model: string, effort?: string) => void;
+  onUpdateCodeReviewConfig?: (patch: Partial<CodeReviewConfig>) => void;
   onOpenInbox?: () => void;
   onOpenUsage?: () => void;
   onOpenSettings?: () => void;
@@ -163,6 +165,7 @@ export const UnifiedChat: React.FC<UnifiedChatProps> = React.memo(({
   onSetWorkerProvider,
   onSetChatModel,
   onSetWorkerModel,
+  onUpdateCodeReviewConfig,
   onOpenInbox,
   onOpenUsage,
   onOpenSettings,
@@ -356,6 +359,7 @@ export const UnifiedChat: React.FC<UnifiedChatProps> = React.memo(({
         chatEffort={snapshot.chatEffort}
         workerModel={snapshot.workerModel}
         workerEffort={snapshot.workerEffort}
+        codeReviewConfig={snapshot.codeReviewConfig}
         chatSessions={snapshot.chatSessions}
         activeChatSessionId={snapshot.activeChatSessionId}
         activeMessageCount={snapshot.messages.length}
@@ -376,6 +380,7 @@ export const UnifiedChat: React.FC<UnifiedChatProps> = React.memo(({
         onSetWorkerProvider={onSetWorkerProvider}
         onSetChatModel={onSetChatModel}
         onSetWorkerModel={onSetWorkerModel}
+        onUpdateCodeReviewConfig={onUpdateCodeReviewConfig}
         onOpenInbox={onOpenInbox}
         onOpenSettings={onOpenSettings}
         onOpenTailnetSettings={onOpenTailnetSettings}

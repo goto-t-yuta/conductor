@@ -3220,6 +3220,7 @@ export const App: React.FC = () => {
           onSetWorkerProvider={handleSetWorkerProvider}
           onSetChatModel={handleSetChatModel}
           onSetWorkerModel={handleSetWorkerModel}
+          onUpdateCodeReviewConfig={handleUpdateCodeReviewConfig}
           onOpenInbox={handleOpenInbox}
           onOpenUsage={handleOpenUsage}
           onOpenSettings={handleOpenSettings}
@@ -3380,6 +3381,7 @@ export const App: React.FC = () => {
             usageBudgets={snapshot.usageBudgets}
             quotaDisplayMode={snapshot.quotaDisplayMode}
             providerQuotas={snapshot.providerQuotas}
+            providers={snapshot.providers}
             subagentGuardrails={snapshot.subagentGuardrails}
             codeReviewConfig={snapshot.codeReviewConfig}
             onClearUsage={handleClearUsage}

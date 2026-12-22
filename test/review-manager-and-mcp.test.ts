@@ -611,4 +611,120 @@ describe("ConductorController end-to-end review lifecycle & Land gate", () => {
 
     await controller.shutdown();
   });
+
+  it("persists fixed reviewer provider/model/effort across reloads and passes them to reviewerExecutor", async () => {
+    const dataDir = makeTempDir("conductor-rev-fixed-model-");
+    const repo = initGitRepo();
+    const store = new StateStore(dataDir);
+    const seenRequests: Array<{ provider: AgentProvider; model: string | null; effort: string | null }> = [];
+
+    const controller = new ConductorController({
+      store,
+      browser: makeFakeBrowser(),
+      onSnapshot: () => {},
+      reviewerExecutor: async (req, cb) => {
+        seenRequests.push({
+          provider: req.provider,
+          model: req.model,
+          effort: req.effort,
+        });
+        cb.onComplete({
+          ok: true,
+          finalText: JSON.stringify({
+            verdict: "approve",
+            summary: "Looks good",
+            checked_criteria: ["All"],
+            findings: [],
+          }),
+        });
+        return { cancel: () => {} };
+      },
+    });
+
+    // Inject known available providers so fixed claude selection resolves deterministically
+    (
+      controller as unknown as { providers: Record<AgentProvider, ProviderStatus> }
+    ).providers = {
+      ...makeProviders(),
+      claude: {
+        id: "claude",
+        label: "Claude",
+        available: true,
+        detail: "ok",
+        models: [
+          {
+            id: "opus",
+            model: "claude-opus-4-6",
+            displayName: "Claude Opus 4.6",
+            description: "",
+            supportedEfforts: ["low", "medium", "high", "max"],
+            defaultEffort: "high",
+            isDefault: true,
+          },
+        ],
+      },
+    };
+
+    controller.registerProject(repo, "demo");
+    controller.setCodeReviewConfig({
+      enabled: true,
+      autoReviewOnComplete: false,
+      modelStrategy: "fixed",
+      reviewerProvider: "claude",
+      reviewerModel: "claude-opus-4-6",
+      reviewerEffort: "max",
+    });
+
+    // Verify persistence via a fresh StateStore load
+    const reloaded = new StateStore(dataDir).load();
+    expect(reloaded.codeReviewConfig?.modelStrategy).toBe("fixed");
+    expect(reloaded.codeReviewConfig?.reviewerProvider).toBe("claude");
+    expect(reloaded.codeReviewConfig?.reviewerModel).toBe("claude-opus-4-6");
+    expect(reloaded.codeReviewConfig?.reviewerEffort).toBe("max");
+
+    // Verify changing reviewerProvider without reviewerModel clears stale model ID
+    const switchedProvider = controller.setCodeReviewConfig({ reviewerProvider: "codex" });
+    expect(switchedProvider.reviewerProvider).toBe("codex");
+    expect(switchedProvider.reviewerModel).toBeNull();
+
+    // Restore fixed Claude Opus max and execute a manual review
+    controller.setCodeReviewConfig({
+      modelStrategy: "fixed",
+      reviewerProvider: "claude",
+      reviewerModel: "claude-opus-4-6",
+      reviewerEffort: "max",
+    });
+
+    fs.writeFileSync(path.join(repo, "src", "index.ts"), "export const v = 42;\n", "utf8");
+    const mcpHandler = (
+      controller as unknown as {
+        handleMCPToolCall: (name: string, args: Record<string, unknown>) => Promise<{ text: string; isError?: boolean }>;
+      }
+    ).handleMCPToolCall.bind(controller);
+    const created = await mcpHandler("create_task", {
+      project_name: "demo",
+      title: "Fixed model review check",
+      summary: "Check fixed reviewer model propagation",
+    });
+    const createdParsed = JSON.parse(created.text) as { id?: string; task?: { id: string } };
+    const taskId = createdParsed.task?.id ?? createdParsed.id!;
+
+    const runRes = await controller.runTaskReview(taskId, { trigger: "manual_ui" });
+    expect(runRes.ok).toBe(true);
+
+    for (let i = 0; i < 60; i += 1) {
+      if (seenRequests.length > 0) break;
+      await new Promise((r) => setTimeout(r, 20));
+    }
+
+    expect(seenRequests).toEqual([
+      {
+        provider: "claude",
+        model: "claude-opus-4-6",
+        effort: "max",
+      },
+    ]);
+
+    await controller.shutdown();
+  });
 });

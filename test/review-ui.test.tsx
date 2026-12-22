@@ -1,11 +1,22 @@
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
+import { ProviderModelMenu } from "../src/renderer/components/chat/ChatHeaderMenus.js";
 import { InspectorReviewSection } from "../src/renderer/components/inspector/InspectorReviewSection.js";
 import { CodeReviewSettingsSection } from "../src/renderer/components/settings/CodeReviewSettingsSection.js";
 import { TaskCard } from "../src/renderer/components/sidebar/TaskCard.js";
+import {
+  buildFixedReviewerModelPatch,
+  buildFixedReviewerProviderPatch,
+  buildSwitchReviewStrategyPatch,
+} from "../src/renderer/lib/reviewer-model-selection.js";
 import { DEFAULT_CODE_REVIEW_CONFIG } from "../src/shared/review.js";
-import type { AgentTask, TaskReviewRound } from "../src/shared/types.js";
+import type {
+  AgentProvider,
+  AgentTask,
+  ProviderStatus,
+  TaskReviewRound,
+} from "../src/shared/types.js";
 
 function makeReviewRound(overrides: Partial<TaskReviewRound> = {}): TaskReviewRound {
   return {
@@ -250,5 +261,191 @@ describe("Reviewer UI Components", () => {
     expect(html).toContain('data-testid="code-review-fixed-provider"');
     expect(html).toContain('data-testid="code-review-land-gate-policy"');
     expect(html).toContain('data-testid="code-review-browser-verify-toggle"');
+  });
+
+  it("renders shared ProviderModelSelector in CodeReviewSettingsSection and ProviderModelMenu for fixed reviewer models", () => {
+    const sampleProviders: Record<AgentProvider, ProviderStatus> = {
+      codex: {
+        id: "codex",
+        label: "Codex",
+        available: true,
+        detail: "Codex available",
+        models: [
+          {
+            id: "gpt-5.4",
+            model: "gpt-5.4",
+            displayName: "GPT-5.4",
+            description: "",
+            supportedEfforts: ["low", "medium", "high", "xhigh"],
+            defaultEffort: "high",
+            isDefault: true,
+          },
+        ],
+      },
+      agy: {
+        id: "agy",
+        label: "AGY",
+        available: true,
+        detail: "AGY available",
+        models: [
+          {
+            id: "gemini-neon-high",
+            model: "Gemini Neon (High)",
+            displayName: "Gemini Neon (High)",
+            description: "",
+            supportedEfforts: [],
+            defaultEffort: "",
+            isDefault: true,
+          },
+        ],
+      },
+      claude: {
+        id: "claude",
+        label: "Claude",
+        available: true,
+        detail: "Claude available",
+        models: [
+          {
+            id: "opus",
+            model: "claude-opus-4-6",
+            displayName: "Claude Opus 4.6",
+            description: "",
+            supportedEfforts: ["low", "medium", "high", "max"],
+            defaultEffort: "high",
+            isDefault: true,
+          },
+          {
+            id: "haiku",
+            model: "claude-haiku-4-5",
+            displayName: "Claude Haiku 4.5",
+            description: "",
+            supportedEfforts: ["low", "medium", "high"],
+            defaultEffort: "low",
+            isDefault: false,
+          },
+        ],
+      },
+    };
+
+    const fixedClaudeConfig = {
+      ...DEFAULT_CODE_REVIEW_CONFIG,
+      enabled: true,
+      modelStrategy: "fixed" as const,
+      reviewerProvider: "claude" as const,
+      reviewerModel: "claude-opus-4-6",
+      reviewerEffort: "max",
+    };
+
+    const settingsHtmlJa = renderToStaticMarkup(
+      <CodeReviewSettingsSection
+        config={fixedClaudeConfig}
+        providers={sampleProviders}
+        locale="ja"
+        onUpdate={vi.fn()}
+      />,
+    );
+    expect(settingsHtmlJa).toContain('data-testid="code-review-fixed-model-picker"');
+    expect(settingsHtmlJa).toContain('data-testid="code-review-fixed-provider-claude"');
+    expect(settingsHtmlJa).toContain('data-testid="code-review-fixed-model"');
+    expect(settingsHtmlJa).toContain("Claude Opus 4.6");
+    expect(settingsHtmlJa).toContain('data-testid="code-review-fixed-effort-max"');
+    expect(settingsHtmlJa).toContain("Claude · Claude Opus 4.6 · max");
+
+    // AGY hides effort chips because supportedEfforts is empty
+    const settingsHtmlAgy = renderToStaticMarkup(
+      <CodeReviewSettingsSection
+        config={{
+          ...DEFAULT_CODE_REVIEW_CONFIG,
+          enabled: true,
+          modelStrategy: "fixed",
+          reviewerProvider: "agy",
+          reviewerModel: "Gemini Neon (High)",
+          reviewerEffort: null,
+        }}
+        providers={sampleProviders}
+        locale="en"
+        onUpdate={vi.fn()}
+      />,
+    );
+    expect(settingsHtmlAgy).toContain("Gemini Neon (High)");
+    expect(settingsHtmlAgy).not.toContain('data-testid="code-review-fixed-effort"');
+    expect(settingsHtmlAgy).not.toMatch(/[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff]/);
+
+    // Unavailable fixed provider surfaces fallback warning
+    const settingsHtmlUnavailable = renderToStaticMarkup(
+      <CodeReviewSettingsSection
+        config={fixedClaudeConfig}
+        providers={{
+          ...sampleProviders,
+          claude: { ...sampleProviders.claude, available: false },
+        }}
+        locale="ja"
+        onUpdate={vi.fn()}
+      />,
+    );
+    expect(settingsHtmlUnavailable).toContain('data-testid="code-review-fixed-provider-unavailable"');
+
+    // Top-header ProviderModelMenu also exposes the Reviewer section with the same picker
+    const menuHtml = renderToStaticMarkup(
+      <ProviderModelMenu
+        providers={sampleProviders}
+        chatProvider="codex"
+        workerProvider="codex"
+        chatModel="gpt-5.4"
+        chatEffort="medium"
+        workerModel="gpt-5.4"
+        workerEffort="high"
+        codeReviewConfig={fixedClaudeConfig}
+        locale="ja"
+        isOpen={true}
+        onToggle={vi.fn()}
+        onClose={vi.fn()}
+        onSetChatProvider={vi.fn()}
+        onSetWorkerProvider={vi.fn()}
+        onSetChatModel={vi.fn()}
+        onSetWorkerModel={vi.fn()}
+        onUpdateCodeReviewConfig={vi.fn()}
+      />,
+    );
+    expect(menuHtml).toContain('data-testid="header-review-model-section"');
+    expect(menuHtml).toContain('data-testid="header-review-model-strategy"');
+    expect(menuHtml).toContain('data-testid="header-review-fixed-provider-claude"');
+    expect(menuHtml).toContain('data-testid="header-review-fixed-model"');
+    expect(menuHtml).toContain('data-testid="header-review-fixed-effort-max"');
+
+    // Selection helpers initialize and sanitize provider/model/effort patches consistently
+    expect(
+      buildSwitchReviewStrategyPatch("fixed", DEFAULT_CODE_REVIEW_CONFIG, sampleProviders),
+    ).toEqual({
+      modelStrategy: "fixed",
+      reviewerProvider: "claude",
+      reviewerModel: "claude-opus-4-6",
+      reviewerEffort: "high",
+    });
+
+    expect(
+      buildFixedReviewerProviderPatch("agy", fixedClaudeConfig, sampleProviders),
+    ).toEqual({
+      modelStrategy: "fixed",
+      reviewerProvider: "agy",
+      reviewerModel: "Gemini Neon (High)",
+      reviewerEffort: null,
+    });
+
+    // Switching from Opus (effort=max) to Haiku (efforts=low/medium/high) falls back to Haiku's defaultEffort
+    expect(
+      buildFixedReviewerModelPatch(
+        "claude",
+        "claude-haiku-4-5",
+        undefined,
+        fixedClaudeConfig,
+        sampleProviders,
+      ),
+    ).toEqual({
+      modelStrategy: "fixed",
+      reviewerProvider: "claude",
+      reviewerModel: "claude-haiku-4-5",
+      reviewerEffort: "low",
+    });
   });
 });

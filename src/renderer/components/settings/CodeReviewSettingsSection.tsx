@@ -1,28 +1,78 @@
-import React, { useState } from "react";
-import { ChevronDown, ChevronRight, Search } from "lucide-react";
+import React, { useMemo, useState } from "react";
+import { AlertTriangle, ChevronDown, ChevronRight, Search } from "lucide-react";
 import { t, type UiLocale } from "../../../shared/i18n.js";
+import { formatAgentProviderLabel } from "../../../shared/provider-labels.js";
 import { DEFAULT_CODE_REVIEW_CONFIG } from "../../../shared/review.js";
 import type {
   AgentProvider,
   CodeReviewConfig,
+  ProviderStatus,
   ReviewErrorPolicy,
   ReviewExecutionMode,
   ReviewLandGatePolicy,
   ReviewModelStrategy,
 } from "../../../shared/types.js";
+import {
+  buildFixedReviewerModelPatch,
+  buildFixedReviewerProviderPatch,
+  buildSwitchReviewStrategyPatch,
+  formatReviewerModelSummary,
+  pickDefaultModelForProvider,
+  resolveEffectiveProviders,
+  resolveEffortForModel,
+} from "../../lib/reviewer-model-selection.js";
+import { ProviderModelSelector } from "../ProviderModelSelector.js";
 
 export interface CodeReviewSettingsSectionProps {
   config?: CodeReviewConfig;
+  providers?: Record<AgentProvider, ProviderStatus>;
   locale: UiLocale;
   onUpdate?: (patch: Partial<CodeReviewConfig>) => void;
 }
 
 export const CodeReviewSettingsSection: React.FC<CodeReviewSettingsSectionProps> = ({
   config = DEFAULT_CODE_REVIEW_CONFIG,
+  providers,
   locale,
   onUpdate,
 }) => {
   const [showAdvanced, setShowAdvanced] = useState(false);
+  const effectiveProviders = useMemo(() => resolveEffectiveProviders(providers), [providers]);
+
+  const fixedSelection = useMemo(() => {
+    const provider = config.reviewerProvider;
+    if (!provider) {
+      return {
+        provider: null as AgentProvider | null,
+        model: config.reviewerModel,
+        effort: config.reviewerEffort,
+        summary: null as string | null,
+        isProviderUnavailable: false,
+      };
+    }
+    const models = effectiveProviders[provider]?.models ?? [];
+    const fallbackPicked = pickDefaultModelForProvider(
+      provider,
+      effectiveProviders,
+      config.reviewerEffort,
+    );
+    const model = config.reviewerModel ?? fallbackPicked.model;
+    const matched = model ? models.find((m) => m.model === model) ?? null : null;
+    const effort = resolveEffortForModel(provider, matched, config.reviewerEffort);
+    return {
+      provider,
+      model,
+      effort,
+      summary: formatReviewerModelSummary(provider, model, effort, effectiveProviders),
+      isProviderUnavailable: Boolean(providers && !effectiveProviders[provider]?.available),
+    };
+  }, [
+    config.reviewerProvider,
+    config.reviewerModel,
+    config.reviewerEffort,
+    effectiveProviders,
+    providers,
+  ]);
 
   const toggleRow = (
     testId: string,
@@ -119,7 +169,13 @@ export const CodeReviewSettingsSection: React.FC<CodeReviewSettingsSectionProps>
             data-testid="code-review-model-strategy"
             value={config.modelStrategy}
             onChange={(e) =>
-              onUpdate?.({ modelStrategy: e.target.value as ReviewModelStrategy })
+              onUpdate?.(
+                buildSwitchReviewStrategyPatch(
+                  e.target.value as ReviewModelStrategy,
+                  config,
+                  effectiveProviders,
+                ),
+              )
             }
             className="w-full text-[12px] rounded-lg px-2.5 py-1.5 bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-700 text-zinc-800 dark:text-zinc-200"
           >
@@ -135,42 +191,65 @@ export const CodeReviewSettingsSection: React.FC<CodeReviewSettingsSectionProps>
       </div>
 
       {config.modelStrategy === "fixed" && (
-        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
-          <select
-            data-testid="code-review-fixed-provider"
-            aria-label="Fixed reviewer provider"
-            value={config.reviewerProvider ?? ""}
-            onChange={(e) =>
-              onUpdate?.({
-                reviewerProvider: (e.target.value || null) as AgentProvider | null,
-              })
+        <div
+          data-testid="code-review-fixed-model-picker"
+          className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900/60 p-3 space-y-2"
+        >
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-[10.5px] font-semibold text-zinc-500 dark:text-zinc-400 uppercase tracking-wider">
+              {t(locale, "review.settingsFixedModelLabel")}
+            </span>
+            {fixedSelection.summary && (
+              <span
+                data-testid="code-review-fixed-model-summary"
+                className="text-[11px] font-medium text-indigo-600 dark:text-indigo-400 truncate"
+              >
+                {fixedSelection.summary}
+              </span>
+            )}
+          </div>
+
+          <ProviderModelSelector
+            providers={effectiveProviders}
+            selectedProvider={fixedSelection.provider}
+            selectedModel={fixedSelection.model}
+            selectedEffort={fixedSelection.effort}
+            emptyModelsLabel={t(locale, "review.settingsNoModelsAvailable")}
+            testIdPrefix="code-review-fixed"
+            providerGroupAriaLabel={t(locale, "review.settingsFixedProviderAria")}
+            modelSelectAriaLabel={t(locale, "review.settingsFixedModelAria")}
+            effortGroupAriaLabel={t(locale, "review.settingsFixedEffortAria")}
+            onSelectProvider={(pId) =>
+              onUpdate?.(buildFixedReviewerProviderPatch(pId, config, effectiveProviders))
             }
-            className="text-[12px] rounded-lg px-2.5 py-1.5 bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-700"
-          >
-            <option value="">Provider...</option>
-            <option value="claude">Claude</option>
-            <option value="codex">Codex</option>
-            <option value="agy">AGY</option>
-          </select>
-          <input
-            type="text"
-            data-testid="code-review-fixed-model"
-            value={config.reviewerModel ?? ""}
-            onChange={(e) => onUpdate?.({ reviewerModel: e.target.value || null })}
-            placeholder="Model ID (optional)"
-            className="text-[12px] rounded-lg px-2.5 py-1.5 bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-700"
+            onSelectModel={(model, effort) =>
+              onUpdate?.(
+                buildFixedReviewerModelPatch(
+                  fixedSelection.provider,
+                  model,
+                  effort,
+                  config,
+                  effectiveProviders,
+                ),
+              )
+            }
           />
-          <select
-            data-testid="code-review-fixed-effort"
-            aria-label="Reviewer effort"
-            value={config.reviewerEffort ?? "high"}
-            onChange={(e) => onUpdate?.({ reviewerEffort: e.target.value || null })}
-            className="text-[12px] rounded-lg px-2.5 py-1.5 bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-700"
-          >
-            <option value="low">low</option>
-            <option value="medium">medium</option>
-            <option value="high">high</option>
-          </select>
+
+          {fixedSelection.isProviderUnavailable && fixedSelection.provider && (
+            <div
+              data-testid="code-review-fixed-provider-unavailable"
+              className="flex items-start gap-1.5 text-[11px] text-amber-700 dark:text-amber-300 bg-amber-500/10 border border-amber-500/25 rounded-lg px-2.5 py-1.5"
+            >
+              <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+              <span>
+                {t(locale, "review.settingsFixedProviderUnavailable", {
+                  provider:
+                    effectiveProviders[fixedSelection.provider]?.label ??
+                    formatAgentProviderLabel(fixedSelection.provider),
+                })}
+              </span>
+            </div>
+          )}
         </div>
       )}
 

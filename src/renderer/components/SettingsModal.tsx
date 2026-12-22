@@ -10,6 +10,7 @@ import {
   summarizeAllUsagePeriods,
 } from "../../shared/usage.js";
 import type {
+  AgentProvider,
   AppUpdateState,
   ChromeCsvCommitInput,
   ChromeCsvCommitResult,
@@ -32,6 +33,7 @@ import type {
   PreferredLanguage,
   Project,
   ProviderQuotasMap,
+  ProviderStatus,
   QuotaDisplayMode,
   RemoteAccessStatus,
   SubagentGuardrailConfig,
@@ -127,6 +129,7 @@ export interface SettingsModalProps {
   usageBudgets?: UsageBudgetSettings;
   quotaDisplayMode?: QuotaDisplayMode;
   providerQuotas?: ProviderQuotasMap;
+  providers?: Record<AgentProvider, ProviderStatus>;
   subagentGuardrails?: SubagentGuardrailConfig;
   codeReviewConfig?: CodeReviewConfig;
   onClearUsage?: () => void;
@@ -221,6 +224,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = React.memo(function S
   usageBudgets,
   quotaDisplayMode,
   providerQuotas,
+  providers,
   subagentGuardrails,
   codeReviewConfig,
   onClearUsage,
@@ -793,6 +797,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = React.memo(function S
               {/* Independent AI Code Review Settings */}
               <CodeReviewSettingsSection
                 config={codeReviewConfig}
+                providers={providers}
                 locale={activeLocale}
                 onUpdate={onUpdateCodeReviewConfig}
               />
