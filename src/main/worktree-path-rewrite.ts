@@ -357,6 +357,14 @@ export function rewriteTaskReportPaths(
     }
   }
 
+  if (typeof task.lastSucceededFinalReport === "string" && task.lastSucceededFinalReport) {
+    const next = rewriteText(task.lastSucceededFinalReport);
+    if (next !== task.lastSucceededFinalReport) {
+      task.lastSucceededFinalReport = next;
+      changed = true;
+    }
+  }
+
   if (typeof task.previewURL === "string" && task.previewURL) {
     const next = rewritePath(task.previewURL);
     if (next !== task.previewURL) {

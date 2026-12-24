@@ -13,6 +13,15 @@ import { REVIEW_OUTPUT_JSON_SCHEMA_STRING } from "./review-schema.js";
 
 const MAX_TASK_PROMPT_CHARS = 4_000;
 const MAX_CUSTOM_INSTRUCTIONS_CHARS = 2_000;
+export const MAX_FIX_PREVIOUS_REPORT_CHARS = 6_000;
+const MAX_FIX_TASK_SUMMARY_CHARS = 800;
+const MAX_FIX_TASK_PROMPT_CHARS = 2_000;
+
+export interface ReviewFixTaskContext {
+  title?: string | null;
+  summary?: string | null;
+  workerPrompt?: string | null;
+}
 
 function trimAndRedact(text: string | null | undefined, maxChars: number): string {
   if (!text) return "";
@@ -285,11 +294,104 @@ export function buildJsonRepairPrompt(rawInvalidOutput: string, validationError:
   ].join("\n");
 }
 
+function appendFixReportRewriteSections(
+  lines: string[],
+  options: {
+    locale: "ja" | "en";
+    kind: "review_findings" | "deterministic_gate";
+    previousFinalReport?: string | null;
+    taskContext?: ReviewFixTaskContext | null;
+  },
+): void {
+  const previousReport = trimAndRedact(
+    options.previousFinalReport,
+    MAX_FIX_PREVIOUS_REPORT_CHARS,
+  ).replace(/<\/previous_final_report>/gi, "<\\/previous_final_report>");
+
+  const taskTitle = trimAndRedact(options.taskContext?.title, 300);
+  const taskSummary = trimAndRedact(options.taskContext?.summary, MAX_FIX_TASK_SUMMARY_CHARS);
+  const taskPrompt = previousReport
+    ? ""
+    : trimAndRedact(options.taskContext?.workerPrompt, MAX_FIX_TASK_PROMPT_CHARS);
+
+  if (taskTitle || taskSummary || taskPrompt) {
+    lines.push(options.locale === "en" ? "### Original Task Context" : "### 元タスクの概要");
+    if (taskTitle) {
+      lines.push(options.locale === "en" ? `- Task: ${taskTitle}` : `- タスク: ${taskTitle}`);
+    }
+    if (taskSummary && taskSummary !== taskTitle) {
+      lines.push(
+        options.locale === "en" ? `- Summary: ${taskSummary}` : `- 要約: ${taskSummary}`,
+      );
+    }
+    if (taskPrompt) {
+      lines.push(
+        options.locale === "en" ? "- Original Request:" : "- 元タスクの依頼内容:",
+        taskPrompt,
+      );
+    }
+    lines.push("");
+  }
+
+  if (previousReport) {
+    lines.push(
+      options.locale === "en"
+        ? "### Previous Final Report (Source Material — Rewrite to Latest State)"
+        : "### 前回の完了レポート（書き直し用の素材）",
+      options.locale === "en"
+        ? "The text below is source material from the prior turn. Do NOT copy it verbatim; update all changed details and rewrite the complete report for the latest post-fix state."
+        : "以下は直前ターン時点の完了レポート素材です。そのまま転載せず、今回の修正で変わった箇所を更新して最新状態の完全なレポートに書き直してください。",
+      "<previous_final_report>",
+      previousReport,
+      "</previous_final_report>",
+      "",
+    );
+  }
+
+  if (options.locale === "en") {
+    const fixScopeLabel =
+      options.kind === "deterministic_gate"
+        ? "verification gate failures"
+        : "review findings";
+    lines.push(
+      "### Final Report Requirements (REQUIRED)",
+      `- Do NOT limit your final response to only describing the fixes for these ${fixScopeLabel}. Rewrite a **complete final report for the entire original task** reflecting the latest post-fix state.`,
+      "- Always include all of the following:",
+      "  1. **Overall conclusion & summary of the original task** (end-to-end outcome)",
+      "  2. **Latest changes and affected files** (accurate to the final state after fixes)",
+      "  3. **Latest verification results** (commands run, test outcomes, counts, and any updated screenshots/evidence)",
+      `  4. **Summary of ${fixScopeLabel} addressed** (what was fixed and how)`,
+      "  5. **Remaining issues, unconfirmed items, or caveats** (explicitly state if none)",
+      "- If a previous final report is provided as source material, do NOT paste it verbatim or merely append a fix note. Update every detail affected by your fixes (metrics, changed files, behavior, test results, and open items) so the rewritten report has no contradictions with the latest state.",
+      "",
+    );
+  } else {
+    const fixScopeLabel =
+      options.kind === "deterministic_gate"
+        ? "検証ゲート失敗への対応"
+        : "レビュー指摘への対応";
+    lines.push(
+      "### 最終レポートの出力要件（必須）",
+      `- 最終応答は「${fixScopeLabel}内容」だけにせず、**元タスク全体を通した完全な最終レポート**として修正後の最新状態に書き直してください。`,
+      "- 必ず以下の要素を含めてください:",
+      "  1. **元タスク全体の結論・概要**（タスク全体として何を実現したか）",
+      "  2. **最新の変更内容と影響ファイル**（修正後に有効な最終状態）",
+      "  3. **最新の検証結果**（実行コマンド・テスト結果・件数・更新後のスクリーンショット等の証跡）",
+      `  4. **${fixScopeLabel}の要点**（どの指摘・失敗をどう解決したか）`,
+      "  5. **残課題・未確認事項・注意点**（ない場合はその旨を明記）",
+      "- 前回の最終レポートが素材として渡されている場合でも、そのまま転載したり修正メモを追記するだけにせず、今回の修正で変わった箇所（数値・変更ファイル・挙動・テスト結果・残課題など）をすべて最新状態へ更新し、矛盾のない一つのレポートとして書き直してください。",
+      "",
+    );
+  }
+}
+
 export function buildReviewFixPrompt(options: {
   round: number;
   findings: readonly ReviewFinding[];
   extraInstruction?: string | null;
   preferredLanguage: PreferredLanguage;
+  previousFinalReport?: string | null;
+  taskContext?: ReviewFixTaskContext | null;
 }): string {
   const locale = resolveUiLocale(options.preferredLanguage);
   const lines: string[] = [
@@ -328,8 +430,19 @@ export function buildReviewFixPrompt(options: {
   }
 
   if (options.extraInstruction?.trim()) {
-    lines.push("### Additional User Instruction", options.extraInstruction.trim(), "");
+    lines.push(
+      locale === "en" ? "### Additional User Instruction" : "### 追加のユーザー指示",
+      options.extraInstruction.trim(),
+      "",
+    );
   }
+
+  appendFixReportRewriteSections(lines, {
+    locale,
+    kind: "review_findings",
+    previousFinalReport: options.previousFinalReport,
+    taskContext: options.taskContext,
+  });
 
   return lines.join("\n").trim();
 }
@@ -338,6 +451,8 @@ export function buildDeterministicGateFixPrompt(options: {
   round: number;
   receipt: VerificationReceipt;
   preferredLanguage: PreferredLanguage;
+  previousFinalReport?: string | null;
+  taskContext?: ReviewFixTaskContext | null;
 }): string {
   const locale = resolveUiLocale(options.preferredLanguage);
   const failedChecks = options.receipt.checks.filter((c) => !c.passed);
@@ -358,6 +473,13 @@ export function buildDeterministicGateFixPrompt(options: {
     }
     lines.push("");
   }
+
+  appendFixReportRewriteSections(lines, {
+    locale,
+    kind: "deterministic_gate",
+    previousFinalReport: options.previousFinalReport,
+    taskContext: options.taskContext,
+  });
 
   return lines.join("\n").trim();
 }

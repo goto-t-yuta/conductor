@@ -581,6 +581,7 @@ export class ConductorController {
       autoLandAfterApprove: boolean;
       wasConflictResolveTurn: boolean;
       completionExcerpt: string;
+      latestFinalReport: string;
     }
   >();
   private readonly reviewerSessionTokens = new Map<string, ReviewerSessionTokenInfo>();
@@ -2614,16 +2615,30 @@ export class ConductorController {
     const autoFix = options?.autoFix === true && !isPostLand;
     const locale = this.getUiLocale();
 
+    const previousFinalReport = this.resolveLatestFinalReportDraft(hydrated);
     this.activeReviewFixLoopState.set(task.id, {
       fixIterationsUsed: 0,
       maxFixIterations: autoFix ? effectiveConfig.maxFixIterations : 0,
       autoFix,
       autoLandAfterApprove: false,
       wasConflictResolveTurn: false,
-      completionExcerpt: buildTaskCompletionExcerpt(resolveTaskFinalReport(hydrated)),
+      completionExcerpt: buildTaskCompletionExcerpt(previousFinalReport),
+      latestFinalReport: previousFinalReport,
     });
 
     this.updateTask(task.id, (tTask) => {
+      if (!tTask.workerPrompt && hydrated.workerPrompt) {
+        tTask.workerPrompt = hydrated.workerPrompt;
+      }
+      if (tTask.lastSucceededFinalReport === undefined) {
+        tTask.lastSucceededFinalReport = previousFinalReport || null;
+      } else if (
+        tTask.lastSucceededFinalReport === null &&
+        typeof hydrated.lastSucceededFinalReport === "string" &&
+        hydrated.lastSucceededFinalReport.trim()
+      ) {
+        tTask.lastSucceededFinalReport = hydrated.lastSucceededFinalReport.trim();
+      }
       tTask.status = "running";
       tTask.currentStep = t(locale, "review.stepGate", { round: nextRound });
       tTask.reviewSummary = {
@@ -2717,7 +2732,9 @@ export class ConductorController {
     if (!task) {
       return { ok: false, error: "タスクが見つかりませんでした。" };
     }
-    const latestRound = this.getTaskReviewDetail(task.id);
+    const hydrated = this.store.hydrateTaskWithArchive(task);
+    const rounds = hydrated.reviewRounds ?? [];
+    const latestRound = rounds[rounds.length - 1] ?? null;
     if (!latestRound) {
       return { ok: false, error: "レビュー結果がまだありません。" };
     }
@@ -2733,13 +2750,47 @@ export class ConductorController {
     if (targetFindings.length === 0) {
       return { ok: false, error: "修正対象の未却下指摘がありません。" };
     }
+    const activeLoop = this.activeReviewFixLoopState.get(task.id);
+    const previousFinalReport =
+      activeLoop !== undefined
+        ? activeLoop.latestFinalReport
+        : this.resolveLatestFinalReportDraft(hydrated);
+    this.updateTask(task.id, (tTask) => {
+      if (!tTask.workerPrompt && hydrated.workerPrompt) {
+        tTask.workerPrompt = hydrated.workerPrompt;
+      }
+      if (tTask.lastSucceededFinalReport === undefined) {
+        tTask.lastSucceededFinalReport = previousFinalReport || null;
+      } else if (
+        tTask.lastSucceededFinalReport === null &&
+        typeof hydrated.lastSucceededFinalReport === "string" &&
+        hydrated.lastSucceededFinalReport.trim()
+      ) {
+        tTask.lastSucceededFinalReport = hydrated.lastSucceededFinalReport.trim();
+      }
+      if (
+        (!Array.isArray(tTask.reviewRounds) || tTask.reviewRounds.length === 0) &&
+        Array.isArray(hydrated.reviewRounds) &&
+        hydrated.reviewRounds.length > 0
+      ) {
+        tTask.reviewRounds = hydrated.reviewRounds;
+      }
+    });
     const fixPrompt = buildReviewFixPrompt({
       round: latestRound.round,
       findings: targetFindings,
       extraInstruction: options?.extraInstruction ?? null,
       preferredLanguage: this.preferredLanguage,
+      previousFinalReport,
+      taskContext: {
+        title: hydrated.title,
+        summary: hydrated.summary,
+        workerPrompt: hydrated.workerPrompt,
+      },
     });
-    const sendRes = await this.sendToTaskWorker(task.id, fixPrompt);
+    const sendRes = await this.sendToTaskWorker(task.id, fixPrompt, {
+      selfContainedTaskContext: true,
+    });
     if (!sendRes.ok) {
       return { ok: false, error: sendRes.error ?? "ワーカーへの修正指示に失敗しました。" };
     }
@@ -3132,18 +3183,102 @@ export class ConductorController {
     };
   }
 
+  private isNonSucceededTaskReport(
+    task: Pick<AgentTask, "status" | "currentStep">,
+  ): boolean {
+    if (task.status === "failed" || task.status === "needs_input" || task.status === "queued") {
+      return true;
+    }
+    if (
+      task.currentStep === t("ja", "taskStep.interrupted") ||
+      task.currentStep === t("en", "taskStep.interrupted")
+    ) {
+      return true;
+    }
+    return false;
+  }
+
+  private preserveLastSucceededFinalReportBeforeTurnMutation(task: AgentTask): void {
+    if (task.lastSucceededFinalReport !== undefined) return;
+    if (
+      !this.isNonSucceededTaskReport(task) &&
+      typeof task.finalReport === "string" &&
+      task.finalReport.trim()
+    ) {
+      task.lastSucceededFinalReport = task.finalReport.trim();
+    } else if (
+      !this.isNonSucceededTaskReport(task) &&
+      task.status !== "running" &&
+      task.finalReport === undefined &&
+      typeof task.latestOutput === "string" &&
+      task.latestOutput.trim()
+    ) {
+      task.lastSucceededFinalReport = task.latestOutput.trim();
+    } else {
+      task.lastSucceededFinalReport = null;
+    }
+  }
+
+  private resolveLatestFinalReportDraft(
+    task: Pick<
+      AgentTask,
+      "status" | "currentStep" | "latestOutput" | "finalReport" | "lastSucceededFinalReport"
+    >,
+    fallbackReport?: string | null,
+  ): string {
+    const fallback = typeof fallbackReport === "string" ? fallbackReport.trim() : "";
+
+    // Authoritative persisted field (independent of review status transitions & survives restarts):
+    // - string: use the most recent succeeded turn's report
+    // - null: explicitly known to have no succeeded report yet (never treat partial `finalReport` as material)
+    if (typeof task.lastSucceededFinalReport === "string") {
+      return task.lastSucceededFinalReport.trim();
+    }
+    if (task.lastSucceededFinalReport === null) {
+      return fallback;
+    }
+
+    // Legacy persisted tasks (`lastSucceededFinalReport === undefined`):
+    if (this.isNonSucceededTaskReport(task)) {
+      return fallback;
+    }
+    if (typeof task.finalReport === "string" && task.finalReport.trim()) {
+      return task.finalReport.trim();
+    }
+    if (
+      task.status !== "running" &&
+      task.finalReport === undefined &&
+      typeof task.latestOutput === "string" &&
+      task.latestOutput.trim()
+    ) {
+      return task.latestOutput.trim();
+    }
+    return fallback;
+  }
+
   private finalizeSucceededWorkerTurn(
     taskId: string,
     options: {
       completionExcerpt: string;
+      finalReport?: string;
       wasConflictResolveTurn: boolean;
     },
   ): void {
     const task = this.tasks.find((t) => t.id === taskId);
     if (!task) return;
 
+    const succeededReport = options.finalReport?.trim() || "";
+    this.updateTask(taskId, (tTask) => {
+      if (succeededReport) {
+        tTask.lastSucceededFinalReport = succeededReport;
+      } else if (tTask.lastSucceededFinalReport === undefined) {
+        tTask.lastSucceededFinalReport = null;
+      }
+    });
+
+    const latestTask = this.tasks.find((t) => t.id === taskId) ?? task;
     const existingLoop = this.activeReviewFixLoopState.get(taskId);
-    const effectiveConfig = this.getEffectiveReviewConfigForTask(task);
+    const effectiveConfig = this.getEffectiveReviewConfigForTask(latestTask);
     const shouldAutoReview = Boolean(
       existingLoop ||
         (effectiveConfig.enabled &&
@@ -3151,21 +3286,27 @@ export class ConductorController {
           (!options.wasConflictResolveTurn || effectiveConfig.reviewAfterConflictResolve)),
     );
 
-    const hasLiveWorktree = Boolean(task.worktreePath && fs.existsSync(task.worktreePath));
-    const targetDir = hasLiveWorktree ? task.worktreePath! : task.projectPath;
+    const hasLiveWorktree = Boolean(latestTask.worktreePath && fs.existsSync(latestTask.worktreePath));
+    const targetDir = hasLiveWorktree ? latestTask.worktreePath! : latestTask.projectPath;
 
     if (shouldAutoReview && targetDir && fs.existsSync(targetDir)) {
-      const hydrated = this.store.hydrateTaskWithArchive(task);
+      const hydrated = this.store.hydrateTaskWithArchive(latestTask);
       const existingRounds = hydrated.reviewRounds ?? [];
       const nextRound = existingRounds.length + 1;
       const shouldAutoLand =
         (this.autoLandOnComplete || options.wasConflictResolveTurn) &&
-        this.isTaskEligibleForAutoLand(task);
+        this.isTaskEligibleForAutoLand(latestTask);
+      const latestFinalReport =
+        succeededReport ||
+        (existingLoop !== undefined
+          ? existingLoop.latestFinalReport
+          : this.resolveLatestFinalReportDraft(hydrated));
 
       const loopState = existingLoop
         ? {
             ...existingLoop,
             completionExcerpt: options.completionExcerpt || existingLoop.completionExcerpt,
+            latestFinalReport,
           }
         : {
             fixIterationsUsed: 0,
@@ -3174,6 +3315,7 @@ export class ConductorController {
             autoLandAfterApprove: shouldAutoLand,
             wasConflictResolveTurn: options.wasConflictResolveTurn,
             completionExcerpt: options.completionExcerpt,
+            latestFinalReport,
           };
       this.activeReviewFixLoopState.set(taskId, loopState);
 
@@ -3311,13 +3453,15 @@ export class ConductorController {
     if (!task) return;
 
     const hydrated = this.store.hydrateTaskWithArchive(task);
+    const fallbackReport = this.resolveLatestFinalReportDraft(hydrated);
     const loopState = this.activeReviewFixLoopState.get(params.taskId) ?? {
       fixIterationsUsed: 0,
       maxFixIterations: params.effectiveConfig.maxFixIterations,
       autoFix: false,
       autoLandAfterApprove: false,
       wasConflictResolveTurn: false,
-      completionExcerpt: buildTaskCompletionExcerpt(resolveTaskFinalReport(hydrated)),
+      completionExcerpt: buildTaskCompletionExcerpt(fallbackReport),
+      latestFinalReport: fallbackReport,
     };
     const isAutoTrigger =
       params.trigger === "auto_post_worker" ||
@@ -3455,10 +3599,17 @@ export class ConductorController {
         !params.isPostLand &&
         loopState.fixIterationsUsed < loopState.maxFixIterations;
       if (canAutoFix) {
+        const previousFinalReport = loopState.latestFinalReport;
         const fixPrompt = buildDeterministicGateFixPrompt({
           round: result.round.round,
           receipt: result.receipt,
           preferredLanguage: this.preferredLanguage,
+          previousFinalReport,
+          taskContext: {
+            title: hydrated.title,
+            summary: hydrated.summary,
+            workerPrompt: hydrated.workerPrompt,
+          },
         });
         await this.dispatchReviewAutoFixTurn({
           taskId: params.taskId,
@@ -3537,10 +3688,17 @@ export class ConductorController {
         activeBlockers.length > 0;
 
       if (canAutoFix) {
+        const previousFinalReport = loopState.latestFinalReport;
         const fixPrompt = buildReviewFixPrompt({
           round: round.round,
           findings: activeBlockers,
           preferredLanguage: this.preferredLanguage,
+          previousFinalReport,
+          taskContext: {
+            title: hydrated.title,
+            summary: hydrated.summary,
+            workerPrompt: hydrated.workerPrompt,
+          },
         });
         await this.dispatchReviewAutoFixTurn({
           taskId: params.taskId,
@@ -3702,6 +3860,7 @@ export class ConductorController {
       autoLandAfterApprove: boolean;
       wasConflictResolveTurn: boolean;
       completionExcerpt: string;
+      latestFinalReport: string;
     };
     isAutoTrigger: boolean;
     effectiveConfig: CodeReviewConfig;
@@ -3738,6 +3897,7 @@ export class ConductorController {
     try {
       sendRes = await this.sendToTaskWorker(params.taskId, params.fixPrompt, {
         preserveReviewFixLoop: true,
+        selfContainedTaskContext: true,
       });
     } catch (err) {
       sendRes = {
@@ -8267,6 +8427,9 @@ export class ConductorController {
       this.cleanupTaskRuntimeState(taskId, { clearGeneration: true });
       this.updateTask(taskId, (t) => {
         const stopNow = new Date().toISOString();
+        if (t.lastSucceededFinalReport === undefined) {
+          t.lastSucceededFinalReport = null;
+        }
         t.status = "needs_review";
         t.pendingUserAction = null;
         t.autoResumeOnStartup = false;
@@ -8290,7 +8453,9 @@ export class ConductorController {
     this.cleanupTaskRuntimeState(taskId, { clearGeneration: true });
     const task = this.tasks.find((t) => t.id === taskId);
     if (!task) return;
+    let stoppedActiveCodexTurn = false;
     if (task.workerThreadId && task.activeTurnId) {
+      stoppedActiveCodexTurn = true;
       await this.workerClient.interruptTurn(task.workerThreadId, task.activeTurnId).catch(() => {});
     } else if (
       task.status !== "running" &&
@@ -8302,6 +8467,9 @@ export class ConductorController {
     }
     this.updateTask(taskId, (t) => {
       const stopNow = new Date().toISOString();
+      if (stoppedActiveCodexTurn && t.lastSucceededFinalReport === undefined) {
+        t.lastSucceededFinalReport = null;
+      }
       t.status = "needs_review";
       t.pendingUserAction = null;
       t.autoResumeOnStartup = false;
@@ -8627,6 +8795,7 @@ export class ConductorController {
       const nowIso = new Date(this.now()).toISOString();
 
       this.updateTask(taskId, (t) => {
+        this.preserveLastSucceededFinalReportBeforeTurnMutation(t);
         t.status = "failed";
         t.worktreePath = null;
         t.worktreeBranch = null;
@@ -9456,6 +9625,7 @@ export class ConductorController {
         activeItemId: null,
       });
       this.updateTask(task.id, (t) => {
+        this.preserveLastSucceededFinalReportBeforeTurnMutation(t);
         t.provider = "codex";
         t.workerThreadId = threadId;
         t.activeTurnId = turnId;
@@ -9826,6 +9996,7 @@ export class ConductorController {
           activeItemId: null,
         });
         this.updateTask(taskId, (t) => {
+          this.preserveLastSucceededFinalReportBeforeTurnMutation(t);
           t.status = "running";
           t.pendingUserAction = null;
           t.activeTurnId = notification.turnId;
@@ -10055,6 +10226,9 @@ export class ConductorController {
         if (requestedUserAction && turnStatus !== "failed") {
           const locale = this.getUiLocale();
           this.updateTask(taskId, (tTask) => {
+            if (tTask.lastSucceededFinalReport === undefined) {
+              tTask.lastSucceededFinalReport = null;
+            }
             tTask.activeTurnId = null;
             tTask.autoResumeOnStartup = false;
             tTask.status = "needs_input";
@@ -10075,6 +10249,11 @@ export class ConductorController {
 
         if (turnStatus === "failed" || turnStatus === "interrupted") {
           if (wasConflictResolveTurn) {
+            this.updateTask(taskId, (tTask) => {
+              if (tTask.lastSucceededFinalReport === undefined) {
+                tTask.lastSucceededFinalReport = null;
+              }
+            });
             this.finalizeConflictResolutionFailure(
               taskId,
               turnStatus === "interrupted"
@@ -10087,6 +10266,9 @@ export class ConductorController {
           const locale = this.getUiLocale();
           let updatedTask: AgentTask | undefined;
           this.updateTask(taskId, (tTask) => {
+            if (tTask.lastSucceededFinalReport === undefined) {
+              tTask.lastSucceededFinalReport = null;
+            }
             tTask.activeTurnId = null;
             tTask.autoResumeOnStartup = false;
             tTask.updatedAt = new Date().toISOString();
@@ -10126,6 +10308,7 @@ export class ConductorController {
         const excerpt = buildTaskCompletionExcerpt(reportForExcerpt);
         this.finalizeSucceededWorkerTurn(taskId, {
           completionExcerpt: excerpt,
+          finalReport: reportForExcerpt,
           wasConflictResolveTurn,
         });
         void this.cliBinaryCoordinator.notifyIdle("codex-worker");
@@ -10913,6 +11096,7 @@ export class ConductorController {
           activeItemId: null,
         });
         this.updateTask(task.id, (t) => {
+          this.preserveLastSucceededFinalReportBeforeTurnMutation(t);
           t.workerThreadId = threadId;
           t.activeTurnId = turnId;
           t.provider = "codex";
@@ -12909,7 +13093,10 @@ export class ConductorController {
   public async sendToTaskWorker(
     taskIdOrCode: string,
     prompt: string,
-    internalOptions?: { preserveReviewFixLoop?: boolean },
+    internalOptions?: {
+      preserveReviewFixLoop?: boolean;
+      selfContainedTaskContext?: boolean;
+    },
   ): Promise<{
     ok: boolean;
     status?: "steered" | "sent";
@@ -13011,35 +13198,41 @@ export class ConductorController {
         ? buildWorkerLanguageInstruction(this.preferredLanguage)
         : fullWorkerInstructions;
 
+      const fallbackOriginalPrompt = internalOptions?.selfContainedTaskContext
+        ? null
+        : originalPrompt;
+
       const effectivePrompt = isSteer
         ? buildCliSteerPrompt({
-            originalPrompt,
+            originalPrompt: fallbackOriginalPrompt,
             steerPrompt: trimmedPrompt,
             hasResumeSession: Boolean(resumeSessionId),
           })
         : resumeSessionId
           ? trimmedPrompt
           : buildCliFallbackFollowUpPrompt({
-              originalPrompt,
+              originalPrompt: fallbackOriginalPrompt,
               followUpPrompt: trimmedPrompt,
             });
 
       const fallbackPromptOnResumeFailure = resumeSessionId
         ? isSteer
           ? buildCliSteerPrompt({
-              originalPrompt,
+              originalPrompt: fallbackOriginalPrompt,
               steerPrompt: trimmedPrompt,
               hasResumeSession: false,
             })
           : buildCliFallbackFollowUpPrompt({
-              originalPrompt,
+              originalPrompt: fallbackOriginalPrompt,
               followUpPrompt: trimmedPrompt,
             })
         : undefined;
 
       this.pendingUserActionTaskIds.delete(latestTask.id);
       this.updateTask(latestTask.id, (t) => {
-        if (!t.workerPrompt) t.workerPrompt = trimmedPrompt;
+        if (!t.workerPrompt && !internalOptions?.selfContainedTaskContext) {
+          t.workerPrompt = trimmedPrompt;
+        }
         t.lastWorkerPrompt = trimmedPrompt;
         t.pendingUserAction = null;
         t.autoResumeOnStartup = false;
@@ -13099,7 +13292,9 @@ export class ConductorController {
           t.status = "running";
           t.pendingUserAction = null;
           t.autoResumeOnStartup = false;
-          if (!t.workerPrompt) t.workerPrompt = trimmedPrompt;
+          if (!t.workerPrompt && !internalOptions?.selfContainedTaskContext) {
+            t.workerPrompt = trimmedPrompt;
+          }
           t.lastWorkerPrompt = trimmedPrompt;
           t.activeTurnId = steeredTurnId;
           t.currentStep = "ステア指示を反映中...";
@@ -13209,11 +13404,14 @@ export class ConductorController {
       activeItemId: null,
     });
     this.updateTask(task.id, (t) => {
+      this.preserveLastSucceededFinalReportBeforeTurnMutation(t);
       t.status = "running";
       t.workerThreadId = effectiveThreadId;
       t.pendingUserAction = null;
       t.autoResumeOnStartup = false;
-      if (!t.workerPrompt) t.workerPrompt = trimmedPrompt;
+      if (!t.workerPrompt && !internalOptions?.selfContainedTaskContext) {
+        t.workerPrompt = trimmedPrompt;
+      }
       t.lastWorkerPrompt = trimmedPrompt;
       t.activeTurnId = turnId;
       t.latestOutput = "";
@@ -13266,6 +13464,7 @@ export class ConductorController {
     let finishedSync = false;
     this.pendingUserActionTaskIds.delete(args.taskId);
     this.updateTask(args.taskId, (t) => {
+      this.preserveLastSucceededFinalReportBeforeTurnMutation(t);
       t.provider = args.provider;
       t.status = "running";
       t.pendingUserAction = null;
@@ -13488,6 +13687,9 @@ export class ConductorController {
         if (requestedUserAction && (outcome.ok || outcome.interrupted)) {
           const locale = this.getUiLocale();
           this.updateTask(args.taskId, (tTask) => {
+            if (tTask.lastSucceededFinalReport === undefined) {
+              tTask.lastSucceededFinalReport = null;
+            }
             tTask.status = "needs_input";
             if (!tTask.currentStep) {
               tTask.currentStep = tTask.pendingUserAction?.summary
@@ -13505,6 +13707,11 @@ export class ConductorController {
 
         if (outcome.interrupted || !outcome.ok) {
           if (wasConflictResolveTurn) {
+            this.updateTask(args.taskId, (tTask) => {
+              if (tTask.lastSucceededFinalReport === undefined) {
+                tTask.lastSucceededFinalReport = null;
+              }
+            });
             this.finalizeConflictResolutionFailure(
               args.taskId,
               outcome.interrupted
@@ -13517,6 +13724,9 @@ export class ConductorController {
           const locale = this.getUiLocale();
           let finishedTask: AgentTask | undefined;
           this.updateTask(args.taskId, (tTask) => {
+            if (tTask.lastSucceededFinalReport === undefined) {
+              tTask.lastSucceededFinalReport = null;
+            }
             if (outcome.interrupted) {
               tTask.status = "needs_review";
               tTask.currentStep = t(locale, "taskStep.interrupted");
@@ -13558,6 +13768,7 @@ export class ConductorController {
         const excerpt = buildTaskCompletionExcerpt(finalizedOutput.finalReport);
         this.finalizeSucceededWorkerTurn(args.taskId, {
           completionExcerpt: excerpt,
+          finalReport: finalizedOutput.finalReport,
           wasConflictResolveTurn,
         });
       },
