@@ -214,8 +214,11 @@ describe("Reviewer UI Components", () => {
       expect(html).not.toContain('data-testid="task-review-pill"');
       expect(html).not.toContain(c.omittedText);
       if (c.expectVioletSearchIcon) {
-        expect(html).toContain("text-violet-500");
-        expect(html).toContain("lucide-search");
+        const searchIconMatch = html.match(/<svg[^>]*lucide-search[^>]*>/);
+        expect(searchIconMatch).not.toBeNull();
+        expect(searchIconMatch![0]).toContain("text-violet-500");
+        expect(searchIconMatch![0]).toContain("animate-spin");
+        expect(searchIconMatch![0]).not.toContain("animate-pulse");
       } else {
         expect(html).not.toContain("text-violet-500");
       }
