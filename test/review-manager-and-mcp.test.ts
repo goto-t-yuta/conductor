@@ -2103,6 +2103,1654 @@ describe("ConductorController end-to-end review lifecycle & Land gate", () => {
     await controller.shutdown();
   });
 
+  it("carries the latest full report as rewrite source across multi-round auto-fix turns and keeps finalReport updated to the latest rewritten report", async () => {
+    const dataDir = makeTempDir("conductor-rev-report-carryover-");
+    const repo = initGitRepo();
+    const store = new StateStore(dataDir);
+
+    const seenWorkerPrompts: string[] = [];
+    let workerTurnCount = 0;
+    let reviewCallCount = 0;
+
+    // Make Round 1 report longer than DEFAULT_TASK_COMPLETION_EXCERPT_CHARS (420)
+    // to prove the full previous finalReport (not the 420-char excerpt) is passed as material.
+    const r1TailMarker = "R1_FULL_REPORT_TAIL_MARKER_AFTER_500_CHARS";
+    const r1Report = `## 結論 (Round 1)\n元タスクを実装しました。\n${"詳細説明テキスト。".repeat(60)}\n${r1TailMarker}`;
+    const r2Report =
+      "## 結論 (Round 2 最新版)\n元タスク実装に加え Blocker A を修正しました。テスト 12/12 成功。R2_UPDATED_MARKER";
+    const r3Report =
+      "## 結論 (Round 3 最終版)\n元タスク実装に加え Blocker A/B を修正し最新状態へ統合しました。テスト 14/14 成功。R3_FINAL_MARKER";
+
+    const controller = new ConductorController({
+      store,
+      browser: makeFakeBrowser(),
+      onSnapshot: () => {},
+      cliWorkerRunner: {
+        runClaudeTurn: (opts, callbacks: CliTurnCallbacks): RunningCliTurn => {
+          workerTurnCount += 1;
+          seenWorkerPrompts.push(opts.prompt);
+          fs.writeFileSync(
+            path.join(opts.cwd, "src", "index.ts"),
+            `export const v = ${workerTurnCount + 1};\n`,
+            "utf8",
+          );
+          const turnReport =
+            workerTurnCount === 1 ? r1Report : workerTurnCount === 2 ? r2Report : r3Report;
+          queueMicrotask(() => {
+            callbacks.onSessionId?.("claude-sess-report-carryover");
+            callbacks.onComplete?.({ ok: true, finalText: turnReport });
+          });
+          return { cancel: () => {}, waitForExit: () => Promise.resolve() };
+        },
+      },
+      reviewerExecutor: async (_req, cb) => {
+        reviewCallCount += 1;
+        queueMicrotask(() => {
+          if (reviewCallCount === 1) {
+            cb.onComplete({
+              ok: true,
+              finalText: JSON.stringify({
+                verdict: "request_changes",
+                summary: "Round 1 blocker A",
+                checked_criteria: ["Check A"],
+                findings: [
+                  {
+                    severity: "blocker",
+                    category: "bug",
+                    confidence: "high",
+                    file: "src/index.ts",
+                    start_line: 1,
+                    end_line: 1,
+                    title: "Blocker A",
+                    description: "Fix A",
+                    evidence: "Observed Blocker A in src/index.ts:1 during verification.",
+                    verification_method: "repro_execution",
+                    verified_by_execution: true,
+                  },
+                ],
+              }),
+            });
+          } else if (reviewCallCount === 2) {
+            cb.onComplete({
+              ok: true,
+              finalText: JSON.stringify({
+                verdict: "request_changes",
+                summary: "Round 2 blocker B",
+                checked_criteria: ["Check B"],
+                findings: [
+                  {
+                    severity: "blocker",
+                    category: "edge_case",
+                    confidence: "high",
+                    file: "src/index.ts",
+                    start_line: 1,
+                    end_line: 1,
+                    title: "Blocker B",
+                    description: "Fix B",
+                    evidence: "Observed Blocker B in src/index.ts:1 during verification.",
+                    verification_method: "repro_execution",
+                    verified_by_execution: true,
+                  },
+                ],
+              }),
+            });
+          } else {
+            cb.onComplete({
+              ok: true,
+              finalText: JSON.stringify({
+                verdict: "approve",
+                summary: "Approved on Round 3",
+                checked_criteria: ["Check A", "Check B"],
+                findings: [],
+              }),
+            });
+          }
+        });
+        return { cancel: () => {} };
+      },
+      verifyCommandRunner: async ({ command }) => ({
+        command,
+        exitCode: 0,
+        durationMs: 5,
+        passed: true,
+        outputTail: "ok",
+      }),
+    });
+
+    controller.registerProject(repo, "demo");
+    controller.setAutoLandOnComplete(false);
+    controller.setCodeReviewConfig({
+      enabled: true,
+      autoReviewOnComplete: true,
+      autoFixBlockers: true,
+      maxFixIterations: 3,
+      verifyCommands: ["echo ok"],
+      landGatePolicy: "block_on_blocker",
+    });
+    controller.setWorkerProvider("claude");
+
+    const mcpHandler = (
+      controller as unknown as {
+        handleMCPToolCall: (name: string, args: Record<string, unknown>) => Promise<{ text: string; isError?: boolean }>;
+      }
+    ).handleMCPToolCall.bind(controller);
+
+    const startRes = await mcpHandler("start_worker", {
+      project_name: "demo",
+      title: "Implement core parser",
+      summary: "Parser with edge-case guards",
+      prompt: "Implement core parser in src/index.ts",
+      provider: "claude",
+    });
+    const taskId = (JSON.parse(startRes.text) as { task: { id: string } }).task.id;
+
+    for (let i = 0; i < 120; i += 1) {
+      const t = controller.getSnapshot().tasks.find((x) => x.id === taskId);
+      if (t && t.status === "needs_review" && t.reviewSummary?.status === "approved") break;
+      await new Promise((r) => setTimeout(r, 25));
+    }
+
+    expect(workerTurnCount).toBe(3);
+    expect(reviewCallCount).toBe(3);
+
+    // Turn 2 fix prompt receives Turn 1's FULL report (beyond 420-char excerpt) + rewrite instructions
+    expect(seenWorkerPrompts[1]).toContain(r1TailMarker);
+    expect(seenWorkerPrompts[1]).toContain("<previous_final_report>");
+    expect(seenWorkerPrompts[1]).toContain("最終レポートの出力要件（必須）");
+    expect(seenWorkerPrompts[1]).toContain("Implement core parser");
+
+    // Turn 3 fix prompt receives Turn 2's UPDATED rewritten report (NOT stale Turn 1!)
+    expect(seenWorkerPrompts[2]).toContain("R2_UPDATED_MARKER");
+    expect(seenWorkerPrompts[2]).not.toContain(r1TailMarker);
+    expect(seenWorkerPrompts[2]).toContain("最終レポートの出力要件（必須）");
+
+    // Final completed task holds Turn 3's latest rewritten report (never pinned to stale Turn 1)
+    const finalTask = controller.getSnapshot().tasks.find((t) => t.id === taskId)!;
+    expect(finalTask.finalReport).toBe(r3Report);
+    expect(finalTask.finalReport).toContain("R3_FINAL_MARKER");
+    expect(finalTask.finalReport).not.toContain(r1TailMarker);
+
+    await controller.shutdown();
+  });
+
+  it("passes previous final report and rewrite instructions on deterministic gate auto-fix and manual applyReviewFixes", async () => {
+    const dataDir = makeTempDir("conductor-rev-gate-and-manual-fix-");
+    const repo = initGitRepo();
+    const store = new StateStore(dataDir);
+
+    const seenWorkerPrompts: string[] = [];
+    let workerTurnCount = 0;
+    let verifyCallCount = 0;
+    let reviewCallCount = 0;
+
+    const controller = new ConductorController({
+      store,
+      browser: makeFakeBrowser(),
+      onSnapshot: () => {},
+      cliWorkerRunner: {
+        runClaudeTurn: (opts, callbacks: CliTurnCallbacks): RunningCliTurn => {
+          workerTurnCount += 1;
+          seenWorkerPrompts.push(opts.prompt);
+          fs.writeFileSync(
+            path.join(opts.cwd, "src", "index.ts"),
+            `export const v = ${workerTurnCount * 10};\n`,
+            "utf8",
+          );
+          const reportText =
+            workerTurnCount === 1
+              ? "初回レポート: src/index.ts を実装（GATE_R1_REPORT_MARKER）"
+              : workerTurnCount === 2
+                ? "ゲート修正後レポート: typecheck エラーを修正し全体最新化（GATE_R2_REPORT_MARKER）"
+                : "手動修正後レポート: 指摘 F-r2-01 を解消し最新状態へ統合（MANUAL_R3_REPORT_MARKER）";
+          queueMicrotask(() => {
+            callbacks.onSessionId?.("claude-sess-gate-manual");
+            callbacks.onComplete?.({ ok: true, finalText: reportText });
+          });
+          return { cancel: () => {}, waitForExit: () => Promise.resolve() };
+        },
+      },
+      verifyCommandRunner: async ({ command }) => {
+        verifyCallCount += 1;
+        if (verifyCallCount === 1) {
+          return {
+            command,
+            exitCode: 2,
+            durationMs: 20,
+            passed: false,
+            outputTail: "error TS2322: Type string is not assignable to number",
+          };
+        }
+        return {
+          command,
+          exitCode: 0,
+          durationMs: 10,
+          passed: true,
+          outputTail: "ok",
+        };
+      },
+      reviewerExecutor: async (_req, cb) => {
+        reviewCallCount += 1;
+        queueMicrotask(() => {
+          // After gate passes on Round 2, return a blocker when maxFixIterations (1) is already exhausted
+          cb.onComplete({
+            ok: true,
+            finalText: JSON.stringify({
+              verdict: "request_changes",
+              summary: "Blocker after gate pass",
+              checked_criteria: ["Check"],
+              findings: [
+                {
+                  severity: "blocker",
+                  category: "bug",
+                  confidence: "high",
+                  file: "src/index.ts",
+                  start_line: 1,
+                  end_line: 1,
+                  title: "Edge case after gate fix",
+                  description: "Handle zero input",
+                  evidence: "Verified failure for input 0 at src/index.ts:1.",
+                  verification_method: "repro_execution",
+                  verified_by_execution: true,
+                },
+              ],
+            }),
+          });
+        });
+        return { cancel: () => {} };
+      },
+    });
+
+    controller.registerProject(repo, "demo");
+    controller.setAutoLandOnComplete(false);
+    controller.setCodeReviewConfig({
+      enabled: true,
+      autoReviewOnComplete: true,
+      autoFixBlockers: true,
+      maxFixIterations: 1,
+      verifyCommands: ["pnpm typecheck"],
+      landGatePolicy: "block_on_blocker",
+    });
+    controller.setWorkerProvider("claude");
+
+    const mcpHandler = (
+      controller as unknown as {
+        handleMCPToolCall: (name: string, args: Record<string, unknown>) => Promise<{ text: string; isError?: boolean }>;
+      }
+    ).handleMCPToolCall.bind(controller);
+
+    const startRes = await mcpHandler("start_worker", {
+      project_name: "demo",
+      title: "Gate & manual fix task",
+      summary: "Verify gate fix and manual applyReviewFixes report carryover",
+      prompt: "Update src/index.ts safely",
+      provider: "claude",
+    });
+    const taskId = (JSON.parse(startRes.text) as { task: { id: string } }).task.id;
+
+    // Wait for: Turn 1 -> Gate fail -> Turn 2 (gate auto-fix) -> Gate pass -> Review R2 blocker -> escalated (maxFixIterations=1)
+    for (let i = 0; i < 120; i += 1) {
+      const t = controller.getSnapshot().tasks.find((x) => x.id === taskId);
+      if (t && t.status === "needs_review" && t.reviewSummary?.status === "escalated") break;
+      await new Promise((r) => setTimeout(r, 25));
+    }
+
+    expect(workerTurnCount).toBe(2);
+    expect(verifyCallCount).toBe(2);
+    expect(reviewCallCount).toBe(1);
+
+    // Deterministic gate auto-fix prompt (Turn 2) received Turn 1's report + rewrite instructions
+    expect(seenWorkerPrompts[1]).toContain("pnpm typecheck");
+    expect(seenWorkerPrompts[1]).toContain("GATE_R1_REPORT_MARKER");
+    expect(seenWorkerPrompts[1]).toContain("検証ゲート失敗への対応の要点");
+
+    // Disable auto-review so manual applyReviewFixes completes cleanly after Turn 3
+    controller.setCodeReviewConfig({ autoReviewOnComplete: false });
+    const manualFixRes = await controller.applyReviewFixes(taskId, {
+      extraInstruction: "ゼロ入力テストも追加してください",
+    });
+    expect(manualFixRes.ok).toBe(true);
+
+    for (let i = 0; i < 80; i += 1) {
+      const t = controller.getSnapshot().tasks.find((x) => x.id === taskId);
+      if (t && t.status === "needs_review" && workerTurnCount === 3) break;
+      await new Promise((r) => setTimeout(r, 25));
+    }
+
+    expect(workerTurnCount).toBe(3);
+    // Manual applyReviewFixes prompt (Turn 3) received Turn 2's updated report (NOT stale Turn 1!) + rewrite instructions
+    expect(seenWorkerPrompts[2]).toContain("GATE_R2_REPORT_MARKER");
+    expect(seenWorkerPrompts[2]).not.toContain("GATE_R1_REPORT_MARKER");
+    expect(seenWorkerPrompts[2]).toContain("ゼロ入力テストも追加してください");
+    expect(seenWorkerPrompts[2]).toContain("最終レポートの出力要件（必須）");
+
+    const completedTask = controller.getSnapshot().tasks.find((t) => t.id === taskId)!;
+    expect(completedTask.finalReport).toContain("MANUAL_R3_REPORT_MARKER");
+
+    await controller.shutdown();
+  });
+
+  it("ignores partial output from failed or interrupted fix turns and reuses the last succeeded report (or falls back to workerPrompt) on manual applyReviewFixes", async () => {
+    const dataDir = makeTempDir("conductor-rev-failed-fix-retry-");
+    const repo = initGitRepo();
+    const store = new StateStore(dataDir);
+
+    const seenWorkerPrompts: string[] = [];
+    let workerTurnCount = 0;
+
+    const r1SucceededReport =
+      "## 初回完了レポート\n空文字処理を除くパーサー本体を実装しました（SUCCEEDED_R1_REPORT_MARKER）。";
+    const r2FailedPartial = "PARTIAL_OUTPUT: I am still investigating empty input.";
+    const r3InterruptedPartial = "PARTIAL_INTERRUPTED: Halfway through editing parser.";
+    const r4FinalRewrittenReport =
+      "## 最終完了レポート\n空文字処理を含め全指摘を解消しました（FINAL_R4_REPORT_MARKER）。";
+
+    const controller = new ConductorController({
+      store,
+      browser: makeFakeBrowser(),
+      onSnapshot: () => {},
+      cliWorkerRunner: {
+        runClaudeTurn: (opts, callbacks: CliTurnCallbacks): RunningCliTurn => {
+          workerTurnCount += 1;
+          seenWorkerPrompts.push(opts.prompt);
+          fs.writeFileSync(
+            path.join(opts.cwd, "src", "index.ts"),
+            `export const v = ${workerTurnCount + 1};\n`,
+            "utf8",
+          );
+          queueMicrotask(() => {
+            callbacks.onSessionId?.("claude-sess-failed-retry");
+            if (workerTurnCount === 1) {
+              callbacks.onComplete?.({ ok: true, finalText: r1SucceededReport });
+            } else if (workerTurnCount === 2) {
+              // Auto-fix turn emits partial output and then FAILS
+              callbacks.onTextDelta?.(r2FailedPartial);
+              callbacks.onComplete?.({
+                ok: false,
+                finalText: r2FailedPartial,
+                errorMessage: "CLI exited unexpectedly",
+              });
+            } else if (workerTurnCount === 3) {
+              // First manual retry emits partial output and gets INTERRUPTED
+              callbacks.onTextDelta?.(r3InterruptedPartial);
+              callbacks.onComplete?.({
+                ok: false,
+                interrupted: true,
+                finalText: r3InterruptedPartial,
+              });
+            } else {
+              callbacks.onComplete?.({ ok: true, finalText: r4FinalRewrittenReport });
+            }
+          });
+          return { cancel: () => {}, waitForExit: () => Promise.resolve() };
+        },
+      },
+      reviewerExecutor: async (_req, cb) => {
+        queueMicrotask(() => {
+          cb.onComplete({
+            ok: true,
+            finalText: JSON.stringify({
+              verdict: "request_changes",
+              summary: "Blocker found on empty input",
+              checked_criteria: ["Empty input"],
+              findings: [
+                {
+                  severity: "blocker",
+                  category: "bug",
+                  confidence: "high",
+                  file: "src/index.ts",
+                  start_line: 1,
+                  end_line: 1,
+                  title: "Empty input crashes",
+                  description: "Handle empty input safely",
+                  evidence: "Reproduced crash on empty input at src/index.ts:1.",
+                  verification_method: "repro_execution",
+                  verified_by_execution: true,
+                },
+              ],
+            }),
+          });
+        });
+        return { cancel: () => {} };
+      },
+    });
+
+    controller.registerProject(repo, "demo");
+    controller.setAutoLandOnComplete(false);
+    controller.setCodeReviewConfig({
+      enabled: true,
+      autoReviewOnComplete: true,
+      autoFixBlockers: true,
+      maxFixIterations: 2,
+      landGatePolicy: "block_on_blocker",
+    });
+    controller.setWorkerProvider("claude");
+
+    const mcpHandler = (
+      controller as unknown as {
+        handleMCPToolCall: (name: string, args: Record<string, unknown>) => Promise<{ text: string; isError?: boolean }>;
+      }
+    ).handleMCPToolCall.bind(controller);
+
+    const startRes = await mcpHandler("start_worker", {
+      project_name: "demo",
+      title: "Safe parser",
+      summary: "Parse inputs safely",
+      prompt: "Implement safe parser in src/index.ts",
+      provider: "claude",
+    });
+    const taskId = (JSON.parse(startRes.text) as { task: { id: string } }).task.id;
+
+    // Wait for Turn 1 -> Review R1 blocker -> Turn 2 auto-fix FAIL with partial output
+    for (let i = 0; i < 120; i += 1) {
+      const t = controller.getSnapshot().tasks.find((x) => x.id === taskId);
+      if (t && t.status === "failed" && workerTurnCount === 2) break;
+      await new Promise((r) => setTimeout(r, 25));
+    }
+
+    expect(workerTurnCount).toBe(2);
+    const failedTask = controller.getSnapshot().tasks.find((t) => t.id === taskId)!;
+    expect(failedTask.status).toBe("failed");
+    expect(failedTask.finalReport).toBe(r2FailedPartial);
+
+    // Disable auto-review so subsequent manual retries finish cleanly without extra review rounds
+    controller.setCodeReviewConfig({ autoReviewOnComplete: false });
+
+    // Retry 1 (after failed auto-fix): must receive R1 succeeded report, NOT r2FailedPartial!
+    const retry1 = await controller.applyReviewFixes(taskId);
+    expect(retry1.ok).toBe(true);
+    for (let i = 0; i < 80; i += 1) {
+      const t = controller.getSnapshot().tasks.find((x) => x.id === taskId);
+      if (t && t.status === "needs_review" && workerTurnCount === 3) break;
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    expect(workerTurnCount).toBe(3);
+    expect(seenWorkerPrompts[2]).toContain("SUCCEEDED_R1_REPORT_MARKER");
+    expect(seenWorkerPrompts[2]).not.toContain(r2FailedPartial);
+
+    // Retry 2 (after interrupted manual fix with partial text): must STILL receive R1 succeeded report, NOT r3InterruptedPartial!
+    const retry2 = await controller.applyReviewFixes(taskId);
+    expect(retry2.ok).toBe(true);
+    for (let i = 0; i < 80; i += 1) {
+      const t = controller.getSnapshot().tasks.find((x) => x.id === taskId);
+      if (t && t.status === "needs_review" && workerTurnCount === 4) break;
+      await new Promise((r) => setTimeout(r, 25));
+    }
+    expect(workerTurnCount).toBe(4);
+    expect(seenWorkerPrompts[3]).toContain("SUCCEEDED_R1_REPORT_MARKER");
+    expect(seenWorkerPrompts[3]).not.toContain(r3InterruptedPartial);
+
+    const doneTask = controller.getSnapshot().tasks.find((t) => t.id === taskId)!;
+    expect(doneTask.finalReport).toBe(r4FinalRewrittenReport);
+
+    // Also verify case with NO prior succeeded report: Turn 1 fails with partial text -> manual review -> applyReviewFixes falls back to workerPrompt!
+    let task2TurnCount = 0;
+    const task2Prompts: string[] = [];
+    const dataDir2 = makeTempDir("conductor-rev-no-prior-success-");
+    const repo2 = initGitRepo();
+    const store2 = new StateStore(dataDir2);
+    const controller2 = new ConductorController({
+      store: store2,
+      browser: makeFakeBrowser(),
+      onSnapshot: () => {},
+      cliWorkerRunner: {
+        runClaudeTurn: (opts, callbacks: CliTurnCallbacks): RunningCliTurn => {
+          task2TurnCount += 1;
+          task2Prompts.push(opts.prompt);
+          fs.writeFileSync(path.join(opts.cwd, "src", "index.ts"), `export const v = ${task2TurnCount + 1};\n`, "utf8");
+          queueMicrotask(() => {
+            callbacks.onSessionId?.("claude-sess-no-prior-success");
+            if (task2TurnCount === 1) {
+              callbacks.onTextDelta?.("PARTIAL_FIRST_TURN_FAILURE");
+              callbacks.onComplete?.({
+                ok: false,
+                finalText: "PARTIAL_FIRST_TURN_FAILURE",
+                errorMessage: "crashed on turn 1",
+              });
+            } else {
+              callbacks.onComplete?.({ ok: true, finalText: "Recovered complete report" });
+            }
+          });
+          return { cancel: () => {}, waitForExit: () => Promise.resolve() };
+        },
+      },
+      reviewerExecutor: async (_req, cb) => {
+        queueMicrotask(() => {
+          cb.onComplete({
+            ok: true,
+            finalText: JSON.stringify({
+              verdict: "request_changes",
+              summary: "Blocker on failed first turn",
+              checked_criteria: ["Check"],
+              findings: [
+                {
+                  severity: "blocker",
+                  category: "bug",
+                  confidence: "high",
+                  file: "src/index.ts",
+                  start_line: 1,
+                  end_line: 1,
+                  title: "Broken code",
+                  description: "Fix broken code",
+                  evidence: "Observed broken code in src/index.ts:1.",
+                  verification_method: "static_analysis",
+                  verified_by_execution: false,
+                },
+              ],
+            }),
+          });
+        });
+        return { cancel: () => {} };
+      },
+    });
+    controller2.registerProject(repo2, "demo");
+    controller2.setAutoLandOnComplete(false);
+    controller2.setCodeReviewConfig({ enabled: true, autoReviewOnComplete: false });
+    controller2.setWorkerProvider("claude");
+
+    const mcpHandler2 = (
+      controller2 as unknown as {
+        handleMCPToolCall: (name: string, args: Record<string, unknown>) => Promise<{ text: string; isError?: boolean }>;
+      }
+    ).handleMCPToolCall.bind(controller2);
+    const startRes2 = await mcpHandler2("start_worker", {
+      project_name: "demo",
+      title: "First turn fail fallback",
+      summary: "Fallback check",
+      prompt: "ORIGINAL_WORKER_PROMPT_FALLBACK_MARKER",
+      provider: "claude",
+    });
+    const taskId2 = (JSON.parse(startRes2.text) as { task: { id: string } }).task.id;
+
+    for (let i = 0; i < 80; i += 1) {
+      const t = controller2.getSnapshot().tasks.find((x) => x.id === taskId2);
+      if (t && t.status === "failed") break;
+      await new Promise((r) => setTimeout(r, 25));
+    }
+
+    const rev2 = await controller2.runTaskReview(taskId2, { trigger: "manual_ui" });
+    expect(rev2.ok).toBe(true);
+    for (let i = 0; i < 80; i += 1) {
+      const t = controller2.getSnapshot().tasks.find((x) => x.id === taskId2);
+      if (t?.reviewSummary?.status === "changes_requested") break;
+      await new Promise((r) => setTimeout(r, 25));
+    }
+
+    const apply2 = await controller2.applyReviewFixes(taskId2);
+    expect(apply2.ok).toBe(true);
+    for (let i = 0; i < 80; i += 1) {
+      const t = controller2.getSnapshot().tasks.find((x) => x.id === taskId2);
+      if (t && t.status === "needs_review" && task2TurnCount === 2) break;
+      await new Promise((r) => setTimeout(r, 25));
+    }
+
+    // Must NOT treat partial failed Turn 1 output as previous report; must fall back to original workerPrompt
+    expect(task2Prompts[1]).not.toContain("PARTIAL_FIRST_TURN_FAILURE");
+    expect(task2Prompts[1]).not.toContain("<previous_final_report>");
+    expect(task2Prompts[1]).toContain("ORIGINAL_WORKER_PROMPT_FALLBACK_MARKER");
+
+    await controller.shutdown();
+    await controller2.shutdown();
+  });
+
+  it("persists report provenance across app restart and re-review for manual fix, review finding auto-fix, and deterministic gate auto-fix (F-r2-01)", async () => {
+    // Helper that creates a repo, runs Turn 1 to failure with partial output (or Turn 1 success -> Turn 2 failure),
+    // shuts down the controller, and restarts a fresh StateStore + ConductorController.
+    const blockerFindingJson = JSON.stringify({
+      verdict: "request_changes",
+      summary: "Blocker detected after restart",
+      checked_criteria: ["Check"],
+      findings: [
+        {
+          severity: "blocker",
+          category: "bug",
+          confidence: "high",
+          file: "src/index.ts",
+          start_line: 1,
+          end_line: 1,
+          title: "Restart blocker",
+          description: "Fix restart blocker",
+          evidence: "Verified defect in src/index.ts:1 after restart.",
+          verification_method: "repro_execution",
+          verified_by_execution: true,
+        },
+      ],
+    });
+    const approveJson = JSON.stringify({
+      verdict: "approve",
+      summary: "Approved after fix",
+      checked_criteria: ["Check"],
+      findings: [],
+    });
+
+    // --- Part 1: Failed Turn 1 (no prior succeeded report) -> Restart -> Re-review across all 3 paths ---
+    for (const mode of ["manual_apply", "review_auto_fix", "gate_auto_fix"] as const) {
+      const dataDir = makeTempDir(`conductor-rev-f-r2-01-fail-${mode}-`);
+      const repo = initGitRepo();
+      const partialFail = `PARTIAL_FAIL_${mode.toUpperCase()}`;
+      const originalPrompt = `ORIGINAL_WORKER_PROMPT_${mode.toUpperCase()}`;
+
+      // Session 1: Turn 1 writes a diff, emits partial output, and FAILS
+      const c1 = new ConductorController({
+        store: new StateStore(dataDir),
+        browser: makeFakeBrowser(),
+        onSnapshot: () => {},
+        cliWorkerRunner: {
+          runClaudeTurn: (opts, callbacks: CliTurnCallbacks): RunningCliTurn => {
+            fs.writeFileSync(path.join(opts.cwd, "src", "index.ts"), "export const v = 2;\n", "utf8");
+            queueMicrotask(() => {
+              callbacks.onSessionId?.(`sess-${mode}`);
+              callbacks.onTextDelta?.(partialFail);
+              callbacks.onComplete?.({
+                ok: false,
+                finalText: partialFail,
+                errorMessage: "failed mid-turn",
+              });
+            });
+            return { cancel: () => {}, waitForExit: () => Promise.resolve() };
+          },
+        },
+      });
+      c1.registerProject(repo, "demo");
+      c1.setAutoLandOnComplete(false);
+      c1.setCodeReviewConfig({
+        enabled: true,
+        autoReviewOnComplete: false,
+        autoFixBlockers: true,
+        maxFixIterations: 1,
+        verifyCommands: mode === "gate_auto_fix" ? ["pnpm typecheck"] : [],
+      });
+      c1.setWorkerProvider("claude");
+
+      const mcp1 = (
+        c1 as unknown as {
+          handleMCPToolCall: (name: string, args: Record<string, unknown>) => Promise<{ text: string; isError?: boolean }>;
+        }
+      ).handleMCPToolCall.bind(c1);
+      const startRes = await mcp1("start_worker", {
+        project_name: "demo",
+        title: `Restart fail ${mode}`,
+        summary: `Summary ${mode}`,
+        prompt: originalPrompt,
+        provider: "claude",
+      });
+      const taskId = (JSON.parse(startRes.text) as { task: { id: string } }).task.id;
+
+      for (let i = 0; i < 80; i += 1) {
+        const t = c1.getSnapshot().tasks.find((x) => x.id === taskId);
+        if (t && t.status === "failed") break;
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      const failedBeforeRestart = c1.getSnapshot().tasks.find((x) => x.id === taskId)!;
+      expect(failedBeforeRestart.status).toBe("failed");
+      expect(failedBeforeRestart.finalReport).toBe(partialFail);
+      expect(failedBeforeRestart.lastSucceededFinalReport).toBeNull();
+      await c1.shutdown();
+
+      // Session 2 (App Restart): fresh StateStore + ConductorController
+      const restartedPrompts: string[] = [];
+      let verifyCount = 0;
+      let reviewCount = 0;
+      const c2 = new ConductorController({
+        store: new StateStore(dataDir),
+        browser: makeFakeBrowser(),
+        onSnapshot: () => {},
+        cliWorkerRunner: {
+          runClaudeTurn: (opts, callbacks: CliTurnCallbacks): RunningCliTurn => {
+            restartedPrompts.push(opts.prompt);
+            fs.writeFileSync(path.join(opts.cwd, "src", "index.ts"), "export const v = 3;\n", "utf8");
+            queueMicrotask(() => {
+              callbacks.onSessionId?.(`sess-${mode}`);
+              callbacks.onComplete?.({
+                ok: true,
+                finalText: `RECOVERED_COMPLETE_REPORT_${mode}`,
+              });
+            });
+            return { cancel: () => {}, waitForExit: () => Promise.resolve() };
+          },
+        },
+        verifyCommandRunner: async ({ command }) => {
+          verifyCount += 1;
+          if (mode === "gate_auto_fix" && verifyCount === 1) {
+            return {
+              command,
+              exitCode: 2,
+              durationMs: 10,
+              passed: false,
+              outputTail: "error TS2322 after restart",
+            };
+          }
+          return { command, exitCode: 0, durationMs: 5, passed: true, outputTail: "ok" };
+        },
+        reviewerExecutor: async (_req, cb) => {
+          reviewCount += 1;
+          queueMicrotask(() => {
+            cb.onComplete({
+              ok: true,
+              finalText: reviewCount === 1 && mode !== "gate_auto_fix" ? blockerFindingJson : approveJson,
+            });
+          });
+          return { cancel: () => {} };
+        },
+      });
+
+      const runRes = await c2.runTaskReview(taskId, {
+        trigger: mode === "gate_auto_fix" ? "auto_post_worker" : "manual_ui",
+        autoFix: mode !== "manual_apply",
+      });
+      expect(runRes.ok).toBe(true);
+
+      if (mode === "manual_apply") {
+        // Wait for review to complete (status changes failed -> running -> needs_review)
+        for (let i = 0; i < 80; i += 1) {
+          const t = c2.getSnapshot().tasks.find((x) => x.id === taskId);
+          if (t?.status === "needs_review" && t.reviewSummary?.status === "changes_requested") break;
+          await new Promise((r) => setTimeout(r, 25));
+        }
+        const applyRes = await c2.applyReviewFixes(taskId);
+        expect(applyRes.ok).toBe(true);
+        for (let i = 0; i < 80; i += 1) {
+          if (restartedPrompts.length >= 1) {
+            const t = c2.getSnapshot().tasks.find((x) => x.id === taskId);
+            if (t?.status === "needs_review") break;
+          }
+          await new Promise((r) => setTimeout(r, 25));
+        }
+      } else {
+        // Wait for auto-fix + round 2 approval
+        for (let i = 0; i < 120; i += 1) {
+          const t = c2.getSnapshot().tasks.find((x) => x.id === taskId);
+          if (t?.status === "needs_review" && t.reviewSummary?.status === "approved") break;
+          await new Promise((r) => setTimeout(r, 25));
+        }
+      }
+
+      expect(restartedPrompts).toHaveLength(1);
+      if (mode === "gate_auto_fix") {
+        expect(verifyCount).toBe(2);
+        expect(restartedPrompts[0]).toContain("pnpm typecheck");
+      }
+      expect(restartedPrompts[0]).not.toContain(partialFail);
+      expect(restartedPrompts[0]).not.toContain("<previous_final_report>");
+      expect(restartedPrompts[0]).toContain(originalPrompt);
+
+      await c2.shutdown();
+    }
+
+    // --- Part 2: Turn 1 succeeded -> Turn 2 failed with partial output -> Restart -> Re-review across all 3 paths ---
+    for (const mode of ["manual_apply", "review_auto_fix", "gate_auto_fix"] as const) {
+      const dataDir = makeTempDir(`conductor-rev-f-r2-01-prev-ok-${mode}-`);
+      const repo = initGitRepo();
+      const succeededR1 = `SUCCEEDED_R1_REPORT_${mode.toUpperCase()}`;
+      const partialR2 = `PARTIAL_R2_FAIL_${mode.toUpperCase()}`;
+
+      let s1Turn = 0;
+      const c1 = new ConductorController({
+        store: new StateStore(dataDir),
+        browser: makeFakeBrowser(),
+        onSnapshot: () => {},
+        cliWorkerRunner: {
+          runClaudeTurn: (opts, callbacks: CliTurnCallbacks): RunningCliTurn => {
+            s1Turn += 1;
+            fs.writeFileSync(
+              path.join(opts.cwd, "src", "index.ts"),
+              `export const v = ${s1Turn + 1};\n`,
+              "utf8",
+            );
+            queueMicrotask(() => {
+              callbacks.onSessionId?.(`sess-ok-${mode}`);
+              if (s1Turn === 1) {
+                callbacks.onComplete?.({ ok: true, finalText: succeededR1 });
+              } else {
+                callbacks.onTextDelta?.(partialR2);
+                callbacks.onComplete?.({
+                  ok: false,
+                  finalText: partialR2,
+                  errorMessage: "turn 2 crashed",
+                });
+              }
+            });
+            return { cancel: () => {}, waitForExit: () => Promise.resolve() };
+          },
+        },
+      });
+      c1.registerProject(repo, "demo");
+      c1.setAutoLandOnComplete(false);
+      c1.setCodeReviewConfig({
+        enabled: true,
+        autoReviewOnComplete: false,
+        autoFixBlockers: true,
+        maxFixIterations: 1,
+        verifyCommands: mode === "gate_auto_fix" ? ["pnpm typecheck"] : [],
+      });
+      c1.setWorkerProvider("claude");
+
+      const mcp1 = (
+        c1 as unknown as {
+          handleMCPToolCall: (name: string, args: Record<string, unknown>) => Promise<{ text: string; isError?: boolean }>;
+        }
+      ).handleMCPToolCall.bind(c1);
+      const startRes = await mcp1("start_worker", {
+        project_name: "demo",
+        title: `Restart prev ok ${mode}`,
+        summary: `Summary ${mode}`,
+        prompt: `ORIGINAL_PROMPT_${mode}`,
+        provider: "claude",
+      });
+      const taskId = (JSON.parse(startRes.text) as { task: { id: string } }).task.id;
+
+      // Wait for Turn 1 success
+      for (let i = 0; i < 80; i += 1) {
+        const t = c1.getSnapshot().tasks.find((x) => x.id === taskId);
+        if (t && t.status === "needs_review") break;
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      // Send Turn 2 which fails with partial output
+      const followUp = await c1.sendToTaskWorker(taskId, "Add extra validation");
+      expect(followUp.ok).toBe(true);
+      for (let i = 0; i < 80; i += 1) {
+        const t = c1.getSnapshot().tasks.find((x) => x.id === taskId);
+        if (t && t.status === "failed" && s1Turn === 2) break;
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      const beforeRestart = c1.getSnapshot().tasks.find((x) => x.id === taskId)!;
+      expect(beforeRestart.finalReport).toBe(partialR2);
+      expect(beforeRestart.lastSucceededFinalReport).toBe(succeededR1);
+      await c1.shutdown();
+
+      // Session 2 (App Restart)
+      const restartedPrompts: string[] = [];
+      let verifyCount = 0;
+      let reviewCount = 0;
+      const c2 = new ConductorController({
+        store: new StateStore(dataDir),
+        browser: makeFakeBrowser(),
+        onSnapshot: () => {},
+        cliWorkerRunner: {
+          runClaudeTurn: (opts, callbacks: CliTurnCallbacks): RunningCliTurn => {
+            restartedPrompts.push(opts.prompt);
+            fs.writeFileSync(path.join(opts.cwd, "src", "index.ts"), "export const v = 99;\n", "utf8");
+            queueMicrotask(() => {
+              callbacks.onSessionId?.(`sess-ok-${mode}`);
+              callbacks.onComplete?.({ ok: true, finalText: `REWRITTEN_${mode}` });
+            });
+            return { cancel: () => {}, waitForExit: () => Promise.resolve() };
+          },
+        },
+        verifyCommandRunner: async ({ command }) => {
+          verifyCount += 1;
+          if (mode === "gate_auto_fix" && verifyCount === 1) {
+            return {
+              command,
+              exitCode: 1,
+              durationMs: 10,
+              passed: false,
+              outputTail: "gate fail after restart",
+            };
+          }
+          return { command, exitCode: 0, durationMs: 5, passed: true, outputTail: "ok" };
+        },
+        reviewerExecutor: async (_req, cb) => {
+          reviewCount += 1;
+          queueMicrotask(() => {
+            cb.onComplete({
+              ok: true,
+              finalText: reviewCount === 1 && mode !== "gate_auto_fix" ? blockerFindingJson : approveJson,
+            });
+          });
+          return { cancel: () => {} };
+        },
+      });
+
+      const runRes = await c2.runTaskReview(taskId, {
+        trigger: mode === "gate_auto_fix" ? "auto_post_worker" : "manual_ui",
+        autoFix: mode !== "manual_apply",
+      });
+      expect(runRes.ok).toBe(true);
+
+      if (mode === "manual_apply") {
+        for (let i = 0; i < 80; i += 1) {
+          const t = c2.getSnapshot().tasks.find((x) => x.id === taskId);
+          if (t?.status === "needs_review" && t.reviewSummary?.status === "changes_requested") break;
+          await new Promise((r) => setTimeout(r, 25));
+        }
+        const applyRes = await c2.applyReviewFixes(taskId);
+        expect(applyRes.ok).toBe(true);
+        for (let i = 0; i < 80; i += 1) {
+          if (restartedPrompts.length >= 1) {
+            const t = c2.getSnapshot().tasks.find((x) => x.id === taskId);
+            if (t?.status === "needs_review") break;
+          }
+          await new Promise((r) => setTimeout(r, 25));
+        }
+      } else {
+        for (let i = 0; i < 120; i += 1) {
+          const t = c2.getSnapshot().tasks.find((x) => x.id === taskId);
+          if (t?.status === "needs_review" && t.reviewSummary?.status === "approved") break;
+          await new Promise((r) => setTimeout(r, 25));
+        }
+      }
+
+      expect(restartedPrompts).toHaveLength(1);
+      if (mode === "gate_auto_fix") {
+        expect(verifyCount).toBe(2);
+        expect(restartedPrompts[0]).toContain("pnpm typecheck");
+      }
+      expect(restartedPrompts[0]).toContain(succeededR1);
+      expect(restartedPrompts[0]).toContain("<previous_final_report>");
+      expect(restartedPrompts[0]).not.toContain(partialR2);
+
+      await c2.shutdown();
+    }
+
+    // --- Part 3: Legacy persisted failed task (`lastSucceededFinalReport === undefined`) -> Restart -> Re-review ---
+    {
+      const dataDir = makeTempDir("conductor-rev-f-r2-01-legacy-");
+      const repo = initGitRepo();
+      fs.writeFileSync(path.join(repo, "src", "index.ts"), "export const v = 77;\n", "utf8");
+      const seedStore = new StateStore(dataDir);
+      const legacyTask: AgentTask = makeTask(repo, {
+        id: "task-legacy-failed",
+        status: "failed",
+        provider: "claude",
+        workerThreadId: "sess-legacy",
+        workerPrompt: "LEGACY_ORIGINAL_WORKER_PROMPT",
+        finalReport: "LEGACY_PARTIAL_FAILED_OUTPUT",
+        latestOutput: "LEGACY_PARTIAL_FAILED_OUTPUT",
+      });
+      delete (legacyTask as { lastSucceededFinalReport?: string | null }).lastSucceededFinalReport;
+      seedStore.save({
+        ...seedStore.load(),
+        projects: [
+          {
+            id: "proj-1",
+            name: "demo",
+            path: repo,
+            colorHex: "#6366F1",
+            gitBranch: "main",
+            addedAt: "2026-12-21T00:00:00.000Z",
+          },
+        ],
+        tasks: [legacyTask],
+        nextTaskNumber: 11,
+        codeReviewConfig: {
+          ...DEFAULT_CODE_REVIEW_CONFIG,
+          enabled: true,
+          autoReviewOnComplete: false,
+          autoFixBlockers: true,
+          maxFixIterations: 1,
+        },
+      });
+
+      const legacyPrompts: string[] = [];
+      let revCount = 0;
+      const cLegacy = new ConductorController({
+        store: new StateStore(dataDir),
+        browser: makeFakeBrowser(),
+        onSnapshot: () => {},
+        cliWorkerRunner: {
+          runClaudeTurn: (opts, callbacks: CliTurnCallbacks): RunningCliTurn => {
+            legacyPrompts.push(opts.prompt);
+            fs.writeFileSync(path.join(opts.cwd, "src", "index.ts"), "export const v = 78;\n", "utf8");
+            queueMicrotask(() => {
+              callbacks.onSessionId?.("sess-legacy");
+              callbacks.onComplete?.({ ok: true, finalText: "LEGACY_FIXED_REPORT" });
+            });
+            return { cancel: () => {}, waitForExit: () => Promise.resolve() };
+          },
+        },
+        reviewerExecutor: async (_req, cb) => {
+          revCount += 1;
+          queueMicrotask(() => {
+            cb.onComplete({ ok: true, finalText: revCount === 1 ? blockerFindingJson : approveJson });
+          });
+          return { cancel: () => {} };
+        },
+      });
+
+      const runLegacy = await cLegacy.runTaskReview("task-legacy-failed", {
+        trigger: "manual_ui",
+        autoFix: true,
+      });
+      expect(runLegacy.ok).toBe(true);
+      for (let i = 0; i < 120; i += 1) {
+        const t = cLegacy.getSnapshot().tasks.find((x) => x.id === "task-legacy-failed");
+        if (t?.status === "needs_review" && t.reviewSummary?.status === "approved") break;
+        await new Promise((r) => setTimeout(r, 25));
+      }
+
+      expect(legacyPrompts).toHaveLength(1);
+      expect(legacyPrompts[0]).not.toContain("LEGACY_PARTIAL_FAILED_OUTPUT");
+      expect(legacyPrompts[0]).not.toContain("<previous_final_report>");
+      expect(legacyPrompts[0]).toContain("LEGACY_ORIGINAL_WORKER_PROMPT");
+
+      await cLegacy.shutdown();
+    }
+  });
+
+  it("handles legacy failed/latestOutput-only tasks before turn mutation, preserves archived task fields on failed applyReviewFixes retry, and prevents CLI fallback prompt bypass/duplication (F-r3-01, F-r3-02, F-r3-03)", async () => {
+    const blockerFindingJson = JSON.stringify({
+      verdict: "request_changes",
+      summary: "Blocker found",
+      checked_criteria: ["Check"],
+      findings: [
+        {
+          severity: "blocker",
+          category: "bug",
+          confidence: "high",
+          file: "src/index.ts",
+          start_line: 1,
+          end_line: 1,
+          title: "Round 3 blocker",
+          description: "Fix blocker",
+          evidence: "Observed concrete defect at src/index.ts:1.",
+          verification_method: "repro_execution",
+          verified_by_execution: true,
+        },
+      ],
+    });
+    const approveJson = JSON.stringify({
+      verdict: "approve",
+      summary: "Approved",
+      checked_criteria: ["Check"],
+      findings: [],
+    });
+
+    // --- F-r3-01 (1): Legacy failed task -> direct applyReviewFixes fails -> restart -> re-review across all 3 paths ---
+    for (const mode of ["manual_apply", "review_auto_fix", "gate_auto_fix"] as const) {
+      const dataDir = makeTempDir(`conductor-rev-f-r3-01-legacy-fail-${mode}-`);
+      const repo = initGitRepo();
+      fs.writeFileSync(path.join(repo, "src", "index.ts"), "export const v = 50;\n", "utf8");
+      const legacyPartial = `LEGACY_FAILED_PARTIAL_${mode}`;
+      const retryPartial = `RETRY_FAILED_PARTIAL_${mode}`;
+      const origPrompt = `LEGACY_ORIG_PROMPT_${mode}`;
+
+      const seedStore = new StateStore(dataDir);
+      const legacyFailedTask: AgentTask = makeTask(repo, {
+        id: "task-r3-legacy-fail",
+        status: "failed",
+        provider: "claude",
+        workerThreadId: `sess-r3-fail-${mode}`,
+        workerPrompt: origPrompt,
+        finalReport: legacyPartial,
+        latestOutput: legacyPartial,
+        reviewRounds: [
+          {
+            round: 1,
+            trigger: "manual_ui",
+            status: "completed",
+            executionMode: "verify_only",
+            browserVerificationUsed: false,
+            ephemeralWorktreeUsed: false,
+            verdict: "request_changes",
+            provider: "claude",
+            model: "claude-opus-4-6",
+            effort: "high",
+            crossModel: true,
+            baseCommit: null,
+            reviewedCommit: null,
+            summary: "Seed blocker",
+            checkedCriteria: ["Check"],
+            findings: [
+              {
+                id: "F-r1-01",
+                severity: "blocker",
+                category: "bug",
+                confidence: "high",
+                file: "src/index.ts",
+                startLine: 1,
+                endLine: 1,
+                title: "Seed blocker",
+                description: "Fix seed blocker",
+                evidence: "Concrete seed blocker evidence at src/index.ts:1.",
+                verificationMethod: "static_analysis",
+                verifiedByExecution: false,
+              },
+            ],
+            counts: {
+              blocker: 1,
+              warning: 0,
+              nit: 0,
+              dismissedBlocker: 0,
+              verifiedByExecution: 0,
+            },
+            startedAt: "2026-12-21T00:00:00.000Z",
+            finishedAt: "2026-12-21T00:00:01.000Z",
+          },
+        ],
+      });
+      delete (legacyFailedTask as { lastSucceededFinalReport?: string | null })
+        .lastSucceededFinalReport;
+
+      seedStore.save({
+        ...seedStore.load(),
+        projects: [
+          {
+            id: "proj-1",
+            name: "demo",
+            path: repo,
+            colorHex: "#6366F1",
+            gitBranch: "main",
+            addedAt: "2026-12-21T00:00:00.000Z",
+          },
+        ],
+        tasks: [legacyFailedTask],
+        nextTaskNumber: 12,
+        codeReviewConfig: {
+          ...DEFAULT_CODE_REVIEW_CONFIG,
+          enabled: true,
+          autoReviewOnComplete: false,
+          autoFixBlockers: true,
+          maxFixIterations: 1,
+          verifyCommands: mode === "gate_auto_fix" ? ["pnpm typecheck"] : [],
+        },
+      });
+
+      // Session 1: Manual applyReviewFixes directly on legacy failed task -> fails with partial output
+      const c1 = new ConductorController({
+        store: new StateStore(dataDir),
+        browser: makeFakeBrowser(),
+        onSnapshot: () => {},
+        cliWorkerRunner: {
+          runClaudeTurn: (_opts, callbacks: CliTurnCallbacks): RunningCliTurn => {
+            queueMicrotask(() => {
+              callbacks.onSessionId?.(`sess-r3-fail-${mode}`);
+              callbacks.onTextDelta?.(retryPartial);
+              callbacks.onComplete?.({
+                ok: false,
+                finalText: retryPartial,
+                errorMessage: "manual fix failed",
+              });
+            });
+            return { cancel: () => {}, waitForExit: () => Promise.resolve() };
+          },
+        },
+      });
+
+      const firstApply = await c1.applyReviewFixes("task-r3-legacy-fail");
+      expect(firstApply.ok).toBe(true);
+      for (let i = 0; i < 80; i += 1) {
+        const t = c1.getSnapshot().tasks.find((x) => x.id === "task-r3-legacy-fail");
+        if (t?.status === "failed" && t.finalReport === retryPartial) break;
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      const afterFailedFix = c1.getSnapshot().tasks.find((x) => x.id === "task-r3-legacy-fail")!;
+      // Must remain null (NOT polluted with legacyPartial due to status="running" mutation order!)
+      expect(afterFailedFix.lastSucceededFinalReport).toBeNull();
+      await c1.shutdown();
+
+      // Session 2 (Restart): Re-review across all 3 paths
+      const restartedPrompts: string[] = [];
+      let verifyCount = 0;
+      let revCount = 0;
+      const c2 = new ConductorController({
+        store: new StateStore(dataDir),
+        browser: makeFakeBrowser(),
+        onSnapshot: () => {},
+        cliWorkerRunner: {
+          runClaudeTurn: (opts, callbacks: CliTurnCallbacks): RunningCliTurn => {
+            restartedPrompts.push(opts.prompt);
+            fs.writeFileSync(path.join(opts.cwd, "src", "index.ts"), "export const v = 51;\n", "utf8");
+            queueMicrotask(() => {
+              callbacks.onSessionId?.(`sess-r3-fail-${mode}`);
+              callbacks.onComplete?.({ ok: true, finalText: `RECOVERED_${mode}` });
+            });
+            return { cancel: () => {}, waitForExit: () => Promise.resolve() };
+          },
+        },
+        verifyCommandRunner: async ({ command }) => {
+          verifyCount += 1;
+          if (mode === "gate_auto_fix" && verifyCount === 1) {
+            return { command, exitCode: 2, durationMs: 5, passed: false, outputTail: "TS error" };
+          }
+          return { command, exitCode: 0, durationMs: 5, passed: true, outputTail: "ok" };
+        },
+        reviewerExecutor: async (_req, cb) => {
+          revCount += 1;
+          queueMicrotask(() => {
+            cb.onComplete({
+              ok: true,
+              finalText: revCount === 1 && mode !== "gate_auto_fix" ? blockerFindingJson : approveJson,
+            });
+          });
+          return { cancel: () => {} };
+        },
+      });
+
+      const runRes = await c2.runTaskReview("task-r3-legacy-fail", {
+        trigger: mode === "gate_auto_fix" ? "auto_post_worker" : "manual_ui",
+        autoFix: mode !== "manual_apply",
+      });
+      expect(runRes.ok).toBe(true);
+
+      if (mode === "manual_apply") {
+        for (let i = 0; i < 80; i += 1) {
+          const t = c2.getSnapshot().tasks.find((x) => x.id === "task-r3-legacy-fail");
+          if (t?.status === "needs_review" && t.reviewSummary?.status === "changes_requested") break;
+          await new Promise((r) => setTimeout(r, 25));
+        }
+        const retryApply = await c2.applyReviewFixes("task-r3-legacy-fail");
+        expect(retryApply.ok).toBe(true);
+        for (let i = 0; i < 80; i += 1) {
+          if (restartedPrompts.length >= 1) {
+            const t = c2.getSnapshot().tasks.find((x) => x.id === "task-r3-legacy-fail");
+            if (t?.status === "needs_review") break;
+          }
+          await new Promise((r) => setTimeout(r, 25));
+        }
+      } else {
+        for (let i = 0; i < 120; i += 1) {
+          const t = c2.getSnapshot().tasks.find((x) => x.id === "task-r3-legacy-fail");
+          if (t?.status === "needs_review" && t.reviewSummary?.status === "approved") break;
+          await new Promise((r) => setTimeout(r, 25));
+        }
+      }
+
+      expect(restartedPrompts).toHaveLength(1);
+      expect(restartedPrompts[0]).not.toContain(legacyPartial);
+      expect(restartedPrompts[0]).not.toContain(retryPartial);
+      expect(restartedPrompts[0]).not.toContain("<previous_final_report>");
+      expect(restartedPrompts[0]).toContain(origPrompt);
+
+      await c2.shutdown();
+    }
+
+    // --- F-r3-01 (2): Legacy succeeded task with ONLY latestOutput (finalReport === undefined) ---
+    {
+      const dataDir = makeTempDir("conductor-rev-f-r3-01-legacy-latest-only-");
+      const repo = initGitRepo();
+      fs.writeFileSync(path.join(repo, "src", "index.ts"), "export const v = 60;\n", "utf8");
+      const seedStore = new StateStore(dataDir);
+      const legacyLatestOnly: AgentTask = makeTask(repo, {
+        id: "task-r3-latest-only",
+        status: "needs_review",
+        provider: "claude",
+        workerThreadId: "sess-latest-only",
+        workerPrompt: "Original legacy task",
+        latestOutput: "LEGACY_LATEST_OUTPUT_SUCCEEDED_REPORT",
+      });
+      delete (legacyLatestOnly as { finalReport?: string | null }).finalReport;
+      delete (legacyLatestOnly as { lastSucceededFinalReport?: string | null })
+        .lastSucceededFinalReport;
+
+      seedStore.save({
+        ...seedStore.load(),
+        projects: [
+          {
+            id: "proj-1",
+            name: "demo",
+            path: repo,
+            colorHex: "#6366F1",
+            gitBranch: "main",
+            addedAt: "2026-12-21T00:00:00.000Z",
+          },
+        ],
+        tasks: [legacyLatestOnly],
+        nextTaskNumber: 13,
+        codeReviewConfig: {
+          ...DEFAULT_CODE_REVIEW_CONFIG,
+          enabled: true,
+          autoReviewOnComplete: false,
+          autoFixBlockers: true,
+          maxFixIterations: 1,
+        },
+      });
+
+      const seenPrompts: string[] = [];
+      let turn = 0;
+      const c1 = new ConductorController({
+        store: new StateStore(dataDir),
+        browser: makeFakeBrowser(),
+        onSnapshot: () => {},
+        cliWorkerRunner: {
+          runClaudeTurn: (opts, callbacks: CliTurnCallbacks): RunningCliTurn => {
+            turn += 1;
+            seenPrompts.push(opts.prompt);
+            queueMicrotask(() => {
+              callbacks.onSessionId?.("sess-latest-only");
+              if (turn === 1) {
+                callbacks.onTextDelta?.("FOLLOWUP_FAILED_PARTIAL");
+                callbacks.onComplete?.({
+                  ok: false,
+                  finalText: "FOLLOWUP_FAILED_PARTIAL",
+                  errorMessage: "failed",
+                });
+              } else {
+                callbacks.onComplete?.({ ok: true, finalText: "RECOVERED_LATEST_ONLY" });
+              }
+            });
+            return { cancel: () => {}, waitForExit: () => Promise.resolve() };
+          },
+        },
+        reviewerExecutor: async (_req, cb) => {
+          queueMicrotask(() => cb.onComplete({ ok: true, finalText: blockerFindingJson }));
+          return { cancel: () => {} };
+        },
+      });
+
+      // Follow-up turn starts directly on legacy latestOutput-only task and fails
+      const sendRes = await c1.sendToTaskWorker("task-r3-latest-only", "Try follow-up");
+      expect(sendRes.ok).toBe(true);
+      for (let i = 0; i < 80; i += 1) {
+        const t = c1.getSnapshot().tasks.find((x) => x.id === "task-r3-latest-only");
+        if (t?.status === "failed") break;
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      const afterFail = c1.getSnapshot().tasks.find((x) => x.id === "task-r3-latest-only")!;
+      // Must have preserved LEGACY_LATEST_OUTPUT_SUCCEEDED_REPORT BEFORE status="running" mutation
+      expect(afterFail.lastSucceededFinalReport).toBe("LEGACY_LATEST_OUTPUT_SUCCEEDED_REPORT");
+
+      const rev = await c1.runTaskReview("task-r3-latest-only", { trigger: "manual_ui", autoFix: false });
+      expect(rev.ok).toBe(true);
+      for (let i = 0; i < 80; i += 1) {
+        const t = c1.getSnapshot().tasks.find((x) => x.id === "task-r3-latest-only");
+        if (t?.status === "needs_review" && t.reviewSummary?.status === "changes_requested") break;
+        await new Promise((r) => setTimeout(r, 25));
+      }
+
+      const apply = await c1.applyReviewFixes("task-r3-latest-only");
+      expect(apply.ok).toBe(true);
+      for (let i = 0; i < 80; i += 1) {
+        if (seenPrompts.length >= 2) {
+          const t = c1.getSnapshot().tasks.find((x) => x.id === "task-r3-latest-only");
+          if (t?.status === "needs_review") break;
+        }
+        await new Promise((r) => setTimeout(r, 25));
+      }
+
+      expect(seenPrompts[1]).toContain("LEGACY_LATEST_OUTPUT_SUCCEEDED_REPORT");
+      expect(seenPrompts[1]).not.toContain("FOLLOWUP_FAILED_PARTIAL");
+      await c1.shutdown();
+    }
+
+    // --- F-r3-02: Archived completed task -> applyReviewFixes fails -> retry keeps archived succeeded report and never nests fix prompts ---
+    {
+      const dataDir = makeTempDir("conductor-rev-f-r3-02-archived-");
+      const repo = initGitRepo();
+      fs.writeFileSync(path.join(repo, "src", "index.ts"), "export const v = 70;\n", "utf8");
+      const archivedSucceededReport = `ARCHIVED_SUCCEEDED_REPORT_MARKER\n${"完了報告詳細。".repeat(300)}`;
+      const archivedWorkerPrompt = `ARCHIVED_ORIGINAL_WORKER_PROMPT_MARKER\n${"元依頼詳細。".repeat(200)}`;
+
+      const seedStore = new StateStore(dataDir);
+      const completedArchivedTask: AgentTask = makeTask(repo, {
+        id: "task-r3-archived",
+        status: "done",
+        provider: "claude",
+        workerThreadId: "sess-archived",
+        workerPrompt: archivedWorkerPrompt,
+        finalReport: archivedSucceededReport,
+        lastSucceededFinalReport: archivedSucceededReport,
+        latestOutput: archivedSucceededReport,
+        reviewRounds: [
+          {
+            round: 1,
+            trigger: "manual_ui",
+            status: "completed",
+            executionMode: "verify_only",
+            browserVerificationUsed: false,
+            ephemeralWorktreeUsed: false,
+            verdict: "request_changes",
+            provider: "claude",
+            model: "claude-opus-4-6",
+            effort: "high",
+            crossModel: true,
+            baseCommit: null,
+            reviewedCommit: null,
+            summary: "Archived blocker",
+            checkedCriteria: ["Check"],
+            findings: [
+              {
+                id: "F-r1-01",
+                severity: "blocker",
+                category: "bug",
+                confidence: "high",
+                file: "src/index.ts",
+                startLine: 1,
+                endLine: 1,
+                title: "Archived blocker title",
+                description: "Fix archived blocker",
+                evidence: "Concrete evidence at src/index.ts:1.",
+                verificationMethod: "static_analysis",
+                verifiedByExecution: false,
+              },
+            ],
+            counts: {
+              blocker: 1,
+              warning: 0,
+              nit: 0,
+              dismissedBlocker: 0,
+              verifiedByExecution: 0,
+            },
+            startedAt: "2026-12-21T00:00:00.000Z",
+            finishedAt: "2026-12-21T00:00:01.000Z",
+          },
+        ],
+      });
+
+      seedStore.save({
+        ...seedStore.load(),
+        projects: [
+          {
+            id: "proj-1",
+            name: "demo",
+            path: repo,
+            colorHex: "#6366F1",
+            gitBranch: "main",
+            addedAt: "2026-12-21T00:00:00.000Z",
+          },
+        ],
+        tasks: [completedArchivedTask],
+        nextTaskNumber: 14,
+        codeReviewConfig: {
+          ...DEFAULT_CODE_REVIEW_CONFIG,
+          enabled: true,
+          autoReviewOnComplete: false,
+        },
+      });
+
+      // Confirm StateStore actually offloaded workerPrompt & lastSucceededFinalReport to archive
+      const reloadedRaw = new StateStore(dataDir).load().tasks.find((t) => t.id === "task-r3-archived")!;
+      expect(reloadedRaw.hasArchivedDetails).toBe(true);
+      expect(reloadedRaw.workerPrompt).toBeUndefined();
+      expect(reloadedRaw.lastSucceededFinalReport).toBeUndefined();
+
+      const archivedPrompts: string[] = [];
+      let archivedTurn = 0;
+      const cArchived = new ConductorController({
+        store: new StateStore(dataDir),
+        browser: makeFakeBrowser(),
+        onSnapshot: () => {},
+        cliWorkerRunner: {
+          runClaudeTurn: (opts, callbacks: CliTurnCallbacks): RunningCliTurn => {
+            archivedTurn += 1;
+            archivedPrompts.push(opts.prompt);
+            queueMicrotask(() => {
+              callbacks.onSessionId?.("sess-archived");
+              if (archivedTurn === 1) {
+                callbacks.onTextDelta?.("ARCHIVED_FIX_FAILED_PARTIAL");
+                callbacks.onComplete?.({
+                  ok: false,
+                  finalText: "ARCHIVED_FIX_FAILED_PARTIAL",
+                  errorMessage: "archived fix crashed",
+                });
+              } else {
+                callbacks.onComplete?.({ ok: true, finalText: "ARCHIVED_FIX_SUCCEEDED" });
+              }
+            });
+            return { cancel: () => {}, waitForExit: () => Promise.resolve() };
+          },
+        },
+      });
+
+      const firstArchivedFix = await cArchived.applyReviewFixes("task-r3-archived");
+      expect(firstArchivedFix.ok).toBe(true);
+      for (let i = 0; i < 80; i += 1) {
+        const t = cArchived.getSnapshot().tasks.find((x) => x.id === "task-r3-archived");
+        if (t?.status === "failed" && archivedTurn === 1) break;
+        await new Promise((r) => setTimeout(r, 25));
+      }
+
+      const midTask = cArchived.getSnapshot().tasks.find((x) => x.id === "task-r3-archived")!;
+      // Original workerPrompt & succeeded report must have been hydrated onto the live task (not clobbered!)
+      expect(midTask.workerPrompt).toBe(archivedWorkerPrompt);
+      expect(midTask.lastSucceededFinalReport).toBe(archivedSucceededReport);
+
+      const secondArchivedFix = await cArchived.applyReviewFixes("task-r3-archived");
+      expect(secondArchivedFix.ok).toBe(true);
+      for (let i = 0; i < 80; i += 1) {
+        const t = cArchived.getSnapshot().tasks.find((x) => x.id === "task-r3-archived");
+        if (t?.status === "needs_review" && archivedTurn === 2) break;
+        await new Promise((r) => setTimeout(r, 25));
+      }
+
+      expect(archivedPrompts).toHaveLength(2);
+      expect(archivedPrompts[1]).toContain("ARCHIVED_SUCCEEDED_REPORT_MARKER");
+      expect(archivedPrompts[1]).not.toContain("ARCHIVED_FIX_FAILED_PARTIAL");
+      // Must NOT nest previous fix prompt inside the retry prompt
+      const fixHeaderOccurrences = (
+        archivedPrompts[1].match(/\[独立コードレビュー指摘の修正依頼/g) ?? []
+      ).length;
+      expect(fixHeaderOccurrences).toBe(1);
+
+      await cArchived.shutdown();
+    }
+
+    // --- F-r3-03: CLI fresh session (no session & resume-failure fallback) respects redaction, char cap, and avoids duplicating workerPrompt ---
+    for (const scenario of ["no_session", "resume_failure"] as const) {
+      const dataDir = makeTempDir(`conductor-rev-f-r3-03-${scenario}-`);
+      const repo = initGitRepo();
+      fs.writeFileSync(path.join(repo, "src", "index.ts"), "export const v = 80;\n", "utf8");
+      const tailMarker = "UNBOUNDED_TAIL_MARKER_BEYOND_2000_CHARS";
+      const secretToken = "super-secret-r3-03-token-xyz";
+      const hugeSecretPrompt = `Authorization: Bearer ${secretToken}\n${"要件説明".repeat(700)}\n${tailMarker}`;
+
+      const seedStore = new StateStore(dataDir);
+      const taskNoReport: AgentTask = makeTask(repo, {
+        id: "task-r3-fallback",
+        status: "failed",
+        provider: "claude",
+        workerThreadId: scenario === "no_session" ? null : "stale-sess-id",
+        workerPrompt: hugeSecretPrompt,
+        finalReport: "PARTIAL_CRASH",
+        lastSucceededFinalReport: null,
+        latestOutput: "PARTIAL_CRASH",
+        reviewRounds: [
+          {
+            round: 1,
+            trigger: "manual_ui",
+            status: "completed",
+            executionMode: "verify_only",
+            browserVerificationUsed: false,
+            ephemeralWorktreeUsed: false,
+            verdict: "request_changes",
+            provider: "claude",
+            model: "claude-opus-4-6",
+            effort: "high",
+            crossModel: true,
+            baseCommit: null,
+            reviewedCommit: null,
+            summary: "Blocker",
+            checkedCriteria: ["Check"],
+            findings: [
+              {
+                id: "F-r1-01",
+                severity: "blocker",
+                category: "bug",
+                confidence: "high",
+                file: "src/index.ts",
+                startLine: 1,
+                endLine: 1,
+                title: "Fallback blocker",
+                description: "Fix fallback blocker",
+                evidence: "Concrete evidence at src/index.ts:1.",
+                verificationMethod: "static_analysis",
+                verifiedByExecution: false,
+              },
+            ],
+            counts: {
+              blocker: 1,
+              warning: 0,
+              nit: 0,
+              dismissedBlocker: 0,
+              verifiedByExecution: 0,
+            },
+            startedAt: "2026-12-21T00:00:00.000Z",
+            finishedAt: "2026-12-21T00:00:01.000Z",
+          },
+        ],
+      });
+
+      seedStore.save({
+        ...seedStore.load(),
+        projects: [
+          {
+            id: "proj-1",
+            name: "demo",
+            path: repo,
+            colorHex: "#6366F1",
+            gitBranch: "main",
+            addedAt: "2026-12-21T00:00:00.000Z",
+          },
+        ],
+        tasks: [taskNoReport],
+        nextTaskNumber: 15,
+        codeReviewConfig: {
+          ...DEFAULT_CODE_REVIEW_CONFIG,
+          enabled: true,
+          autoReviewOnComplete: false,
+        },
+      });
+
+      const receivedCalls: Array<{ prompt: string; sessionId?: string | null }> = [];
+      const cFallback = new ConductorController({
+        store: new StateStore(dataDir),
+        browser: makeFakeBrowser(),
+        onSnapshot: () => {},
+        cliWorkerRunner: {
+          runClaudeTurn: (opts, callbacks: CliTurnCallbacks): RunningCliTurn => {
+            receivedCalls.push({ prompt: opts.prompt, sessionId: opts.sessionId });
+            queueMicrotask(() => {
+              if (scenario === "resume_failure" && opts.sessionId) {
+                // Fail resume with no output -> triggers automatic retry with fallbackPromptOnResumeFailure
+                callbacks.onComplete?.({
+                  ok: false,
+                  finalText: "",
+                  errorMessage: "session not found",
+                });
+                return;
+              }
+              callbacks.onSessionId?.("fresh-sess-id");
+              callbacks.onComplete?.({ ok: true, finalText: "FRESH_SESSION_COMPLETE_REPORT" });
+            });
+            return { cancel: () => {}, waitForExit: () => Promise.resolve() };
+          },
+        },
+      });
+
+      const res = await cFallback.applyReviewFixes("task-r3-fallback");
+      expect(res.ok).toBe(true);
+      for (let i = 0; i < 80; i += 1) {
+        const t = cFallback.getSnapshot().tasks.find((x) => x.id === "task-r3-fallback");
+        if (t?.status === "needs_review") break;
+        await new Promise((r) => setTimeout(r, 25));
+      }
+
+      const expectedCallCount = scenario === "resume_failure" ? 2 : 1;
+      expect(receivedCalls).toHaveLength(expectedCallCount);
+      const freshPrompt = receivedCalls[receivedCalls.length - 1]!.prompt;
+      // Must NOT prepend raw [ORIGINAL TASK CONTEXT], must redact secret, must cap length, and must not duplicate prompt
+      expect(freshPrompt).not.toContain("[ORIGINAL TASK CONTEXT]");
+      expect(freshPrompt).not.toContain(secretToken);
+      expect(freshPrompt).toContain("Bearer ••••••••");
+      expect(freshPrompt).not.toContain(tailMarker);
+      expect(freshPrompt).toContain("... [truncated]");
+      const redactedHeaderCount = (freshPrompt.match(/Authorization: Bearer ••••••••/g) ?? [])
+        .length;
+      expect(redactedHeaderCount).toBe(1);
+
+      await cFallback.shutdown();
+    }
+  });
+
   it("allows setting, persisting, and running more than 3 auto-fix iterations (e.g. 5 and 10 via MCP and controller)", async () => {
     const dataDir = makeTempDir("conductor-rev-uncapped-iters-");
     const repo = initGitRepo();

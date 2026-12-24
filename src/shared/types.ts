@@ -527,6 +527,12 @@ export interface AgentTask {
    */
   finalReport?: string | null;
   /**
+   * Final completion report from the most recent SUCCEEDED worker turn, persisted independently
+   * of review status transitions and app restarts so failed/interrupted partial outputs never
+   * masquerade as rewrite source material (`null` = no succeeded report yet; `undefined` = legacy task).
+   */
+  lastSucceededFinalReport?: string | null;
+  /**
    * Intermediate progress / commentary messages emitted before tool calls or subsequent turns
    * in chronological order. Never concatenated into `finalReport` or completed `latestOutput`.
    */
@@ -934,6 +940,7 @@ export interface TaskArchivedDetails {
   workerPrompt?: string | null;
   lastWorkerPrompt?: string | null;
   finalReport?: string | null;
+  lastSucceededFinalReport?: string | null;
   latestOutput?: string;
   subagents?: TaskSubagentRun[];
   reviewRounds?: TaskReviewRound[];

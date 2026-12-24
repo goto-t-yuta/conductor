@@ -103,6 +103,12 @@ function hasHeavyCompletedTaskDetails(task: AgentTask): boolean {
     return true;
   }
   if (
+    typeof task.lastSucceededFinalReport === "string" &&
+    task.lastSucceededFinalReport.length > ARCHIVED_TASK_OUTPUT_INLINE_MAX_CHARS
+  ) {
+    return true;
+  }
+  if (
     Array.isArray(task.subagents) &&
     task.subagents.some(
       (sub) =>
@@ -165,6 +171,12 @@ export function compactCompletedTaskForSnapshot(task: AgentTask): AgentTask {
     compacted.finalReport.length > ARCHIVED_TASK_OUTPUT_INLINE_MAX_CHARS
   ) {
     delete compacted.finalReport;
+  }
+  if (
+    typeof compacted.lastSucceededFinalReport === "string" &&
+    compacted.lastSucceededFinalReport.length > ARCHIVED_TASK_OUTPUT_INLINE_MAX_CHARS
+  ) {
+    delete compacted.lastSucceededFinalReport;
   }
   delete compacted.progressMessages;
   delete compacted.workerPrompt;
@@ -825,6 +837,10 @@ export class StateStore {
         : existing?.finalReport !== undefined
           ? existing.finalReport
           : task.finalReport;
+    const lastSucceededFinalReport =
+      task.lastSucceededFinalReport !== undefined
+        ? task.lastSucceededFinalReport
+        : existing?.lastSucceededFinalReport;
     const latestOutput =
       typeof task.latestOutput === "string" && task.latestOutput.length > 0
         ? task.latestOutput
@@ -857,6 +873,7 @@ export class StateStore {
       ...(workerPrompt !== undefined ? { workerPrompt } : {}),
       ...(lastWorkerPrompt !== undefined ? { lastWorkerPrompt } : {}),
       ...(finalReport !== undefined ? { finalReport } : {}),
+      ...(lastSucceededFinalReport !== undefined ? { lastSucceededFinalReport } : {}),
       ...(latestOutput ? { latestOutput } : {}),
       ...(subagents && subagents.length > 0 ? { subagents } : {}),
       ...(reviewRounds && reviewRounds.length > 0 ? { reviewRounds } : {}),
@@ -864,7 +881,13 @@ export class StateStore {
   }
 
   private computeTaskArchiveVersionKey(task: AgentTask): string {
-    return `${task.updatedAt}:${task.activities.length}:${task.progressMessages?.length ?? 0}:${task.latestOutput?.length ?? 0}:${typeof task.finalReport === "string" ? task.finalReport.length : 0}:${task.reviewRounds?.length ?? 0}`;
+    const succeededKey =
+      typeof task.lastSucceededFinalReport === "string"
+        ? task.lastSucceededFinalReport.length
+        : task.lastSucceededFinalReport === null
+          ? -1
+          : -2;
+    return `${task.updatedAt}:${task.activities.length}:${task.progressMessages?.length ?? 0}:${task.latestOutput?.length ?? 0}:${typeof task.finalReport === "string" ? task.finalReport.length : 0}:${succeededKey}:${task.reviewRounds?.length ?? 0}`;
   }
 
   public saveTaskArchiveSync(task: AgentTask): boolean {
@@ -914,6 +937,9 @@ export class StateStore {
               ? { lastWorkerPrompt: parsed.lastWorkerPrompt }
               : {}),
             ...(parsed.finalReport !== undefined ? { finalReport: parsed.finalReport } : {}),
+            ...(parsed.lastSucceededFinalReport !== undefined
+              ? { lastSucceededFinalReport: parsed.lastSucceededFinalReport }
+              : {}),
             ...(typeof parsed.latestOutput === "string"
               ? { latestOutput: parsed.latestOutput }
               : {}),
@@ -952,6 +978,9 @@ export class StateStore {
         ? { lastWorkerPrompt: parsed.lastWorkerPrompt }
         : {}),
       ...(parsed.finalReport !== undefined ? { finalReport: parsed.finalReport } : {}),
+      ...(parsed.lastSucceededFinalReport !== undefined
+        ? { lastSucceededFinalReport: parsed.lastSucceededFinalReport }
+        : {}),
       ...(typeof parsed.latestOutput === "string" ? { latestOutput: parsed.latestOutput } : {}),
       ...(Array.isArray(parsed.subagents) ? { subagents: parsed.subagents } : {}),
       ...(Array.isArray(parsed.reviewRounds) ? { reviewRounds: parsed.reviewRounds } : {}),
@@ -986,6 +1015,10 @@ export class StateStore {
         : archive.finalReport !== undefined
           ? archive.finalReport
           : task.finalReport;
+    const restoredLastSucceededFinalReport =
+      task.lastSucceededFinalReport !== undefined
+        ? task.lastSucceededFinalReport
+        : archive.lastSucceededFinalReport;
     const restoredLatestOutput =
       typeof task.latestOutput === "string" && task.latestOutput.length > 0
         ? task.latestOutput
@@ -999,6 +1032,9 @@ export class StateStore {
       activities: task.activities.length > 0 ? task.activities : archive.activities,
       latestOutput: restoredLatestOutput,
       ...(restoredFinalReport !== undefined ? { finalReport: restoredFinalReport } : {}),
+      ...(restoredLastSucceededFinalReport !== undefined
+        ? { lastSucceededFinalReport: restoredLastSucceededFinalReport }
+        : {}),
       ...(task.progressMessages && task.progressMessages.length > 0
         ? {}
         : archive.progressMessages

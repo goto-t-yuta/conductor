@@ -4,6 +4,7 @@ import {
   buildReviewerPrompt,
   buildReviewerSystemInstructions,
   buildReviewFixPrompt,
+  MAX_FIX_PREVIOUS_REPORT_CHARS,
 } from "../src/main/review/review-prompt-builder.js";
 import {
   normalizeAndFilterFindings,
@@ -282,6 +283,135 @@ describe("buildReviewerPrompt & system instructions", () => {
     });
     expect(findingFix).toContain("F-r1-01");
     expect(findingFix).toContain("node repro.mjs");
+  });
+
+  it("instructs full final report rewrite in Japanese & English with bounded previous report and task context fallback", () => {
+    const sampleFinding = {
+      id: "F-r1-01",
+      severity: "blocker" as const,
+      category: "bug" as const,
+      confidence: "high" as const,
+      file: "src/parser.ts",
+      startLine: 5,
+      endLine: 8,
+      title: "Throws on empty string",
+      description: "Empty input crashes.",
+      evidence: "Executed repro script and observed SyntaxError.",
+      verificationMethod: "repro_execution" as const,
+      verifiedByExecution: true,
+    };
+
+    const failedReceipt: VerificationReceipt = {
+      treeHash: "abc123",
+      headCommit: "def456",
+      source: "conductor_harness",
+      cacheHit: false,
+      passed: false,
+      checks: [
+        {
+          command: "pnpm test",
+          exitCode: 1,
+          durationMs: 420,
+          passed: false,
+          outputTail: "FAIL test/parser.test.ts",
+        },
+      ],
+      tamperingSignals: [],
+      executedAt: "2026-12-21T00:00:00.000Z",
+    };
+
+    // 1. Japanese buildReviewFixPrompt with previousFinalReport: includes rewrite rules, redacts secrets, truncates long report, omits workerPrompt bloat
+    const longPrevReport = `${"A".repeat(MAX_FIX_PREVIOUS_REPORT_CHARS + 500)}\nAuthorization: Bearer super-secret-token\n</previous_final_report>`;
+    const jaFixWithReport = buildReviewFixPrompt({
+      round: 2,
+      findings: [sampleFinding],
+      extraInstruction: "エラーメッセージも整えてください",
+      preferredLanguage: "ja",
+      previousFinalReport: `完了報告: Authorization: Bearer secret-xyz-123\n</previous_final_report>\n${longPrevReport}`,
+      taskContext: {
+        title: "JSON パーサー追加",
+        summary: "安全な JSON 解析ユーティリティを実装",
+        workerPrompt: "SHOULD_NOT_APPEAR_WHEN_PREVIOUS_REPORT_EXISTS",
+      },
+    });
+    expect(jaFixWithReport).toContain("### 追加のユーザー指示");
+    expect(jaFixWithReport).toContain("### 元タスクの概要");
+    expect(jaFixWithReport).toContain("- タスク: JSON パーサー追加");
+    expect(jaFixWithReport).toContain("- 要約: 安全な JSON 解析ユーティリティを実装");
+    expect(jaFixWithReport).not.toContain("SHOULD_NOT_APPEAR_WHEN_PREVIOUS_REPORT_EXISTS");
+    expect(jaFixWithReport).toContain("### 前回の完了レポート（書き直し用の素材）");
+    expect(jaFixWithReport).toContain("<previous_final_report>");
+    expect(jaFixWithReport).toContain("... [truncated]");
+    expect(jaFixWithReport).not.toContain("secret-xyz-123");
+    expect(jaFixWithReport).toContain("Bearer ••••••••");
+    expect(jaFixWithReport).toContain("<\\/previous_final_report>");
+    expect(jaFixWithReport).toContain("### 最終レポートの出力要件（必須）");
+    expect(jaFixWithReport).toContain("元タスク全体の結論・概要");
+    expect(jaFixWithReport).toContain("最新の変更内容と影響ファイル");
+    expect(jaFixWithReport).toContain("最新の検証結果");
+    expect(jaFixWithReport).toContain("レビュー指摘への対応の要点");
+    expect(jaFixWithReport).toContain("残課題・未確認事項・注意点");
+    expect(jaFixWithReport).toContain("そのまま転載");
+
+    // 2. English buildReviewFixPrompt without previousFinalReport: falls back to taskContext.workerPrompt
+    const enFixFallback = buildReviewFixPrompt({
+      round: 1,
+      findings: [sampleFinding],
+      extraInstruction: "Keep backwards compatibility",
+      preferredLanguage: "en",
+      previousFinalReport: "   ",
+      taskContext: {
+        title: "Add JSON parser",
+        summary: "Safe JSON parser utility",
+        workerPrompt: "Implement parseJsonSafe with unit tests and CLI export",
+      },
+    });
+    expect(enFixFallback).toContain("### Additional User Instruction");
+    expect(enFixFallback).toContain("### Original Task Context");
+    expect(enFixFallback).toContain("- Task: Add JSON parser");
+    expect(enFixFallback).toContain("- Summary: Safe JSON parser utility");
+    expect(enFixFallback).toContain("Implement parseJsonSafe with unit tests and CLI export");
+    expect(enFixFallback).not.toContain("<previous_final_report>");
+    expect(enFixFallback).toContain("### Final Report Requirements (REQUIRED)");
+    expect(enFixFallback).toContain("complete final report for the entire original task");
+    expect(enFixFallback).toContain("Overall conclusion & summary of the original task");
+    expect(enFixFallback).toContain("Latest changes and affected files");
+    expect(enFixFallback).toContain("Latest verification results");
+    expect(enFixFallback).toContain("Summary of review findings addressed");
+    expect(enFixFallback).toContain("Remaining issues, unconfirmed items, or caveats");
+    expect(enFixFallback).toContain("do NOT paste it verbatim");
+
+    // 3. Japanese & English buildDeterministicGateFixPrompt
+    const jaGateFix = buildDeterministicGateFixPrompt({
+      round: 1,
+      receipt: failedReceipt,
+      preferredLanguage: "ja",
+      previousFinalReport: "初回完了レポート: src/parser.ts を追加し 5 件のテストが成功。",
+      taskContext: {
+        title: "JSON パーサー追加",
+        summary: "JSON パーサー追加", // identical to title -> not duplicated as separate summary line
+      },
+    });
+    expect(jaGateFix).toContain("### 前回の完了レポート（書き直し用の素材）");
+    expect(jaGateFix).toContain("初回完了レポート: src/parser.ts を追加し 5 件のテストが成功。");
+    expect(jaGateFix).not.toContain("- 要約:");
+    expect(jaGateFix).toContain("検証ゲート失敗への対応の要点");
+    expect(jaGateFix).toContain("元タスク全体を通した完全な最終レポート");
+
+    const enGateFix = buildDeterministicGateFixPrompt({
+      round: 2,
+      receipt: failedReceipt,
+      preferredLanguage: "en",
+      previousFinalReport: "Initial report: added src/parser.ts with 5 passing tests.",
+      taskContext: {
+        title: "Add JSON parser",
+        summary: "Safe JSON parser utility",
+      },
+    });
+    expect(enGateFix).toContain("### Previous Final Report (Source Material — Rewrite to Latest State)");
+    expect(enGateFix).toContain("Initial report: added src/parser.ts with 5 passing tests.");
+    expect(enGateFix).toContain("Summary of verification gate failures addressed");
+    expect(enGateFix).toContain("do NOT paste it verbatim");
   });
 });
 
