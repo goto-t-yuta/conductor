@@ -1450,7 +1450,7 @@ export const EN_STRINGS = {
   "review.settingsFixedProviderUnavailable": "Selected provider ({provider}) is currently unavailable; review will fall back to the task provider.",
   "review.settingsNoModelsAvailable": "No models available",
   "review.settingsAutoFix": "Auto-return blockers to worker for fix loop",
-  "review.settingsMaxIterations": "Max auto-fix iterations",
+  "review.settingsMaxIterations": "Max auto-fix iterations (0 = off)",
   "review.settingsLandGate": "Land / Auto-Land Gate Policy",
   "review.settingsLandGateOff": "Off (no check)",
   "review.settingsLandGateWarn": "Warn only (never block Auto-Land / Land)",

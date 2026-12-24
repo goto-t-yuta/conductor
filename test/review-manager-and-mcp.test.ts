@@ -2102,4 +2102,140 @@ describe("ConductorController end-to-end review lifecycle & Land gate", () => {
 
     await controller.shutdown();
   });
+
+  it("allows setting, persisting, and running more than 3 auto-fix iterations (e.g. 5 and 10 via MCP and controller)", async () => {
+    const dataDir = makeTempDir("conductor-rev-uncapped-iters-");
+    const repo = initGitRepo();
+    const store = new StateStore(dataDir);
+
+    let workerCalls = 0;
+    let reviewCalls = 0;
+
+    const controller = new ConductorController({
+      store,
+      browser: makeFakeBrowser(),
+      onSnapshot: () => {},
+      cliWorkerRunner: {
+        runClaudeTurn: (opts, callbacks: CliTurnCallbacks): RunningCliTurn => {
+          workerCalls += 1;
+          fs.writeFileSync(
+            path.join(opts.cwd, "src", "index.ts"),
+            `export const v = ${workerCalls + 1};\n`,
+            "utf8",
+          );
+          queueMicrotask(() => {
+            callbacks.onSessionId?.("claude-uncapped-session");
+            callbacks.onComplete?.({ ok: true, finalText: `Worker pass ${workerCalls}` });
+          });
+          return { cancel: () => {}, waitForExit: () => Promise.resolve() };
+        },
+      },
+      reviewerExecutor: async (_req, cb) => {
+        reviewCalls += 1;
+        queueMicrotask(() => {
+          // Approve only on round 6 (after 5 auto-fix iterations, beyond the old cap of 3)
+          if (reviewCalls <= 5) {
+            cb.onComplete({
+              ok: true,
+              finalText: JSON.stringify({
+                verdict: "request_changes",
+                summary: `Blocker at round ${reviewCalls}`,
+                checked_criteria: ["Logic"],
+                findings: [
+                  {
+                    severity: "blocker",
+                    category: "bug",
+                    confidence: "high",
+                    file: "src/index.ts",
+                    start_line: 1,
+                    end_line: 1,
+                    title: `Bug round ${reviewCalls}`,
+                    description: "Still failing.",
+                    evidence: `Reproduced failure on round ${reviewCalls} in src/index.ts:1.`,
+                    verification_method: "repro_execution",
+                    verified_by_execution: true,
+                  },
+                ],
+              }),
+            });
+          } else {
+            cb.onComplete({
+              ok: true,
+              finalText: JSON.stringify({
+                verdict: "approve",
+                summary: "Approved on round 6 after 5 auto-fix iterations",
+                checked_criteria: ["Logic"],
+                findings: [],
+              }),
+            });
+          }
+        });
+        return { cancel: () => {} };
+      },
+      verifyCommandRunner: async ({ command }) => ({
+        command,
+        exitCode: 0,
+        durationMs: 5,
+        passed: true,
+        outputTail: "ok",
+      }),
+    });
+
+    const mcpHandler = (
+      controller as unknown as {
+        handleMCPToolCall: (name: string, args: Record<string, unknown>) => Promise<{ text: string; isError?: boolean }>;
+      }
+    ).handleMCPToolCall.bind(controller);
+
+    // Update via MCP to 10, verify get_settings + StateStore persistence
+    const updateTenRes = await mcpHandler("update_settings", {
+      code_review: { max_fix_iterations: 10 },
+    });
+    expect(JSON.parse(updateTenRes.text).ok).toBe(true);
+    const getTenRes = await mcpHandler("get_settings", { section: "code_review" });
+    expect(JSON.parse(getTenRes.text).settings.code_review.max_fix_iterations).toBe(10);
+    expect(new StateStore(dataDir).load().codeReviewConfig?.maxFixIterations).toBe(10);
+
+    // Negative values normalize to 0 via MCP
+    await mcpHandler("update_settings", {
+      code_review: { max_fix_iterations: -4 },
+    });
+    expect(controller.getCodeReviewConfig().maxFixIterations).toBe(0);
+
+    // Configure 5 auto-fix iterations and run a full worker -> review -> 5x fix -> approve cycle
+    controller.registerProject(repo, "demo");
+    controller.setCodeReviewConfig({
+      enabled: true,
+      autoReviewOnComplete: true,
+      autoFixBlockers: true,
+      maxFixIterations: 5,
+      verifyCommands: ["echo ok"],
+      landGatePolicy: "block_on_blocker",
+    });
+    controller.setWorkerProvider("claude");
+
+    const startRes = await mcpHandler("start_worker", {
+      project_name: "demo",
+      title: "Five auto-fix iterations",
+      prompt: "Implement feature",
+      provider: "claude",
+    });
+    const taskId = (JSON.parse(startRes.text) as { task: { id: string } }).task.id;
+
+    for (let i = 0; i < 200; i += 1) {
+      const t = controller.getSnapshot().tasks.find((x) => x.id === taskId);
+      if (t && t.reviewSummary?.status === "approved" && t.landStatus === "landed") break;
+      await new Promise((r) => setTimeout(r, 25));
+    }
+
+    const finalTask = controller.getSnapshot().tasks.find((t) => t.id === taskId)!;
+    expect(reviewCalls).toBe(6);
+    expect(workerCalls).toBe(6); // 1 initial turn + 5 auto-fix turns
+    expect(finalTask.reviewSummary?.status).toBe("approved");
+    expect(finalTask.reviewSummary?.fixIterationsUsed).toBe(5);
+    expect(finalTask.reviewSummary?.maxFixIterations).toBe(5);
+    expect(finalTask.landStatus).toBe("landed");
+
+    await controller.shutdown();
+  });
 });

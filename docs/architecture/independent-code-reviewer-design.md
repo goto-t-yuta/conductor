@@ -56,7 +56,7 @@ Conductor の現行アーキテクチャでは、親チャット（Orchestrator�
 | **決定論的検証の先行と偽陽性削減** | 産業界の実証研究（2026 年 1 月）では、静的解析やテストなど決定論的シグナルを前段に置き、狭いコード文脈とデータフロー根拠を LLM に検証させるハイブリッド構成により、偽陽性を 94%〜98% 削減できることが報告されている（[arXiv:2601.18844](https://arxiv.org/abs/2601.18844)）。また **RepoAudit**（2025 年 1 月）でもデータフロー・経路条件を検証する validator モジュール導入が偽陽性を大幅圧縮することが示された（[arXiv:2501.18160](https://arxiv.org/abs/2501.18160)）。GitHub Copilot Code Review 公式ガイドも、厳格に強制すべき規則は Linter/CI に任せるべきと明記している（[GitHub Docs: Customize Copilot Code Review](https://docs.github.com/en/copilot/tutorials/customize-code-review)）。 | スタイル・フォーマット・型・既存 unit test は **Conductor ハーネス前段の決定論的ゲート** で 1 回だけ実行して構造化証跡を渡し、LLM レビュワーには**ロジック欠陥・仕様漏れ・エッジケース・甘いテスト・セキュリティ・UI 実挙動**に集中させる。 |
 | **根拠付き構造化指摘と独立再構築検証** | *Adversarial Review*（2026 年 8 月）では素朴なマルチエージェントレビューが False Consensus に陥るため具体的な行番号・再現条件に基づく反証プロトコルが有効とされ（[arXiv:2608.18167](https://arxiv.org/abs/2608.18167)）、**RETRACE**（2026 年 8 月）でも、パッチから実装者の解釈を引き継がずに問題記述を独立再構築・照合する検証が有効と示された（[arXiv:2608.08950](https://arxiv.org/abs/2608.08950)）。 | 全指摘に `severity`, `confidence`, `file`, `startLine..endLine`, `evidence`, `verificationMethod` を必須化し、実装者の思考・自己弁明ログを渡さず、再現実行で確認できた指摘（`verifiedByExecution: true`）を最優先で扱う。 |
 | **クロスモデルレビュー（XMR）の利点と罠** | *When Does a Second Model Help?*（2026 年 10 月）の実証評価では、別モデルによるレビューは同一モデルとは部分的に異なる欠陥を検出する（Jaccard 重複率 約 41.2%）一方、別モデル固有の訓練分布の違いから**「相手の正当なイディオムやツールチェーンを誤って誤りと断じるモデルバイアス偽陽性（Cross-Model 偽陽性の約 9.4%）」**が生じることも判明した（[arXiv:2610.01471](https://arxiv.org/abs/2610.01471)）。 | クロスモデルはオプトイン／設定可能とし、モデルバイアス偽陽性を抑えるため `AGENTS.md` 規約・ハーネス検証レシート・**再現スクリプト実行による事実確認**を必須化する。 |
-| **修正ループと人間承認の境界** | **Claude Code Review**（4 段階 Find → Verify → Rank → Post、[Claude Code Review Docs](https://code.claude.com/docs/en/code-review)）、**Cursor Bugbot Autofix**（隔離クラウド VM で変更をテスト後に修正提案し、マージ前バグ解決率 52%→76%、Autofix 提案の 35% 超がマージ、[Cursor Blog: Bugbot Autofix](https://cursor.com/blog/bugbot-autofix)）、**Devin Review**（[Devin Review Docs](https://docs.devin.ai/work-with-devin/devin-review)）はいずれも「独立検証で偽陽性を圧縮し、最終承認・マージは人間が保持する」設計を採用している。 | 自動差し戻しは `blocker` のみ・`maxFixIterations` 回（既定 2 回、設定上限 3 回）まで継続し、既定の `landGatePolicy: "warn"` では警告記録のうえ Auto-Land / Land を続行、`block_on_blocker` 指定時のみ保留して人間の最終決定に委ねる。 |
+| **修正ループと人間承認の境界** | **Claude Code Review**（4 段階 Find → Verify → Rank → Post、[Claude Code Review Docs](https://code.claude.com/docs/en/code-review)）、**Cursor Bugbot Autofix**（隔離クラウド VM で変更をテスト後に修正提案し、マージ前バグ解決率 52%→76%、Autofix 提案の 35% 超がマージ、[Cursor Blog: Bugbot Autofix](https://cursor.com/blog/bugbot-autofix)）、**Devin Review**（[Devin Review Docs](https://docs.devin.ai/work-with-devin/devin-review)）はいずれも「独立検証で偽陽性を圧縮し、最終承認・マージは人間が保持する」設計を採用している。 | 自動差し戻しは `blocker` のみ・`maxFixIterations` 回（既定 2 回、上限なしの 0 以上整数）まで継続し、既定の `landGatePolicy: "warn"` では警告記録のうえ Auto-Land / Land を続行、`block_on_blocker` 指定時のみ保留して人間の最終決定に委ねる。 |
 
 ### 2.3 動的検証の必要性と「AI 生成テスト・自己申告の欠陥」検出（一次情報ベース再調査）
 
@@ -548,7 +548,7 @@ export interface CodeReviewConfig {
   reviewerModel: string | null;               // strategy === "fixed" 時に使用
   reviewerEffort: string | null;              // 既定: "high"
   autoFixBlockers: boolean;                   // 既定: true (自動レビュー時)
-  maxFixIterations: number;                   // 既定: 2 (範囲 0..3)
+  maxFixIterations: number;                   // 既定: 2 (0 以上の整数、上限なし)
   landGatePolicy: "off" | "warn" | "block_on_blocker"; // 既定: "warn"（Auto-Land / Land を止めず警告記録）
   onReviewError: "block_autoland" | "warn_and_continue"; // 既定: "warn_and_continue"（block_on_blocker 時のエラー挙動を制御）
   inactivityTimeoutMs: number;                // 既定: 180_000 (3 分)
@@ -619,7 +619,7 @@ export interface CodeReviewConfig {
 #### 修正ループの停止条件と Land ゲート方針
 
 1. **ブロッカー限定差し戻し**: `warning` と `nit` は修正ループのトリガーにしない（UI に参考情報として表示し、人間が望めば手動で修正指示可能）。
-2. **反復上限まで必ず継続**: 有効な `blocker` が残っている限り、`fixIterationsUsed < maxFixIterations`（既定 `2`、最大 `3`）の間は件数の横ばい・増加にかかわらず自動修正を続行する（早期 `stalled` 停止は廃止し、`escalationReason: "stalled"` は旧永続化データの読み取り・UI 表示互換用としてのみ型に保持）。
+2. **反復上限まで必ず継続**: 有効な `blocker` が残っている限り、`fixIterationsUsed < maxFixIterations`（既定 `2`、0 以上の任意整数）の間は件数の横ばい・増加にかかわらず自動修正を続行する（早期 `stalled` 停止は廃止し、`escalationReason: "stalled"` は旧永続化データの読み取り・UI 表示互換用としてのみ型に保持）。
 3. **上限到達・失敗時の挙動（`landGatePolicy` に連動）**:
    - **`landGatePolicy: "warn"`（既定） / `"off"`**: 自動修正上限到達（`max_iterations`）・`auto_fix_disabled`・検証ゲート失敗（`gate_failed`）・レビュー／修正送信エラーのいずれでも Auto-Land および手動 Land を止めずに続行する。`"warn"` では未解消ブロッカーやエラー原因を `reviewSummary`・タスクイベント・警告通知に記録する。
    - **`landGatePolicy: "block_on_blocker"`**: Auto-Land を保留して Worktree を保全し、`status = "needs_review"`, `reviewStatus = "escalated"`（エラー時は `"error"`）へ遷移する。手動 `landTask()` も `overrideReviewBlocker: true` 指定がない限りブロックする。

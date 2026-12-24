@@ -1450,7 +1450,7 @@ export const JA_STRINGS = {
   "review.settingsFixedProviderUnavailable": "選択中のプロバイダ（{provider}）は現在利用できないため、実行時はタスクのプロバイダへフォールバックします。",
   "review.settingsNoModelsAvailable": "利用可能なモデルがありません",
   "review.settingsAutoFix": "Blocker 指摘を実装 Worker へ自動差し戻し",
-  "review.settingsMaxIterations": "最大自動修正ループ回数",
+  "review.settingsMaxIterations": "最大自動修正ループ回数（0 = 自動修正なし）",
   "review.settingsLandGate": "Land / Auto-Land ゲート方針",
   "review.settingsLandGateOff": "Off（チェックなし）",
   "review.settingsLandGateWarn": "警告のみ（Auto-Land / Land を止めない）",
