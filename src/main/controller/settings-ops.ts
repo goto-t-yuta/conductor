@@ -1184,6 +1184,61 @@ export async function applyUpdateSettingsOp(
       errors.push("`code_review` must be an object.");
     } else {
       const rec = raw as Record<string, unknown>;
+      const allowedCodeReviewKeys = new Set([
+        "enabled",
+        "auto_review_on_complete",
+        "autoReviewOnComplete",
+        "execution_mode",
+        "executionMode",
+        "enable_browser_verification",
+        "enableBrowserVerification",
+        "use_ephemeral_verify_worktree",
+        "useEphemeralVerifyWorktree",
+        "verify_commands",
+        "verifyCommands",
+        "review_after_conflict_resolve",
+        "reviewAfterConflictResolve",
+        "skip_docs_only",
+        "skipDocsOnly",
+        "model_strategy",
+        "modelStrategy",
+        "cross_provider_priority",
+        "crossProviderPriority",
+        "reviewer_provider",
+        "reviewerProvider",
+        "reviewer_model",
+        "reviewerModel",
+        "reviewer_effort",
+        "reviewerEffort",
+        "auto_fix_blockers",
+        "autoFixBlockers",
+        "max_fix_iterations",
+        "maxFixIterations",
+        "land_gate_policy",
+        "landGatePolicy",
+        "on_review_error",
+        "onReviewError",
+        "inactivity_timeout_ms",
+        "inactivityTimeoutMs",
+        "custom_instructions",
+        "customInstructions",
+      ]);
+      for (const k of Object.keys(rec)) {
+        if (!allowedCodeReviewKeys.has(k)) {
+          errors.push(`Unknown code_review field '${k}'.`);
+        }
+      }
+
+      const rawReviewTimeout = rec.inactivity_timeout_ms ?? rec.inactivityTimeoutMs;
+      if (
+        rawReviewTimeout !== undefined &&
+        (typeof rawReviewTimeout !== "number" || !Number.isFinite(rawReviewTimeout))
+      ) {
+        errors.push(
+          "`code_review.inactivity_timeout_ms` must be a finite number in milliseconds (clamped to 30000-1800000).",
+        );
+      }
+
       const camelRec: Record<string, unknown> = {
         enabled: rec.enabled,
         autoReviewOnComplete: rec.auto_review_on_complete ?? rec.autoReviewOnComplete,
@@ -1205,7 +1260,7 @@ export async function applyUpdateSettingsOp(
         maxFixIterations: rec.max_fix_iterations ?? rec.maxFixIterations,
         landGatePolicy: rec.land_gate_policy ?? rec.landGatePolicy,
         onReviewError: rec.on_review_error ?? rec.onReviewError,
-        inactivityTimeoutMs: rec.inactivity_timeout_ms ?? rec.inactivityTimeoutMs,
+        inactivityTimeoutMs: rawReviewTimeout,
         customInstructions: rec.custom_instructions ?? rec.customInstructions,
       };
       const patch = normalizeProjectReviewConfigPatch(camelRec);

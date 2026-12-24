@@ -551,7 +551,7 @@ export interface CodeReviewConfig {
   maxFixIterations: number;                   // 既定: 2 (0 以上の整数、上限なし)
   landGatePolicy: "off" | "warn" | "block_on_blocker"; // 既定: "warn"（Auto-Land / Land を止めず警告記録）
   onReviewError: "block_autoland" | "warn_and_continue"; // 既定: "warn_and_continue"（block_on_blocker 時のエラー挙動を制御）
-  inactivityTimeoutMs: number;                // 既定: 180_000 (3 分)
+  inactivityTimeoutMs: number;                // 既定: 600_000 (10 分)
   customInstructions?: string | null;         // プロジェクト固有の追加レビュー指針
 }
 ```
