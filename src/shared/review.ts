@@ -301,11 +301,15 @@ export function normalizeCodeReviewConfig(
   }
   const obj = raw as Record<string, unknown>;
 
+  const baseMaxFix =
+    typeof base.maxFixIterations === "number" && Number.isFinite(base.maxFixIterations)
+      ? Math.max(0, Math.round(base.maxFixIterations))
+      : DEFAULT_CODE_REVIEW_CONFIG.maxFixIterations;
   const maxFixRaw =
     typeof obj.maxFixIterations === "number" && Number.isFinite(obj.maxFixIterations)
       ? Math.round(obj.maxFixIterations)
-      : base.maxFixIterations;
-  const maxFixIterations = Math.max(0, Math.min(3, maxFixRaw));
+      : baseMaxFix;
+  const maxFixIterations = Math.max(0, maxFixRaw);
 
   const timeoutRaw =
     typeof obj.inactivityTimeoutMs === "number" && Number.isFinite(obj.inactivityTimeoutMs)
@@ -460,7 +464,7 @@ export function normalizeProjectReviewConfigPatch(
   }
   if (typeof obj.autoFixBlockers === "boolean") patch.autoFixBlockers = obj.autoFixBlockers;
   if (typeof obj.maxFixIterations === "number" && Number.isFinite(obj.maxFixIterations)) {
-    patch.maxFixIterations = Math.max(0, Math.min(3, Math.round(obj.maxFixIterations)));
+    patch.maxFixIterations = Math.max(0, Math.round(obj.maxFixIterations));
   }
   if (
     typeof obj.landGatePolicy === "string" &&

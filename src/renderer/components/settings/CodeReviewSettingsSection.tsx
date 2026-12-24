@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { AlertTriangle, ChevronDown, ChevronRight, Search } from "lucide-react";
 import { t, type UiLocale } from "../../../shared/i18n.js";
 import { formatAgentProviderLabel } from "../../../shared/provider-labels.js";
@@ -30,6 +30,14 @@ export interface CodeReviewSettingsSectionProps {
   onUpdate?: (patch: Partial<CodeReviewConfig>) => void;
 }
 
+export function parseMaxFixIterationsInput(raw: string): number | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const parsed = Number(trimmed);
+  if (!Number.isFinite(parsed)) return null;
+  return Math.max(0, Math.round(parsed));
+}
+
 export const CodeReviewSettingsSection: React.FC<CodeReviewSettingsSectionProps> = ({
   config = DEFAULT_CODE_REVIEW_CONFIG,
   providers,
@@ -37,6 +45,16 @@ export const CodeReviewSettingsSection: React.FC<CodeReviewSettingsSectionProps>
   onUpdate,
 }) => {
   const [showAdvanced, setShowAdvanced] = useState(false);
+  const [maxFixInput, setMaxFixInput] = useState<string>(() =>
+    String(config.maxFixIterations),
+  );
+  const isEditingMaxFixRef = useRef(false);
+
+  useEffect(() => {
+    if (!isEditingMaxFixRef.current) {
+      setMaxFixInput(String(config.maxFixIterations));
+    }
+  }, [config.maxFixIterations]);
   const effectiveProviders = useMemo(() => resolveEffectiveProviders(providers), [providers]);
 
   const fixedSelection = useMemo(() => {
@@ -277,17 +295,41 @@ export const CodeReviewSettingsSection: React.FC<CodeReviewSettingsSectionProps>
           <span className="text-[11px] font-medium text-zinc-500 dark:text-zinc-400">
             {t(locale, "review.settingsMaxIterations")}
           </span>
-          <select
+          <input
+            type="number"
+            min={0}
+            step={1}
+            inputMode="numeric"
+            placeholder={String(DEFAULT_CODE_REVIEW_CONFIG.maxFixIterations)}
             data-testid="code-review-max-iterations"
-            value={config.maxFixIterations}
-            onChange={(e) => onUpdate?.({ maxFixIterations: Number(e.target.value) })}
-            className="w-full text-[12px] rounded-lg px-2.5 py-1.5 bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-700 text-zinc-800 dark:text-zinc-200"
-          >
-            <option value={0}>0</option>
-            <option value={1}>1</option>
-            <option value={2}>2</option>
-            <option value={3}>3</option>
-          </select>
+            value={maxFixInput}
+            onFocus={() => {
+              isEditingMaxFixRef.current = true;
+            }}
+            onChange={(e) => {
+              const nextRaw = e.target.value;
+              setMaxFixInput(nextRaw);
+              const trimmed = nextRaw.trim();
+              if (!trimmed) return;
+              const parsed = Number(trimmed);
+              if (Number.isFinite(parsed) && parsed >= 0) {
+                onUpdate?.({ maxFixIterations: Math.round(parsed) });
+              }
+            }}
+            onBlur={() => {
+              isEditingMaxFixRef.current = false;
+              const parsed = parseMaxFixIterationsInput(maxFixInput);
+              if (parsed === null) {
+                setMaxFixInput(String(config.maxFixIterations));
+                return;
+              }
+              setMaxFixInput(String(parsed));
+              if (parsed !== config.maxFixIterations) {
+                onUpdate?.({ maxFixIterations: parsed });
+              }
+            }}
+            className="w-full text-[12px] rounded-lg px-2.5 py-1.5 bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-700 text-zinc-800 dark:text-zinc-200 outline-none focus:border-indigo-500/60 tabular-nums"
+          />
         </label>
       </div>
 

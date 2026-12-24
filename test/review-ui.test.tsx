@@ -3,7 +3,10 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
 import { ProviderModelMenu } from "../src/renderer/components/chat/ChatHeaderMenus.js";
 import { InspectorReviewSection } from "../src/renderer/components/inspector/InspectorReviewSection.js";
-import { CodeReviewSettingsSection } from "../src/renderer/components/settings/CodeReviewSettingsSection.js";
+import {
+  CodeReviewSettingsSection,
+  parseMaxFixIterationsInput,
+} from "../src/renderer/components/settings/CodeReviewSettingsSection.js";
 import { TaskCard } from "../src/renderer/components/sidebar/TaskCard.js";
 import {
   buildFixedReviewerModelPatch,
@@ -396,7 +399,49 @@ describe("Reviewer UI Components", () => {
     expect(html).toContain('data-testid="code-review-model-strategy"');
     expect(html).toContain('data-testid="code-review-fixed-provider"');
     expect(html).toContain('data-testid="code-review-land-gate-policy"');
+    expect(html).toContain('data-testid="code-review-max-iterations"');
     expect(html).toContain('data-testid="code-review-browser-verify-toggle"');
+  });
+
+  it("renders uncapped numeric input for maxFixIterations and parses/normalizes values safely", () => {
+    for (const count of [0, 2, 5, 10]) {
+      const html = renderToStaticMarkup(
+        <CodeReviewSettingsSection
+          config={{ ...DEFAULT_CODE_REVIEW_CONFIG, maxFixIterations: count }}
+          locale="ja"
+          onUpdate={vi.fn()}
+        />,
+      );
+      const inputMatch = html.match(/<input[^>]*data-testid="code-review-max-iterations"[^>]*>/);
+      expect(inputMatch).not.toBeNull();
+      const inputTag = inputMatch![0];
+      expect(inputTag).toContain('type="number"');
+      expect(inputTag).toContain('min="0"');
+      expect(inputTag).toContain(`value="${count}"`);
+      expect(inputTag).not.toMatch(/\bmax="/);
+      expect(html).toContain("最大自動修正ループ回数（0 = 自動修正なし）");
+    }
+
+    const htmlEn = renderToStaticMarkup(
+      <CodeReviewSettingsSection
+        config={{ ...DEFAULT_CODE_REVIEW_CONFIG, maxFixIterations: 7 }}
+        locale="en"
+        onUpdate={vi.fn()}
+      />,
+    );
+    expect(htmlEn).toContain("Max auto-fix iterations (0 = off)");
+    expect(htmlEn).toContain('value="7"');
+
+    expect(parseMaxFixIterationsInput("0")).toBe(0);
+    expect(parseMaxFixIterationsInput("2")).toBe(2);
+    expect(parseMaxFixIterationsInput("5")).toBe(5);
+    expect(parseMaxFixIterationsInput("10")).toBe(10);
+    expect(parseMaxFixIterationsInput(" 12.6 ")).toBe(13);
+    expect(parseMaxFixIterationsInput("-3")).toBe(0);
+    expect(parseMaxFixIterationsInput("")).toBeNull();
+    expect(parseMaxFixIterationsInput("   ")).toBeNull();
+    expect(parseMaxFixIterationsInput("abc")).toBeNull();
+    expect(parseMaxFixIterationsInput("Infinity")).toBeNull();
   });
 
   it("renders shared ProviderModelSelector in CodeReviewSettingsSection and ProviderModelMenu for fixed reviewer models", () => {

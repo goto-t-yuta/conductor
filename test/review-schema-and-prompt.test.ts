@@ -11,7 +11,12 @@ import {
   parseAndValidateReviewOutput,
 } from "../src/main/review/review-schema.js";
 import { resolveReviewerModelSelection } from "../src/main/review/review-manager.js";
-import { DEFAULT_CODE_REVIEW_CONFIG } from "../src/shared/review.js";
+import {
+  DEFAULT_CODE_REVIEW_CONFIG,
+  mergeEffectiveCodeReviewConfig,
+  normalizeCodeReviewConfig,
+  normalizeProjectReviewConfigPatch,
+} from "../src/shared/review.js";
 import type {
   AgentProvider,
   ProviderQuotasMap,
@@ -611,5 +616,85 @@ describe("resolveReviewerModelSelection", () => {
       crossModel: true,
       fallbackReason: null,
     });
+  });
+});
+
+describe("normalizeCodeReviewConfig & normalizeProjectReviewConfigPatch (maxFixIterations)", () => {
+  it("preserves default 2, existing saved values 0..3, and arbitrary values above 3 (5, 10, 100)", () => {
+    expect(DEFAULT_CODE_REVIEW_CONFIG.maxFixIterations).toBe(2);
+    expect(normalizeCodeReviewConfig({}).maxFixIterations).toBe(2);
+
+    for (const val of [0, 1, 2, 3, 5, 10, 100]) {
+      expect(normalizeCodeReviewConfig({ maxFixIterations: val }).maxFixIterations).toBe(val);
+      expect(
+        normalizeProjectReviewConfigPatch({ maxFixIterations: val })?.maxFixIterations,
+      ).toBe(val);
+    }
+
+    // Decimal values round to the nearest non-negative integer
+    expect(normalizeCodeReviewConfig({ maxFixIterations: 4.6 }).maxFixIterations).toBe(5);
+    expect(normalizeProjectReviewConfigPatch({ maxFixIterations: 9.4 })?.maxFixIterations).toBe(9);
+  });
+
+  it("clamps negative numbers to 0 and falls back or ignores NaN/Infinity/non-numeric values", () => {
+    expect(normalizeCodeReviewConfig({ maxFixIterations: -1 }).maxFixIterations).toBe(0);
+    expect(normalizeCodeReviewConfig({ maxFixIterations: -99 }).maxFixIterations).toBe(0);
+    expect(normalizeCodeReviewConfig({ maxFixIterations: -0.4 }).maxFixIterations).toBe(0);
+    expect(
+      normalizeProjectReviewConfigPatch({ maxFixIterations: -5 })?.maxFixIterations,
+    ).toBe(0);
+
+    const baseWithTen = { ...DEFAULT_CODE_REVIEW_CONFIG, maxFixIterations: 10 };
+    expect(
+      normalizeCodeReviewConfig({ maxFixIterations: Number.NaN }, baseWithTen).maxFixIterations,
+    ).toBe(10);
+    expect(
+      normalizeCodeReviewConfig({ maxFixIterations: Number.POSITIVE_INFINITY }, baseWithTen)
+        .maxFixIterations,
+    ).toBe(10);
+    expect(
+      normalizeCodeReviewConfig({ maxFixIterations: Number.NEGATIVE_INFINITY }, baseWithTen)
+        .maxFixIterations,
+    ).toBe(10);
+    expect(
+      normalizeCodeReviewConfig({ maxFixIterations: "10" as unknown as number }, baseWithTen)
+        .maxFixIterations,
+    ).toBe(10);
+
+    // Invalid patch values are ignored rather than corrupting saved config
+    expect(normalizeProjectReviewConfigPatch({ maxFixIterations: Number.NaN })).toBeNull();
+    expect(
+      normalizeProjectReviewConfigPatch({ maxFixIterations: Number.POSITIVE_INFINITY }),
+    ).toBeNull();
+    expect(
+      normalizeProjectReviewConfigPatch({ maxFixIterations: "5" as unknown as number }),
+    ).toBeNull();
+
+    // Base fallback itself is sanitized if malformed
+    expect(
+      normalizeCodeReviewConfig(
+        {},
+        { ...DEFAULT_CODE_REVIEW_CONFIG, maxFixIterations: Number.NaN },
+      ).maxFixIterations,
+    ).toBe(DEFAULT_CODE_REVIEW_CONFIG.maxFixIterations);
+    expect(
+      normalizeCodeReviewConfig({}, { ...DEFAULT_CODE_REVIEW_CONFIG, maxFixIterations: -3 })
+        .maxFixIterations,
+    ).toBe(0);
+  });
+
+  it("propagates arbitrary maxFixIterations through mergeEffectiveCodeReviewConfig hierarchy", () => {
+    const merged = mergeEffectiveCodeReviewConfig({
+      globalConfig: { ...DEFAULT_CODE_REVIEW_CONFIG, maxFixIterations: 5 },
+      fileConfig: { maxFixIterations: 8 },
+      projectConfig: { maxFixIterations: 12 },
+    });
+    expect(merged.maxFixIterations).toBe(12);
+
+    const runtimeZero = mergeEffectiveCodeReviewConfig({
+      globalConfig: { ...DEFAULT_CODE_REVIEW_CONFIG, maxFixIterations: 10 },
+      runtimeOverride: { maxFixIterations: 0 },
+    });
+    expect(runtimeZero.maxFixIterations).toBe(0);
   });
 });
