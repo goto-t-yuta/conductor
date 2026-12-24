@@ -591,6 +591,7 @@ export interface LandTaskResult {
   message: string;
   conflictFiles?: string[];
   activeBlockerCount?: number;
+  reviewWarning?: string;
 }
 
 export interface TaskStatusUpdateOptions {

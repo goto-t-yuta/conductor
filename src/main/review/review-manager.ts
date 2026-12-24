@@ -32,7 +32,6 @@ import {
   buildReviewerSystemInstructions,
 } from "./review-prompt-builder.js";
 import {
-  isFixLoopStalled,
   normalizeAndFilterFindings,
   parseAndValidateReviewOutput,
 } from "./review-schema.js";
@@ -339,7 +338,6 @@ export interface RunSingleReviewRoundResult {
     | "error";
   round?: TaskReviewRound;
   receipt?: VerificationReceipt;
-  stalled?: boolean;
   skipReason?: "no_changes" | "docs_only";
   errorMessage?: string;
 }
@@ -354,8 +352,7 @@ interface ActiveTaskReviewRun {
  * Independent Code Reviewer execution manager.
  * Handles per-task generation locking, verify-only concurrency semaphore,
  * deterministic verification gate pre-check, fresh-context provider execution,
- * JSON schema repair, deterministic finding filtering, write-violation auditing,
- * and non-convergence (stall) detection.
+ * JSON schema repair, deterministic finding filtering, and write-violation auditing.
  */
 export class TaskReviewManager {
   private readonly deps: TaskReviewManagerDeps;
@@ -892,22 +889,10 @@ export class TaskReviewManager {
         finishedAt: new Date().toISOString(),
       };
 
-      const prevBlockers = (previousRound?.findings ?? []).filter(
-        (f) => f.severity === "blocker" && !f.dismissed,
-      );
-      const curBlockers = filtered.findings.filter(
-        (f) => f.severity === "blocker" && !f.dismissed,
-      );
-      const stalled =
-        roundNumber >= 2 &&
-        curBlockers.length > 0 &&
-        isFixLoopStalled(prevBlockers, curBlockers);
-
       return {
         outcome: filtered.verdict === "approve" ? "approved" : "changes_requested",
         round: completedRound,
         receipt,
-        stalled,
       };
     } catch (err) {
       if (isStale()) return { outcome: "cancelled" };

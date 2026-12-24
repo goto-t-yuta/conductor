@@ -6,7 +6,6 @@ import {
   buildReviewFixPrompt,
 } from "../src/main/review/review-prompt-builder.js";
 import {
-  isFixLoopStalled,
   normalizeAndFilterFindings,
   parseAndValidateReviewOutput,
 } from "../src/main/review/review-schema.js";
@@ -16,7 +15,6 @@ import type {
   AgentProvider,
   ProviderQuotasMap,
   ProviderStatus,
-  ReviewFinding,
   VerificationReceipt,
 } from "../src/shared/types.js";
 
@@ -161,41 +159,6 @@ describe("parseAndValidateReviewOutput & normalizeAndFilterFindings", () => {
     expect(filtered.verdict).toBe("approve");
     expect(filtered.findings[0].severity).toBe("warning");
     expect(filtered.findings[0].downgradedFromBlocker).toBe(true);
-  });
-});
-
-describe("isFixLoopStalled", () => {
-  const mkBlocker = (title: string, line: number): ReviewFinding => ({
-    id: "F-r1-01",
-    severity: "blocker",
-    category: "bug",
-    confidence: "high",
-    file: "src/core.ts",
-    startLine: line,
-    endLine: line,
-    title,
-    description: "desc",
-    evidence: "concrete evidence longer than twenty chars",
-    verificationMethod: "repro_execution",
-    verifiedByExecution: true,
-  });
-
-  it("detects stall when blocker count does not decrease", () => {
-    expect(isFixLoopStalled([mkBlocker("Null crash", 12)], [mkBlocker("Null crash", 14)])).toBe(
-      true,
-    );
-    expect(
-      isFixLoopStalled(
-        [mkBlocker("Null crash", 12)],
-        [mkBlocker("Null crash", 12), mkBlocker("New crash", 50)],
-      ),
-    ).toBe(true);
-    expect(
-      isFixLoopStalled(
-        [mkBlocker("Null crash", 12), mkBlocker("Auth bypass", 80)],
-        [mkBlocker("Auth bypass", 80)],
-      ),
-    ).toBe(false);
   });
 });
 
