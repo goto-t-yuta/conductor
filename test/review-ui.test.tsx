@@ -138,27 +138,43 @@ function makeTask(overrides: Partial<AgentTask> = {}): AgentTask {
 }
 
 describe("Reviewer UI Components", () => {
-  it("renders review status badges on TaskCard for running, fixing, approved, and escalated states", () => {
+  it("omits AI review badges on TaskCard across all review states while preserving the violet search icon while reviewing", () => {
     const cases = [
       {
         status: "running" as const,
         reviewStatus: "running" as const,
-        expectedText: "AIレビュー中 (R1)",
+        omittedText: "AIレビュー中 (R1)",
+        expectVioletSearchIcon: true,
       },
       {
         status: "running" as const,
         reviewStatus: "fixing" as const,
-        expectedText: "指摘修正中 (1/2)",
+        omittedText: "指摘修正中 (1/2)",
+        expectVioletSearchIcon: false,
       },
       {
         status: "needs_review" as const,
         reviewStatus: "approved" as const,
-        expectedText: "AIレビュー承認",
+        omittedText: "AIレビュー承認",
+        expectVioletSearchIcon: false,
       },
       {
         status: "needs_review" as const,
         reviewStatus: "escalated" as const,
-        expectedText: "Blocker 2件 · Land保留",
+        omittedText: "Blocker 2件 · Land保留",
+        expectVioletSearchIcon: false,
+      },
+      {
+        status: "needs_review" as const,
+        reviewStatus: "changes_requested" as const,
+        omittedText: "Blocker 2件 · Land保留",
+        expectVioletSearchIcon: false,
+      },
+      {
+        status: "needs_review" as const,
+        reviewStatus: "error" as const,
+        omittedText: "AIレビューエラー",
+        expectVioletSearchIcon: false,
       },
     ];
 
@@ -170,7 +186,8 @@ describe("Reviewer UI Components", () => {
           latestRound: 1,
           fixIterationsUsed: 1,
           maxFixIterations: 2,
-          activeBlockerCount: c.reviewStatus === "escalated" ? 2 : 0,
+          activeBlockerCount:
+            c.reviewStatus === "escalated" || c.reviewStatus === "changes_requested" ? 2 : 0,
           warningCount: 0,
           nitCount: 0,
           lastVerdict: c.reviewStatus === "approved" ? "approve" : "request_changes",
@@ -191,8 +208,14 @@ describe("Reviewer UI Components", () => {
           onDelete={vi.fn()}
         />,
       );
-      expect(html).toContain('data-testid="task-review-pill"');
-      expect(html).toContain(c.expectedText);
+      expect(html).not.toContain('data-testid="task-review-pill"');
+      expect(html).not.toContain(c.omittedText);
+      if (c.expectVioletSearchIcon) {
+        expect(html).toContain("text-violet-500");
+        expect(html).toContain("lucide-search");
+      } else {
+        expect(html).not.toContain("text-violet-500");
+      }
     }
   });
 
@@ -280,8 +303,9 @@ describe("Reviewer UI Components", () => {
         onDelete={vi.fn()}
       />,
     );
-    expect(cardHtml).toContain('data-testid="task-review-pill"');
-    expect(cardHtml).toContain("Blocker 1件 · Land保留");
+    expect(cardHtml).toContain(legacyTask.title);
+    expect(cardHtml).not.toContain('data-testid="task-review-pill"');
+    expect(cardHtml).not.toContain("Blocker 1件 · Land保留");
 
     const inspectorHtml = renderToStaticMarkup(
       <InspectorReviewSection
@@ -337,7 +361,9 @@ describe("Reviewer UI Components", () => {
         onDelete={vi.fn()}
       />,
     );
-    expect(cardHtml).toContain("Blocker 1件");
+    expect(cardHtml).toContain(landedWithBlocker.title);
+    expect(cardHtml).not.toContain('data-testid="task-review-pill"');
+    expect(cardHtml).not.toContain("Blocker 1件");
     expect(cardHtml).not.toContain("Land保留");
 
     const inspectorHtml = renderToStaticMarkup(
