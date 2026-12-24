@@ -114,7 +114,7 @@ export type TaskReviewRoundStatus =
 
 export type TaskReviewEscalationReason =
   | "max_iterations"
-  | "stalled"
+  | "stalled" // legacy: retained for backward compatibility with persisted tasks
   | "error"
   | "auto_fix_disabled"
   | "gate_failed";
@@ -229,7 +229,7 @@ export const DEFAULT_CODE_REVIEW_CONFIG: CodeReviewConfig = {
   autoFixBlockers: true,
   maxFixIterations: 2,
   landGatePolicy: "warn",
-  onReviewError: "block_autoland",
+  onReviewError: "warn_and_continue",
   inactivityTimeoutMs: 180_000,
   customInstructions: null,
 };

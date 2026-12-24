@@ -28,7 +28,7 @@ Conductor の現行アーキテクチャでは、親チャット（Orchestrator�
 | **3. コンテキスト分離と安全境界** | **完全フレッシュコンテキスト＋5 層多層防御**（OS サンドボックス・一時スクラッチ `cwd` または使い捨て検証 Worktree・外向きネットワーク遮断・極小 `/mcp/reviewer`［UI 検証時のみ localhost ブラウザ限定］・実行前後 `git status` 監査） | 確証バイアスを遮断し、動的実行に伴う Indirect Prompt Injection・ファイル改変・機密漏洩・再帰起動を物理的に封じ込める。 |
 | **4. 入力設計（ノイズ抑制）** | **2 段階・最小高シグナル入力**（タスク要件＋変更差分＋規約ファイル参照＋**ハーネス生成の検証レシート＆テスト改ざん静的監査**のみ渡し、実装者の思考・試行錯誤ログは渡さない） | 大量コンテキスト投入による Attention Dilution（SWE-PRBench）と自己正当化バイアスの持ち込みを防ぎつつ、改ざん不能な検証事実だけを根拠として提供する。 |
 | **5. ステータス・データモデル** | **直交サブステート `reviewStatus` の導入**（既存 `AgentTaskStatus` 6 値は維持し、既存 `landStatus` と同じ直交パターンで `review` 状態を管理） | `task-status.ts`・`task-sidebar.ts`・`task-auto-resume.ts`・既存テストとの互換性を保ちつつ、`running` 中のガードや `needs_review`（人間確認待ち）の意味を一貫させる。 |
-| **6. ライフサイクル統合と修正ループ** | **Worker 完了 → ハーネス決定論的ゲート → AI レビューゲート（`verify-only` / `read-only`）→ Auto-Land** の順序で挿入。高確信・根拠付き `blocker` のみ自動差し戻し（最大 2 回・非収束早期打ち切り） | ビルド／テスト失敗時は LLM レビュワー起動前に即差し戻してトークンを節約。欠陥がある状態で親ブランチを汚さず、最終的な Land / マージ判断権は常に人間に保持する。 |
+| **6. ライフサイクル統合と修正ループ** | **Worker 完了 → ハーネス決定論的ゲート → AI レビュー（`verify-only` / `read-only`）→ Auto-Land** の順序で挿入。高確信・根拠付き `blocker` のみ自動差し戻し（`maxFixIterations` 回まで継続、既定 `landGatePolicy: "warn"` では Auto-Land / Land を止めず警告記録で続行） | ビルド／テスト失敗時は LLM レビュワー起動前に即差し戻してトークンを節約。自動検出・自動修正を上限回数まで回し切りつつ、既定方針では開発フローを止めず、厳格ブロックが必要な場合のみ `block_on_blocker` で保留できる。 |
 | **7. モデル選択** | **グローバル既定 → プロジェクト設定（UI / `.conductor.json`）→ 実行時指定**の 3 階層＋**クロスモデル選択オプション** | 単一プロバイダ利用者とマルチプロバイダ利用者の双方に最適化しつつ、クロスモデル偽陽性を規約・ハーネス検証レシート・実行再現根拠で抑制する。 |
 
 ---
@@ -56,7 +56,7 @@ Conductor の現行アーキテクチャでは、親チャット（Orchestrator�
 | **決定論的検証の先行と偽陽性削減** | 産業界の実証研究（2026 年 1 月）では、静的解析やテストなど決定論的シグナルを前段に置き、狭いコード文脈とデータフロー根拠を LLM に検証させるハイブリッド構成により、偽陽性を 94%〜98% 削減できることが報告されている（[arXiv:2601.18844](https://arxiv.org/abs/2601.18844)）。また **RepoAudit**（2025 年 1 月）でもデータフロー・経路条件を検証する validator モジュール導入が偽陽性を大幅圧縮することが示された（[arXiv:2501.18160](https://arxiv.org/abs/2501.18160)）。GitHub Copilot Code Review 公式ガイドも、厳格に強制すべき規則は Linter/CI に任せるべきと明記している（[GitHub Docs: Customize Copilot Code Review](https://docs.github.com/en/copilot/tutorials/customize-code-review)）。 | スタイル・フォーマット・型・既存 unit test は **Conductor ハーネス前段の決定論的ゲート** で 1 回だけ実行して構造化証跡を渡し、LLM レビュワーには**ロジック欠陥・仕様漏れ・エッジケース・甘いテスト・セキュリティ・UI 実挙動**に集中させる。 |
 | **根拠付き構造化指摘と独立再構築検証** | *Adversarial Review*（2026 年 8 月）では素朴なマルチエージェントレビューが False Consensus に陥るため具体的な行番号・再現条件に基づく反証プロトコルが有効とされ（[arXiv:2608.18167](https://arxiv.org/abs/2608.18167)）、**RETRACE**（2026 年 8 月）でも、パッチから実装者の解釈を引き継がずに問題記述を独立再構築・照合する検証が有効と示された（[arXiv:2608.08950](https://arxiv.org/abs/2608.08950)）。 | 全指摘に `severity`, `confidence`, `file`, `startLine..endLine`, `evidence`, `verificationMethod` を必須化し、実装者の思考・自己弁明ログを渡さず、再現実行で確認できた指摘（`verifiedByExecution: true`）を最優先で扱う。 |
 | **クロスモデルレビュー（XMR）の利点と罠** | *When Does a Second Model Help?*（2026 年 10 月）の実証評価では、別モデルによるレビューは同一モデルとは部分的に異なる欠陥を検出する（Jaccard 重複率 約 41.2%）一方、別モデル固有の訓練分布の違いから**「相手の正当なイディオムやツールチェーンを誤って誤りと断じるモデルバイアス偽陽性（Cross-Model 偽陽性の約 9.4%）」**が生じることも判明した（[arXiv:2610.01471](https://arxiv.org/abs/2610.01471)）。 | クロスモデルはオプトイン／設定可能とし、モデルバイアス偽陽性を抑えるため `AGENTS.md` 規約・ハーネス検証レシート・**再現スクリプト実行による事実確認**を必須化する。 |
-| **修正ループと人間承認の境界** | **Claude Code Review**（4 段階 Find → Verify → Rank → Post、[Claude Code Review Docs](https://code.claude.com/docs/en/code-review)）、**Cursor Bugbot Autofix**（隔離クラウド VM で変更をテスト後に修正提案し、マージ前バグ解決率 52%→76%、Autofix 提案の 35% 超がマージ、[Cursor Blog: Bugbot Autofix](https://cursor.com/blog/bugbot-autofix)）、**Devin Review**（[Devin Review Docs](https://docs.devin.ai/work-with-devin/devin-review)）はいずれも「独立検証で偽陽性を圧縮し、最終承認・マージは人間が保持する」設計を採用している。 | 自動差し戻しは `blocker` のみ・最大 2 回（設定上限 3 回）＋非収束検知で打ち切り、上限到達や Land/PR マージの最終決定は必ず人間に委ねる。 |
+| **修正ループと人間承認の境界** | **Claude Code Review**（4 段階 Find → Verify → Rank → Post、[Claude Code Review Docs](https://code.claude.com/docs/en/code-review)）、**Cursor Bugbot Autofix**（隔離クラウド VM で変更をテスト後に修正提案し、マージ前バグ解決率 52%→76%、Autofix 提案の 35% 超がマージ、[Cursor Blog: Bugbot Autofix](https://cursor.com/blog/bugbot-autofix)）、**Devin Review**（[Devin Review Docs](https://docs.devin.ai/work-with-devin/devin-review)）はいずれも「独立検証で偽陽性を圧縮し、最終承認・マージは人間が保持する」設計を採用している。 | 自動差し戻しは `blocker` のみ・`maxFixIterations` 回（既定 2 回、設定上限 3 回）まで継続し、既定の `landGatePolicy: "warn"` では警告記録のうえ Auto-Land / Land を続行、`block_on_blocker` 指定時のみ保留して人間の最終決定に委ねる。 |
 
 ### 2.3 動的検証の必要性と「AI 生成テスト・自己申告の欠陥」検出（一次情報ベース再調査）
 
@@ -229,7 +229,7 @@ Conductor には既に、タスク内サブエージェントを 3 プロバイ�
 | トリガー種別 | 発火条件 | 既定設定 | 挙動・スキップ条件 |
 | --- | --- | --- | --- |
 | **1. 自動: Worker 完了時（Auto-Land 前ゲート）** | Worker ターン正常完了（`!requestedUserAction && ok`）かつ `effectiveReviewConfig.autoReviewOnComplete === true` | MVP は `false`（オプトイン）、Phase 2 安定後に推奨設定として案内 | ・差分ファイル 0 件（no-op）なら自動スキップ（`reviewStatus: "skipped"`）<br/>・`skipDocsOnly: true`（既定 `false`）時は `.md`/画像のみ変更をスキップ可能<br/>・コンフリクト解消後ターンも `reviewAfterConflictResolve`（既定 `true`）で再チェック可能<br/>・`needs_input` / `failed` / `interrupted` では起動しない |
-| **2. 自動/警告: 手動 Land・PR 作成前チェック** | ユーザーまたは MCP が `landTask()` を呼んだ時点 | `landGatePolicy: "warn"`（選択肢: `"off" \| "warn" \| "block_on_blocker"`） | ・未レビューまたは最新コミットから差分更新済みなら確認プロンプト／警告<br/>・`block_on_blocker` 時、未却下の `blocker` が残っていれば通常 Land を拒否し、UI には「ブロッカーを無視して Land（Override）」を明示操作として提供 |
+| **2. 自動/警告: Land・Auto-Land ゲート方針** | Auto-Land 移行時およびユーザー／MCP が `landTask()` を呼んだ時点 | `landGatePolicy: "warn"`（選択肢: `"off" \| "warn" \| "block_on_blocker"`） | ・`warn`（既定）: Blocker 残存・検証ゲート失敗・レビューエラー時でも警告と詳細を記録したうえで Auto-Land / 手動 Land を止めずに続行<br/>・`off`: チェック・警告なしで続行<br/>・`block_on_blocker`: 未却下の `blocker` 残存や検証ゲート失敗時に Auto-Land / 通常 Land をブロックし、UI には「ブロッカーを無視して Land（Override）」を明示操作として提供 |
 | **3. 手動: UI ボタン** | `TaskInspectorModal` の「レビュー実行 / 再レビュー」ボタン（`needs_review` / `done` 以外かつ Worker 非稼働時） | 常時利用可能 | ・実行時にプロバイダ／モデル／重点観点（例: セキュリティ重視・仕様確認重視）を一時選択可能<br/>・Land 済み（Worktree 削除済み）タスクでも `landedCommit` と `baseCommit` があれば commit diff ベースで事後レビュー可能 |
 | **4. 手動: Orchestrator MCP / チャット指示** | Main Chat で「`@T12` を別モデルでレビューして」等と依頼 | 常時利用可能 | ・新規 MCP ツール `review_task`, `get_task_review`, `apply_review_fixes`, `dismiss_review_finding` を公開（非同期起動し、チャットは即答してブロックしない） |
 
@@ -360,8 +360,9 @@ stateDiagram-v2
     Reviewing --> FixDecision: verdict=request_changes / blocker>0
     Reviewing --> ReviewError: タイムアウト / CLI・パース障害 (reviewStatus=error)
 
-    FixDecision --> WorkerFixing: autoFix=ON & round < maxFixIterations & 収束見込み (status=running, reviewStatus=fixing)
-    FixDecision --> Escalated: 上限到達 / 非収束 / autoFix=OFF (status=needs_review, reviewStatus=escalated)
+    FixDecision --> WorkerFixing: autoFix=ON & fixIterationsUsed < maxFixIterations (status=running, reviewStatus=fixing)
+    FixDecision --> AutoLandOrWait: 上限到達 / autoFix=OFF & landGatePolicy!=block_on_blocker (警告記録して続行)
+    FixDecision --> Escalated: 上限到達 / autoFix=OFF & landGatePolicy=block_on_blocker (status=needs_review, reviewStatus=escalated/changes_requested)
 
     WorkerFixing --> DeterministicGate: 修正ターン完了 → 新 treeHash でゲート＆再レビュー (round+1)
     WorkerFixing --> NeedsInput: 修正中に request_user_action
@@ -369,8 +370,8 @@ stateDiagram-v2
 
     ReviewApproved --> AutoLandOrWait: Auto-Land 判定へ合流
 
-    ReviewError --> Escalated: onReviewError=block_autoland (既定: Auto-Land 保留)
-    ReviewError --> AutoLandOrWait: onReviewError=warn_and_continue
+    ReviewError --> AutoLandOrWait: landGatePolicy!=block_on_blocker または onReviewError=warn_and_continue (既定: 警告して続行)
+    ReviewError --> Escalated: landGatePolicy=block_on_blocker & onReviewError=block_autoland (Auto-Land 保留)
 
     AutoLandOrWait --> Landing: autoLandOnComplete=ON & ローカルモード (landStatus=landing)
     AutoLandOrWait --> HumanReview: autoLandOnComplete=OFF または per-task-pr (status=needs_review)
@@ -393,7 +394,7 @@ export type TaskReviewStatus =
   | "fixing"            // ゲート失敗またはブロッカー指摘に基づき実装 Worker が修正中
   | "approved"          // AI レビュー承認（未却下 blocker = 0）
   | "changes_requested" // ブロッカーあり（自動修正 OFF 時の待機状態）
-  | "escalated"         // 反復上限到達または非収束により人間エスカレーション
+  | "escalated"         // 反復上限到達（max_iterations）またはゲート失敗（gate_failed）により修正ループ終了
   | "error"             // レビュワー実行障害（タイムアウト／出力不正等）
   | "skipped";          // 差分なし・対象外によりスキップ
 
@@ -528,7 +529,7 @@ export interface TaskReviewSummary {
   lastReviewerProvider?: AgentProvider | null;
   lastReviewerModel?: string | null;
   lastReviewedCommit?: string | null;
-  escalationReason?: "max_iterations" | "stalled" | "error" | "auto_fix_disabled" | "gate_failed" | null;
+  escalationReason?: "max_iterations" | "stalled" | "error" | "auto_fix_disabled" | "gate_failed" | null; // "stalled" は旧データ読取互換用 legacy 値
   updatedAt: string;
 }
 
@@ -548,8 +549,8 @@ export interface CodeReviewConfig {
   reviewerEffort: string | null;              // 既定: "high"
   autoFixBlockers: boolean;                   // 既定: true (自動レビュー時)
   maxFixIterations: number;                   // 既定: 2 (範囲 0..3)
-  landGatePolicy: "off" | "warn" | "block_on_blocker"; // 既定: "warn"
-  onReviewError: "block_autoland" | "warn_and_continue"; // 既定: "block_autoland"
+  landGatePolicy: "off" | "warn" | "block_on_blocker"; // 既定: "warn"（Auto-Land / Land を止めず警告記録）
+  onReviewError: "block_autoland" | "warn_and_continue"; // 既定: "warn_and_continue"（block_on_blocker 時のエラー挙動を制御）
   inactivityTimeoutMs: number;                // 既定: 180_000 (3 分)
   customInstructions?: string | null;         // プロジェクト固有の追加レビュー指針
 }
@@ -615,18 +616,15 @@ export interface CodeReviewConfig {
 4. **判定再計算**: モデルが `verdict: "request_changes"` を返しても、正規化後の有効 `blocker` が 0 件なら `verdict = "approve"` に整合させる（逆も同様に `blocker > 0` なら `request_changes`）。
 5. **パース耐性**: Claude および AGY は公式の `--json-schema` を優先使用。Codex（およびフォールバック時）は最終出力から JSON フェンスを抽出し、スキーマ違反時のみ軽量な JSON 整形リトライを最大 1 回実施。それでも失敗したら `reviewStatus: "error"` として安全側に倒す。
 
-#### 修正ループの停止条件と人間エスカレーション
+#### 修正ループの停止条件と Land ゲート方針
 
 1. **ブロッカー限定差し戻し**: `warning` と `nit` は修正ループのトリガーにしない（UI に参考情報として表示し、人間が望めば手動で修正指示可能）。
-2. **反復上限**: `fixIterationsUsed >= maxFixIterations`（既定 `2`、最大 `3`）で強制終了。
-3. **非収束（ストール）早期検知**:
-   - 前回ラウンドと今回ラウンドで、未解消 `blocker` の指紋（`file + category + 正規化済み title/行近傍`）が 1 件も減っていない、または `activeBlockerCount` が横ばい／増加した場合は、残回数を消費せず即座に `escalationReason: "stalled"` で打ち切る。
-4. **人間エスカレーション時の挙動**:
-   - Auto-Land を保留し、Worktree をそのまま保全する。
-   - `status = "needs_review"`, `reviewStatus = "escalated"` に遷移。
-   - Main Chat に `appendTaskEventMessage` で「未解消ブロッカー件数・各指摘の `file:line` とタイトル・次アクション案内」を通知する。
-5. **人間の最終承認境界**:
-   - AI レビューが `approved` であっても、`runAutoLandForCompletedTask` 完了後のタスクは現行通り `done` ではなく `needs_review` に留まる（`conductor-controller.ts` L8042）。最終的な `done` 確定、PR マージ、および `escalated` タスクの Override Land は常に人間の責務とする。
+2. **反復上限まで必ず継続**: 有効な `blocker` が残っている限り、`fixIterationsUsed < maxFixIterations`（既定 `2`、最大 `3`）の間は件数の横ばい・増加にかかわらず自動修正を続行する（早期 `stalled` 停止は廃止し、`escalationReason: "stalled"` は旧永続化データの読み取り・UI 表示互換用としてのみ型に保持）。
+3. **上限到達・失敗時の挙動（`landGatePolicy` に連動）**:
+   - **`landGatePolicy: "warn"`（既定） / `"off"`**: 自動修正上限到達（`max_iterations`）・`auto_fix_disabled`・検証ゲート失敗（`gate_failed`）・レビュー／修正送信エラーのいずれでも Auto-Land および手動 Land を止めずに続行する。`"warn"` では未解消ブロッカーやエラー原因を `reviewSummary`・タスクイベント・警告通知に記録する。
+   - **`landGatePolicy: "block_on_blocker"`**: Auto-Land を保留して Worktree を保全し、`status = "needs_review"`, `reviewStatus = "escalated"`（エラー時は `"error"`）へ遷移する。手動 `landTask()` も `overrideReviewBlocker: true` 指定がない限りブロックする。
+4. **人間の最終承認境界**:
+   - AI レビューが `approved` であっても、`runAutoLandForCompletedTask` 完了後のタスクは現行通り `done` ではなく `needs_review` に留まる（`conductor-controller.ts` L8042）。最終的な `done` 確定、PR マージ、および `block_on_blocker` 下での Override Land は常に人間の責務とする。
 
 ### 4.6 UI / UX 設計
 
@@ -732,7 +730,7 @@ Conductor 既存の「サイドバーは静かに 1 カード維持・詳細モ�
 2. **`verify-only` 動的検証の本稼働**:
    - 一時スクラッチ `cwd`（OS サンドボックスで Worktree 書込拒否＋外向き通信遮断）＋Claude `PreToolUse` コマンドガードフック＋AGY `--sandbox`/`--settings` 制限を統合。
    - キャッシュ書込必須プロジェクト向けに `useEphemeralVerifyWorktree`（使い捨て detached Worktree 方式）を実装し、全環境で本番 Worktree 不変を保証。
-3. **修正ループ制御**: `maxFixIterations`、非収束検知、Worktree 排他制御（レビュー中・修正中にユーザーからステア指示が来たらレビューを安全キャンセル）、`task-auto-resume.ts` でのシャットダウン／再起動復旧対応。
+3. **修正ループ制御**: `maxFixIterations` 上限までの自動修正継続、Worktree 排他制御（レビュー中・修正中にユーザーからステア指示が来たらレビューを安全キャンセル）、`task-auto-resume.ts` でのシャットダウン／再起動復旧対応。
 4. **Land ゲートと `.conductor.json`**: `landTask()` での `landGatePolicy` 検証＋Override オプション、`.conductor.json` の `review` セクション読み込み、`PerProjectIntegrationSection` の拡張。
 
 ### Phase 3: 限定ブラウザ UI 実挙動検証（`/mcp/reviewer`）・Diff 連携深化・高度化
@@ -755,7 +753,7 @@ Conductor 既存の「サイドバーは静かに 1 カード維持・詳細モ�
 | **Indirect Prompt Injection と動的実行リスク（`verify-only`）** | コード・コメント・テストデータ・ブラウザ DOM に埋め込まれた悪意ある指示が、`verify-only` レビュワーに破壊的コマンド・ファイル改変・機密外送信を実行させるリスク（OWASP LLM01 / CaMeL）。 | ・**5 層防御**: ① OS サンドボックス＋スクラッチ `cwd`（または使い捨て Worktree）＋実行前後 `git status` 監査、② 外向きネットワーク遮断、③ `/mcp/reviewer` の localhost ブラウザ 8 ツール限定（認証・タスク MCP 物理不在）、④ 破壊的／Git 書込コマンドの拒否ルール＆`PreToolUse` フック＋不要シークレット環境変数除外、⑤ 未信頼リポジトリは自動で `read-only` 強制 |
 | **並列 `verify-only` 実行時のポート・ビルドキャッシュ競合** | 複数タスクのレビュワーが同時に dev server やテストランナーを起動すると、固定ポート衝突や `.vite`/`.next` キャッシュ競合が発生する。 | ・動的ポート（`PORT=0` または空きポート割当）を環境変数で注入<br/>・キャッシュ書込が必須のプロジェクトは `useEphemeralVerifyWorktree` で独立ディレクトリ分離<br/>・レビュー実行並列数に上限（例: 同時 `verify-only` 最大 2）を設け、タイムアウト時にプロセスツリーを `terminateProcessTree` で確実に回収 |
 | **完了までの待ち時間（Latency）増加** | Auto-Land 前にハーネスゲート＋レビュー時間が挟まり、体感完了が遅くなる。 | ・Worker 完了時点の進捗とゲート／レビュー実行中ステップをサイドバーにリアルタイム表示<br/>・小規模変更向けに `read-only`／軽量モデル／`effort: "medium"` 選択を許可<br/>・ユーザーはいつでも「レビューをキャンセルして手動確認へ」を選択可能 |
-| **偽陽性とアラート疲労（＋モデルバイアス偽陽性）** | 誤検知が `blocker` になると無意味な修正ループや Land ブロックが発生し、開発者が機能ごと OFF にする。 | ・`verify-only` による再現確認（`verifiedByExecution: true`）を優先し、未確認の推測指摘を厳格フィルタ<br/>・`blocker` の厳格ゲート（`high` 確信＋`evidence` 必須＋スタイル系禁止）<br/>・ワンクリック「却下（Dismiss）」で即座に Land ブロック解除可能・非収束時の早期打ち切り |
+| **偽陽性とアラート疲労（＋モデルバイアス偽陽性）** | 誤検知が `blocker` になると無意味な修正ループや Land ブロックが発生し、開発者が機能ごと OFF にする。 | ・`verify-only` による再現確認（`verifiedByExecution: true`）を優先し、未確認の推測指摘を厳格フィルタ<br/>・`blocker` の厳格ゲート（`high` 確信＋`evidence` 必須＋スタイル系禁止）<br/>・既定 `landGatePolicy: "warn"` で作業・Auto-Land を止めず、ワンクリック「却下（Dismiss）」で即座に Blocker 解除可能 |
 | **OS・アカウント種別によるサンドボックス差（Windows / AGY Business 等）** | Windows 環境や一部の企業アカウントポリシーでは CLI 組み込みサンドボックスが制限・無効化される場合がある（AGY `sandbox.md` 明記）。 | ・CLI サンドボックス単体に依存せず、全環境共通で **使い捨て検証 Worktree** と **実行前後 `git status` 差分監査** を安全網として機能させる。Phase 1 で AGY ビジネスアカウント時の `--settings` 挙動を実機検証する。 |
 | **並行操作との競合（ステア／停止／削除／終了）** | レビュー稼働中にユーザーが `send_to_worker` や `stopTaskWorker`、`deleteTask`、アプリ終了を実行すると、古いレビュー結果がタスク状態を上書きする恐れ。 | ・既存の `cliWorkerGeneration`（`conductor-controller.ts` L11282）と同等の `reviewGeneration` 世代管理を導入し、キャンセル・ステア・削除・終了時に全レビュワーおよびハーネスゲート子プロセスを即時停止して古いコールバックを破棄する |
 | **`state.json` / IPC スナップショット肥大化** | 全タスクの全ラウンド指摘・検証ログ・スクリーンショット情報を `AppSnapshot` に載せると起動・描画が遅くなる。 | ・`AppSnapshot` には `reviewSummary` と進行中タスクの要約のみ保持し、完了タスクの詳細ラウンドデータ・検証レシート詳細は既存の `task-archives/<taskId>.json` へオフロードする |
@@ -768,7 +766,7 @@ Conductor 既存の「サイドバーは静かに 1 カード維持・詳細モ�
 | --- | --- | --- |
 | `src/main/review/verification-gate.ts` | 新規 | `treeHash` 算出・`VerificationReceipt` キャッシュ・決定論的ゲート一元実行・テスト改ざん静的監査 |
 | `src/main/review/reviewer-sandbox.ts` | 新規 | 3 プロバイダ別 `read-only` / `verify-only` 起動設定・一時スクラッチ `cwd`・使い捨て検証 Worktree・Claude `PreToolUse` ガードスクリプト生成 |
-| `src/main/review/review-manager.ts` | 新規 | レビュー実行・世代管理・修正ループ制御・非収束検知・ソース書込違反監査 |
+| `src/main/review/review-manager.ts` | 新規 | レビュー実行・世代管理・修正ループ制御・ソース書込違反監査 |
 | `src/main/review/review-prompt-builder.ts` | 新規 | 2 段階入力パケット生成・検証レシート注入・重複実行禁止指示・クロスモデル指示・修正差し戻しプロンプト生成 |
 | `src/main/review/review-diff-collector.ts` | 新規 | `baseCommit`〜Worktree 差分／増分差分収集・lockfile 除外・サイズ上限トリム |
 | `src/main/review/review-schema.ts` | 新規 | JSON Schema 定義・パース・実在パス検証・実行裏取り優先＆`blocker` 偽陽性降格フィルタ |

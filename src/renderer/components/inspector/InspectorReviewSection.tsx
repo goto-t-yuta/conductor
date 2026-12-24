@@ -243,7 +243,15 @@ export const InspectorReviewSection: React.FC<InspectorReviewSectionProps> = Rea
                 className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10.5px] font-semibold bg-rose-500/15 text-rose-700 dark:text-rose-300"
               >
                 <AlertTriangle className="w-2.5 h-2.5" />
-                {t(locale, "review.badgeBlockers", { count: summary.activeBlockerCount })}
+                {t(
+                  locale,
+                  task.landStatus === "landed" ||
+                    task.landStatus === "pushed" ||
+                    task.landStatus === "pr_created"
+                    ? "review.badgeChangesRequested"
+                    : "review.badgeBlockers",
+                  { count: summary.activeBlockerCount },
+                )}
               </span>
             ) : summary?.status === "error" ? (
               <span

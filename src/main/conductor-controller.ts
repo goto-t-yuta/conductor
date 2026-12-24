@@ -56,7 +56,9 @@ import type {
   SyncTaskLandStatusOptions,
   SyncTaskLandStatusResult,
   TaskPendingUserAction,
+  TaskReviewEscalationReason,
   TaskReviewRound,
+  TaskReviewStatus,
   TaskReviewTrigger,
   TaskStatusUpdateOptions,
   TaskStatusUpdateResult,
@@ -2609,7 +2611,7 @@ export class ConductorController {
     const nextRound = existingRounds.length + 1;
     const effectiveConfig = this.getEffectiveReviewConfigForTask(task);
     const trigger: TaskReviewTrigger = options?.trigger ?? "manual_ui";
-    const autoFix = options?.autoFix === true;
+    const autoFix = options?.autoFix === true && !isPostLand;
     const locale = this.getUiLocale();
 
     this.activeReviewFixLoopState.set(task.id, {
@@ -2669,7 +2671,7 @@ export class ConductorController {
     await this.reviewManager.cancelReview(task.id);
     const now = new Date().toISOString();
     this.updateTask(task.id, (tTask) => {
-      if (tTask.reviewSummary?.status === "running") {
+      if (tTask.reviewSummary?.status === "running" || tTask.reviewSummary?.status === "fixing") {
         tTask.reviewSummary = {
           ...tTask.reviewSummary,
           status:
@@ -3449,46 +3451,37 @@ export class ConductorController {
 
     if (result.outcome === "gate_failed" && result.round && result.receipt) {
       const canAutoFix =
-        loopState.autoFix && loopState.fixIterationsUsed < loopState.maxFixIterations;
+        loopState.autoFix &&
+        !params.isPostLand &&
+        loopState.fixIterationsUsed < loopState.maxFixIterations;
       if (canAutoFix) {
-        const nextFixIter = loopState.fixIterationsUsed + 1;
-        this.activeReviewFixLoopState.set(params.taskId, {
-          ...loopState,
-          fixIterationsUsed: nextFixIter,
-        });
-        this.updateTask(params.taskId, (tTask) => {
-          tTask.reviewSummary = buildReviewSummaryFromRound({
-            status: "fixing",
-            round: result.round!,
-            fixIterationsUsed: nextFixIter,
-            maxFixIterations: loopState.maxFixIterations,
-            escalationReason: null,
-            updatedAt: now,
-          });
-          tTask.currentStep = t(locale, "review.stepFixing", {
-            used: nextFixIter,
-            max: loopState.maxFixIterations,
-          });
-          tTask.updatedAt = now;
-        });
-        this.persist();
-        this.broadcastSnapshot();
         const fixPrompt = buildDeterministicGateFixPrompt({
           round: result.round.round,
           receipt: result.receipt,
           preferredLanguage: this.preferredLanguage,
         });
-        const sendRes = await this.sendToTaskWorker(params.taskId, fixPrompt, {
-          preserveReviewFixLoop: true,
+        await this.dispatchReviewAutoFixTurn({
+          taskId: params.taskId,
+          round: result.round,
+          loopState,
+          isAutoTrigger,
+          effectiveConfig: params.effectiveConfig,
+          fixPrompt,
+          locale,
+          now,
         });
-        if (sendRes.ok) return;
+        return;
       }
 
       this.activeReviewFixLoopState.delete(params.taskId);
+      const continueWithoutBlock =
+        isAutoTrigger && params.effectiveConfig.landGatePolicy !== "block_on_blocker";
       let escalatedTask: AgentTask | undefined;
       this.updateTask(params.taskId, (tTask) => {
-        tTask.status = "needs_review";
-        tTask.currentStep = t(locale, "review.stepEscalated");
+        if (!continueWithoutBlock) {
+          tTask.status = "needs_review";
+          tTask.currentStep = t(locale, "review.stepEscalated");
+        }
         tTask.reviewSummary = buildReviewSummaryFromRound({
           status: "escalated",
           round: result.round!,
@@ -3501,12 +3494,31 @@ export class ConductorController {
         escalatedTask = tTask;
       });
       if (escalatedTask) {
-        this.appendTaskEventMessage(
-          escalatedTask,
-          "AIレビュー検証ゲート失敗（Auto-Land保留）",
-          result.round.summary,
-          "info",
-        );
+        if (continueWithoutBlock) {
+          if (params.effectiveConfig.landGatePolicy === "warn") {
+            this.appendTaskEventMessage(
+              escalatedTask,
+              "AIレビュー検証ゲート警告（警告付きで続行）",
+              result.round.summary,
+              "info",
+            );
+          }
+        } else {
+          this.appendTaskEventMessage(
+            escalatedTask,
+            "AIレビュー検証ゲート失敗（Auto-Land保留）",
+            result.round.summary,
+            "info",
+          );
+        }
+      }
+      if (continueWithoutBlock) {
+        this.completePostReviewAutoLandOrIdle(params.taskId, {
+          completionExcerpt: loopState.completionExcerpt,
+          wasConflictResolveTurn: loopState.wasConflictResolveTurn,
+          autoLandAllowed: loopState.autoLandAfterApprove,
+        });
+        return;
       }
       this.persist();
       this.broadcastSnapshot();
@@ -3520,59 +3532,53 @@ export class ConductorController {
       );
       const canAutoFix =
         loopState.autoFix &&
-        !result.stalled &&
         !params.isPostLand &&
         loopState.fixIterationsUsed < loopState.maxFixIterations &&
         activeBlockers.length > 0;
 
       if (canAutoFix) {
-        const nextFixIter = loopState.fixIterationsUsed + 1;
-        this.activeReviewFixLoopState.set(params.taskId, {
-          ...loopState,
-          fixIterationsUsed: nextFixIter,
-        });
-        this.updateTask(params.taskId, (tTask) => {
-          tTask.reviewSummary = buildReviewSummaryFromRound({
-            status: "fixing",
-            round,
-            fixIterationsUsed: nextFixIter,
-            maxFixIterations: loopState.maxFixIterations,
-            escalationReason: null,
-            updatedAt: now,
-          });
-          tTask.currentStep = t(locale, "review.stepFixing", {
-            used: nextFixIter,
-            max: loopState.maxFixIterations,
-          });
-          tTask.updatedAt = now;
-        });
-        this.persist();
-        this.broadcastSnapshot();
         const fixPrompt = buildReviewFixPrompt({
           round: round.round,
           findings: activeBlockers,
           preferredLanguage: this.preferredLanguage,
         });
-        const sendRes = await this.sendToTaskWorker(params.taskId, fixPrompt, {
-          preserveReviewFixLoop: true,
+        await this.dispatchReviewAutoFixTurn({
+          taskId: params.taskId,
+          round,
+          loopState,
+          isAutoTrigger,
+          effectiveConfig: params.effectiveConfig,
+          fixPrompt,
+          locale,
+          now,
         });
-        if (sendRes.ok) return;
+        return;
       }
 
       this.activeReviewFixLoopState.delete(params.taskId);
-      const escalationReason = result.stalled
-        ? "stalled"
-        : !loopState.autoFix
+      const reachedMaxIterations =
+        loopState.autoFix &&
+        !params.isPostLand &&
+        loopState.fixIterationsUsed >= loopState.maxFixIterations;
+      const escalationReason: TaskReviewEscalationReason | null = reachedMaxIterations
+        ? "max_iterations"
+        : !loopState.autoFix || params.isPostLand
           ? "auto_fix_disabled"
-          : "max_iterations";
-      const nextReviewStatus = loopState.autoFix ? "escalated" : "changes_requested";
+          : null;
+      const nextReviewStatus: TaskReviewStatus = reachedMaxIterations
+        ? "escalated"
+        : "changes_requested";
+      const continueWithoutBlock =
+        isAutoTrigger && params.effectiveConfig.landGatePolicy !== "block_on_blocker";
       let escalatedTask: AgentTask | undefined;
       this.updateTask(params.taskId, (tTask) => {
-        tTask.status = "needs_review";
-        tTask.currentStep =
-          nextReviewStatus === "escalated"
-            ? t(locale, "review.stepEscalated")
-            : t(locale, "review.stepChangesRequested");
+        if (!continueWithoutBlock) {
+          tTask.status = "needs_review";
+          tTask.currentStep =
+            nextReviewStatus === "escalated"
+              ? t(locale, "review.stepEscalated")
+              : t(locale, "review.stepChangesRequested");
+        }
         tTask.reviewSummary = buildReviewSummaryFromRound({
           status: nextReviewStatus,
           round,
@@ -3589,12 +3595,35 @@ export class ConductorController {
           .slice(0, 6)
           .map((b) => `- \`${b.file}${b.startLine ? `:${b.startLine}` : ""}\`: ${b.title}`)
           .join("\n");
-        this.appendTaskEventMessage(
-          escalatedTask,
-          `AIコードレビューで Blocker ${activeBlockers.length} 件検出（Land保留）`,
-          `${round.summary}\n${blockerLines}`,
-          "info",
-        );
+        if (continueWithoutBlock) {
+          if (params.effectiveConfig.landGatePolicy === "warn") {
+            this.appendTaskEventMessage(
+              escalatedTask,
+              `AIコードレビュー警告: Blocker ${activeBlockers.length} 件残存（警告付きで続行）`,
+              `${round.summary}\n${blockerLines}`,
+              "info",
+            );
+          }
+        } else {
+          const eventTitle =
+            params.effectiveConfig.landGatePolicy === "block_on_blocker"
+              ? `AIコードレビューで Blocker ${activeBlockers.length} 件検出（Land保留）`
+              : `AIコードレビュー警告: Blocker ${activeBlockers.length} 件検出`;
+          this.appendTaskEventMessage(
+            escalatedTask,
+            eventTitle,
+            `${round.summary}\n${blockerLines}`,
+            "info",
+          );
+        }
+      }
+      if (continueWithoutBlock) {
+        this.completePostReviewAutoLandOrIdle(params.taskId, {
+          completionExcerpt: loopState.completionExcerpt,
+          wasConflictResolveTurn: loopState.wasConflictResolveTurn,
+          autoLandAllowed: loopState.autoLandAfterApprove,
+        });
+        return;
       }
       this.persist();
       this.broadcastSnapshot();
@@ -3624,7 +3653,19 @@ export class ConductorController {
       erroredTask = tTask;
     });
 
-    if (isAutoTrigger && params.effectiveConfig.onReviewError === "warn_and_continue") {
+    const continueAutoLandOnError =
+      isAutoTrigger &&
+      (params.effectiveConfig.landGatePolicy !== "block_on_blocker" ||
+        params.effectiveConfig.onReviewError === "warn_and_continue");
+    if (continueAutoLandOnError) {
+      if (erroredTask && params.effectiveConfig.landGatePolicy !== "off") {
+        this.appendTaskEventMessage(
+          erroredTask,
+          "AIコードレビューエラー（警告付きで続行）",
+          errorMsg,
+          "info",
+        );
+      }
       this.completePostReviewAutoLandOrIdle(params.taskId, {
         completionExcerpt: loopState.completionExcerpt,
         wasConflictResolveTurn: loopState.wasConflictResolveTurn,
@@ -3646,6 +3687,147 @@ export class ConductorController {
         errorMsg,
         "info",
       );
+    }
+    this.persist();
+    this.broadcastSnapshot();
+  }
+
+  private async dispatchReviewAutoFixTurn(params: {
+    taskId: string;
+    round: TaskReviewRound;
+    loopState: {
+      fixIterationsUsed: number;
+      maxFixIterations: number;
+      autoFix: boolean;
+      autoLandAfterApprove: boolean;
+      wasConflictResolveTurn: boolean;
+      completionExcerpt: string;
+    };
+    isAutoTrigger: boolean;
+    effectiveConfig: CodeReviewConfig;
+    fixPrompt: string;
+    locale: UiLocale;
+    now: string;
+  }): Promise<void> {
+    const nextFixIter = params.loopState.fixIterationsUsed + 1;
+    const nextLoopState = {
+      ...params.loopState,
+      fixIterationsUsed: nextFixIter,
+    };
+    const dispatchReviewGeneration = this.reviewManager.getCurrentGeneration(params.taskId);
+    this.activeReviewFixLoopState.set(params.taskId, nextLoopState);
+    this.updateTask(params.taskId, (tTask) => {
+      tTask.reviewSummary = buildReviewSummaryFromRound({
+        status: "fixing",
+        round: params.round,
+        fixIterationsUsed: nextFixIter,
+        maxFixIterations: params.loopState.maxFixIterations,
+        escalationReason: null,
+        updatedAt: params.now,
+      });
+      tTask.currentStep = t(params.locale, "review.stepFixing", {
+        used: nextFixIter,
+        max: params.loopState.maxFixIterations,
+      });
+      tTask.updatedAt = params.now;
+    });
+    this.persist();
+    this.broadcastSnapshot();
+
+    let sendRes: { ok: boolean; error?: string };
+    try {
+      sendRes = await this.sendToTaskWorker(params.taskId, params.fixPrompt, {
+        preserveReviewFixLoop: true,
+      });
+    } catch (err) {
+      sendRes = {
+        ok: false,
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
+
+    if (sendRes.ok || this.isShuttingDown) return;
+
+    // Ignore stale dispatch failure if task was stopped, cancelled, or re-reviewed while awaiting
+    if (
+      this.activeReviewFixLoopState.get(params.taskId) !== nextLoopState ||
+      this.reviewManager.getCurrentGeneration(params.taskId) !== dispatchReviewGeneration
+    ) {
+      return;
+    }
+
+    this.activeReviewFixLoopState.delete(params.taskId);
+    const errorNow = new Date().toISOString();
+    const fixErrorMsg =
+      sendRes.error?.trim() || "ワーカーへの自動修正依頼の送信に失敗しました。";
+    const continueWithoutBlock =
+      params.isAutoTrigger &&
+      params.effectiveConfig.landGatePolicy !== "block_on_blocker";
+    const latestTask = this.tasks.find((t) => t.id === params.taskId);
+    const hydratedRounds = latestTask
+      ? (this.store.hydrateTaskWithArchive(latestTask).reviewRounds ?? latestTask.reviewRounds ?? [])
+      : [];
+    let erroredTask: AgentTask | undefined;
+    this.updateTask(params.taskId, (tTask) => {
+      const existingRounds =
+        tTask.reviewRounds && tTask.reviewRounds.length > 0 ? tTask.reviewRounds : hydratedRounds;
+      const currentRound =
+        existingRounds.find((r) => r.round === params.round.round) ?? params.round;
+      const updatedRound: TaskReviewRound = {
+        ...currentRound,
+        errorMessage: fixErrorMsg,
+      };
+      tTask.reviewRounds = existingRounds.some((r) => r.round === updatedRound.round)
+        ? existingRounds.map((r) => (r.round === updatedRound.round ? updatedRound : r))
+        : [...existingRounds, updatedRound];
+      if (!continueWithoutBlock) {
+        tTask.status = "needs_review";
+        tTask.currentStep = t(params.locale, "review.stepError");
+      }
+      tTask.reviewSummary = buildReviewSummaryFromRound({
+        status: "error",
+        round: updatedRound,
+        fixIterationsUsed: params.loopState.fixIterationsUsed,
+        maxFixIterations: params.loopState.maxFixIterations,
+        escalationReason: "error",
+        updatedAt: errorNow,
+      });
+      appendTaskActivity(tTask.activities, {
+        id: crypto.randomUUID(),
+        kind: "error",
+        title: `AI Code Review R${updatedRound.round} auto-fix dispatch failed`,
+        detail: fixErrorMsg,
+        timestamp: errorNow,
+      });
+      tTask.updatedAt = errorNow;
+      erroredTask = tTask;
+    });
+    if (erroredTask) {
+      if (continueWithoutBlock) {
+        if (params.effectiveConfig.landGatePolicy === "warn") {
+          this.appendTaskEventMessage(
+            erroredTask,
+            "AIレビュー自動修正の開始に失敗（警告付きで続行）",
+            fixErrorMsg,
+            "info",
+          );
+        }
+      } else {
+        this.appendTaskEventMessage(
+          erroredTask,
+          "AIレビュー自動修正の開始に失敗（Auto-Land保留）",
+          fixErrorMsg,
+          "info",
+        );
+      }
+    }
+    if (continueWithoutBlock) {
+      this.completePostReviewAutoLandOrIdle(params.taskId, {
+        completionExcerpt: params.loopState.completionExcerpt,
+        wasConflictResolveTurn: params.loopState.wasConflictResolveTurn,
+        autoLandAllowed: params.loopState.autoLandAfterApprove,
+      });
+      return;
     }
     this.persist();
     this.broadcastSnapshot();
@@ -8084,12 +8266,21 @@ export class ConductorController {
       cliWorker.cancel();
       this.cleanupTaskRuntimeState(taskId, { clearGeneration: true });
       this.updateTask(taskId, (t) => {
+        const stopNow = new Date().toISOString();
         t.status = "needs_review";
         t.pendingUserAction = null;
         t.autoResumeOnStartup = false;
         t.currentStep = "ユーザーにより停止";
         t.activeTurnId = null;
-        t.updatedAt = new Date().toISOString();
+        if (t.reviewSummary?.status === "running" || t.reviewSummary?.status === "fixing") {
+          t.reviewSummary = {
+            ...t.reviewSummary,
+            status:
+              t.reviewSummary.activeBlockerCount > 0 ? "changes_requested" : "idle",
+            updatedAt: stopNow,
+          };
+        }
+        t.updatedAt = stopNow;
       });
       this.persist();
       this.broadcastSnapshot();
@@ -8101,16 +8292,30 @@ export class ConductorController {
     if (!task) return;
     if (task.workerThreadId && task.activeTurnId) {
       await this.workerClient.interruptTurn(task.workerThreadId, task.activeTurnId).catch(() => {});
-    } else if (task.status !== "running" && !task.autoResumeOnStartup) {
+    } else if (
+      task.status !== "running" &&
+      !task.autoResumeOnStartup &&
+      task.reviewSummary?.status !== "running" &&
+      task.reviewSummary?.status !== "fixing"
+    ) {
       return;
     }
     this.updateTask(taskId, (t) => {
+      const stopNow = new Date().toISOString();
       t.status = "needs_review";
       t.pendingUserAction = null;
       t.autoResumeOnStartup = false;
       t.currentStep = "ユーザーにより停止";
       t.activeTurnId = null;
-      t.updatedAt = new Date().toISOString();
+      if (t.reviewSummary?.status === "running" || t.reviewSummary?.status === "fixing") {
+        t.reviewSummary = {
+          ...t.reviewSummary,
+          status:
+            t.reviewSummary.activeBlockerCount > 0 ? "changes_requested" : "idle",
+          updatedAt: stopNow,
+        };
+      }
+      t.updatedAt = stopNow;
     });
     this.persist();
     this.broadcastSnapshot();
@@ -8589,6 +8794,11 @@ export class ConductorController {
       };
     }
 
+    const reviewWarning =
+      effectiveReviewConfig.landGatePolicy === "warn" && activeBlockerCount > 0
+        ? `AIコードレビューの未解消 Blocker が ${activeBlockerCount} 件残ったまま Land を実行しました（land_gate_policy: warn）。`
+        : undefined;
+
     if (!initialTask.worktreePath && !initialTask.worktreeBranch) {
       if (requiresLandBeforeDone(initialTask)) {
         const reconciled = this.reconcileTaskLandStatusInternal(taskId, {
@@ -8610,6 +8820,7 @@ export class ConductorController {
             targetBranch: reconciled.eval?.targetBranch ?? null,
             commitHash: reconciled.eval?.commitHash ?? null,
             message: reconciled.message,
+            ...(reviewWarning ? { activeBlockerCount, reviewWarning } : {}),
           };
         }
       }
@@ -8752,11 +8963,23 @@ export class ConductorController {
                     : result.action === "noop"
                       ? "Land no-op"
                       : "Land error",
-          detail: result.message,
+          detail: reviewWarning && result.ok ? `${result.message}\n${reviewWarning}` : result.message,
           timestamp: now,
         });
         t.updatedAt = now;
       });
+
+      if (reviewWarning && result.ok) {
+        const landedTask = this.tasks.find((t) => t.id === taskId);
+        if (landedTask) {
+          this.appendTaskEventMessage(
+            landedTask,
+            "AIコードレビュー警告付きで Land 完了",
+            reviewWarning,
+            "info",
+          );
+        }
+      }
 
       if (worktreeRemoved) {
         this.rewriteTaskEventMessagesWorktreePaths(taskId, previousWorktreePath, targetRootPath);
@@ -8774,7 +8997,9 @@ export class ConductorController {
 
       this.persist();
       this.broadcastSnapshot();
-      return result;
+      return reviewWarning && result.ok
+        ? { ...result, activeBlockerCount, reviewWarning }
+        : result;
     });
 
     if (

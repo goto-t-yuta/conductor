@@ -245,6 +245,116 @@ describe("Reviewer UI Components", () => {
     expect(html).toContain("降格 (元Blocker)");
   });
 
+  it("renders legacy escalated tasks with escalationReason='stalled' cleanly on TaskCard and InspectorReviewSection", () => {
+    const round = makeReviewRound({ round: 2 });
+    const legacyTask = makeTask({
+      reviewSummary: {
+        status: "escalated",
+        latestRound: 2,
+        latestExecutionMode: "verify_only",
+        fixIterationsUsed: 1,
+        maxFixIterations: 2,
+        activeBlockerCount: 1,
+        warningCount: 1,
+        nitCount: 0,
+        lastVerdict: "request_changes",
+        lastReviewerProvider: "claude",
+        lastReviewerModel: "claude-opus-4-6",
+        escalationReason: "stalled",
+        updatedAt: "2026-12-21T00:01:00.000Z",
+      },
+      reviewRounds: [round],
+    });
+
+    const cardHtml = renderToStaticMarkup(
+      <TaskCard
+        task={legacyTask}
+        colorHex="#6366F1"
+        locale="ja"
+        isSelected={false}
+        onSelect={vi.fn()}
+        onOpenPreview={vi.fn()}
+        onMention={vi.fn()}
+        onUpdateStatus={vi.fn()}
+        onStop={vi.fn()}
+        onDelete={vi.fn()}
+      />,
+    );
+    expect(cardHtml).toContain('data-testid="task-review-pill"');
+    expect(cardHtml).toContain("Blocker 1件 · Land保留");
+
+    const inspectorHtml = renderToStaticMarkup(
+      <InspectorReviewSection
+        task={legacyTask}
+        locale="ja"
+        canRunReview={true}
+        onRunReview={vi.fn()}
+        onApplyReviewFixes={vi.fn()}
+        onDismissFinding={vi.fn()}
+        onOpenCodeFile={vi.fn()}
+        showOverrideLand={true}
+        onOverrideLand={vi.fn()}
+      />,
+    );
+    expect(inspectorHtml).toContain('data-testid="inspector-review-section"');
+    expect(inspectorHtml).toContain("Blocker 1件 · Land保留");
+    expect(inspectorHtml).toContain("ブロッカーをすべて修正させる");
+  });
+
+  it("renders non-holding blocker badge when task already landed with unresolved blockers under warn policy", () => {
+    const round = makeReviewRound({ round: 2 });
+    const landedWithBlocker = makeTask({
+      landStatus: "landed",
+      reviewSummary: {
+        status: "escalated",
+        latestRound: 2,
+        latestExecutionMode: "verify_only",
+        fixIterationsUsed: 2,
+        maxFixIterations: 2,
+        activeBlockerCount: 1,
+        warningCount: 0,
+        nitCount: 0,
+        lastVerdict: "request_changes",
+        lastReviewerProvider: "claude",
+        lastReviewerModel: "claude-opus-4-6",
+        escalationReason: "max_iterations",
+        updatedAt: "2026-12-22T00:01:00.000Z",
+      },
+      reviewRounds: [round],
+    });
+
+    const cardHtml = renderToStaticMarkup(
+      <TaskCard
+        task={landedWithBlocker}
+        colorHex="#6366F1"
+        locale="ja"
+        isSelected={false}
+        onSelect={vi.fn()}
+        onOpenPreview={vi.fn()}
+        onMention={vi.fn()}
+        onUpdateStatus={vi.fn()}
+        onStop={vi.fn()}
+        onDelete={vi.fn()}
+      />,
+    );
+    expect(cardHtml).toContain("Blocker 1件");
+    expect(cardHtml).not.toContain("Land保留");
+
+    const inspectorHtml = renderToStaticMarkup(
+      <InspectorReviewSection
+        task={landedWithBlocker}
+        locale="ja"
+        canRunReview={true}
+        onRunReview={vi.fn()}
+        onApplyReviewFixes={vi.fn()}
+        onDismissFinding={vi.fn()}
+        onOpenCodeFile={vi.fn()}
+      />,
+    );
+    expect(inspectorHtml).toContain("Blocker 1件");
+    expect(inspectorHtml).not.toContain("Land保留");
+  });
+
   it("renders CodeReviewSettingsSection with all key configuration controls", () => {
     const html = renderToStaticMarkup(
       <CodeReviewSettingsSection

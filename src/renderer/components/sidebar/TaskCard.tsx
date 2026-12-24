@@ -550,9 +550,17 @@ export const TaskCard: React.FC<TaskCardProps> = ({
               >
                 <AlertTriangle className="w-2.5 h-2.5 shrink-0" />
                 <span className="truncate tabular-nums">
-                  {t(locale, "review.badgeBlockers", {
-                    count: task.reviewSummary.activeBlockerCount,
-                  })}
+                  {t(
+                    locale,
+                    task.landStatus === "landed" ||
+                      task.landStatus === "pushed" ||
+                      task.landStatus === "pr_created"
+                      ? "review.badgeChangesRequested"
+                      : "review.badgeBlockers",
+                    {
+                      count: task.reviewSummary.activeBlockerCount,
+                    },
+                  )}
                 </span>
               </span>
             ) : (
