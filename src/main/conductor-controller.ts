@@ -312,6 +312,17 @@ import {
   prepareTasksForStartupAutoResume,
 } from "./task-auto-resume.js";
 import {
+  buildNetworkRecoveryFallbackPrompt,
+  buildNetworkRecoverySessionResumePrompt,
+  computeNetworkBackoffMs,
+  detectTransientNetworkError,
+  isExcludedNonTransientError,
+  isSessionNotFoundOrUnsupportedResumeError,
+  probeNetworkConnectivity,
+  resolveNetworkRecoveryConfig,
+  type NetworkRecoveryConfig,
+} from "./worker-network-recovery.js";
+import {
   buildCliFallbackFollowUpPrompt,
   buildCliSteerPrompt,
   getGitDiffStatAsync,
@@ -710,6 +721,39 @@ export class ConductorController {
   private agyWorkerIdleTimer: NodeJS.Timeout | null = null;
   private isShuttingDown = false;
   private pendingAutoResumeTaskIds: string[] = [];
+  private readonly networkRecoveryConfig: NetworkRecoveryConfig;
+  private readonly pendingNetworkRecoveryTasks = new Map<
+    string,
+    {
+      attempt: number;
+      timer: NodeJS.Timeout | null;
+      abortController: AbortController;
+      provider: AgentProvider;
+      wasConflictResolveTurn: boolean;
+      errorReason: string;
+      unsentPrompt?: string;
+      unsentWorkerInstructions?: string;
+      unsentFallbackPrompt?: string;
+      unsentFallbackWorkerInstructions?: string;
+      pendingCleanupPromise?: Promise<void>;
+      codexStartGen?: number;
+      cliRecoveryGen?: number;
+      cliRunningTurn?: RunningCliTurn;
+    }
+  >();
+  private readonly networkRecoveryAttempts = new Map<string, number>();
+  private readonly codexWorkerLastError = new Map<string, string>();
+  private readonly userStoppedCodexTaskIds = new Set<string>();
+  private readonly cancelledCodexWorkerTurnIds = new Set<string>();
+  private readonly completedCodexWorkerTurnIds = new Set<string>();
+  private readonly steeredCodexWorkerTurnIds = new Set<string>();
+  private readonly manuallyOverriddenCodexTurnIds = new Set<string>();
+  private readonly manuallyOverriddenCliGenerations = new Map<string, number>();
+  private readonly codexInFlightTurnStartTasks = new Map<string, number>();
+  private readonly codexPendingThreadBindings = new Map<
+    string,
+    { taskId: string; generation: number }
+  >();
   private activeCliResponders = new Map<string, RunningCliTurn>();
   private activeCliWorkers = new Map<string, RunningCliTurn>();
   private readonly cliWorkerGenerations = new Map<string, number>();
@@ -790,6 +834,7 @@ export class ConductorController {
     claudeBinaryFs?: BinaryWatcherFsAdapter;
     cliBinaryCheckIntervalMs?: number;
     enableCliBinaryFsWatch?: boolean;
+    networkRecovery?: Partial<NetworkRecoveryConfig>;
   }) {
     this.store = options.store;
     this.browser = options.browser;
@@ -832,6 +877,7 @@ export class ConductorController {
       runClaudeTurn: options.cliWorkerRunner?.runClaudeTurn ?? runClaudeTurn,
     };
     this.laneRotationPolicy = resolveLaneRotationPolicy(options.laneRotationPolicy);
+    this.networkRecoveryConfig = resolveNetworkRecoveryConfig(options.networkRecovery);
     this.now = options.now ?? (() => Date.now());
     this.orchestratorMetricsLogger = new OrchestratorMetricsLogger(
       path.join(this.store.baseDir, "logs", "orchestrator-metrics.jsonl"),
@@ -1058,6 +1104,43 @@ export class ConductorController {
     this.workerClient.onDisconnect((reason) => {
       if (this.isShuttingDown) return;
       this.lastErrorBanner = `Worker接続エラー: ${reason}`;
+      const transient = detectTransientNetworkError({
+        ok: false,
+        errorMessage: reason,
+        provider: "codex",
+      });
+      if (transient.isTransient) {
+        const affectedTasks = this.tasks.filter(
+          (t) => t.provider === "codex" && t.status === "running" && Boolean(t.activeTurnId),
+        );
+        for (const tTask of affectedTasks) {
+          if (
+            this.pendingUserActionTaskIds.has(tTask.id) ||
+            Boolean(tTask.pendingUserAction) ||
+            tTask.status === "needs_input" ||
+            this.userStoppedCodexTaskIds.has(tTask.id)
+          ) {
+            continue;
+          }
+          const wasConflictResolveTurn = this.activeConflictResolveTaskIds.has(tTask.id);
+          this.activeConflictResolveTaskIds.delete(tTask.id);
+          this.codexWorkerOutputTrackers.delete(tTask.id);
+          this.codexWorkerPendingUsage.delete(tTask.id);
+          this.codexWorkerLastError.delete(tTask.id);
+          this.markCancelledCodexWorkerTurn(tTask.activeTurnId);
+          // Immediately revoke worker token and cancel any active subagents before parent recovery resumes
+          const subagentCleanupPromise = this.subagentManager.cancelAllForTask(
+            tTask.id,
+            "親ワーカーの接続切断により中断されました",
+          );
+          this.handleTransientWorkerNetworkError(tTask.id, {
+            provider: "codex",
+            reason: transient.reason ?? reason,
+            wasConflictResolveTurn,
+            pendingCleanupPromise: subagentCleanupPromise,
+          });
+        }
+      }
       this.broadcastSnapshot();
     });
 
@@ -2196,11 +2279,26 @@ export class ConductorController {
     this.agyWorkerStartingCount = 0;
     this.focusReconcileInFlight = false;
     this.repoRootCache.clear();
-    const marked = markTasksForAutoResumeOnShutdown(this.tasks, this.pendingAutoResumeTaskIds);
+    const pendingNetworkRecoveryIds = this.cancelAllPendingNetworkRecoveries({
+      resetAttempts: true,
+    });
+    const marked = markTasksForAutoResumeOnShutdown(this.tasks, [
+      ...this.pendingAutoResumeTaskIds,
+      ...pendingNetworkRecoveryIds,
+    ]);
     if (marked.markedTaskIds.length > 0) {
       this.tasks = marked.tasks;
     }
     this.pendingAutoResumeTaskIds = [];
+    this.codexWorkerLastError.clear();
+    this.userStoppedCodexTaskIds.clear();
+    this.cancelledCodexWorkerTurnIds.clear();
+    this.completedCodexWorkerTurnIds.clear();
+    this.steeredCodexWorkerTurnIds.clear();
+    this.manuallyOverriddenCodexTurnIds.clear();
+    this.manuallyOverriddenCliGenerations.clear();
+    this.codexInFlightTurnStartTasks.clear();
+    this.codexPendingThreadBindings.clear();
     this.activeConflictResolveTaskIds.clear();
     this.pendingUserActionTaskIds.clear();
     this.chromeCsvImportManager.clearAll();
@@ -3266,9 +3364,11 @@ export class ConductorController {
   ): void {
     const task = this.tasks.find((t) => t.id === taskId);
     if (!task) return;
+    this.cancelPendingNetworkRecovery(taskId, { resetAttempts: true });
 
     const succeededReport = options.finalReport?.trim() || "";
     this.updateTask(taskId, (tTask) => {
+      tTask.pendingUnsentPrompt = null;
       if (succeededReport) {
         tTask.lastSucceededFinalReport = succeededReport;
       } else if (tTask.lastSucceededFinalReport === undefined) {
@@ -7108,7 +7208,11 @@ export class ConductorController {
   // MARK: - Background Project Workers
 
   private hasActiveWorkerForTask(task: AgentTask): boolean {
-    return this.activeCliWorkers.has(task.id) || Boolean(task.activeTurnId);
+    return (
+      this.activeCliWorkers.has(task.id) ||
+      Boolean(task.activeTurnId) ||
+      this.pendingNetworkRecoveryTasks.has(task.id)
+    );
   }
 
   private bumpCliWorkerGeneration(taskId: string): number {
@@ -7117,14 +7221,151 @@ export class ConductorController {
     return next;
   }
 
+  private markCancelledCodexWorkerTurn(turnId: string | null | undefined): void {
+    if (!turnId) return;
+    this.steeredCodexWorkerTurnIds.delete(turnId);
+    this.cancelledCodexWorkerTurnIds.add(turnId);
+    if (this.cancelledCodexWorkerTurnIds.size > 200) {
+      const oldest = this.cancelledCodexWorkerTurnIds.values().next().value;
+      if (oldest) this.cancelledCodexWorkerTurnIds.delete(oldest);
+    }
+  }
+
+  private markCompletedCodexWorkerTurn(turnId: string | null | undefined): void {
+    if (!turnId) return;
+    this.steeredCodexWorkerTurnIds.delete(turnId);
+    this.completedCodexWorkerTurnIds.add(turnId);
+    if (this.completedCodexWorkerTurnIds.size > 200) {
+      const oldest = this.completedCodexWorkerTurnIds.values().next().value;
+      if (oldest) this.completedCodexWorkerTurnIds.delete(oldest);
+    }
+  }
+
+  private markSteeredCodexWorkerTurn(turnId: string | null | undefined): void {
+    if (!turnId) return;
+    this.steeredCodexWorkerTurnIds.add(turnId);
+    if (this.steeredCodexWorkerTurnIds.size > 200) {
+      const oldest = this.steeredCodexWorkerTurnIds.values().next().value;
+      if (oldest) this.steeredCodexWorkerTurnIds.delete(oldest);
+    }
+  }
+
+  private markManuallyOverriddenCodexTurn(turnId: string | null | undefined): void {
+    if (!turnId) return;
+    this.manuallyOverriddenCodexTurnIds.add(turnId);
+    if (this.manuallyOverriddenCodexTurnIds.size > 200) {
+      const oldest = this.manuallyOverriddenCodexTurnIds.values().next().value;
+      if (oldest) this.manuallyOverriddenCodexTurnIds.delete(oldest);
+    }
+  }
+
+  private applyManualStatusChangeSideEffects(
+    taskId: string,
+    currentTask: AgentTask,
+    nextStatus: AgentTaskStatus,
+  ): { preservePendingNetworkRecovery: boolean } {
+    if (nextStatus === "running") {
+      this.manuallyOverriddenCliGenerations.delete(taskId);
+      if (currentTask.activeTurnId) {
+        this.manuallyOverriddenCodexTurnIds.delete(currentTask.activeTurnId);
+      }
+      // Re-specifying "running" on a task already waiting for network recovery must keep its recovery timer alive
+      if (currentTask.status === "running" && this.pendingNetworkRecoveryTasks.has(taskId)) {
+        return { preservePendingNetworkRecovery: true };
+      }
+      this.pendingAutoResumeTaskIds = this.pendingAutoResumeTaskIds.filter((id) => id !== taskId);
+      if (currentTask.status !== "running") {
+        this.cancelPendingNetworkRecovery(taskId, { resetAttempts: true });
+      }
+      return { preservePendingNetworkRecovery: false };
+    }
+
+    // Moving away from "running" cancels pending recovery, invalidates in-flight Codex turn starts,
+    // and revokes auto-recovery eligibility for any currently running turn/worker so delayed
+    // completion/failure notifications preserve the manually chosen status.
+    this.pendingAutoResumeTaskIds = this.pendingAutoResumeTaskIds.filter((id) => id !== taskId);
+    this.cancelPendingNetworkRecovery(taskId, { resetAttempts: true });
+    this.invalidateInFlightCodexTurnStartsForTask(taskId);
+    const latestAfterCancel = this.tasks.find((t) => t.id === taskId) ?? currentTask;
+    if (latestAfterCancel.activeTurnId) {
+      this.markManuallyOverriddenCodexTurn(latestAfterCancel.activeTurnId);
+    }
+    const activeCliGen = this.cliWorkerGenerations.get(taskId);
+    if (activeCliGen !== undefined && this.activeCliWorkers.has(taskId)) {
+      this.manuallyOverriddenCliGenerations.set(taskId, activeCliGen);
+    }
+    return { preservePendingNetworkRecovery: false };
+  }
+
+  private clearCancelledCodexActiveTurn(taskId: string, turnId: string | null | undefined): void {
+    if (!turnId) return;
+    let cleared = false;
+    this.updateTask(taskId, (tTask) => {
+      if (tTask.activeTurnId === turnId) {
+        tTask.activeTurnId = null;
+        tTask.updatedAt = new Date().toISOString();
+        cleared = true;
+      }
+    });
+    if (cleared) {
+      this.codexWorkerOutputTrackers.delete(taskId);
+      this.codexWorkerPendingUsage.delete(taskId);
+      this.codexWorkerLastError.delete(taskId);
+      this.persist();
+      this.broadcastSnapshot();
+    }
+  }
+
+  private bindCodexPendingThread(
+    threadId: string | null | undefined,
+    taskId: string,
+    generation: number,
+  ): void {
+    if (!threadId) return;
+    this.codexPendingThreadBindings.set(threadId, { taskId, generation });
+  }
+
+  private releaseCodexPendingThread(
+    threadId: string | null | undefined,
+    taskId: string,
+    generation: number,
+  ): void {
+    if (!threadId) return;
+    const existing = this.codexPendingThreadBindings.get(threadId);
+    if (existing && existing.taskId === taskId && existing.generation === generation) {
+      this.codexPendingThreadBindings.delete(threadId);
+    }
+  }
+
+  private invalidateInFlightCodexTurnStartsForTask(taskId: string): void {
+    if (this.codexInFlightTurnStartTasks.delete(taskId)) {
+      this.bumpCliWorkerGeneration(taskId);
+    }
+    for (const [threadId, binding] of [...this.codexPendingThreadBindings.entries()]) {
+      if (binding.taskId === taskId) {
+        this.codexPendingThreadBindings.delete(threadId);
+      }
+    }
+  }
+
   private cleanupTaskRuntimeState(
     taskId: string,
     options?: { clearGeneration?: boolean; workerThreadId?: string | null },
   ): void {
+    this.cancelPendingNetworkRecovery(taskId, { resetAttempts: true });
     this.codexWorkerOutputTrackers.delete(taskId);
     this.codexWorkerPendingUsage.delete(taskId);
+    this.codexWorkerLastError.delete(taskId);
+    this.userStoppedCodexTaskIds.delete(taskId);
+    this.codexInFlightTurnStartTasks.delete(taskId);
+    for (const [threadId, binding] of [...this.codexPendingThreadBindings.entries()]) {
+      if (binding.taskId === taskId) {
+        this.codexPendingThreadBindings.delete(threadId);
+      }
+    }
     this.activeConflictResolveTaskIds.delete(taskId);
     this.pendingUserActionTaskIds.delete(taskId);
+    this.manuallyOverriddenCliGenerations.delete(taskId);
     this.cleanupWorkerClaudeMcpConfig(taskId);
     if (options?.clearGeneration) {
       this.cliWorkerGenerations.delete(taskId);
@@ -8381,13 +8622,20 @@ export class ConductorController {
       force && status === "done" && requiresLandBeforeDone(latestTask);
     const now = new Date().toISOString();
 
-    this.pendingAutoResumeTaskIds = this.pendingAutoResumeTaskIds.filter((id) => id !== taskId);
+    const { preservePendingNetworkRecovery } = this.applyManualStatusChangeSideEffects(
+      taskId,
+      latestTask,
+      status,
+    );
     if (status !== "needs_input") {
       this.pendingUserActionTaskIds.delete(taskId);
     }
     this.updateTask(taskId, (t) => {
       t.status = status;
-      t.autoResumeOnStartup = false;
+      if (!preservePendingNetworkRecovery) {
+        t.autoResumeOnStartup = false;
+        t.pendingUnsentPrompt = null;
+      }
       if (status !== "needs_input") {
         t.pendingUserAction = null;
       }
@@ -8416,6 +8664,9 @@ export class ConductorController {
 
   public async stopTaskWorker(taskId: string): Promise<void> {
     this.pendingAutoResumeTaskIds = this.pendingAutoResumeTaskIds.filter((id) => id !== taskId);
+    const hadPendingNetworkRecovery = this.cancelPendingNetworkRecovery(taskId, {
+      resetAttempts: true,
+    });
     this.activeReviewFixLoopState.delete(taskId);
     await this.reviewManager.cancelReview(taskId);
     await this.subagentManager.cancelAllForTask(taskId, "親タスクがユーザーにより停止されました");
@@ -8432,6 +8683,7 @@ export class ConductorController {
         }
         t.status = "needs_review";
         t.pendingUserAction = null;
+        t.pendingUnsentPrompt = null;
         t.autoResumeOnStartup = false;
         t.currentStep = "ユーザーにより停止";
         t.activeTurnId = null;
@@ -8456,8 +8708,11 @@ export class ConductorController {
     let stoppedActiveCodexTurn = false;
     if (task.workerThreadId && task.activeTurnId) {
       stoppedActiveCodexTurn = true;
+      this.userStoppedCodexTaskIds.add(taskId);
+      this.markCancelledCodexWorkerTurn(task.activeTurnId);
       await this.workerClient.interruptTurn(task.workerThreadId, task.activeTurnId).catch(() => {});
     } else if (
+      !hadPendingNetworkRecovery &&
       task.status !== "running" &&
       !task.autoResumeOnStartup &&
       task.reviewSummary?.status !== "running" &&
@@ -8472,6 +8727,7 @@ export class ConductorController {
       }
       t.status = "needs_review";
       t.pendingUserAction = null;
+      t.pendingUnsentPrompt = null;
       t.autoResumeOnStartup = false;
       t.currentStep = "ユーザーにより停止";
       t.activeTurnId = null;
@@ -9260,6 +9516,7 @@ export class ConductorController {
     };
 
     this.pendingUserActionTaskIds.add(taskId);
+    this.cancelPendingNetworkRecovery(taskId, { resetAttempts: true });
     this.activeConflictResolveTaskIds.delete(taskId);
 
     let updatedTask: AgentTask | undefined;
@@ -9556,11 +9813,16 @@ export class ConductorController {
 
       let threadId: string | null = null;
       let turnId: string | null = null;
+      let boundConflictThreadId: string | null = null;
+      const conflictCodexGen = this.bumpCliWorkerGeneration(task.id);
+      this.codexInFlightTurnStartTasks.set(task.id, conflictCodexGen);
 
       this.codexWorkerStartingCount += 1;
       try {
         if (task.workerThreadId) {
           try {
+            boundConflictThreadId = task.workerThreadId;
+            this.bindCodexPendingThread(task.workerThreadId, task.id, conflictCodexGen);
             turnId = await this.workerClient.startTurn({
               threadId: task.workerThreadId,
               text: conflictPrompt,
@@ -9570,6 +9832,8 @@ export class ConductorController {
             threadId = task.workerThreadId;
             this.loadedCodexWorkerThreadIds.add(threadId);
           } catch {
+            this.releaseCodexPendingThread(boundConflictThreadId, task.id, conflictCodexGen);
+            boundConflictThreadId = null;
             try {
               const resumedThreadId = await this.workerClient.resumeThread({
                 threadId: task.workerThreadId,
@@ -9578,6 +9842,8 @@ export class ConductorController {
                 developerInstructions: fullWorkerInstructions,
               });
               this.loadedCodexWorkerThreadIds.add(resumedThreadId);
+              boundConflictThreadId = resumedThreadId;
+              this.bindCodexPendingThread(resumedThreadId, task.id, conflictCodexGen);
               turnId = await this.workerClient.startTurn({
                 threadId: resumedThreadId,
                 text: conflictPrompt,
@@ -9586,6 +9852,8 @@ export class ConductorController {
               });
               threadId = resumedThreadId;
             } catch {
+              this.releaseCodexPendingThread(boundConflictThreadId, task.id, conflictCodexGen);
+              boundConflictThreadId = null;
               // Fall through to fresh thread creation
             }
           }
@@ -9603,6 +9871,8 @@ export class ConductorController {
             developerInstructions: fullWorkerInstructions,
           });
           this.loadedCodexWorkerThreadIds.add(threadId);
+          boundConflictThreadId = threadId;
+          this.bindCodexPendingThread(threadId, task.id, conflictCodexGen);
           turnId = await this.workerClient.startTurn({
             threadId,
             text: conflictPrompt,
@@ -9612,18 +9882,60 @@ export class ConductorController {
         }
       } finally {
         this.codexWorkerStartingCount = Math.max(0, this.codexWorkerStartingCount - 1);
+        if (this.codexInFlightTurnStartTasks.get(task.id) === conflictCodexGen) {
+          this.codexInFlightTurnStartTasks.delete(task.id);
+        }
+        this.releaseCodexPendingThread(boundConflictThreadId, task.id, conflictCodexGen);
       }
 
-      if (this.isShuttingDown) {
+      if (turnId && this.completedCodexWorkerTurnIds.has(turnId)) {
+        this.updateTask(task.id, (t) => {
+          t.provider = "codex";
+          if (threadId) t.workerThreadId = threadId;
+        });
+        this.persist();
+        this.broadcastSnapshot();
+        return { ok: true };
+      }
+
+      if (turnId && this.steeredCodexWorkerTurnIds.has(turnId)) {
+        this.updateTask(task.id, (t) => {
+          t.provider = "codex";
+          if (threadId) t.workerThreadId = threadId;
+        });
+        this.persist();
+        this.broadcastSnapshot();
+        return { ok: true };
+      }
+
+      if (
+        this.isShuttingDown ||
+        !this.isCurrentCliWorkerGeneration(task.id, conflictCodexGen) ||
+        !this.tasks.some((t) => t.id === task.id)
+      ) {
         this.activeConflictResolveTaskIds.delete(task.id);
+        if (threadId && turnId) {
+          const alreadyCancelled = this.cancelledCodexWorkerTurnIds.has(turnId);
+          this.markCancelledCodexWorkerTurn(turnId);
+          this.clearCancelledCodexActiveTurn(task.id, turnId);
+          if (!alreadyCancelled) {
+            await this.workerClient.interruptTurn(threadId, turnId).catch(() => {});
+          }
+        }
         return { ok: false, error: "終了処理中です。" };
       }
 
       const launchedAt = new Date().toISOString();
-      this.codexWorkerOutputTrackers.set(task.id, {
-        collector: new WorkerOutputCollector(),
-        activeItemId: null,
-      });
+      const latestBeforeCommit = this.tasks.find((t) => t.id === task.id);
+      const turnAlreadyStartedEarly = Boolean(
+        turnId && latestBeforeCommit?.activeTurnId === turnId,
+      );
+      if (!turnAlreadyStartedEarly) {
+        this.codexWorkerOutputTrackers.set(task.id, {
+          collector: new WorkerOutputCollector(),
+          activeItemId: null,
+        });
+      }
       this.updateTask(task.id, (t) => {
         this.preserveLastSucceededFinalReportBeforeTurnMutation(t);
         t.provider = "codex";
@@ -9631,10 +9943,12 @@ export class ConductorController {
         t.activeTurnId = turnId;
         t.status = "running";
         t.autoResumeOnStartup = false;
-        t.latestOutput = "";
-        t.finalReport = null;
-        t.progressMessages = [];
-        t.currentStep = stepText;
+        if (!turnAlreadyStartedEarly) {
+          t.latestOutput = "";
+          t.finalReport = null;
+          t.progressMessages = [];
+          t.currentStep = stepText;
+        }
         appendTaskActivity(t.activities, {
           id: crypto.randomUUID(),
           kind: "system",
@@ -9983,13 +10297,46 @@ export class ConductorController {
       this.updateProviderQuota(quotaUpdate);
     }
     if (!notification.threadId) return;
-    const task = this.tasks.find((t) => t.workerThreadId === notification.threadId);
+    let task = this.tasks.find((t) => t.workerThreadId === notification.threadId);
+    if (!task) {
+      const binding = this.codexPendingThreadBindings.get(notification.threadId);
+      if (binding && this.isCurrentCliWorkerGeneration(binding.taskId, binding.generation)) {
+        const boundTask = this.tasks.find((t) => t.id === binding.taskId);
+        if (boundTask) {
+          this.updateTask(boundTask.id, (tTask) => {
+            tTask.workerThreadId = notification.threadId;
+          });
+          task = this.tasks.find((t) => t.id === binding.taskId);
+        }
+      }
+    }
     if (!task) return;
     const taskId = task.id;
 
+    // Ignore late notifications belonging to an explicitly stopped/superseded Codex turn
+    if (notification.turnId && this.cancelledCodexWorkerTurnIds.has(notification.turnId)) {
+      return;
+    }
+
     switch (notification.method) {
-      case "turn/started":
+      case "turn/started": {
+        // Reject late turn/started notifications for tasks that are no longer running and
+        // have no valid in-flight Codex turn start (e.g., stopped or manually moved to needs_input while startTurn was in-flight).
+        const inFlightGen = this.codexInFlightTurnStartTasks.get(taskId);
+        const hasValidInFlightStart =
+          inFlightGen !== undefined && this.isCurrentCliWorkerGeneration(taskId, inFlightGen);
+        if (task.status !== "running" && !hasValidInFlightStart) {
+          if (notification.turnId) {
+            this.markCancelledCodexWorkerTurn(notification.turnId);
+            void this.workerClient
+              .interruptTurn(notification.threadId, notification.turnId)
+              .catch(() => {});
+          }
+          return;
+        }
         this.codexWorkerPendingUsage.delete(taskId);
+        this.codexWorkerLastError.delete(taskId);
+        this.userStoppedCodexTaskIds.delete(taskId);
         this.pendingUserActionTaskIds.delete(taskId);
         this.codexWorkerOutputTrackers.set(taskId, {
           collector: new WorkerOutputCollector(),
@@ -10010,6 +10357,7 @@ export class ConductorController {
         });
         this.broadcastSnapshot();
         break;
+      }
 
       case "item/agentMessage/delta": {
         const delta = asString(notification.params.delta);
@@ -10165,6 +10513,14 @@ export class ConductorController {
         if (notification.turnId && task.activeTurnId && notification.turnId !== task.activeTurnId) {
           return;
         }
+        if (
+          !task.activeTurnId &&
+          (task.status === "needs_review" || task.status === "done" || task.status === "failed") &&
+          !this.codexInFlightTurnStartTasks.has(taskId)
+        ) {
+          return;
+        }
+        this.markCompletedCodexWorkerTurn(notification.turnId);
         const completedUsage = extractCodexTokenUsage(notification);
         let turnUsage = this.codexWorkerPendingUsage.get(taskId) ?? null;
         if (completedUsage) {
@@ -10184,7 +10540,16 @@ export class ConductorController {
             { deferPersistAndBroadcast: true },
           );
         }
-        const turnStatus = asString(asRecord(notification.params.turn)?.status) ?? "completed";
+        const turnRec = asRecord(notification.params.turn);
+        const turnStatus = asString(turnRec?.status) ?? "completed";
+        const turnErrRec = asRecord(turnRec?.error);
+        const turnErrorMsg =
+          asString(turnErrRec?.message) ??
+          asString(turnRec?.error) ??
+          this.codexWorkerLastError.get(taskId) ??
+          null;
+        this.codexWorkerLastError.delete(taskId);
+        const wasUserStopped = this.userStoppedCodexTaskIds.delete(taskId);
         const wasConflictResolveTurn = this.activeConflictResolveTaskIds.has(taskId);
         const requestedUserAction = this.pendingUserActionTaskIds.has(taskId);
         this.activeConflictResolveTaskIds.delete(taskId);
@@ -10216,14 +10581,36 @@ export class ConductorController {
             }
           });
         }
-        void this.subagentManager.cancelAllForTask(
-          taskId,
-          turnStatus === "completed"
-            ? "親ワーカーのターンが完了しました"
-            : "親ワーカーのターンが終了しました",
-        );
+        const subagentCleanupPromise = this.subagentManager
+          .cancelAllForTask(
+            taskId,
+            turnStatus === "completed"
+              ? "親ワーカーのターンが完了しました"
+              : "親ワーカーのターンが終了しました",
+          )
+          .then(() => undefined)
+          .catch(() => undefined);
 
-        if (requestedUserAction && turnStatus !== "failed") {
+        if (notification.turnId && this.manuallyOverriddenCodexTurnIds.has(notification.turnId)) {
+          this.manuallyOverriddenCodexTurnIds.delete(notification.turnId);
+          this.networkRecoveryAttempts.delete(taskId);
+          this.updateTask(taskId, (tTask) => {
+            if (tTask.activeTurnId === notification.turnId) {
+              tTask.activeTurnId = null;
+            }
+            tTask.updatedAt = new Date().toISOString();
+          });
+          this.persist();
+          this.broadcastSnapshot();
+          void this.cliBinaryCoordinator.notifyIdle("codex-worker");
+          break;
+        }
+
+        const latestBeforeFinalize = this.tasks.find((tTask) => tTask.id === taskId) ?? task;
+        const hasPendingUserAction =
+          requestedUserAction || Boolean(latestBeforeFinalize.pendingUserAction);
+
+        if (hasPendingUserAction) {
           const locale = this.getUiLocale();
           this.updateTask(taskId, (tTask) => {
             if (tTask.lastSucceededFinalReport === undefined) {
@@ -10239,6 +10626,15 @@ export class ConductorController {
                   })
                 : t(locale, "taskStep.needsInputGeneric");
             }
+            if (turnStatus === "failed" && turnErrorMsg) {
+              appendTaskActivity(tTask.activities, {
+                id: crypto.randomUUID(),
+                kind: "error",
+                title: "Codex turn ended while waiting for user action",
+                detail: turnErrorMsg,
+                timestamp: new Date().toISOString(),
+              });
+            }
             tTask.updatedAt = new Date().toISOString();
           });
           this.persist();
@@ -10247,7 +10643,40 @@ export class ConductorController {
           break;
         }
 
+        const reportForClassification =
+          typeof latestBeforeFinalize.finalReport === "string"
+            ? latestBeforeFinalize.finalReport
+            : latestBeforeFinalize.finalReport === null
+              ? ""
+              : latestBeforeFinalize.latestOutput;
+
+        if (!wasUserStopped) {
+          const transientMatch = detectTransientNetworkError({
+            ok: turnStatus === "completed",
+            interrupted: turnStatus === "interrupted",
+            errorMessage: turnErrorMsg,
+            finalText:
+              reportForClassification ||
+              latestBeforeFinalize.progressMessages?.at(-1)?.text ||
+              "",
+            provider: "codex",
+          });
+          if (
+            transientMatch.isTransient &&
+            this.handleTransientWorkerNetworkError(taskId, {
+              provider: "codex",
+              reason: transientMatch.reason ?? turnErrorMsg ?? "Transient network error",
+              wasConflictResolveTurn,
+              pendingCleanupPromise: subagentCleanupPromise,
+            })
+          ) {
+            void this.cliBinaryCoordinator.notifyIdle("codex-worker");
+            break;
+          }
+        }
+
         if (turnStatus === "failed" || turnStatus === "interrupted") {
+          this.networkRecoveryAttempts.delete(taskId);
           if (wasConflictResolveTurn) {
             this.updateTask(taskId, (tTask) => {
               if (tTask.lastSucceededFinalReport === undefined) {
@@ -10318,6 +10747,11 @@ export class ConductorController {
       case "error": {
         const errRec = asRecord(notification.params.error);
         const msg = asString(errRec?.message) ?? asString(notification.params.message) ?? "Worker error";
+        // Do not record internal retriable errors (`willRetry === true`) as terminal turn failure causes;
+        // otherwise a later manual steer interrupt can misclassify the interrupted turn as a network failure.
+        if (notification.params.willRetry !== true) {
+          this.codexWorkerLastError.set(taskId, msg);
+        }
         this.updateTask(taskId, (t) => {
           appendTaskActivity(t.activities, {
             id: crypto.randomUUID(),
@@ -10558,6 +10992,7 @@ export class ConductorController {
             : null;
         let retriedConflictError: string | null = null;
         let landedOrReconciledProjectPath: string | null = null;
+        let preservePendingNetworkRecovery = false;
         if (requestedStatus) {
           const hasActiveWorker = this.hasActiveWorkerForTask(targetTask);
           const force = args.force === true;
@@ -10587,6 +11022,11 @@ export class ConductorController {
               isError: true,
             };
           }
+          ({ preservePendingNetworkRecovery } = this.applyManualStatusChangeSideEffects(
+            taskId,
+            latestTarget,
+            requestedStatus,
+          ));
         }
         this.updateTask(taskId, (t) => {
           if (typeof args.title === "string") t.title = args.title;
@@ -10595,7 +11035,10 @@ export class ConductorController {
           if (typeof args.preview_url === "string") t.previewURL = args.preview_url;
           if (requestedStatus) {
             t.status = requestedStatus;
-            t.autoResumeOnStartup = false;
+            if (!preservePendingNetworkRecovery) {
+              t.autoResumeOnStartup = false;
+              t.pendingUnsentPrompt = null;
+            }
             if (requestedStatus !== "needs_input") {
               t.pendingUserAction = null;
               this.pendingUserActionTaskIds.delete(taskId);
@@ -10960,6 +11403,7 @@ export class ConductorController {
           this.pendingAutoResumeTaskIds = this.pendingAutoResumeTaskIds.filter(
             (id) => id !== task!.id,
           );
+          this.cancelPendingNetworkRecovery(task.id, { resetAttempts: true });
           this.pendingUserActionTaskIds.delete(task.id);
           this.updateTask(task.id, (t) => {
             t.projectId = project!.id;
@@ -10968,6 +11412,7 @@ export class ConductorController {
             t.provider = chosenProvider;
             t.status = "running";
             t.pendingUserAction = null;
+            t.pendingUnsentPrompt = null;
             t.autoResumeOnStartup = false;
             t.workerPrompt = prompt;
             t.lastWorkerPrompt = prompt;
@@ -11019,11 +11464,13 @@ export class ConductorController {
         const workerCwd = wt.cwd;
         const hasWorkerMcp = Boolean(this.mcpServer?.getWorkerUrl());
         const canUseSubagents = this.subagentGuardrails.enabled && hasWorkerMcp;
+        const startWorkerCodexGen =
+          chosenProvider === "codex" ? this.bumpCliWorkerGeneration(task.id) : null;
         const codexWorkerToken =
-          chosenProvider === "codex" && hasWorkerMcp
+          chosenProvider === "codex" && hasWorkerMcp && startWorkerCodexGen !== null
             ? this.subagentManager.issueWorkerToken({
                 taskId: task.id,
-                generation: this.bumpCliWorkerGeneration(task.id),
+                generation: startWorkerCodexGen,
                 cwd: workerCwd,
                 projectName: project.name,
                 provider: "codex",
@@ -11070,31 +11517,241 @@ export class ConductorController {
           return { text: JSON.stringify({ status: "started", provider: chosenProvider, task: this.taskSummary(latest) }, null, 2) };
         }
 
-        await this.ensureCodexWorkerConnected();
-        let threadId: string;
-        let turnId: string;
+        let threadId: string | null = null;
+        let turnId: string | null = null;
+        let boundStartThreadId: string | null = null;
+        let turnDispatchStarted = false;
+        let codexLaunchError: unknown = null;
+        if (startWorkerCodexGen !== null) {
+          this.codexInFlightTurnStartTasks.set(task.id, startWorkerCodexGen);
+        }
         this.codexWorkerStartingCount += 1;
         try {
+          await this.ensureCodexWorkerConnected();
+          if (!this.workerClient.isConnected()) {
+            throw new Error("Codex Worker network connection unavailable (ECONNRESET)");
+          }
           threadId = await this.workerClient.startThread({
             cwd: workerCwd,
             model: effectiveModel,
             developerInstructions: workerInstructions,
           });
           this.loadedCodexWorkerThreadIds.add(threadId);
+          if (startWorkerCodexGen !== null) {
+            boundStartThreadId = threadId;
+            this.bindCodexPendingThread(threadId, task.id, startWorkerCodexGen);
+          }
+          turnDispatchStarted = true;
           turnId = await this.workerClient.startTurn({
             threadId,
             text: prompt,
             model: effectiveModel,
             effort: effectiveEffort,
           });
+        } catch (err) {
+          codexLaunchError = err;
         } finally {
           this.codexWorkerStartingCount = Math.max(0, this.codexWorkerStartingCount - 1);
+          if (startWorkerCodexGen !== null) {
+            if (this.codexInFlightTurnStartTasks.get(task.id) === startWorkerCodexGen) {
+              this.codexInFlightTurnStartTasks.delete(task.id);
+            }
+            this.releaseCodexPendingThread(boundStartThreadId, task.id, startWorkerCodexGen);
+          }
         }
 
-        this.codexWorkerOutputTrackers.set(task.id, {
-          collector: new WorkerOutputCollector(),
-          activeItemId: null,
-        });
+        if (codexLaunchError !== null) {
+          const errMsg =
+            codexLaunchError instanceof Error ? codexLaunchError.message : String(codexLaunchError);
+          if (
+            this.isShuttingDown ||
+            (startWorkerCodexGen !== null &&
+              !this.isCurrentCliWorkerGeneration(task.id, startWorkerCodexGen)) ||
+            !this.tasks.some((t) => t.id === task!.id)
+          ) {
+            const latest = this.tasks.find((t) => t.id === task!.id);
+            return {
+              text: JSON.stringify(
+                { status: "cancelled", provider: "codex", ...(latest ? { task: this.taskSummary(latest) } : {}) },
+                null,
+                2,
+              ),
+            };
+          }
+
+          const latestAfterErr = this.tasks.find((t) => t.id === task!.id);
+          if (
+            this.pendingNetworkRecoveryTasks.has(task.id) ||
+            Boolean(latestAfterErr?.activeTurnId) ||
+            (latestAfterErr && latestAfterErr.status !== "running")
+          ) {
+            if (threadId && latestAfterErr && !latestAfterErr.workerThreadId) {
+              this.updateTask(task.id, (t) => {
+                t.workerThreadId = threadId;
+              });
+              this.persist();
+              this.broadcastSnapshot();
+            }
+            const latest = this.tasks.find((t) => t.id === task!.id)!;
+            return {
+              text: JSON.stringify(
+                {
+                  status: this.pendingNetworkRecoveryTasks.has(task.id)
+                    ? "recovering_network"
+                    : "started",
+                  provider: "codex",
+                  task: this.taskSummary(latest),
+                },
+                null,
+                2,
+              ),
+            };
+          }
+
+          // When failure occurred BEFORE turn/start was dispatched (connect / thread/start),
+          // prompt delivery is guaranteed not to have happened yet — schedule automatic network
+          // recovery for transient network errors while preserving the original prompt.
+          if (!turnDispatchStarted) {
+            const transientMatch = detectTransientNetworkError({
+              ok: false,
+              errorMessage: errMsg,
+              provider: "codex",
+            });
+            if (
+              transientMatch.isTransient &&
+              this.handleTransientWorkerNetworkError(task.id, {
+                provider: "codex",
+                reason: transientMatch.reason ?? errMsg,
+                wasConflictResolveTurn: false,
+                unsentPrompt: prompt,
+                unsentFallbackPrompt: prompt,
+                unsentWorkerInstructions: workerInstructions,
+                unsentFallbackWorkerInstructions: workerInstructions,
+              })
+            ) {
+              const latest = this.tasks.find((t) => t.id === task!.id)!;
+              return {
+                text: JSON.stringify(
+                  { status: "recovering_network", provider: "codex", task: this.taskSummary(latest) },
+                  null,
+                  2,
+                ),
+              };
+            }
+          }
+
+          // Non-transient launch error or indeterminate turn/start failure: settle cleanly to failed
+          // without stranding the task in running ("Codex ワーカー起動中...") or duplicating turn/start.
+          const locale = this.getUiLocale();
+          const failNow = new Date().toISOString();
+          let failedTask: AgentTask | undefined;
+          this.updateTask(task.id, (tTask) => {
+            if (tTask.lastSucceededFinalReport === undefined) {
+              tTask.lastSucceededFinalReport = null;
+            }
+            if (threadId && !tTask.workerThreadId) {
+              tTask.workerThreadId = threadId;
+            }
+            tTask.status = "failed";
+            tTask.activeTurnId = null;
+            tTask.autoResumeOnStartup = false;
+            tTask.pendingUnsentPrompt = null;
+            tTask.currentStep = errMsg || t(locale, "taskStep.failed");
+            appendTaskActivity(tTask.activities, {
+              id: crypto.randomUUID(),
+              kind: "error",
+              title: turnDispatchStarted
+                ? "Codex ターン開始の結果が不明のため停止"
+                : "Codex ワーカー起動に失敗",
+              detail: errMsg,
+              timestamp: failNow,
+            });
+            tTask.updatedAt = failNow;
+            failedTask = tTask;
+          });
+          if (failedTask) {
+            this.appendTaskEventMessage(
+              failedTask,
+              t(locale, "taskEvent.failed"),
+              errMsg || t(locale, "taskEvent.noOutput"),
+              "failed",
+            );
+          }
+          this.persist();
+          this.broadcastSnapshot();
+          const latest = failedTask ?? this.tasks.find((t) => t.id === task!.id)!;
+          return {
+            text: JSON.stringify(
+              { ok: false, status: "error", error: errMsg, task: this.taskSummary(latest) },
+              null,
+              2,
+            ),
+            isError: true,
+          };
+        }
+
+        if (!threadId || !turnId) {
+          return { text: "Failed to start Codex worker turn", isError: true };
+        }
+
+        // If the turn already finished (including scheduling a network recovery retry) or was
+        // handed off to manual steering before startTurn's continuation ran, preserve its state.
+        if (
+          this.completedCodexWorkerTurnIds.has(turnId) ||
+          this.steeredCodexWorkerTurnIds.has(turnId)
+        ) {
+          this.updateTask(task.id, (t) => {
+            t.workerThreadId = threadId;
+            t.provider = "codex";
+            appendTaskActivity(t.activities, {
+              id: crypto.randomUUID(),
+              kind: "system",
+              title: wt.worktreeBranch
+                ? `Codex worker started in ${project!.name} (${wt.worktreeBranch})`
+                : `Codex worker started in ${project!.name}`,
+              detail: prompt.slice(0, 300),
+              timestamp: new Date().toISOString(),
+            });
+            t.updatedAt = new Date().toISOString();
+          });
+          this.persist();
+          this.broadcastSnapshot();
+          const latest = this.tasks.find((t) => t.id === task!.id)!;
+          return { text: JSON.stringify({ status: "started", provider: "codex", task: this.taskSummary(latest) }, null, 2) };
+        }
+
+        if (
+          this.isShuttingDown ||
+          (startWorkerCodexGen !== null &&
+            !this.isCurrentCliWorkerGeneration(task.id, startWorkerCodexGen)) ||
+          !this.tasks.some((t) => t.id === task!.id)
+        ) {
+          const alreadyCancelled = this.cancelledCodexWorkerTurnIds.has(turnId);
+          this.markCancelledCodexWorkerTurn(turnId);
+          this.clearCancelledCodexActiveTurn(task.id, turnId);
+          if (!alreadyCancelled) {
+            await this.workerClient.interruptTurn(threadId, turnId).catch(() => {});
+          }
+          const latest = this.tasks.find((t) => t.id === task!.id);
+          return {
+            text: JSON.stringify(
+              { status: "cancelled", provider: "codex", ...(latest ? { task: this.taskSummary(latest) } : {}) },
+              null,
+              2,
+            ),
+          };
+        }
+
+        const latestBeforeCommit = this.tasks.find((t) => t.id === task!.id);
+        const turnAlreadyStartedEarly = Boolean(
+          turnId && latestBeforeCommit?.activeTurnId === turnId,
+        );
+        if (!turnAlreadyStartedEarly) {
+          this.codexWorkerOutputTrackers.set(task.id, {
+            collector: new WorkerOutputCollector(),
+            activeItemId: null,
+          });
+        }
         this.updateTask(task.id, (t) => {
           this.preserveLastSucceededFinalReportBeforeTurnMutation(t);
           t.workerThreadId = threadId;
@@ -11102,10 +11759,12 @@ export class ConductorController {
           t.provider = "codex";
           t.status = "running";
           t.autoResumeOnStartup = false;
-          t.latestOutput = "";
-          t.finalReport = null;
-          t.progressMessages = [];
-          t.currentStep = "作業中...";
+          if (!turnAlreadyStartedEarly) {
+            t.latestOutput = "";
+            t.finalReport = null;
+            t.progressMessages = [];
+            t.currentStep = "作業中...";
+          }
           appendTaskActivity(t.activities, {
             id: crypto.randomUUID(),
             kind: "system",
@@ -11710,11 +12369,13 @@ export class ConductorController {
     const workerCwd = wt.cwd;
     const hasWorkerMcp = Boolean(this.mcpServer?.getWorkerUrl());
     const canUseSubagents = this.subagentGuardrails.enabled && hasWorkerMcp;
+    const inboxCodexGen =
+      chosenProvider === "codex" ? this.bumpCliWorkerGeneration(task.id) : null;
     const codexWorkerToken =
-      chosenProvider === "codex" && hasWorkerMcp
+      chosenProvider === "codex" && hasWorkerMcp && inboxCodexGen !== null
         ? this.subagentManager.issueWorkerToken({
             taskId: task.id,
-            generation: this.bumpCliWorkerGeneration(task.id),
+            generation: inboxCodexGen,
             cwd: workerCwd,
             projectName: targetProject.name,
             provider: "codex",
@@ -11759,41 +12420,151 @@ export class ConductorController {
           resumeSessionId: null,
         });
       } else {
-        await this.ensureCodexWorkerConnected();
-        let threadId: string;
-        let turnId: string;
+        let threadId: string | null = null;
+        let turnId: string | null = null;
+        let boundInboxThreadId: string | null = null;
+        let turnDispatchStarted = false;
+        let codexLaunchError: unknown = null;
+        if (inboxCodexGen !== null) {
+          this.codexInFlightTurnStartTasks.set(task.id, inboxCodexGen);
+        }
         this.codexWorkerStartingCount += 1;
         try {
+          await this.ensureCodexWorkerConnected();
+          if (!this.workerClient.isConnected()) {
+            throw new Error("Codex Worker network connection unavailable (ECONNRESET)");
+          }
           threadId = await this.workerClient.startThread({
             cwd: workerCwd,
             model: effectiveModel,
             developerInstructions: workerInstructions,
           });
           this.loadedCodexWorkerThreadIds.add(threadId);
+          if (inboxCodexGen !== null) {
+            boundInboxThreadId = threadId;
+            this.bindCodexPendingThread(threadId, task.id, inboxCodexGen);
+          }
+          turnDispatchStarted = true;
           turnId = await this.workerClient.startTurn({
             threadId,
             text: prompt,
             model: effectiveModel,
             effort: effectiveEffort,
           });
+        } catch (err) {
+          codexLaunchError = err;
         } finally {
           this.codexWorkerStartingCount = Math.max(0, this.codexWorkerStartingCount - 1);
+          if (inboxCodexGen !== null) {
+            if (this.codexInFlightTurnStartTasks.get(task.id) === inboxCodexGen) {
+              this.codexInFlightTurnStartTasks.delete(task.id);
+            }
+            this.releaseCodexPendingThread(boundInboxThreadId, task.id, inboxCodexGen);
+          }
         }
-        this.updateTask(task.id, (tTask) => {
-          tTask.workerThreadId = threadId;
-          tTask.activeTurnId = turnId;
-          tTask.provider = "codex";
-          tTask.status = "running";
-          tTask.currentStep = "作業中...";
-          appendTaskActivity(tTask.activities, {
-            id: crypto.randomUUID(),
-            kind: "system",
-            title: `Codex worker started from Inbox (${item.source})`,
-            detail: item.title,
-            timestamp: new Date(this.now()).toISOString(),
-          });
-          tTask.updatedAt = new Date(this.now()).toISOString();
-        });
+        if (codexLaunchError !== null) {
+          const errMsg =
+            codexLaunchError instanceof Error ? codexLaunchError.message : String(codexLaunchError);
+          if (
+            this.isShuttingDown ||
+            (inboxCodexGen !== null && !this.isCurrentCliWorkerGeneration(task.id, inboxCodexGen)) ||
+            !this.tasks.some((t) => t.id === task.id)
+          ) {
+            return { ok: false, taskId: task.id, taskNumber: task.taskNumber, error: "Task was cancelled" };
+          }
+          const latestAfterErr = this.tasks.find((t) => t.id === task.id);
+          const alreadyHandledByNotification =
+            this.pendingNetworkRecoveryTasks.has(task.id) ||
+            Boolean(latestAfterErr?.activeTurnId) ||
+            (latestAfterErr !== undefined && latestAfterErr.status !== "running");
+          if (alreadyHandledByNotification) {
+            if (threadId && latestAfterErr && !latestAfterErr.workerThreadId) {
+              this.updateTask(task.id, (tTask) => {
+                tTask.workerThreadId = threadId;
+              });
+            }
+          } else if (!turnDispatchStarted) {
+            const transientMatch = detectTransientNetworkError({
+              ok: false,
+              errorMessage: errMsg,
+              provider: "codex",
+            });
+            const scheduledRecovery =
+              transientMatch.isTransient &&
+              this.handleTransientWorkerNetworkError(task.id, {
+                provider: "codex",
+                reason: transientMatch.reason ?? errMsg,
+                wasConflictResolveTurn: false,
+                unsentPrompt: prompt,
+                unsentFallbackPrompt: prompt,
+                unsentWorkerInstructions: workerInstructions,
+                unsentFallbackWorkerInstructions: workerInstructions,
+              });
+            if (!scheduledRecovery) {
+              throw codexLaunchError;
+            }
+          } else {
+            if (threadId) {
+              this.updateTask(task.id, (tTask) => {
+                if (!tTask.workerThreadId) {
+                  tTask.workerThreadId = threadId;
+                }
+              });
+            }
+            throw codexLaunchError;
+          }
+        } else if (threadId && turnId) {
+          if (
+            this.completedCodexWorkerTurnIds.has(turnId) ||
+            this.steeredCodexWorkerTurnIds.has(turnId)
+          ) {
+            this.updateTask(task.id, (tTask) => {
+              tTask.workerThreadId = threadId;
+              tTask.provider = "codex";
+              appendTaskActivity(tTask.activities, {
+                id: crypto.randomUUID(),
+                kind: "system",
+                title: `Codex worker started from Inbox (${item.source})`,
+                detail: item.title,
+                timestamp: new Date(this.now()).toISOString(),
+              });
+              tTask.updatedAt = new Date(this.now()).toISOString();
+            });
+          } else if (
+            this.isShuttingDown ||
+            (inboxCodexGen !== null && !this.isCurrentCliWorkerGeneration(task.id, inboxCodexGen)) ||
+            !this.tasks.some((t) => t.id === task.id)
+          ) {
+            const alreadyCancelled = this.cancelledCodexWorkerTurnIds.has(turnId);
+            this.markCancelledCodexWorkerTurn(turnId);
+            this.clearCancelledCodexActiveTurn(task.id, turnId);
+            if (!alreadyCancelled) {
+              await this.workerClient.interruptTurn(threadId, turnId).catch(() => {});
+            }
+          } else {
+            const latestBeforeCommit = this.tasks.find((t) => t.id === task.id);
+            const turnAlreadyStartedEarly = Boolean(
+              turnId && latestBeforeCommit?.activeTurnId === turnId,
+            );
+            this.updateTask(task.id, (tTask) => {
+              tTask.workerThreadId = threadId;
+              tTask.activeTurnId = turnId;
+              tTask.provider = "codex";
+              tTask.status = "running";
+              if (!turnAlreadyStartedEarly) {
+                tTask.currentStep = "作業中...";
+              }
+              appendTaskActivity(tTask.activities, {
+                id: crypto.randomUUID(),
+                kind: "system",
+                title: `Codex worker started from Inbox (${item.source})`,
+                detail: item.title,
+                timestamp: new Date(this.now()).toISOString(),
+              });
+              tTask.updatedAt = new Date(this.now()).toISOString();
+            });
+          }
+        }
       }
     } catch (err) {
       const errMsg = err instanceof Error ? err.message : String(err);
@@ -12896,11 +13667,13 @@ export class ConductorController {
 
       const hasWorkerMcp = Boolean(this.mcpServer?.getWorkerUrl());
       const canUseSubagents = this.subagentGuardrails.enabled && hasWorkerMcp;
+      const startupCodexGen =
+        chosenProvider === "codex" ? this.bumpCliWorkerGeneration(task.id) : null;
       const codexResumeWorkerToken =
-        chosenProvider === "codex" && hasWorkerMcp
+        chosenProvider === "codex" && hasWorkerMcp && startupCodexGen !== null
           ? this.subagentManager.issueWorkerToken({
               taskId: task.id,
-              generation: this.bumpCliWorkerGeneration(task.id),
+              generation: startupCodexGen,
               cwd: workerCwd,
               projectName: project.name,
               provider: "codex",
@@ -12930,8 +13703,12 @@ export class ConductorController {
           : {}),
       });
 
-      const sessionResumePrompt = buildSessionResumePrompt(task);
-      const fallbackRerunPrompt = buildFallbackRerunPrompt(task);
+      const persistedUnsentPrompt = task.pendingUnsentPrompt?.trim() || null;
+      const sessionResumePrompt = persistedUnsentPrompt ?? buildSessionResumePrompt(task);
+      const fallbackRerunPrompt =
+        !task.workerThreadId && persistedUnsentPrompt
+          ? persistedUnsentPrompt
+          : buildFallbackRerunPrompt(task);
 
       if (chosenProvider === "agy" || chosenProvider === "claude") {
         const hasSavedSession = Boolean(task.workerThreadId);
@@ -12943,7 +13720,12 @@ export class ConductorController {
           cwd: workerCwd,
           worktreeBranch: task.worktreeBranch ?? null,
           prompt: hasSavedSession ? sessionResumePrompt : fallbackRerunPrompt,
-          workerInstructions,
+          workerInstructions:
+            hasSavedSession && persistedUnsentPrompt
+              ? buildWorkerLanguageInstruction(this.preferredLanguage)
+              : workerInstructions,
+          fallbackWorkerInstructions:
+            hasSavedSession && persistedUnsentPrompt ? workerInstructions : undefined,
           model: effectiveModel,
           effort: effectiveEffort,
           resumeSessionId: task.workerThreadId,
@@ -12991,7 +13773,11 @@ export class ConductorController {
       let turnId: string | null = null;
       let usedSessionResume = false;
       let resumeFallbackNote: string | null = null;
+      let boundStartupThreadId: string | null = null;
 
+      if (startupCodexGen !== null) {
+        this.codexInFlightTurnStartTasks.set(task.id, startupCodexGen);
+      }
       this.codexWorkerStartingCount += 1;
       try {
         if (task.workerThreadId) {
@@ -13003,6 +13789,10 @@ export class ConductorController {
               developerInstructions: workerInstructions,
             });
             this.loadedCodexWorkerThreadIds.add(resumedThreadId);
+            if (startupCodexGen !== null) {
+              boundStartupThreadId = resumedThreadId;
+              this.bindCodexPendingThread(resumedThreadId, task.id, startupCodexGen);
+            }
             turnId = await this.workerClient.startTurn({
               threadId: resumedThreadId,
               text: sessionResumePrompt,
@@ -13025,6 +13815,10 @@ export class ConductorController {
             developerInstructions: workerInstructions,
           });
           this.loadedCodexWorkerThreadIds.add(threadId);
+          if (startupCodexGen !== null) {
+            boundStartupThreadId = threadId;
+            this.bindCodexPendingThread(threadId, task.id, startupCodexGen);
+          }
           turnId = await this.workerClient.startTurn({
             threadId,
             text: fallbackRerunPrompt,
@@ -13035,20 +13829,55 @@ export class ConductorController {
         }
       } finally {
         this.codexWorkerStartingCount = Math.max(0, this.codexWorkerStartingCount - 1);
+        if (startupCodexGen !== null) {
+          if (this.codexInFlightTurnStartTasks.get(task.id) === startupCodexGen) {
+            this.codexInFlightTurnStartTasks.delete(task.id);
+          }
+          this.releaseCodexPendingThread(boundStartupThreadId, task.id, startupCodexGen);
+        }
       }
 
-      if (this.isShuttingDown) return;
+      if (
+        turnId &&
+        (this.completedCodexWorkerTurnIds.has(turnId) ||
+          this.steeredCodexWorkerTurnIds.has(turnId))
+      ) {
+        return;
+      }
+
+      if (
+        this.isShuttingDown ||
+        (startupCodexGen !== null && !this.isCurrentCliWorkerGeneration(task.id, startupCodexGen)) ||
+        !this.tasks.some((t) => t.id === task.id)
+      ) {
+        if (threadId && turnId) {
+          const alreadyCancelled = this.cancelledCodexWorkerTurnIds.has(turnId);
+          this.markCancelledCodexWorkerTurn(turnId);
+          this.clearCancelledCodexActiveTurn(task.id, turnId);
+          if (!alreadyCancelled) {
+            await this.workerClient.interruptTurn(threadId, turnId).catch(() => {});
+          }
+        }
+        return;
+      }
 
       const now = new Date().toISOString();
+      const latestBeforeCommit = this.tasks.find((t) => t.id === task.id);
+      const turnAlreadyStartedEarly = Boolean(
+        turnId && latestBeforeCommit?.activeTurnId === turnId,
+      );
       this.updateTask(task.id, (t) => {
         t.workerThreadId = threadId;
         t.activeTurnId = turnId;
         t.provider = "codex";
         t.status = "running";
         t.autoResumeOnStartup = false;
-        t.currentStep = usedSessionResume
-          ? "再起動後にセッションを自動再開中..."
-          : "再起動後にタスクを自動再開中...";
+        t.pendingUnsentPrompt = null;
+        if (!turnAlreadyStartedEarly) {
+          t.currentStep = usedSessionResume
+            ? "再起動後にセッションを自動再開中..."
+            : "再起動後にタスクを自動再開中...";
+        }
         appendTaskActivity(t.activities, {
           id: crypto.randomUUID(),
           kind: "system",
@@ -13090,6 +13919,955 @@ export class ConductorController {
     }
   }
 
+  // MARK: - Transient Network Error Auto-Recovery
+
+  private cancelPendingNetworkRecovery(
+    taskId: string,
+    options?: { resetAttempts?: boolean },
+  ): boolean {
+    const entry = this.pendingNetworkRecoveryTasks.get(taskId);
+    if (entry) {
+      this.pendingNetworkRecoveryTasks.delete(taskId);
+      if (entry.timer) {
+        clearTimeout(entry.timer);
+        entry.timer = null;
+      }
+      if (!entry.abortController.signal.aborted) {
+        entry.abortController.abort();
+      }
+      if (entry.codexStartGen !== undefined) {
+        if (this.codexInFlightTurnStartTasks.get(taskId) === entry.codexStartGen) {
+          this.codexInFlightTurnStartTasks.delete(taskId);
+        }
+        if (this.cliWorkerGenerations.get(taskId) === entry.codexStartGen) {
+          this.bumpCliWorkerGeneration(taskId);
+        }
+        for (const [threadId, binding] of [...this.codexPendingThreadBindings.entries()]) {
+          if (binding.taskId === taskId && binding.generation === entry.codexStartGen) {
+            this.codexPendingThreadBindings.delete(threadId);
+          }
+        }
+        const task = this.tasks.find((t) => t.id === taskId);
+        if (
+          task?.workerThreadId &&
+          task.activeTurnId &&
+          !this.steeredCodexWorkerTurnIds.has(task.activeTurnId) &&
+          !this.cancelledCodexWorkerTurnIds.has(task.activeTurnId)
+        ) {
+          const turnToCancel = task.activeTurnId;
+          const threadToCancel = task.workerThreadId;
+          this.markCancelledCodexWorkerTurn(turnToCancel);
+          this.clearCancelledCodexActiveTurn(taskId, turnToCancel);
+          void this.workerClient.interruptTurn(threadToCancel, turnToCancel).catch(() => {});
+        }
+      }
+      if (entry.cliRecoveryGen !== undefined) {
+        if (this.cliWorkerGenerations.get(taskId) === entry.cliRecoveryGen) {
+          this.bumpCliWorkerGeneration(taskId);
+          if (entry.cliRunningTurn && this.activeCliWorkers.get(taskId) === entry.cliRunningTurn) {
+            this.activeCliWorkers.delete(taskId);
+          }
+          entry.cliRunningTurn?.cancel();
+          this.cleanupWorkerClaudeMcpConfig(taskId);
+          void this.subagentManager.cancelAllForTask(
+            taskId,
+            "ネットワーク復旧再開がキャンセルされました",
+          );
+        }
+      }
+    }
+    if (options?.resetAttempts) {
+      this.networkRecoveryAttempts.delete(taskId);
+    }
+    return Boolean(entry);
+  }
+
+  private cancelAllPendingNetworkRecoveries(options?: { resetAttempts?: boolean }): string[] {
+    const ids = [...this.pendingNetworkRecoveryTasks.keys()];
+    for (const taskId of ids) {
+      this.cancelPendingNetworkRecovery(taskId, options);
+    }
+    if (options?.resetAttempts) {
+      this.networkRecoveryAttempts.clear();
+    }
+    return ids;
+  }
+
+  private sleepAbortable(ms: number, signal: AbortSignal): Promise<boolean> {
+    if (signal.aborted) return Promise.resolve(false);
+    if (ms <= 0) return Promise.resolve(true);
+    return new Promise<boolean>((resolve) => {
+      const onAbort = () => {
+        clearTimeout(timer);
+        resolve(false);
+      };
+      const timer = setTimeout(() => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(!signal.aborted);
+      }, ms);
+      timer.unref?.();
+      signal.addEventListener("abort", onAbort, { once: true });
+    });
+  }
+
+  private handleTransientWorkerNetworkError(
+    taskId: string,
+    options: {
+      provider: AgentProvider;
+      reason: string;
+      wasConflictResolveTurn: boolean;
+      unsentPrompt?: string;
+      unsentWorkerInstructions?: string;
+      unsentFallbackPrompt?: string;
+      unsentFallbackWorkerInstructions?: string;
+      pendingCleanupPromise?: Promise<void>;
+    },
+  ): boolean {
+    if (this.isShuttingDown) return false;
+    const task = this.tasks.find((t) => t.id === taskId);
+    const inFlightStartGen = this.codexInFlightTurnStartTasks.get(taskId);
+    const hasValidInFlightQueuedStart =
+      task?.status === "queued" &&
+      inFlightStartGen !== undefined &&
+      this.isCurrentCliWorkerGeneration(taskId, inFlightStartGen);
+    if (
+      !task ||
+      (task.status !== "running" && !hasValidInFlightQueuedStart) ||
+      Boolean(task.pendingUserAction) ||
+      this.pendingUserActionTaskIds.has(taskId)
+    ) {
+      return false;
+    }
+
+    const maxAttempts = this.networkRecoveryConfig.maxResumeAttempts;
+    const usedAttempts = this.networkRecoveryAttempts.get(taskId) ?? 0;
+
+    if (maxAttempts <= 0) {
+      return false;
+    }
+
+    if (usedAttempts >= maxAttempts) {
+      this.finalizeNetworkRecoveryFailure(taskId, {
+        kind: "exhausted",
+        provider: options.provider,
+        reason: options.reason,
+        wasConflictResolveTurn: options.wasConflictResolveTurn,
+      });
+      return true;
+    }
+
+    const nextAttempt = usedAttempts + 1;
+    this.networkRecoveryAttempts.set(taskId, nextAttempt);
+    this.cancelPendingNetworkRecovery(taskId);
+    if (options.wasConflictResolveTurn) {
+      this.activeConflictResolveTaskIds.add(taskId);
+    }
+
+    const backoffMs = computeNetworkBackoffMs(nextAttempt, this.networkRecoveryConfig);
+    const locale = this.getUiLocale();
+    const now = new Date().toISOString();
+    const waitingStep = t(locale, "taskStep.networkWaiting", {
+      attempt: nextAttempt,
+      max: maxAttempts,
+    });
+    const waitingProgressText =
+      locale === "en"
+        ? `Transient network error detected. Waiting for network recovery (retry ${nextAttempt}/${maxAttempts})...`
+        : `ネットワークエラーを検知しました。ネットワーク復旧待ち（再試行 ${nextAttempt}/${maxAttempts}）...`;
+
+    this.updateTask(taskId, (tTask) => {
+      if (tTask.lastSucceededFinalReport === undefined) {
+        tTask.lastSucceededFinalReport = null;
+      }
+      tTask.status = "running";
+      tTask.activeTurnId = null;
+      tTask.autoResumeOnStartup = false;
+      tTask.finalReport = null;
+      if (options.unsentPrompt !== undefined) {
+        tTask.pendingUnsentPrompt = options.unsentPrompt;
+      }
+      tTask.currentStep = waitingStep;
+      tTask.progressMessages = [
+        ...(tTask.progressMessages ?? []),
+        {
+          id: crypto.randomUUID(),
+          text: waitingProgressText,
+          timestamp: now,
+        },
+      ];
+      appendTaskActivity(tTask.activities, {
+        id: crypto.randomUUID(),
+        kind: "system",
+        title: waitingStep,
+        detail: `backoff=${Math.max(0, Math.round(backoffMs / 1000))}s · ${options.reason}`,
+        timestamp: now,
+      });
+      tTask.updatedAt = now;
+    });
+    this.persist();
+    this.broadcastSnapshot();
+
+    const entry: {
+      attempt: number;
+      timer: NodeJS.Timeout | null;
+      abortController: AbortController;
+      provider: AgentProvider;
+      wasConflictResolveTurn: boolean;
+      errorReason: string;
+      unsentPrompt?: string;
+      unsentWorkerInstructions?: string;
+      unsentFallbackPrompt?: string;
+      unsentFallbackWorkerInstructions?: string;
+      pendingCleanupPromise?: Promise<void>;
+      codexStartGen?: number;
+      cliRecoveryGen?: number;
+      cliRunningTurn?: RunningCliTurn;
+    } = {
+      attempt: nextAttempt,
+      timer: null,
+      abortController: new AbortController(),
+      provider: options.provider,
+      wasConflictResolveTurn: options.wasConflictResolveTurn,
+      errorReason: options.reason,
+      ...(options.unsentPrompt !== undefined ? { unsentPrompt: options.unsentPrompt } : {}),
+      ...(options.unsentWorkerInstructions !== undefined
+        ? { unsentWorkerInstructions: options.unsentWorkerInstructions }
+        : {}),
+      ...(options.unsentFallbackPrompt !== undefined
+        ? { unsentFallbackPrompt: options.unsentFallbackPrompt }
+        : {}),
+      ...(options.unsentFallbackWorkerInstructions !== undefined
+        ? { unsentFallbackWorkerInstructions: options.unsentFallbackWorkerInstructions }
+        : {}),
+      ...(options.pendingCleanupPromise !== undefined
+        ? { pendingCleanupPromise: options.pendingCleanupPromise }
+        : {}),
+    };
+
+    this.pendingNetworkRecoveryTasks.set(taskId, entry);
+    entry.timer = setTimeout(() => {
+      entry.timer = null;
+      void this.pollAndResumeAfterNetworkRecovery(taskId, entry);
+    }, backoffMs);
+    entry.timer.unref?.();
+
+    return true;
+  }
+
+  private async pollAndResumeAfterNetworkRecovery(
+    taskId: string,
+    entry: {
+      attempt: number;
+      timer: NodeJS.Timeout | null;
+      abortController: AbortController;
+      provider: AgentProvider;
+      wasConflictResolveTurn: boolean;
+      errorReason: string;
+      unsentPrompt?: string;
+      unsentWorkerInstructions?: string;
+      unsentFallbackPrompt?: string;
+      unsentFallbackWorkerInstructions?: string;
+      pendingCleanupPromise?: Promise<void>;
+      codexStartGen?: number;
+      cliRecoveryGen?: number;
+      cliRunningTurn?: RunningCliTurn;
+    },
+  ): Promise<void> {
+    const isActive = () => {
+      if (
+        this.isShuttingDown ||
+        entry.abortController.signal.aborted ||
+        this.pendingNetworkRecoveryTasks.get(taskId) !== entry
+      ) {
+        return false;
+      }
+      const latest = this.tasks.find((t) => t.id === taskId);
+      if (
+        !latest ||
+        latest.status !== "running" ||
+        Boolean(latest.pendingUserAction) ||
+        Boolean(latest.activeTurnId) ||
+        this.activeCliWorkers.has(taskId)
+      ) {
+        return false;
+      }
+      return true;
+    };
+
+    if (!isActive()) {
+      if (this.pendingNetworkRecoveryTasks.get(taskId) === entry) {
+        this.pendingNetworkRecoveryTasks.delete(taskId);
+      }
+      return;
+    }
+
+    const maxAttempts = this.networkRecoveryConfig.maxResumeAttempts;
+    const waitStartedAt = this.now();
+
+    while (isActive()) {
+      const locale = this.getUiLocale();
+      this.updateTask(taskId, (tTask) => {
+        tTask.currentStep = t(locale, "taskStep.networkChecking", {
+          attempt: entry.attempt,
+          max: maxAttempts,
+        });
+        tTask.updatedAt = new Date().toISOString();
+      });
+      this.scheduleDeltaBroadcast("task", taskId);
+
+      let online = false;
+      try {
+        online = this.networkRecoveryConfig.probeConnectivity
+          ? await this.networkRecoveryConfig.probeConnectivity(
+              entry.provider,
+              entry.abortController.signal,
+            )
+          : await probeNetworkConnectivity(entry.provider, {
+              timeoutMs: this.networkRecoveryConfig.probeTimeoutMs,
+              signal: entry.abortController.signal,
+            });
+      } catch {
+        online = false;
+      }
+
+      if (!isActive()) {
+        if (this.pendingNetworkRecoveryTasks.get(taskId) === entry) {
+          this.pendingNetworkRecoveryTasks.delete(taskId);
+        }
+        return;
+      }
+
+      if (online) {
+        // Keep `entry` in pendingNetworkRecoveryTasks across async resume steps so
+        // stopTaskWorker / deleteTask / sendToTaskWorker / update_task can cancel mid-resume.
+        await this.resumeTaskAfterNetworkRecovery(taskId, entry);
+        return;
+      }
+
+      const elapsedMs = Math.max(0, this.now() - waitStartedAt);
+      const remainingMs = this.networkRecoveryConfig.maxOfflineWaitMs - elapsedMs;
+      if (remainingMs <= 0) {
+        this.pendingNetworkRecoveryTasks.delete(taskId);
+        this.finalizeNetworkRecoveryFailure(taskId, {
+          kind: "timeout",
+          provider: entry.provider,
+          reason: entry.errorReason,
+          wasConflictResolveTurn: entry.wasConflictResolveTurn,
+        });
+        return;
+      }
+
+      this.updateTask(taskId, (tTask) => {
+        tTask.currentStep = t(locale, "taskStep.networkWaiting", {
+          attempt: entry.attempt,
+          max: maxAttempts,
+        });
+        tTask.updatedAt = new Date().toISOString();
+      });
+      this.scheduleDeltaBroadcast("task", taskId);
+
+      const pollDelayMs = Math.min(this.networkRecoveryConfig.offlinePollIntervalMs, remainingMs);
+      const slept = await this.sleepAbortable(pollDelayMs, entry.abortController.signal);
+      if (!slept) return;
+    }
+
+    if (this.pendingNetworkRecoveryTasks.get(taskId) === entry) {
+      this.pendingNetworkRecoveryTasks.delete(taskId);
+    }
+  }
+
+  private async resumeTaskAfterNetworkRecovery(
+    taskId: string,
+    entry: {
+      attempt: number;
+      timer: NodeJS.Timeout | null;
+      abortController: AbortController;
+      provider: AgentProvider;
+      wasConflictResolveTurn: boolean;
+      errorReason: string;
+      unsentPrompt?: string;
+      unsentWorkerInstructions?: string;
+      unsentFallbackPrompt?: string;
+      unsentFallbackWorkerInstructions?: string;
+      pendingCleanupPromise?: Promise<void>;
+      codexStartGen?: number;
+      cliRecoveryGen?: number;
+      cliRunningTurn?: RunningCliTurn;
+    },
+  ): Promise<void> {
+    let recoveryCodexGen: number | null = null;
+    let keepEntryUntilPromptDispatch = false;
+    const isRecoveryStillValid = (expectedTurnId?: string | null): boolean => {
+      if (this.isShuttingDown || entry.abortController.signal.aborted) return false;
+      if (this.pendingNetworkRecoveryTasks.get(taskId) !== entry) return false;
+      if (recoveryCodexGen !== null && !this.isCurrentCliWorkerGeneration(taskId, recoveryCodexGen)) {
+        return false;
+      }
+      const latest = this.tasks.find((t) => t.id === taskId);
+      if (!latest) return false;
+      if (
+        latest.status !== "running" ||
+        Boolean(latest.pendingUserAction) ||
+        this.activeCliWorkers.has(taskId)
+      ) {
+        return false;
+      }
+      if (latest.activeTurnId && latest.activeTurnId !== expectedTurnId) {
+        return false;
+      }
+      return true;
+    };
+
+    const releaseEntryIfCurrent = (): void => {
+      if (this.pendingNetworkRecoveryTasks.get(taskId) === entry) {
+        this.pendingNetworkRecoveryTasks.delete(taskId);
+      }
+    };
+
+    if (!isRecoveryStillValid()) {
+      releaseEntryIfCurrent();
+      return;
+    }
+
+    // Wait for any previous-generation subagent cancellation to finish before resuming the parent worker
+    if (entry.pendingCleanupPromise) {
+      await entry.pendingCleanupPromise.catch(() => {});
+      if (!isRecoveryStillValid()) {
+        releaseEntryIfCurrent();
+        return;
+      }
+    }
+
+    const task = this.tasks.find((t) => t.id === taskId)!;
+    const maxAttempts = this.networkRecoveryConfig.maxResumeAttempts;
+    const locale = this.getUiLocale();
+
+    let codexTurnStarted = false;
+    try {
+      const matchedProject =
+        (task.projectId ? this.projects.find((p) => p.id === task.projectId) : null) ??
+        (task.projectPath ? this.projects.find((p) => p.path === task.projectPath) : null);
+      const rawProjectPath = task.projectPath ?? matchedProject?.path ?? null;
+      const existingProjectPath = rawProjectPath ? canonicalDirectory(rawProjectPath) : null;
+      if (!existingProjectPath) {
+        releaseEntryIfCurrent();
+        this.finalizeNetworkRecoveryFailure(task.id, {
+          kind: "resume_error",
+          provider: entry.provider,
+          reason: `プロジェクトディレクトリが見つからないため自動再開できませんでした: ${rawProjectPath ?? "(未設定)"}`,
+          wasConflictResolveTurn: entry.wasConflictResolveTurn,
+        });
+        return;
+      }
+
+      let workerCwd = existingProjectPath;
+      if (task.worktreePath) {
+        if (!fs.existsSync(task.worktreePath)) {
+          releaseEntryIfCurrent();
+          this.finalizeNetworkRecoveryFailure(task.id, {
+            kind: "resume_error",
+            provider: entry.provider,
+            reason: `Worktree ディレクトリが見つからないため自動再開できませんでした: ${task.worktreePath}`,
+            wasConflictResolveTurn: entry.wasConflictResolveTurn,
+          });
+          return;
+        }
+        workerCwd = task.worktreePath;
+      }
+
+      const project: Project = matchedProject ?? {
+        id: task.projectId ?? "",
+        name: task.projectName,
+        path: existingProjectPath,
+        colorHex: "#6366F1",
+        gitBranch: getGitBranchFast(existingProjectPath),
+        addedAt: task.createdAt,
+      };
+
+      const chosenProvider: AgentProvider = task.provider ?? entry.provider ?? this.workerProvider;
+      if (!this.providers[chosenProvider].available) {
+        releaseEntryIfCurrent();
+        this.finalizeNetworkRecoveryFailure(task.id, {
+          kind: "resume_error",
+          provider: chosenProvider,
+          reason: `${this.providers[chosenProvider].label} が利用できないため自動再開できませんでした。`,
+          wasConflictResolveTurn: entry.wasConflictResolveTurn,
+        });
+        return;
+      }
+
+      const rawEffectiveModel =
+        task.workerModel ??
+        (chosenProvider === this.workerProvider
+          ? this.workerModel
+          : chosenProvider === "agy"
+            ? strongestAgyModel(this.providers.agy.models)
+            : this.providers[chosenProvider].models[0]?.model ?? null);
+      const effectiveModel =
+        chosenProvider === "agy"
+          ? this.resolveEffectiveAgyWorkerModel(rawEffectiveModel)
+          : rawEffectiveModel;
+      const effectiveEffort =
+        task.workerEffort ?? (chosenProvider === this.workerProvider ? this.workerEffort : null);
+
+      const hasWorkerMcp = Boolean(this.mcpServer?.getWorkerUrl());
+      const canUseSubagents = this.subagentGuardrails.enabled && hasWorkerMcp;
+      if (chosenProvider === "codex") {
+        recoveryCodexGen = this.bumpCliWorkerGeneration(task.id);
+        entry.codexStartGen = recoveryCodexGen;
+      }
+      const codexResumeWorkerToken =
+        chosenProvider === "codex" && hasWorkerMcp && recoveryCodexGen !== null
+          ? this.subagentManager.issueWorkerToken({
+              taskId: task.id,
+              generation: recoveryCodexGen,
+              cwd: workerCwd,
+              projectName: project.name,
+              provider: "codex",
+              model: effectiveModel,
+              effort: effectiveEffort,
+            }).token
+          : null;
+      const fullWorkerInstructions = buildWorkerDeveloperInstructions({
+        projectName: project.name,
+        cwd: workerCwd,
+        projectPath: project.path,
+        worktreeBranch: task.worktreeBranch,
+        preferredLanguage: this.preferredLanguage,
+        workerChatProtocol: {
+          enabled: true,
+          workerToken: codexResumeWorkerToken,
+          provider: chosenProvider,
+        },
+        ...(canUseSubagents
+          ? {
+              subagentProtocol: {
+                enabled: true,
+                workerToken: codexResumeWorkerToken,
+                provider: chosenProvider,
+              },
+            }
+          : {}),
+      });
+
+      const sessionResumePrompt =
+        entry.unsentPrompt ??
+        buildNetworkRecoverySessionResumePrompt(task, {
+          attempt: entry.attempt,
+          maxAttempts,
+          preferredLanguage: this.preferredLanguage,
+        });
+      const fallbackRerunPrompt =
+        entry.unsentFallbackPrompt ??
+        buildNetworkRecoveryFallbackPrompt(task, {
+          attempt: entry.attempt,
+          maxAttempts,
+          preferredLanguage: this.preferredLanguage,
+        });
+      const resumingStep = t(locale, "taskStep.networkResuming", {
+        attempt: entry.attempt,
+        max: maxAttempts,
+      });
+
+      if (entry.wasConflictResolveTurn) {
+        this.activeConflictResolveTaskIds.add(task.id);
+      }
+
+      if (chosenProvider === "agy" || chosenProvider === "claude") {
+        if (!isRecoveryStillValid()) {
+          releaseEntryIfCurrent();
+          return;
+        }
+        const hasSavedSession = Boolean(task.workerThreadId);
+        const label = chosenProvider === "agy" ? "AGY" : "Claude";
+        // Keep `entry` cancellable in pendingNetworkRecoveryTasks until prompt dispatch actually
+        // begins (e.g. across AGY ACP resumeSession / setModel awaits) so manual status updates
+        // or stops invalidate and abort the in-flight recovery launch before prompt() runs.
+        const launched = this.launchCliProjectWorker({
+          taskId: task.id,
+          provider: chosenProvider,
+          project,
+          cwd: workerCwd,
+          worktreeBranch: task.worktreeBranch ?? null,
+          prompt: hasSavedSession ? sessionResumePrompt : fallbackRerunPrompt,
+          workerInstructions:
+            entry.unsentWorkerInstructions ??
+            (hasSavedSession
+              ? buildWorkerLanguageInstruction(this.preferredLanguage)
+              : fullWorkerInstructions),
+          fallbackWorkerInstructions:
+            entry.unsentFallbackWorkerInstructions ??
+            (hasSavedSession ? fullWorkerInstructions : undefined),
+          model: effectiveModel,
+          effort: effectiveEffort,
+          resumeSessionId: task.workerThreadId,
+          fallbackPromptOnResumeFailure: hasSavedSession ? fallbackRerunPrompt : undefined,
+          initialStep: resumingStep,
+          startActivityTitle: hasSavedSession
+            ? `ネットワーク復旧により自動再開 (${label} セッション継続 · 再試行 ${entry.attempt}/${maxAttempts})`
+            : `ネットワーク復旧により自動再開 (${label} 新規セッション · 再試行 ${entry.attempt}/${maxAttempts})`,
+          startActivityDetail: entry.errorReason,
+          onPromptDispatched: () => {
+            if (
+              this.isShuttingDown ||
+              entry.abortController.signal.aborted ||
+              this.pendingNetworkRecoveryTasks.get(taskId) !== entry
+            ) {
+              return;
+            }
+            releaseEntryIfCurrent();
+            const resumedTask = this.tasks.find((tTask) => tTask.id === task.id) ?? task;
+            this.appendTaskEventMessage(
+              resumedTask,
+              t(locale, "taskEvent.networkResumed", {
+                attempt: entry.attempt,
+                max: maxAttempts,
+              }),
+              hasSavedSession
+                ? `${label} セッションを継続して作業を再開しました。`
+                : `${label} 新規セッションで作業を再開しました。`,
+              "info",
+            );
+            this.persist();
+            this.broadcastSnapshot();
+          },
+        });
+        if (this.pendingNetworkRecoveryTasks.get(taskId) === entry) {
+          entry.cliRecoveryGen = launched.generation;
+          entry.cliRunningTurn = launched.running;
+          keepEntryUntilPromptDispatch = true;
+        }
+        return;
+      }
+
+      await this.ensureCodexWorkerConnected();
+      if (!isRecoveryStillValid()) {
+        releaseEntryIfCurrent();
+        return;
+      }
+      if (!this.workerClient.isConnected()) {
+        throw new Error("Codex Worker network connection unavailable (ECONNRESET)");
+      }
+
+      let threadId: string | null = null;
+      let turnId: string | null = null;
+      let usedSessionResume = false;
+      let resumeFallbackNote: string | null = null;
+      let boundPendingThreadId: string | null = null;
+      if (recoveryCodexGen !== null) {
+        this.codexInFlightTurnStartTasks.set(task.id, recoveryCodexGen);
+      }
+
+      this.codexWorkerStartingCount += 1;
+      try {
+        if (task.workerThreadId) {
+          let resumedThreadId: string | null = null;
+          try {
+            resumedThreadId = await this.workerClient.resumeThread({
+              threadId: task.workerThreadId,
+              cwd: workerCwd,
+              model: effectiveModel,
+              developerInstructions: fullWorkerInstructions,
+            });
+          } catch (resumeErr) {
+            if (!isRecoveryStillValid()) {
+              return;
+            }
+            const resumeErrMsg =
+              resumeErr instanceof Error ? resumeErr.message : String(resumeErr);
+            // ONLY fall back to a fresh thread when the saved thread is confirmed missing/expired/unsupported.
+            // Auth, quota, transient network, and timeout errors MUST NOT silently spin up a fresh thread.
+            if (!isSessionNotFoundOrUnsupportedResumeError(resumeErrMsg)) {
+              throw resumeErr;
+            }
+            resumeFallbackNote = resumeErrMsg;
+          }
+
+          if (!isRecoveryStillValid()) {
+            return;
+          }
+
+          if (resumedThreadId) {
+            this.loadedCodexWorkerThreadIds.add(resumedThreadId);
+            if (recoveryCodexGen !== null) {
+              boundPendingThreadId = resumedThreadId;
+              this.bindCodexPendingThread(resumedThreadId, task.id, recoveryCodexGen);
+            }
+            codexTurnStarted = true;
+            const startedTurnId = await this.workerClient.startTurn({
+              threadId: resumedThreadId,
+              text: sessionResumePrompt,
+              model: effectiveModel,
+              effort: effectiveEffort,
+            });
+            // If turn/completed for this exact turn already ran OR manual steering took over
+            // ownership of this turn before startTurn's continuation resumed, leave it intact.
+            if (
+              this.completedCodexWorkerTurnIds.has(startedTurnId) ||
+              this.steeredCodexWorkerTurnIds.has(startedTurnId)
+            ) {
+              releaseEntryIfCurrent();
+              return;
+            }
+            if (!isRecoveryStillValid(startedTurnId)) {
+              const alreadyCancelled = this.cancelledCodexWorkerTurnIds.has(startedTurnId);
+              this.markCancelledCodexWorkerTurn(startedTurnId);
+              this.clearCancelledCodexActiveTurn(task.id, startedTurnId);
+              if (!alreadyCancelled) {
+                await this.workerClient.interruptTurn(resumedThreadId, startedTurnId).catch(() => {});
+              }
+              return;
+            }
+            threadId = resumedThreadId;
+            turnId = startedTurnId;
+            usedSessionResume = true;
+          }
+        }
+
+        if (!isRecoveryStillValid(turnId)) return;
+
+        if (!threadId || !turnId) {
+          const freshThreadId = await this.workerClient.startThread({
+            cwd: workerCwd,
+            model: effectiveModel,
+            developerInstructions: fullWorkerInstructions,
+          });
+          if (!isRecoveryStillValid()) return;
+          this.loadedCodexWorkerThreadIds.add(freshThreadId);
+          // Bind the new thread BEFORE startTurn so early turn/started & turn/completed notifications route to this task
+          if (recoveryCodexGen !== null) {
+            boundPendingThreadId = freshThreadId;
+            this.bindCodexPendingThread(freshThreadId, task.id, recoveryCodexGen);
+          }
+          codexTurnStarted = true;
+          const freshTurnId = await this.workerClient.startTurn({
+            threadId: freshThreadId,
+            text: fallbackRerunPrompt,
+            model: effectiveModel,
+            effort: effectiveEffort,
+          });
+          if (
+            this.completedCodexWorkerTurnIds.has(freshTurnId) ||
+            this.steeredCodexWorkerTurnIds.has(freshTurnId)
+          ) {
+            releaseEntryIfCurrent();
+            return;
+          }
+          if (!isRecoveryStillValid(freshTurnId)) {
+            const alreadyCancelled = this.cancelledCodexWorkerTurnIds.has(freshTurnId);
+            this.markCancelledCodexWorkerTurn(freshTurnId);
+            this.clearCancelledCodexActiveTurn(task.id, freshTurnId);
+            if (!alreadyCancelled) {
+              await this.workerClient.interruptTurn(freshThreadId, freshTurnId).catch(() => {});
+            }
+            return;
+          }
+          threadId = freshThreadId;
+          turnId = freshTurnId;
+          usedSessionResume = false;
+        }
+      } finally {
+        this.codexWorkerStartingCount = Math.max(0, this.codexWorkerStartingCount - 1);
+        if (recoveryCodexGen !== null) {
+          if (this.codexInFlightTurnStartTasks.get(task.id) === recoveryCodexGen) {
+            this.codexInFlightTurnStartTasks.delete(task.id);
+          }
+          this.releaseCodexPendingThread(boundPendingThreadId, task.id, recoveryCodexGen);
+        }
+      }
+
+      if (
+        turnId &&
+        (this.completedCodexWorkerTurnIds.has(turnId) ||
+          this.steeredCodexWorkerTurnIds.has(turnId))
+      ) {
+        releaseEntryIfCurrent();
+        return;
+      }
+
+      if (!isRecoveryStillValid(turnId)) {
+        if (threadId && turnId) {
+          const alreadyCancelled = this.cancelledCodexWorkerTurnIds.has(turnId);
+          this.markCancelledCodexWorkerTurn(turnId);
+          this.clearCancelledCodexActiveTurn(task.id, turnId);
+          if (!alreadyCancelled) {
+            await this.workerClient.interruptTurn(threadId, turnId).catch(() => {});
+          }
+        }
+        releaseEntryIfCurrent();
+        return;
+      }
+
+      releaseEntryIfCurrent();
+
+      const now = new Date().toISOString();
+      this.codexWorkerLastError.delete(task.id);
+      this.userStoppedCodexTaskIds.delete(task.id);
+      const latestBeforeCommit = this.tasks.find((tTask) => tTask.id === task.id);
+      const turnAlreadyStartedEarly = Boolean(
+        turnId && latestBeforeCommit?.activeTurnId === turnId,
+      );
+      if (!turnAlreadyStartedEarly) {
+        this.codexWorkerOutputTrackers.set(task.id, {
+          collector: new WorkerOutputCollector(),
+          activeItemId: null,
+        });
+      }
+      this.updateTask(task.id, (tTask) => {
+        this.preserveLastSucceededFinalReportBeforeTurnMutation(tTask);
+        tTask.workerThreadId = threadId;
+        tTask.activeTurnId = turnId;
+        tTask.provider = "codex";
+        tTask.status = "running";
+        tTask.autoResumeOnStartup = false;
+        tTask.pendingUnsentPrompt = null;
+        if (!turnAlreadyStartedEarly) {
+          tTask.latestOutput = "";
+          tTask.finalReport = null;
+          tTask.progressMessages = [];
+          tTask.currentStep = resumingStep;
+        }
+        appendTaskActivity(tTask.activities, {
+          id: crypto.randomUUID(),
+          kind: "system",
+          title: usedSessionResume
+            ? `ネットワーク復旧により自動再開 (Codex セッション継続 · 再試行 ${entry.attempt}/${maxAttempts})`
+            : `ネットワーク復旧により自動再開 (Codex 新規セッション · 再試行 ${entry.attempt}/${maxAttempts})`,
+          detail: resumeFallbackNote
+            ? `既存スレッドの復元に失敗したため新規セッションで再開: ${resumeFallbackNote}`
+            : usedSessionResume
+              ? `thread=${threadId}`
+              : fallbackRerunPrompt.slice(0, 300),
+          timestamp: now,
+        });
+        tTask.updatedAt = now;
+      });
+      const resumedTask = this.tasks.find((tTask) => tTask.id === task.id) ?? task;
+      this.appendTaskEventMessage(
+        resumedTask,
+        t(locale, "taskEvent.networkResumed", {
+          attempt: entry.attempt,
+          max: maxAttempts,
+        }),
+        usedSessionResume
+          ? "Codex セッションを継続して作業を再開しました。"
+          : "Codex 新規セッションで作業を再開しました。",
+        "info",
+      );
+      this.persist();
+      this.broadcastSnapshot();
+    } catch (err) {
+      if (!isRecoveryStillValid()) {
+        releaseEntryIfCurrent();
+        return;
+      }
+      const msg = err instanceof Error ? err.message : String(err);
+      if (
+        detectTransientNetworkError({
+          ok: false,
+          errorMessage: msg,
+          provider: entry.provider,
+        }).isTransient
+      ) {
+        this.handleTransientWorkerNetworkError(task.id, {
+          provider: entry.provider,
+          reason: msg,
+          wasConflictResolveTurn: entry.wasConflictResolveTurn,
+          ...(!codexTurnStarted && entry.unsentPrompt !== undefined
+            ? {
+                unsentPrompt: entry.unsentPrompt,
+                unsentWorkerInstructions: entry.unsentWorkerInstructions,
+                unsentFallbackPrompt: entry.unsentFallbackPrompt,
+                unsentFallbackWorkerInstructions: entry.unsentFallbackWorkerInstructions,
+              }
+            : {}),
+        });
+        return;
+      }
+      releaseEntryIfCurrent();
+      this.finalizeNetworkRecoveryFailure(task.id, {
+        kind: "resume_error",
+        provider: entry.provider,
+        reason: msg,
+        wasConflictResolveTurn: entry.wasConflictResolveTurn,
+      });
+    } finally {
+      if (!keepEntryUntilPromptDispatch) {
+        releaseEntryIfCurrent();
+      }
+    }
+  }
+
+  private finalizeNetworkRecoveryFailure(
+    taskId: string,
+    options: {
+      kind: "exhausted" | "timeout" | "resume_error";
+      provider: AgentProvider;
+      reason: string;
+      wasConflictResolveTurn: boolean;
+    },
+  ): void {
+    this.cancelPendingNetworkRecovery(taskId, { resetAttempts: true });
+    this.activeConflictResolveTaskIds.delete(taskId);
+    this.activeReviewFixLoopState.delete(taskId);
+    void this.subagentManager.cancelAllForTask(
+      taskId,
+      "親ワーカーのネットワーク復旧に失敗したため中断されました",
+    );
+
+    const locale = this.getUiLocale();
+    const maxAttempts = this.networkRecoveryConfig.maxResumeAttempts;
+    const eventLabel =
+      options.kind === "exhausted"
+        ? t(locale, "taskEvent.networkRetryExhausted", { max: maxAttempts })
+        : options.kind === "timeout"
+          ? t(locale, "taskEvent.networkWaitTimedOut")
+          : t(locale, "taskEvent.autoResumeFailed");
+
+    if (options.wasConflictResolveTurn) {
+      this.updateTask(taskId, (tTask) => {
+        if (tTask.lastSucceededFinalReport === undefined) {
+          tTask.lastSucceededFinalReport = null;
+        }
+      });
+      this.finalizeConflictResolutionFailure(taskId, `${eventLabel}: ${options.reason}`);
+      return;
+    }
+
+    const now = new Date().toISOString();
+    let failedTask: AgentTask | undefined;
+    this.updateTask(taskId, (tTask) => {
+      if (tTask.lastSucceededFinalReport === undefined) {
+        tTask.lastSucceededFinalReport = null;
+      }
+      tTask.status = "failed";
+      tTask.activeTurnId = null;
+      tTask.autoResumeOnStartup = false;
+      tTask.pendingUnsentPrompt = null;
+      tTask.currentStep = t(locale, "taskStep.failed");
+      appendTaskActivity(tTask.activities, {
+        id: crypto.randomUUID(),
+        kind: "error",
+        title: eventLabel,
+        detail: options.reason,
+        timestamp: now,
+      });
+      tTask.updatedAt = now;
+      failedTask = tTask;
+    });
+
+    if (failedTask) {
+      this.appendTaskEventMessage(
+        failedTask,
+        eventLabel,
+        options.reason || t(locale, "taskEvent.noOutput"),
+        "failed",
+      );
+    }
+    this.persist();
+    this.broadcastSnapshot();
+  }
+
   public async sendToTaskWorker(
     taskIdOrCode: string,
     prompt: string,
@@ -13124,6 +14902,20 @@ export class ConductorController {
     );
     const taskCode = formatTaskCode(task.taskNumber);
     const prov: AgentProvider = task.provider ?? "codex";
+    // If a Codex recovery turn already received turn/started and we are about to steer that
+    // exact turn in-place, hand off ownership to manual steering BEFORE cancelling the pending
+    // recovery so neither cancellation nor a late startTurn response interrupts the steered turn.
+    const steerTargetTurnId =
+      prov === "codex" && task.status === "running" && task.workerThreadId && task.activeTurnId
+        ? task.activeTurnId
+        : null;
+    if (steerTargetTurnId) {
+      this.markSteeredCodexWorkerTurn(steerTargetTurnId);
+    }
+    const hadPendingNetworkRecovery = this.cancelPendingNetworkRecovery(task.id, {
+      resetAttempts: true,
+    });
+    this.userStoppedCodexTaskIds.delete(task.id);
 
     if (prov === "agy" || prov === "claude") {
       const project =
@@ -13235,6 +15027,7 @@ export class ConductorController {
         }
         t.lastWorkerPrompt = trimmedPrompt;
         t.pendingUserAction = null;
+        t.pendingUnsentPrompt = null;
         t.autoResumeOnStartup = false;
       });
 
@@ -13279,13 +15072,35 @@ export class ConductorController {
     const effort = task.workerEffort ?? this.workerEffort;
     const codexFollowUpBaseText = `${trimmedPrompt}\n\n${buildWorkerLanguageInstruction(this.preferredLanguage)}`;
 
+    let interruptedPreviousTurnId: string | null = null;
     if (task.status === "running" && task.activeTurnId) {
+      const expectedSteerTurnId = task.activeTurnId;
+      const steerOpGen = this.bumpCliWorkerGeneration(task.id);
       try {
         const steeredTurnId = await this.workerClient.steerTurn({
           threadId: task.workerThreadId,
-          expectedTurnId: task.activeTurnId,
+          expectedTurnId: expectedSteerTurnId,
           text: codexFollowUpBaseText,
         });
+        this.markSteeredCodexWorkerTurn(steeredTurnId);
+        if (
+          this.isShuttingDown ||
+          !this.isCurrentCliWorkerGeneration(task.id, steerOpGen) ||
+          this.cancelledCodexWorkerTurnIds.has(steeredTurnId) ||
+          !this.tasks.some((t) => t.id === task.id)
+        ) {
+          return { ok: false, error: "Task was stopped or superseded while steering worker" };
+        }
+        if (this.completedCodexWorkerTurnIds.has(steeredTurnId)) {
+          return {
+            ok: true,
+            status: "steered",
+            provider: "codex",
+            taskId: task.id,
+            taskCode,
+            turnId: steeredTurnId,
+          };
+        }
         const now = new Date().toISOString();
         this.pendingUserActionTaskIds.delete(task.id);
         this.updateTask(task.id, (t) => {
@@ -13318,22 +15133,50 @@ export class ConductorController {
           turnId: steeredTurnId,
         };
       } catch {
+        this.steeredCodexWorkerTurnIds.delete(expectedSteerTurnId);
+        // If the task was stopped, deleted, or superseded while steerTurn was in-flight,
+        // abort cleanly instead of launching a brand-new replacement turn.
+        if (
+          this.isShuttingDown ||
+          !this.isCurrentCliWorkerGeneration(task.id, steerOpGen) ||
+          this.cancelledCodexWorkerTurnIds.has(expectedSteerTurnId) ||
+          this.manuallyOverriddenCodexTurnIds.has(expectedSteerTurnId) ||
+          !this.tasks.some((t) => t.id === task.id)
+        ) {
+          return { ok: false, error: "Task was stopped or superseded while steering worker" };
+        }
         // Fallback gracefully: if the turn is still active, interrupt it before starting a new turn.
         const latest = this.tasks.find((t) => t.id === task.id);
         if (latest?.status === "running" && latest.workerThreadId && latest.activeTurnId) {
+          interruptedPreviousTurnId = latest.activeTurnId;
+          this.markCancelledCodexWorkerTurn(interruptedPreviousTurnId);
+          this.codexWorkerLastError.delete(task.id);
           await this.workerClient
-            .interruptTurn(latest.workerThreadId, latest.activeTurnId)
+            .interruptTurn(latest.workerThreadId, interruptedPreviousTurnId)
             .catch(() => {});
+          this.updateTask(task.id, (tTask) => {
+            if (tTask.activeTurnId === interruptedPreviousTurnId) {
+              tTask.activeTurnId = null;
+            }
+          });
+          if (
+            this.isShuttingDown ||
+            !this.isCurrentCliWorkerGeneration(task.id, steerOpGen) ||
+            !this.tasks.some((t) => t.id === task.id)
+          ) {
+            return { ok: false, error: "Task was stopped or superseded while steering worker" };
+          }
         }
       }
     }
 
-    await this.ensureCodexWorkerConnected();
+    const manualCodexGen = this.bumpCliWorkerGeneration(task.id);
+    this.codexInFlightTurnStartTasks.set(task.id, manualCodexGen);
     const followUpCwd = resolveTaskWorkingDir(task) ?? task.projectPath ?? process.cwd();
     const codexFollowUpToken = this.mcpServer?.getWorkerUrl()
       ? this.subagentManager.issueWorkerToken({
           taskId: task.id,
-          generation: this.bumpCliWorkerGeneration(task.id),
+          generation: manualCodexGen,
           cwd: followUpCwd,
           projectName: task.projectName,
           provider: "codex",
@@ -13346,9 +15189,11 @@ export class ConductorController {
       : codexFollowUpBaseText;
 
     let effectiveThreadId = task.workerThreadId;
+    let boundManualThreadId: string | null = null;
     let turnId: string;
     this.codexWorkerStartingCount += 1;
     try {
+      await this.ensureCodexWorkerConnected();
       const shouldResumeFirst =
         this.codexWorkerHasRestarted &&
         !this.loadedCodexWorkerThreadIds.has(task.workerThreadId) &&
@@ -13361,6 +15206,8 @@ export class ConductorController {
           model,
         });
         this.loadedCodexWorkerThreadIds.add(effectiveThreadId);
+        boundManualThreadId = effectiveThreadId;
+        this.bindCodexPendingThread(effectiveThreadId, task.id, manualCodexGen);
         turnId = await this.workerClient.startTurn({
           threadId: effectiveThreadId,
           text: codexFollowUpText,
@@ -13369,6 +15216,8 @@ export class ConductorController {
         });
       } else {
         try {
+          boundManualThreadId = effectiveThreadId;
+          this.bindCodexPendingThread(effectiveThreadId, task.id, manualCodexGen);
           turnId = await this.workerClient.startTurn({
             threadId: effectiveThreadId,
             text: codexFollowUpText,
@@ -13380,12 +15229,15 @@ export class ConductorController {
           if (typeof this.workerClient.resumeThread !== "function") {
             throw startErr;
           }
+          this.releaseCodexPendingThread(boundManualThreadId, task.id, manualCodexGen);
           effectiveThreadId = await this.workerClient.resumeThread({
             threadId: task.workerThreadId,
             cwd: followUpCwd,
             model,
           });
           this.loadedCodexWorkerThreadIds.add(effectiveThreadId);
+          boundManualThreadId = effectiveThreadId;
+          this.bindCodexPendingThread(effectiveThreadId, task.id, manualCodexGen);
           turnId = await this.workerClient.startTurn({
             threadId: effectiveThreadId,
             text: codexFollowUpText,
@@ -13394,30 +15246,143 @@ export class ConductorController {
           });
         }
       }
+    } catch (sendErr) {
+      const errMsg = sendErr instanceof Error ? sendErr.message : String(sendErr);
+      if (
+        !this.isShuttingDown &&
+        this.isCurrentCliWorkerGeneration(task.id, manualCodexGen) &&
+        !internalOptions?.preserveReviewFixLoop
+      ) {
+        const latest = this.tasks.find((t) => t.id === task.id);
+        if (
+          latest &&
+          (hadPendingNetworkRecovery ||
+            interruptedPreviousTurnId !== null ||
+            (latest.status === "running" && !latest.activeTurnId))
+        ) {
+          const locale = this.getUiLocale();
+          const failNow = new Date().toISOString();
+          let failedTask: AgentTask | undefined;
+          this.updateTask(task.id, (tTask) => {
+            if (tTask.lastSucceededFinalReport === undefined) {
+              tTask.lastSucceededFinalReport = null;
+            }
+            tTask.status = "failed";
+            tTask.activeTurnId = null;
+            tTask.autoResumeOnStartup = false;
+            tTask.pendingUnsentPrompt = null;
+            tTask.currentStep = t(locale, "taskStep.failed");
+            appendTaskActivity(tTask.activities, {
+              id: crypto.randomUUID(),
+              kind: "error",
+              title: "追加指示の送信に失敗 (Codex)",
+              detail: errMsg,
+              timestamp: failNow,
+            });
+            tTask.updatedAt = failNow;
+            failedTask = tTask;
+          });
+          if (failedTask) {
+            this.appendTaskEventMessage(
+              failedTask,
+              t(locale, "taskEvent.failed"),
+              errMsg || t(locale, "taskEvent.noOutput"),
+              "failed",
+            );
+          }
+          this.persist();
+          this.broadcastSnapshot();
+        }
+      }
+      return { ok: false, error: errMsg };
     } finally {
       this.codexWorkerStartingCount = Math.max(0, this.codexWorkerStartingCount - 1);
+      if (this.codexInFlightTurnStartTasks.get(task.id) === manualCodexGen) {
+        this.codexInFlightTurnStartTasks.delete(task.id);
+      }
+      this.releaseCodexPendingThread(boundManualThreadId, task.id, manualCodexGen);
     }
+
+    // If the manual turn ALREADY completed (succeeded, failed, or scheduled a new recovery wait)
+    // or was steered again before startTurn's await continuation ran, preserve its state without clobbering it!
+    if (
+      this.completedCodexWorkerTurnIds.has(turnId) ||
+      this.steeredCodexWorkerTurnIds.has(turnId)
+    ) {
+      const now = new Date().toISOString();
+      this.updateTask(task.id, (t) => {
+        t.workerThreadId = effectiveThreadId;
+        if (!t.workerPrompt && !internalOptions?.selfContainedTaskContext) {
+          t.workerPrompt = trimmedPrompt;
+        }
+        t.lastWorkerPrompt = trimmedPrompt;
+        appendTaskActivity(t.activities, {
+          id: crypto.randomUUID(),
+          kind: "system",
+          title: "Follow-up sent (Codex)",
+          detail: trimmedPrompt.slice(0, 300),
+          timestamp: now,
+        });
+        t.updatedAt = now;
+      });
+      this.persist();
+      this.broadcastSnapshot();
+      return {
+        ok: true,
+        status: "sent",
+        provider: "codex",
+        taskId: task.id,
+        taskCode,
+        turnId,
+      };
+    }
+
+    if (
+      this.isShuttingDown ||
+      !this.isCurrentCliWorkerGeneration(task.id, manualCodexGen) ||
+      !this.tasks.some((t) => t.id === task.id)
+    ) {
+      const alreadyCancelled = this.cancelledCodexWorkerTurnIds.has(turnId);
+      this.markCancelledCodexWorkerTurn(turnId);
+      this.clearCancelledCodexActiveTurn(task.id, turnId);
+      if (!alreadyCancelled) {
+        await this.workerClient.interruptTurn(effectiveThreadId, turnId).catch(() => {});
+      }
+      return { ok: false, error: "Task was stopped or superseded while sending follow-up" };
+    }
+
+    // Old recovery was already cancelled before starting this manual turn; preserve any early turn/started stream
+    const latestBeforeCommit = this.tasks.find((t) => t.id === task.id);
+    const manualTurnAlreadyStartedEarly = Boolean(
+      turnId && latestBeforeCommit?.activeTurnId === turnId,
+    );
+    this.codexWorkerLastError.delete(task.id);
     const now = new Date().toISOString();
     this.pendingUserActionTaskIds.delete(task.id);
-    this.codexWorkerOutputTrackers.set(task.id, {
-      collector: new WorkerOutputCollector(),
-      activeItemId: null,
-    });
+    if (!manualTurnAlreadyStartedEarly) {
+      this.codexWorkerOutputTrackers.set(task.id, {
+        collector: new WorkerOutputCollector(),
+        activeItemId: null,
+      });
+    }
     this.updateTask(task.id, (t) => {
       this.preserveLastSucceededFinalReportBeforeTurnMutation(t);
       t.status = "running";
       t.workerThreadId = effectiveThreadId;
       t.pendingUserAction = null;
+      t.pendingUnsentPrompt = null;
       t.autoResumeOnStartup = false;
       if (!t.workerPrompt && !internalOptions?.selfContainedTaskContext) {
         t.workerPrompt = trimmedPrompt;
       }
       t.lastWorkerPrompt = trimmedPrompt;
       t.activeTurnId = turnId;
-      t.latestOutput = "";
-      t.finalReport = null;
-      t.progressMessages = [];
-      t.currentStep = "追加指示を実行中...";
+      if (!manualTurnAlreadyStartedEarly) {
+        t.latestOutput = "";
+        t.finalReport = null;
+        t.progressMessages = [];
+        t.currentStep = "追加指示を実行中...";
+      }
       appendTaskActivity(t.activities, {
         id: crypto.randomUUID(),
         kind: "system",
@@ -13456,7 +15421,8 @@ export class ConductorController {
     initialStep?: string;
     startActivityTitle?: string;
     startActivityDetail?: string;
-  }): void {
+    onPromptDispatched?: () => void;
+  }): { generation: number; running: RunningCliTurn } {
     const label = args.provider === "agy" ? "AGY" : "Claude";
     const generation = this.bumpCliWorkerGeneration(args.taskId);
     const outputCollector = new WorkerOutputCollector();
@@ -13584,29 +15550,55 @@ export class ConductorController {
         errorMessage?: string;
         interrupted?: boolean;
         usage?: CliTurnUsage;
+        promptDispatched?: boolean;
       }) => {
         if (!this.isCurrentCliWorkerGeneration(args.taskId, generation)) {
           return;
         }
         finishedSync = true;
         this.activeCliWorkers.delete(args.taskId);
+        if (this.pendingNetworkRecoveryTasks.get(args.taskId)?.cliRecoveryGen === generation) {
+          this.pendingNetworkRecoveryTasks.delete(args.taskId);
+        }
         this.cleanupWorkerClaudeMcpConfig(args.taskId);
-        void this.subagentManager.cancelAllForTask(
-          args.taskId,
-          outcome.ok ? "親ワーカーが完了しました" : "親ワーカーが終了しました",
-        );
+        const subagentCleanupPromise = this.subagentManager
+          .cancelAllForTask(
+            args.taskId,
+            outcome.ok ? "親ワーカーが完了しました" : "親ワーカーが終了しました",
+          )
+          .then(() => undefined)
+          .catch(() => undefined);
         if (this.isShuttingDown) {
           this.cliWorkerGenerations.delete(args.taskId);
           return;
         }
-        // If resuming an old CLI session failed before producing any output, retry once in a fresh session
+        if (this.manuallyOverriddenCliGenerations.get(args.taskId) === generation) {
+          this.manuallyOverriddenCliGenerations.delete(args.taskId);
+          if (this.isCurrentCliWorkerGeneration(args.taskId, generation)) {
+            this.cliWorkerGenerations.delete(args.taskId);
+          }
+          if (args.provider === "claude") {
+            void this.cliBinaryCoordinator.notifyIdle("claude");
+          }
+          this.networkRecoveryAttempts.delete(args.taskId);
+          this.updateTask(args.taskId, (tTask) => {
+            tTask.activeTurnId = null;
+            tTask.updatedAt = new Date().toISOString();
+          });
+          this.persist();
+          this.broadcastSnapshot();
+          return;
+        }
+        // Only retry in a fresh session when resuming an old CLI session failed specifically because
+        // the saved session was missing/expired/unsupported (never for auth/quota/rate-limit/network errors).
         if (
           !outcome.ok &&
           !outcome.interrupted &&
           !sawOutput &&
           args.resumeSessionId &&
           args.fallbackPromptOnResumeFailure &&
-          !args.retriedWithoutResume
+          !args.retriedWithoutResume &&
+          isSessionNotFoundOrUnsupportedResumeError(outcome.errorMessage)
         ) {
           this.updateTask(args.taskId, (t) => {
             t.workerThreadId = null;
@@ -13684,7 +15676,10 @@ export class ConductorController {
           preparedTask = t;
         });
 
-        if (requestedUserAction && (outcome.ok || outcome.interrupted)) {
+        const hasPendingUserAction =
+          requestedUserAction || Boolean(preparedTask?.pendingUserAction);
+
+        if (hasPendingUserAction) {
           const locale = this.getUiLocale();
           this.updateTask(args.taskId, (tTask) => {
             if (tTask.lastSucceededFinalReport === undefined) {
@@ -13698,6 +15693,15 @@ export class ConductorController {
                   })
                 : t(locale, "taskStep.needsInputGeneric");
             }
+            if (!outcome.ok && !outcome.interrupted && outcome.errorMessage) {
+              appendTaskActivity(tTask.activities, {
+                id: crypto.randomUUID(),
+                kind: "error",
+                title: `${label} error while waiting for user action`,
+                detail: outcome.errorMessage,
+                timestamp: new Date().toISOString(),
+              });
+            }
             tTask.updatedAt = new Date().toISOString();
           });
           this.persist();
@@ -13705,7 +15709,40 @@ export class ConductorController {
           return;
         }
 
+        const finalTransientMatch = detectTransientNetworkError({
+          ok: outcome.ok,
+          interrupted: outcome.interrupted,
+          errorMessage: outcome.errorMessage,
+          finalText:
+            finalizedOutput.finalReport ||
+            outcome.finalText ||
+            finalizedOutput.progressMessages.at(-1)?.text ||
+            "",
+          provider: args.provider,
+        });
+
+        if (
+          finalTransientMatch.isTransient &&
+          this.handleTransientWorkerNetworkError(args.taskId, {
+            provider: args.provider,
+            reason: finalTransientMatch.reason ?? outcome.errorMessage ?? "Transient network error",
+            wasConflictResolveTurn,
+            pendingCleanupPromise: subagentCleanupPromise,
+            ...(outcome.promptDispatched === false
+              ? {
+                  unsentPrompt: args.prompt,
+                  unsentWorkerInstructions: args.workerInstructions,
+                  unsentFallbackPrompt: args.fallbackPromptOnResumeFailure,
+                  unsentFallbackWorkerInstructions: args.fallbackWorkerInstructions,
+                }
+              : {}),
+          })
+        ) {
+          return;
+        }
+
         if (outcome.interrupted || !outcome.ok) {
+          this.networkRecoveryAttempts.delete(args.taskId);
           if (wasConflictResolveTurn) {
             this.updateTask(args.taskId, (tTask) => {
               if (tTask.lastSucceededFinalReport === undefined) {
@@ -13823,42 +15860,62 @@ export class ConductorController {
             cwd: args.cwd,
             prompt: args.prompt,
             workerInstructions: args.workerInstructions,
+            fallbackWorkerInstructions: args.fallbackWorkerInstructions,
+            fallbackPromptOnResumeFailure: args.fallbackPromptOnResumeFailure,
             model: args.model,
             effort: args.effort,
             resumeSessionId: args.resumeSessionId,
             workerMcpUrl: workerMcpUrlForTask,
             workerToken: workerTokenInfo.token,
+            onPromptDispatched: () => {
+              this.updateTask(args.taskId, (t) => {
+                if (t.pendingUnsentPrompt) {
+                  t.pendingUnsentPrompt = null;
+                }
+              });
+              args.onPromptDispatched?.();
+              this.schedulePersist();
+            },
             callbacks,
           })
-        : args.provider === "agy"
-          ? this.cliWorkerRunner.runAgyTurn(
-              {
-                cwd: args.cwd,
-                prompt: args.workerInstructions
-                  ? `${args.workerInstructions}\n\n${args.prompt}`
-                  : args.prompt,
-                model: args.model,
-                effort: args.effort,
-                conversationId: args.resumeSessionId,
-              },
-              callbacks,
-            )
-          : this.cliWorkerRunner.runClaudeTurn(
-              {
-                cwd: args.cwd,
-                prompt: args.prompt,
-                systemPrompt: args.workerInstructions || undefined,
-                model: args.model,
-                effort: args.effort,
-                sessionId: args.resumeSessionId,
-                mcpConfigPath: workerClaudeMcpPath,
-              },
-              callbacks,
-            );
+        : (() => {
+            this.updateTask(args.taskId, (t) => {
+              if (t.pendingUnsentPrompt) {
+                t.pendingUnsentPrompt = null;
+              }
+            });
+            args.onPromptDispatched?.();
+            return args.provider === "agy"
+              ? this.cliWorkerRunner.runAgyTurn(
+                  {
+                    cwd: args.cwd,
+                    prompt: args.workerInstructions
+                      ? `${args.workerInstructions}\n\n${args.prompt}`
+                      : args.prompt,
+                    model: args.model,
+                    effort: args.effort,
+                    conversationId: args.resumeSessionId,
+                  },
+                  callbacks,
+                )
+              : this.cliWorkerRunner.runClaudeTurn(
+                  {
+                    cwd: args.cwd,
+                    prompt: args.prompt,
+                    systemPrompt: args.workerInstructions || undefined,
+                    model: args.model,
+                    effort: args.effort,
+                    sessionId: args.resumeSessionId,
+                    mcpConfigPath: workerClaudeMcpPath,
+                  },
+                  callbacks,
+                );
+          })();
 
     if (!finishedSync && this.isCurrentCliWorkerGeneration(args.taskId, generation)) {
       this.activeCliWorkers.set(args.taskId, running);
     }
+    return { generation, running };
   }
 
   private launchAgyAcpParentWorker(args: {
@@ -13867,11 +15924,14 @@ export class ConductorController {
     cwd: string;
     prompt: string;
     workerInstructions: string;
+    fallbackWorkerInstructions?: string;
+    fallbackPromptOnResumeFailure?: string;
     model: string | null;
     effort: string | null;
     resumeSessionId: string | null;
     workerMcpUrl: string;
     workerToken: string;
+    onPromptDispatched?: () => void;
     callbacks: {
       onSessionId: (sid: string) => void;
       onTextDelta: (delta: string) => void;
@@ -13890,6 +15950,7 @@ export class ConductorController {
         errorMessage?: string;
         interrupted?: boolean;
         usage?: CliTurnUsage;
+        promptDispatched?: boolean;
       }) => void;
     };
   }): RunningCliTurn {
@@ -13906,20 +15967,46 @@ export class ConductorController {
     const closeWorkerSessionOnce = (sessionId: string | null): void => {
       if (!sessionId || closedSession) return;
       closedSession = true;
-      this.activeAgyWorkerSessions.delete(sessionId);
+      const registered = this.activeAgyWorkerSessions.get(sessionId);
+      const ownedByAnotherRun = Boolean(
+        registered &&
+          (registered.taskId !== args.taskId || registered.generation !== args.generation),
+      );
+      if (ownedByAnotherRun) {
+        return;
+      }
+      if (registered) {
+        this.activeAgyWorkerSessions.delete(sessionId);
+      }
+      const taskNow = this.tasks.find((t) => t.id === args.taskId);
+      const supersededOnSameSession =
+        hadTrackedGeneration &&
+        !this.isCurrentCliWorkerGeneration(args.taskId, args.generation) &&
+        this.activeCliWorkers.has(args.taskId) &&
+        taskNow?.workerThreadId === sessionId;
+      if (supersededOnSameSession) {
+        return;
+      }
       void this.agyWorkerClient.closeSession(sessionId);
       this.scheduleAgyWorkerIdleShutdown();
       void this.cliBinaryCoordinator.notifyIdle("agy-worker");
     };
+
+    const hadTrackedGeneration = this.cliWorkerGenerations.has(args.taskId);
+    const isAborted = (): boolean =>
+      cancelled ||
+      this.isShuttingDown ||
+      (hadTrackedGeneration && !this.isCurrentCliWorkerGeneration(args.taskId, args.generation));
 
     this.clearAgyWorkerIdleTimer();
 
     void (async () => {
       let createdSessionId: string | null = null;
       let incrementedStart = false;
+      let promptStarted = false;
       try {
         await this.cliBinaryCoordinator.prepareForTurn("agy-worker");
-        if (cancelled) {
+        if (isAborted()) {
           args.callbacks.onComplete({ ok: false, finalText: "", interrupted: true });
           resolveDone();
           return;
@@ -13927,7 +16014,11 @@ export class ConductorController {
         this.agyWorkerStartingCount += 1;
         incrementedStart = true;
         await this.agyWorkerClient.connect();
-        if (cancelled) {
+        if (isAborted()) {
+          if (incrementedStart) {
+            this.agyWorkerStartingCount = Math.max(0, this.agyWorkerStartingCount - 1);
+            incrementedStart = false;
+          }
           args.callbacks.onComplete({ ok: false, finalText: "", interrupted: true });
           resolveDone();
           return;
@@ -13939,6 +16030,7 @@ export class ConductorController {
             bearerToken: args.workerToken,
           },
         ];
+        let usedFallbackSession = false;
         const session = args.resumeSessionId
           ? await this.agyWorkerClient
               .resumeSession({
@@ -13947,21 +16039,41 @@ export class ConductorController {
                 mcpServers,
                 systemPromptAppend: args.workerInstructions || undefined,
               })
-              .catch(() =>
-                this.agyWorkerClient.createSession({
+              .catch(async (resumeErr) => {
+                if (isAborted()) {
+                  throw resumeErr;
+                }
+                const resumeErrMsg =
+                  resumeErr instanceof Error ? resumeErr.message : String(resumeErr);
+                // ONLY fall back to creating a fresh session when the saved session is confirmed
+                // missing/expired/unsupported; rethrow network, auth, quota, and timeout errors.
+                if (!isSessionNotFoundOrUnsupportedResumeError(resumeErrMsg)) {
+                  throw resumeErr;
+                }
+                usedFallbackSession = true;
+                return this.agyWorkerClient.createSession({
                   cwd: args.cwd,
                   mcpServers,
-                  systemPromptAppend: args.workerInstructions || undefined,
-                }),
-              )
+                  systemPromptAppend:
+                    (args.fallbackWorkerInstructions ?? args.workerInstructions) || undefined,
+                });
+              })
           : await this.agyWorkerClient.createSession({
               cwd: args.cwd,
               mcpServers,
               systemPromptAppend: args.workerInstructions || undefined,
             });
         createdSessionId = session.sessionId;
+        const effectivePrompt =
+          usedFallbackSession && args.fallbackPromptOnResumeFailure
+            ? args.fallbackPromptOnResumeFailure
+            : args.prompt;
 
-        if (cancelled) {
+        if (isAborted()) {
+          if (incrementedStart) {
+            this.agyWorkerStartingCount = Math.max(0, this.agyWorkerStartingCount - 1);
+            incrementedStart = false;
+          }
           closeWorkerSessionOnce(createdSessionId);
           args.callbacks.onComplete({ ok: false, finalText: "", interrupted: true });
           resolveDone();
@@ -14003,6 +16115,16 @@ export class ConductorController {
               }
             });
         }
+        if (isAborted()) {
+          if (incrementedStart) {
+            this.agyWorkerStartingCount = Math.max(0, this.agyWorkerStartingCount - 1);
+            incrementedStart = false;
+          }
+          closeWorkerSessionOnce(activeSessionId);
+          args.callbacks.onComplete({ ok: false, finalText: "", interrupted: true });
+          resolveDone();
+          return;
+        }
         this.activeAgyWorkerSessions.set(session.sessionId, {
           taskId: args.taskId,
           generation: args.generation,
@@ -14021,9 +16143,11 @@ export class ConductorController {
         this.agyWorkerStartingCount = Math.max(0, this.agyWorkerStartingCount - 1);
         incrementedStart = false;
 
+        promptStarted = true;
+        args.onPromptDispatched?.();
         const promptRes = await this.agyWorkerClient.prompt({
           sessionId: session.sessionId,
-          text: args.prompt,
+          text: effectivePrompt,
         });
         closeWorkerSessionOnce(session.sessionId);
         const stopReason = promptRes.stopReason ?? "end_turn";
@@ -14043,7 +16167,7 @@ export class ConductorController {
           ...(normalizedUsage ? { usage: normalizedUsage } : {}),
         });
         resolveDone();
-      } catch {
+      } catch (err) {
         if (incrementedStart) {
           this.agyWorkerStartingCount = Math.max(0, this.agyWorkerStartingCount - 1);
           incrementedStart = false;
@@ -14058,6 +16182,26 @@ export class ConductorController {
               ? { progressMessages: finalized.progressMessages.map((p) => p.text) }
               : {}),
             interrupted: true,
+          });
+          resolveDone();
+          return;
+        }
+        const errMsg = err instanceof Error ? err.message : String(err);
+        const transientErr = detectTransientNetworkError({
+          ok: false,
+          errorMessage: errMsg,
+          provider: "agy",
+        });
+        if (transientErr.isTransient || promptStarted || isExcludedNonTransientError(errMsg)) {
+          const finalized = acpCollector.finalize({ ok: false, interrupted: false });
+          args.callbacks.onComplete({
+            ok: false,
+            finalText: finalized.finalReport,
+            ...(finalized.progressMessages.length > 0
+              ? { progressMessages: finalized.progressMessages.map((p) => p.text) }
+              : {}),
+            errorMessage: errMsg,
+            promptDispatched: promptStarted,
           });
           resolveDone();
           return;
