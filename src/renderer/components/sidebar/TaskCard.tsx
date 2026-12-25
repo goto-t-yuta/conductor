@@ -46,7 +46,7 @@ function TaskStatusIcon({
     : undefined;
 }) {
   if (status === "running" && reviewStatus === "running") {
-    return <Search className="w-3.5 h-3.5 text-violet-500 animate-pulse shrink-0" />;
+    return <Search className="w-3.5 h-3.5 text-violet-500 animate-spin shrink-0" />;
   }
   switch (status) {
     case "running":

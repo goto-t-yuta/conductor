@@ -10,6 +10,7 @@ import {
   LocalMCPServer,
   isLocalhostReviewBrowserUrl,
   reviewerBrowserMCPTools,
+  settingsMCPTools,
 } from "../src/main/local-mcp-server.js";
 import { TaskReviewManager } from "../src/main/review/review-manager.js";
 import {
@@ -3883,6 +3884,66 @@ describe("ConductorController end-to-end review lifecycle & Land gate", () => {
     expect(finalTask.reviewSummary?.fixIterationsUsed).toBe(5);
     expect(finalTask.reviewSummary?.maxFixIterations).toBe(5);
     expect(finalTask.landStatus).toBe("landed");
+
+    await controller.shutdown();
+  });
+
+  it("exposes code_review.inactivity_timeout_ms in update_settings MCP schema and reads/updates/persists it", async () => {
+    const tools = settingsMCPTools();
+    const updateTool = tools.find((t) => t.name === "update_settings");
+    expect(updateTool).toBeDefined();
+    const props = (updateTool!.inputSchema as { properties?: Record<string, unknown> }).properties;
+    const codeReviewSchema = props?.code_review as
+      | { properties?: Record<string, unknown> }
+      | undefined;
+    expect(codeReviewSchema?.properties?.inactivity_timeout_ms).toBeDefined();
+
+    const dataDir = makeTempDir("conductor-rev-timeout-mcp-");
+    const store = new StateStore(dataDir);
+    const controller = new ConductorController({
+      store,
+      browser: makeFakeBrowser(),
+      onSnapshot: () => {},
+    });
+    const mcpHandler = (
+      controller as unknown as {
+        handleMCPToolCall: (
+          name: string,
+          args: Record<string, unknown>,
+        ) => Promise<{ text: string; isError?: boolean }>;
+      }
+    ).handleMCPToolCall.bind(controller);
+
+    // Default should be 600_000 ms (10 minutes)
+    const initialGet = await mcpHandler("get_settings", { section: "code_review" });
+    expect(JSON.parse(initialGet.text).settings.code_review.inactivity_timeout_ms).toBe(600_000);
+
+    // Valid update via MCP persists to StateStore and reflects in get_settings
+    const updateOk = await mcpHandler("update_settings", {
+      code_review: { inactivity_timeout_ms: 900_000 },
+    });
+    expect(updateOk.isError).toBeFalsy();
+    expect(JSON.parse(updateOk.text).ok).toBe(true);
+    const afterUpdate = await mcpHandler("get_settings", { section: "code_review" });
+    expect(JSON.parse(afterUpdate.text).settings.code_review.inactivity_timeout_ms).toBe(900_000);
+    expect(new StateStore(dataDir).load().codeReviewConfig?.inactivityTimeoutMs).toBe(900_000);
+
+    // Out-of-range numeric values clamp to 30_000..1_800_000 ms
+    await mcpHandler("update_settings", { code_review: { inactivity_timeout_ms: 5_000 } });
+    expect(controller.getCodeReviewConfig().inactivityTimeoutMs).toBe(30_000);
+    await mcpHandler("update_settings", { code_review: { inactivity_timeout_ms: 9_999_999 } });
+    expect(controller.getCodeReviewConfig().inactivityTimeoutMs).toBe(1_800_000);
+
+    // Invalid types and unknown fields return validation errors without mutating saved state
+    const badType = await mcpHandler("update_settings", {
+      code_review: { inactivity_timeout_ms: "600000" },
+    });
+    expect(badType.isError).toBe(true);
+    const unknownKey = await mcpHandler("update_settings", {
+      code_review: { unknown_review_key: true },
+    });
+    expect(unknownKey.isError).toBe(true);
+    expect(controller.getCodeReviewConfig().inactivityTimeoutMs).toBe(1_800_000);
 
     await controller.shutdown();
   });

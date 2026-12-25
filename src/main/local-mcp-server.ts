@@ -1079,7 +1079,7 @@ export function settingsMCPTools(): MCPToolDefinition[] {
     {
       name: "get_settings",
       description:
-        "Read Conductor's current settings, available providers & model catalogs, language, voice/TTS notification settings, global & per-project Git worktree integration modes, auto-land toggle, parallel subagent guardrails, usage budgets & quota display mode, layout visibility, Remote Access status, Tailnet multi-node state, and App Update status. Secret tokens are always masked.",
+        "Read Conductor's current settings, available providers & model catalogs, language, voice/TTS notification settings, global & per-project Git worktree integration modes, auto-land toggle, parallel subagent guardrails, independent code review config, usage budgets & quota display mode, layout visibility, Remote Access status, Tailnet multi-node state, and App Update status. Secret tokens are always masked.",
       inputSchema: schema({
         section: s(
           "Optional section filter: all (default) | models | language | voice | integration | subagents | code_review | usage | layout | remote_access | tailnet | app_update | desktop_pet",
@@ -1092,7 +1092,7 @@ export function settingsMCPTools(): MCPToolDefinition[] {
     {
       name: "update_settings",
       description:
-        "Atomically validate, persist, and immediately sync partial updates to Conductor's settings (UI updates live). Supports changing chat/worker providers, models & efforts, UI/output language, voice readback & auto-send, global & per-project worktree integration modes, auto-land, subagent guardrails, usage budgets & quota display mode, sidebar/right-pane visibility, Remote Access server (enable/port/token regeneration), and App Update preferences.",
+        "Atomically validate, persist, and immediately sync partial updates to Conductor's settings (UI updates live). Supports changing chat/worker providers, models & efforts, UI/output language, voice readback & auto-send, global & per-project worktree integration modes, auto-land, subagent guardrails, independent code review config, usage budgets & quota display mode, sidebar/right-pane visibility, Remote Access server (enable/port/token regeneration), and App Update preferences.",
       inputSchema: schema({
         chat_provider: s("Front-Desk Main Chat provider: codex | agy | claude"),
         chat_model: s("Front-Desk Main Chat model ID or display name"),
@@ -1159,6 +1159,56 @@ export function settingsMCPTools(): MCPToolDefinition[] {
             ),
             reset_limits_to_unlimited: b(
               "Set true to reset all subagent concurrency, USD budget, and token caps back to unlimited (null)",
+            ),
+          },
+        },
+        code_review: {
+          type: "object",
+          description: "Partial update for independent code review settings",
+          properties: {
+            enabled: b("Enable or disable independent code review"),
+            auto_review_on_complete: b(
+              "Automatically run code review when a worker task completes",
+            ),
+            execution_mode: s("Review sandbox execution mode: auto | verify_only | read_only"),
+            enable_browser_verification: b(
+              "Allow localhost browser verification during UI reviews",
+            ),
+            use_ephemeral_verify_worktree: b(
+              "Use an ephemeral copy worktree when running verify_only checks",
+            ),
+            verify_commands: {
+              type: "array",
+              description: "Deterministic verification commands executed before AI review",
+              items: { type: "string" },
+            },
+            review_after_conflict_resolve: b(
+              "Run code review again after automated merge conflict resolution",
+            ),
+            skip_docs_only: b("Skip code review when only documentation files changed"),
+            model_strategy: s(
+              "Reviewer model selection strategy: fixed | cross_provider_auto | same_provider_fresh",
+            ),
+            cross_provider_priority: {
+              type: "array",
+              description:
+                "Ordered provider preference for cross_provider_auto (codex | agy | claude)",
+              items: { type: "string" },
+            },
+            reviewer_provider: nullableString(
+              "Fixed reviewer provider (codex | agy | claude), or null",
+            ),
+            reviewer_model: nullableString("Fixed reviewer model ID, or null"),
+            reviewer_effort: nullableString("Reviewer reasoning effort, or null"),
+            auto_fix_blockers: b("Automatically trigger worker fix rounds for blocker findings"),
+            max_fix_iterations: n("Maximum automatic review-fix iterations (integer >= 0)"),
+            land_gate_policy: s("Land gate policy: off | warn | block_on_blocker"),
+            on_review_error: s("Review error policy: block_autoland | warn_and_continue"),
+            inactivity_timeout_ms: n(
+              "Reviewer inactivity watchdog timeout in milliseconds (clamped to 30000-1800000, default 600000)",
+            ),
+            custom_instructions: nullableString(
+              "Optional custom review instructions appended to reviewer prompt, or null",
             ),
           },
         },

@@ -698,3 +698,55 @@ describe("normalizeCodeReviewConfig & normalizeProjectReviewConfigPatch (maxFixI
     expect(runtimeZero.maxFixIterations).toBe(0);
   });
 });
+
+describe("normalizeCodeReviewConfig & normalizeProjectReviewConfigPatch (inactivityTimeoutMs)", () => {
+  it("defaults to 600_000 ms (10 minutes) and clamps values to 30_000..1_800_000 ms", () => {
+    expect(DEFAULT_CODE_REVIEW_CONFIG.inactivityTimeoutMs).toBe(600_000);
+    expect(normalizeCodeReviewConfig({}).inactivityTimeoutMs).toBe(600_000);
+
+    expect(normalizeCodeReviewConfig({ inactivityTimeoutMs: 600_000 }).inactivityTimeoutMs).toBe(
+      600_000,
+    );
+    expect(normalizeCodeReviewConfig({ inactivityTimeoutMs: 900_000 }).inactivityTimeoutMs).toBe(
+      900_000,
+    );
+    expect(normalizeCodeReviewConfig({ inactivityTimeoutMs: 5_000 }).inactivityTimeoutMs).toBe(
+      30_000,
+    );
+    expect(normalizeCodeReviewConfig({ inactivityTimeoutMs: 9_999_999 }).inactivityTimeoutMs).toBe(
+      1_800_000,
+    );
+
+    expect(
+      normalizeProjectReviewConfigPatch({ inactivityTimeoutMs: 600_000 })?.inactivityTimeoutMs,
+    ).toBe(600_000);
+    expect(
+      normalizeProjectReviewConfigPatch({ inactivityTimeoutMs: 1_000 })?.inactivityTimeoutMs,
+    ).toBe(30_000);
+    expect(
+      normalizeProjectReviewConfigPatch({ inactivityTimeoutMs: 5_000_000 })?.inactivityTimeoutMs,
+    ).toBe(1_800_000);
+  });
+
+  it("falls back safely when inactivityTimeoutMs or base value is non-finite and propagates via merge", () => {
+    const baseWithCustom = { ...DEFAULT_CODE_REVIEW_CONFIG, inactivityTimeoutMs: 420_000 };
+    expect(
+      normalizeCodeReviewConfig({ inactivityTimeoutMs: Number.NaN }, baseWithCustom)
+        .inactivityTimeoutMs,
+    ).toBe(420_000);
+    expect(
+      normalizeCodeReviewConfig(
+        {},
+        { ...DEFAULT_CODE_REVIEW_CONFIG, inactivityTimeoutMs: Number.NaN },
+      ).inactivityTimeoutMs,
+    ).toBe(600_000);
+    expect(normalizeProjectReviewConfigPatch({ inactivityTimeoutMs: Number.NaN })).toBeNull();
+
+    const merged = mergeEffectiveCodeReviewConfig({
+      globalConfig: DEFAULT_CODE_REVIEW_CONFIG,
+      fileConfig: { inactivityTimeoutMs: 720_000 },
+      projectConfig: { inactivityTimeoutMs: 900_000 },
+    });
+    expect(merged.inactivityTimeoutMs).toBe(900_000);
+  });
+});

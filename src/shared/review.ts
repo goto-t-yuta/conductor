@@ -230,7 +230,7 @@ export const DEFAULT_CODE_REVIEW_CONFIG: CodeReviewConfig = {
   maxFixIterations: 2,
   landGatePolicy: "warn",
   onReviewError: "warn_and_continue",
-  inactivityTimeoutMs: 180_000,
+  inactivityTimeoutMs: 600_000,
   customInstructions: null,
 };
 
@@ -311,10 +311,14 @@ export function normalizeCodeReviewConfig(
       : baseMaxFix;
   const maxFixIterations = Math.max(0, maxFixRaw);
 
+  const baseTimeout =
+    typeof base.inactivityTimeoutMs === "number" && Number.isFinite(base.inactivityTimeoutMs)
+      ? Math.round(base.inactivityTimeoutMs)
+      : DEFAULT_CODE_REVIEW_CONFIG.inactivityTimeoutMs;
   const timeoutRaw =
     typeof obj.inactivityTimeoutMs === "number" && Number.isFinite(obj.inactivityTimeoutMs)
       ? Math.round(obj.inactivityTimeoutMs)
-      : base.inactivityTimeoutMs;
+      : baseTimeout;
   const inactivityTimeoutMs = Math.max(30_000, Math.min(1_800_000, timeoutRaw));
 
   const reviewerProvider =
