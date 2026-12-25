@@ -507,6 +507,8 @@ export interface AgentTask {
   autoResumeOnStartup?: boolean;
   workerPrompt?: string | null;
   lastWorkerPrompt?: string | null;
+  /** Unsent prompt persisted when a turn fails before prompt dispatch (cleared once dispatched or cancelled). */
+  pendingUnsentPrompt?: string | null;
   workerModel?: string | null;
   workerEffort?: string | null;
   currentStep: string | null;
